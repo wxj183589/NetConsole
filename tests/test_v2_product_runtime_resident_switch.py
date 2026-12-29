@@ -264,7 +264,10 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert with_listener.can_recover_in(other_launch)
         assert not replace(with_listener, mr_cycle=None).can_recover_in(other_launch)
         assert not replace(with_listener, switch_syslog_run_id=None).can_recover_in(other_launch)
-        for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
+        assert replace(mixed, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        assert not replace(mixed, action="RECOVERY_CLAIM", mr_cycle=None).can_recover_in(other_launch)
+        assert not replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        for action in ("START_PENDING", "STOP_REQUESTED"):
             assert not replace(mixed, action=action).can_recover_in(other_launch)
             assert not replace(with_listener, action=action).can_recover_in(other_launch)
         for sibling, selected in ((AC_PLAN_FIELD, ac_plan[AC_PLAN_FIELD]),
@@ -277,31 +280,13 @@ _SWITCH_MR_RECOVERY_GAPS = (None, "switch_raw", "mr_raw", "mr_history", "mr_endp
 _PORT_MR_RECOVERY_GAPS = (*_SWITCH_MR_RECOVERY_GAPS, "port_facts", "switch_endpoint", "retired_close")
 
 
-@pytest.mark.parametrize(("operations", "gap", "with_syslog"), [
-    pytest.param(operations, gap, False, id=f"{'+'.join(operations)}-{gap}")
-    for operations, gaps in (
-        ((_LLDP_OPERATION,), _SWITCH_MR_RECOVERY_GAPS),
-        ((_PORT_OPERATION,), _PORT_MR_RECOVERY_GAPS),
-        ((_LLDP_OPERATION, _PORT_OPERATION), (*_PORT_MR_RECOVERY_GAPS, "port_raw", "lldp_fact_count")),
-    )
-    for gap in gaps
-] + [
-    pytest.param((operation,), gap, True, id=f"{operation}-syslog-{gap}")
-    for operation in (_LLDP_OPERATION, _PORT_OPERATION)
-    for gap in (None, "switch_raw", "mr_raw", "syslog_close")
-] + [
-    pytest.param((_LLDP_OPERATION, _PORT_OPERATION), gap, True, id=f"lldp+port-syslog-{gap}")
-    for gap in (None, "port_facts", "mr_endpoint", "retired_close", "stop_requested", "syslog_claim_reread")
-])
-def test_saved_switch_and_mr_recover_only_with_exact_original_owners(
-    switch_runtime, cold_switch_launch, monkeypatch, operations, gap, with_syslog,  # noqa: F811
-):
+@pytest.fixture
+def switch_mr_runtime(switch_runtime, monkeypatch):  # noqa: F811
     from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
     from netconsole.backend import v2_product_mr_mesh_approval as approval
     from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
     from netconsole.backend import v2_product_ssh_credentials as ssh
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
-    from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan
     from netconsole.repositories.v2_integer_foundation import _MR_MESH_HISTORY_RANGE_DDL, _MR_MESH_LINK_DDL
     from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
 
@@ -349,6 +334,31 @@ def test_saved_switch_and_mr_recover_only_with_exact_original_owners(
             runtime, "MR_MESH_LINK", budget=budget, sample=sample,
         )}
 
+    return f, guard, owners, payload, with_mr, mr, address, mr_commands
+
+
+@pytest.mark.parametrize(("operations", "gap", "with_syslog"), [
+    pytest.param(operations, gap, False, id=f"{'+'.join(operations)}-{gap}")
+    for operations, gaps in (
+        ((_LLDP_OPERATION,), _SWITCH_MR_RECOVERY_GAPS),
+        ((_PORT_OPERATION,), _PORT_MR_RECOVERY_GAPS),
+        ((_LLDP_OPERATION, _PORT_OPERATION), (*_PORT_MR_RECOVERY_GAPS, "port_raw", "lldp_fact_count")),
+    )
+    for gap in gaps
+] + [
+    pytest.param((operation,), gap, True, id=f"{operation}-syslog-{gap}")
+    for operation in (_LLDP_OPERATION, _PORT_OPERATION)
+    for gap in (None, "switch_raw", "mr_raw", "syslog_close")
+] + [
+    pytest.param((_LLDP_OPERATION, _PORT_OPERATION), gap, True, id=f"lldp+port-syslog-{gap}")
+    for gap in (None, "port_facts", "mr_endpoint", "retired_close", "stop_requested", "syslog_claim_reread")
+])
+def test_saved_switch_and_mr_recover_only_with_exact_original_owners(
+    switch_mr_runtime, cold_switch_launch, monkeypatch, operations, gap, with_syslog,
+):
+    from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan
+
+    f, guard, owners, payload, with_mr, mr, address, mr_commands = switch_mr_runtime
     selections = [next(row for row in payload["switch_targets"] if row["operation"] == operation)
                   for operation in operations]
     plan = {key: value for key, value in payload.items() if key != "syslog_revision"} | {
@@ -1207,6 +1217,98 @@ def test_cold_switch_recovers_unactivated_claims(request, cold_switch_launch, mo
     ) == old_evidence
     if ac:
         assert tuple(rows[:len(old_rows)] for rows, old_rows in zip(_switch_ac_origins(f.site), old_ac, strict=True)) == old_ac
+
+
+@pytest.mark.parametrize("gap", [None, "mr_round", "earlier_close"])
+def test_cold_switch_and_mr_recover_only_empty_interrupted_claims(
+    switch_mr_runtime, cold_switch_launch, monkeypatch, gap,
+):
+    from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan
+    from netconsole.repositories.v2_online_mr_sessions import (
+        admit_online_mr_round, finish_online_mr_pre_dispatch_failure,
+        read_online_mr_resident_cycle, read_online_mr_session,
+    )
+
+    f, guard, owners, payload, with_mr, mr, address, mr_commands = switch_mr_runtime
+    saved = payload | {
+        "switch_targets": [row | {"role": "BACKUP", "address": "192.0.2.69"} for row in payload["switch_targets"]],
+        "mr_mesh_targets": [{"device_id": str(mr), "address_id": str(address)}],
+    }
+    stored = {key: value for key, value in saved.items() if key != "syslog_revision"}
+    save_unattended_plan(f.site, parse_saved_unattended_plan(stored).repository_payload(f.site.site_id), None)
+    active = _close_observed_switch_launch(f, guard, with_mr(f.runtime, owners), saved)
+    initial_raw = {path: path.read_bytes() for path in (f.site.directory / "raw").rglob("*.raw")}
+    assert len(initial_raw) == 3 and len(mr_commands) == 1 and len(guard.connections) == 2
+    original_append = ProductRuntimeAdmission.append_resident_plan_event
+
+    def read_member(site, claim):
+        member, = read_online_mr_resident_cycle(
+            site, launch_id=claim.launch_id, cycle_id=claim.mr_cycle["cycle_id"],
+            target_ids=((mr, address),), period_seconds=saved["period_seconds"],
+        )
+        assert (member.device_id, member.address_id, member.role, member.address) == (mr, address, "BACKUP", "192.0.2.81")
+        return member
+
+    def fail_activation(runtime, action, **kwargs):
+        if action != "ACTIVE":
+            return original_append(runtime, action, **kwargs)
+        claim = kwargs["prior"]
+        with runtime.hold_site() as (site, _, __):
+            member = read_member(site, claim)
+            assert member.state == "RUNNING"
+            if gap == "mr_round":
+                task = admit_online_mr_round(
+                    site, member, launch_id=claim.launch_id, source_id=claim.source_id, generation_id=claim.generation_id,
+                )
+                finish_online_mr_pre_dispatch_failure(site, member, task, launch_id=claim.launch_id, error_code="FIXTURE")
+        raise OSError("synthetic interrupted activation after MR session admission")
+
+    predecessor, claims = f.runtime, []
+    with monkeypatch.context() as patches:
+        patches.setattr(ProductRuntimeAdmission, "append_resident_plan_event", fail_activation)
+        for launch_id in (("c" * 32,) if gap == "mr_round" else ("c" * 32, "d" * 32)):
+            cold, cold_owners = cold_switch_launch(predecessor=predecessor, launch_id=launch_id)
+            with _ground_requests(cold, guard, owners=with_mr(cold, cold_owners)) as (app, call):
+                status = _wait(lambda: call("GET", "/status").json()["cycle"], lambda cycle: cycle["state"] == "FAILED")
+                assert status["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+                claim = cold.read_resident_plan_intent()
+                assert claim.action == "RECOVERY_CLAIM" and claim.launch_id == launch_id
+                assert claim.previous_sha256 == (claims[-1] if claims else active).record_sha256
+                _wait(app.state.probe_owned_shutdown, lambda value: value == "closed")
+            with cold.hold_site() as (site, _, __):
+                member = read_member(site, claim)
+                assert member.state == "STOPPED" and member.closed_at_ns is not None
+                _, rounds, _ = read_online_mr_session(site, member.online_session_id)
+                assert len(rounds) == int(gap == "mr_round")
+            assert len(mr_commands) == 1 and len(guard.connections) == 2
+            claims.append(claim)
+            predecessor = cold
+
+    successor, successor_owners = cold_switch_launch(predecessor=predecessor, launch_id="e" * 32)
+    if gap == "earlier_close":
+        control = successor._selection.location.directory
+        (control / f"product-native-launch-{claims[0].launch_id}-closed.proof").unlink()
+    before = _events(successor)
+    with _ground_requests(successor, guard, owners=with_mr(successor, successor_owners)) as (app, call):
+        if gap:
+            assert call("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            assert call("POST", "/start", json=saved).status_code == 409
+            assert successor.read_resident_plan_intent() == claims[-1] and _events(successor) == before
+            assert len(mr_commands) == 1 and len(guard.connections) == 2
+        else:
+            cycle = _wait(lambda: call("GET", "/status").json()["cycle"],
+                          lambda value: value["rounds_completed"] == 1 or value["state"] == "FAILED")
+            assert cycle["rounds_completed"] == 1, cycle
+            current = successor.read_resident_plan_intent()
+            assert current.action == "ACTIVE" and current.launch_id == successor.launch_id
+            assert current.mr_cycle["targets"] == active.mr_cycle["targets"]
+            assert current.mr_cycle["cycle_id"] not in {row.mr_cycle["cycle_id"] for row in [active, *claims]}
+            assert len(set(mr_commands)) == len(mr_commands) == 2 and len(guard.connections) == 4
+            assert [event["action"] for event in _events(successor)[len(before):]] == ["RECOVERY_CLAIM", "ACTIVE"]
+            _wait(lambda: call("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda result: result.status_code == 200)
+        _wait(app.state.probe_owned_shutdown, lambda value: value == "closed")
+    assert {path: path.read_bytes() for path in initial_raw} == initial_raw
 
 
 @pytest.mark.parametrize("failure", ["before_write", "after_write", "before_write_read_unavailable", "old_evidence_changes"])

@@ -72,7 +72,7 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
     if plan.get(SWITCH_PLAN_FIELD):
         if action not in {"ACTIVE", "RECOVERY_CLAIM"}:
             return False
-        if action == "RECOVERY_CLAIM" and (plan["syslog_enabled"] or plan["mr_mesh_link"]):
+        if action == "RECOVERY_CLAIM" and plan["syslog_enabled"]:
             return False
         if plan.get("syslog_enabled") and (
             switch_syslog_run_id is None or not is_unattended_switch_syslog_plan(plan)
@@ -307,6 +307,8 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
         if owner["action"] == "ACTIVE":
             break
         require_resident_switch_claim_empty(site, owner, claim_sha256=sha256(_canonical(owner)).hexdigest())
+        if owner["plan"]["mr_mesh_link"]:
+            _require_resident_mr_terminal(site, owner, retired=True, require_no_rounds=True)
     completed_round = require_resident_switch_completed(
         runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest(),
     )
@@ -343,7 +345,7 @@ def _require_resident_terminal(runtime, site, control, held, owner):
         _require_resident_mr_terminal(site, owner, retired=retired)
 
 
-def _require_resident_mr_terminal(site, owner, *, retired):
+def _require_resident_mr_terminal(site, owner, *, retired, require_no_rounds=False):
     from netconsole.repositories.v2_online_mr_sessions import require_resident_mr_terminal
 
     binding = owner.get(_MR_CYCLE)
@@ -354,6 +356,7 @@ def _require_resident_mr_terminal(site, owner, *, retired):
         targets=tuple((row["device_id"], row["address_id"], row["role"], row["address"]) for row in binding["targets"]),
         period_seconds=owner["plan"]["period_seconds"], source_id=owner["source_id"],
         generation_id=owner["generation_id"], retired_owner_closed=retired,
+        require_no_rounds=require_no_rounds,
     )
     if members is None and owner["action"] == "ACTIVE":
         raise PermissionError("active resident MR collection lacks its original Sessions")
