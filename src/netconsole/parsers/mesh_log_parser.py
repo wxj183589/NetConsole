@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable
 
+from netconsole.core.ap_identity.normalizers import normalize_mac as canonical_normalize_mac
 from netconsole.models.mesh_log_models import (
     LINK_STATE_ACTIVE,
     LINK_STATE_STANDBY,
@@ -19,7 +20,6 @@ from netconsole.models.mesh_log_models import (
     ParseIssue,
     summarize_parse_issues,
 )
-from netconsole.services.ap_identity.normalizers import normalize_mac as canonical_normalize_mac
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 
