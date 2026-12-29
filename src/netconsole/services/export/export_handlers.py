@@ -67,6 +67,7 @@ GENERIC_EXPORT_TASK_TYPES = {
     "car_network_point_table",
     "command_reference_markdown",
     "vehicle_mr_history_xlsx",
+    "v2_vehicle_quality_xlsx",
     "ground_history_csv",
     "trackside_ap_base_xlsx",
     "ap_design_xlsx",
@@ -83,6 +84,15 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
     output_path = Path(job.output_path)
     tmp_path.parent.mkdir(parents=True, exist_ok=True)
     row_count = 0
+    if job.job_type == "v2_vehicle_quality_xlsx":
+        from netconsole.backend.v2_vehicle_quality_report import render_vehicle_quality_report
+
+        report = render_vehicle_quality_report(Path(payload["snapshot_path"]), payload["snapshot_sha256"], tmp_path,
+                                                should_cancel=should_cancel)
+        if should_cancel and should_cancel():
+            raise ExportCancelled("导出已取消")
+        replace_output(tmp_path, output_path)
+        return {"path": str(output_path), "row_count": report.row_count}
     if job.job_type == "table_xlsx":
         row_count = export_table_xlsx(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "multi_sheet_xlsx":

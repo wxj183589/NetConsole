@@ -1,0 +1,298 @@
+from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
+from sqlite3 import connect
+from subprocess import run
+import sys
+from threading import Event, RLock
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as heartbeat
+from netconsole.backend import v2_persistent_catalog as catalog, v2_vehicle_quality_report as report
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_integer_foundation import _build_integer_site, _create_vehicle_assignment_schema
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.services.export.common_exporters import ExportCancelled
+from netconsole.services.export.export_job import ExportJob
+from test_v2_persistent_collector_lease import enrolled  # noqa: F401
+from test_v2_persistent_heartbeat import _STAMP
+from test_v2_product_heartbeat_approval import _Child
+from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+
+SITE_ID = 41
+LAUNCH_ID = "b" * 32
+START = "2026-12-01T00:00:00.000Z"
+BEFORE = "2026-12-02T00:00:00.000Z"
+EFFECTIVE_FROM = "2026-12-01T00:01:00.000Z"
+EFFECTIVE_UNTIL = "2026-12-01T00:33:00.000Z"
+
+
+def _seed_assignments(directory, *, device_id, address_id, role, start=EFFECTIVE_FROM, before=EFFECTIVE_UNTIL):
+    with closing(connect(directory / "static.sqlite3")) as db, db:
+        _create_vehicle_assignment_schema(db)
+        db.execute("INSERT INTO vehicles(vehicle_id,fleet_code) VALUES (11,'=2+2'),(12,'other')")
+        db.execute("INSERT INTO vehicle_device_address_assignments VALUES (17,11,?,?,?,?,?)",
+                   (device_id, address_id, role, start, before))
+
+
+class _Runtime:
+    launch_id = LAUNCH_ID
+    enrollment = SimpleNamespace(site_id=SITE_ID)
+
+    def __init__(self, site):
+        self.site = site
+
+    @contextmanager
+    def hold_site(self):
+        yield self.site, None, None
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    leaf = tmp_path / str(SITE_ID)
+    leaf.mkdir()
+    _build_integer_site(leaf, SITE_ID, include_formal_quick_ping=True)
+    with closing(connect(leaf / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO devices(device_id,name,kind) VALUES(21,'probe','mr')")
+        db.execute("INSERT INTO management_addresses VALUES(23,21,'PRIMARY','192.0.2.9')")
+    _seed_assignments(leaf, device_id=21, address_id=23, role="PRIMARY")
+    return _Runtime(_ReadOnlySite(leaf, SITE_ID, Event(), _transaction_gate=RLock()))
+
+
+def _item(index, stamp, *, device_id=21, address_id=23):
+    return ((1 << 53) + index, index % 3, SITE_ID, 101 + index, 31 + index % 2,
+            41 + index % 2, device_id, address_id, "PRIMARY", stamp, "NO_REPLY" if index % 2 else "REPLY",
+            None if index % 2 else float(index), f"{index:064x}", "d" * 64, "c" * 32)
+
+
+def _seed_probe_rows(runtime, rows):
+    with closing(connect(runtime.site.directory / "history.sqlite3")) as db, db:
+        db.executemany("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+
+def _read_mock(site, _root, _held, item, *, kind):
+    # Reading Raw may involve slow I/O. The whole-workbook reader must not
+    # own the Catalog gate when entering the evidence reader.
+    assert not site._transaction_gate._is_owned()
+    index = item.collection_id - (1 << 53)
+    origin = "NATIVE_CAPTURE" if index % 2 == 0 else "MACHINE_RETURN"
+    return {"kind": kind, "outcome": "NO_REPLY" if index % 2 else "REPLY",
+            "rtt_ms": None if index % 2 else float(index), "origin": origin, "receipt_sha256": f"{index:064x}",
+            "task_id": encode_id(item.task_id), "session_id": encode_id(item.collection_id), "sequence": item.sequence}
+
+
+def _build(staging, runtime, **changes):
+    selection = {"vehicle_id": 11, "assignment_id": 17, "kind": "QUICK_PING",
+                 "received_from": START, "received_before": BEFORE} | changes
+    source = staging.with_suffix(".json")
+    digest = report.prepare_vehicle_quality_snapshot(runtime, source, **selection)
+    try:
+        return report.render_vehicle_quality_report(source, digest, staging, should_cancel=selection.get("should_cancel"))
+    finally:
+        source.unlink()
+
+
+def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_page(monkeypatch, tmp_path, runtime):
+    at_overlap = "2026-12-01T00:32:00.000Z"
+    with closing(connect(runtime.site.directory / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO vehicle_device_address_assignments VALUES (18,12,21,23,'PRIMARY',?,NULL)", (at_overlap,))
+    _seed_probe_rows(runtime, [*(_item(index, EFFECTIVE_FROM) for index in range(32)),
+                               _item(32, at_overlap), _item(33, EFFECTIVE_UNTIL), _item(34, START)])
+    pins_closed = []
+    calls = []
+
+    def verify(site, root, held, item, *, kind):
+        assert len(pins_closed) == len(calls)
+        calls.append(item)
+        held.callback(pins_closed.append, item.collection_id)
+        if len(calls) == 1:
+            _seed_probe_rows(runtime, [_item(35, EFFECTIVE_FROM)])
+        return _read_mock(site, root, held, item, kind=kind)
+
+    monkeypatch.setattr(report, "_read_fact", verify)
+    staging = tmp_path / "report.xlsx"
+    receipt = _build(staging, runtime)
+
+    assert pins_closed == [(1 << 53) + index for index in range(33)]
+    assert receipt.row_count == 33
+    assert receipt.size_bytes == staging.stat().st_size
+    assert receipt.sha256 == sha256(staging.read_bytes()).hexdigest()
+    with closing(load_workbook(staging, data_only=False)) as workbook:
+        assert workbook.sheetnames == ["报告范围", "质量汇总", "观测明细"]
+        scope = dict(workbook["报告范围"].values)
+        assert scope["请求接收时间起点（含，UTC）"] == START
+        assert scope["请求接收时间终点（不含，UTC）"] == BEFORE
+        assert scope["实际接收时间起点（含，UTC）"] == EFFECTIVE_FROM
+        assert scope["实际接收时间终点（不含，UTC）"] == EFFECTIVE_UNTIL
+        assert scope["已核验观测数"] == 33
+        assert scope["归属不明确"] == 1
+        assert list(workbook["质量汇总"].values)[1:] == [
+            ("MACHINE_RETURN", "32", "42", 16, 16, 1, 0, None, None),
+            ("NATIVE_CAPTURE", "31", "41", 16, 0, 0, 16, 15, 30),
+        ]
+        detail = workbook["观测明细"]
+        assert detail["D2"].value == "=2+2"
+        assert detail["D2"].data_type == "s"
+        assert detail["P2"].value == str(1 << 53)
+        assert detail["R2"].value == "c" * 32
+        assert detail["E34"].value == "17, 18"
+        assert detail["S34"].value == f"{32:064x}"
+        assert detail.freeze_panes == "A2"
+        assert detail.auto_filter.ref == "A1:S34"
+
+
+@pytest.mark.parametrize("changes", [
+    {"vehicle_id": 0}, {"assignment_id": -1}, {"kind": "MR_MESH_LINK"},
+    {"received_from": "2026-12-01T00:00:00Z"}, {"received_before": "2027-01-05T00:00:00.000Z"},
+])
+def test_invalid_request_never_opens_runtime(changes, tmp_path):
+    class _ClosedRuntime:
+        def hold_site(self):
+            pytest.fail("invalid report scope reached Product runtime")
+
+    with pytest.raises(ValueError):
+        _build(tmp_path / "report.xlsx", _ClosedRuntime(), **changes)
+    assert not list(tmp_path.iterdir())
+
+
+def test_over_quota_never_reads_raw_or_leaves_output(monkeypatch, tmp_path, runtime):
+    _seed_probe_rows(runtime, [_item(0, EFFECTIVE_FROM), _item(1, EFFECTIVE_FROM)])
+    monkeypatch.setattr(report, "_REPORT_MAX_ROWS", 1)
+    monkeypatch.setattr(report, "_read_fact", lambda *_args, **_kw: pytest.fail("quota checked after Raw read"))
+    staging = tmp_path / "report.xlsx"
+    with pytest.raises(ValueError, match="超过 1 条观测"):
+        _build(staging, runtime)
+    assert not staging.exists()
+    assert not staging.with_suffix(".xlsx.tmp").exists()
+
+
+def test_empty_report_records_zero_verified_observations(tmp_path, runtime):
+    staging = tmp_path / "report.xlsx"
+    assert _build(staging, runtime).row_count == 0
+    with closing(load_workbook(staging)) as workbook:
+        assert dict(workbook["报告范围"].values)["已核验观测数"] == 0
+        assert workbook["观测明细"].max_row == 1
+
+
+@pytest.fixture
+def one_probe(monkeypatch, runtime):
+    _seed_probe_rows(runtime, [_item(0, EFFECTIVE_FROM)])
+    monkeypatch.setattr(report, "_read_fact", _read_mock)
+    return runtime
+
+
+def test_history_revocation_never_leaves_completed_staging_file(monkeypatch, tmp_path, one_probe):
+    def fail_read(*_args, **_kwargs):
+        raise PermissionError("history authority was revoked")
+
+    monkeypatch.setattr(report, "_read_fact", fail_read)
+    staging = tmp_path / "report.xlsx"
+    with pytest.raises(PermissionError, match="revoked"):
+        _build(staging, one_probe)
+    assert not staging.exists()
+
+
+def test_removes_partial_output_when_workbook_save_fails(monkeypatch, tmp_path, one_probe):
+    def fail_after_create(book, handle):
+        handle.write(b"partial")
+        raise OSError("staging volume stopped accepting writes")
+
+    monkeypatch.setattr(report.Workbook, "save", fail_after_create)
+    staging = tmp_path / "report.xlsx"
+    with pytest.raises(OSError, match="stopped accepting"):
+        _build(staging, one_probe)
+    assert not list(tmp_path.glob("report.xlsx*"))
+
+
+def test_concurrent_staging_collision_preserves_other_file(monkeypatch, tmp_path, one_probe):
+    staging = tmp_path / "report.xlsx"
+    save = report.Workbook.save
+
+    def create_collision(book, handle):
+        save(book, handle)
+        staging.write_bytes(b"other attempt")
+
+    monkeypatch.setattr(report.Workbook, "save", create_collision)
+    with pytest.raises(FileExistsError):
+        _build(staging, one_probe)
+    assert staging.read_bytes() == b"other attempt"
+    assert list(tmp_path.glob("report.xlsx*")) == [staging]
+
+
+def test_cancellation_after_private_staging_discards_report(tmp_path, one_probe):
+    staging = tmp_path / "report.xlsx"
+    with pytest.raises(ExportCancelled):
+        _build(staging, one_probe, should_cancel=staging.exists)
+    assert not list(tmp_path.glob("report.xlsx*"))
+
+
+def test_export_worker_uses_only_the_verified_snapshot(tmp_path, one_probe):
+    source = tmp_path / "source.json"
+    output = tmp_path / "report.xlsx"
+    temporary_output = tmp_path / "pending.xlsx"
+    digest = report.prepare_vehicle_quality_snapshot(one_probe, source, vehicle_id=11, assignment_id=17,
+                                                     kind="QUICK_PING", received_from=START, received_before=BEFORE)
+    one_probe.site.closed.set()
+    job = ExportJob("vehicle-report", "v2_vehicle_quality_xlsx", output_path=str(output), tmp_path=str(temporary_output),
+                    params={"snapshot_path": str(source), "snapshot_sha256": digest})
+    job_path = tmp_path / "job.json"
+    job_path.write_text(json.dumps(job.to_dict()), encoding="utf-8")
+    command = [sys.executable, "-m", "netconsole.export_worker", "--job", str(job_path)]
+
+    source_bytes = source.read_bytes()
+    source.write_bytes(source_bytes + b" ")
+    assert run(command, capture_output=True, timeout=30, check=False).returncode == 1
+    assert not output.exists()
+    assert not temporary_output.exists()
+
+    source.write_bytes(source_bytes)
+    completed = run(command, capture_output=True, timeout=30, check=False)
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
+    assert not temporary_output.exists()
+    with closing(load_workbook(output)) as workbook:
+        assert dict(workbook["报告范围"].values)["已核验观测数"] == 1
+
+
+def test_native_heartbeat_report_reads_original_committed_task_and_raw(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    start, before = "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z"
+    _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP", start=start, before=before)
+    enrollment, launch = runtime.enrollment, runtime.launch_id
+    token = "a" * 32
+    params = {"site_id": str(enrollment.site_id), "launch_id": launch}
+    headers = {"x-netconsole-session": token}
+    chosen = {"device_id": "11", "address_id": "22"}
+    captured = Event()
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](b'{"timeout":{"host":"127.0.0.1","seq":1}}', _STAMP, kwargs["timeout_ms"])
+        captured.set()
+        assert kwargs["stop_event"].wait(4)
+        return iter(())
+
+    monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        assert client.post("/api/v2/integer/heartbeat/start", params=params, headers=headers, json=chosen).status_code == 202
+        assert captured.wait(4)
+        assert client.post("/api/v2/integer/heartbeat/stop", params=params, headers=headers).status_code == 200
+    with closing(connect(leaf / "history.sqlite3")) as db:
+        task, run, digest = db.execute(
+            "SELECT task_id, session_id, raw_receipt_sha256 FROM collection_history_index WHERE operation='HEARTBEAT'",
+        ).fetchone()
+
+    staging = tmp_path / "report.xlsx"
+    assert _build(staging, runtime, kind="HEARTBEAT", received_from=start, received_before=before).row_count == 1
+    with closing(load_workbook(staging)) as workbook:
+        detail = workbook["观测明细"]
+        assert (detail["I2"].value, detail["J2"].value, detail["L2"].value) == ("HEARTBEAT", "NO_REPLY", "NATIVE_CAPTURE")
+        assert (detail["O2"].value, detail["P2"].value, detail["Q2"].value, detail["R2"].value, detail["S2"].value) == (
+            str(task), str(run), "1", None, digest,
+        )
