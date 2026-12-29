@@ -400,3 +400,41 @@ def test_switch_lldp_missing_and_invalid_ip_do_not_infer_identity(native_switch)
         db.execute("UPDATE switch_lldp_current SET neighbors_json=?", (json.dumps(rows),))
     with pytest.raises(ValueError, match="unexpected stored switch LLDP attributes"):
         read_switch_lldp_current(view, **query)
+
+
+def test_catalog_switch_lldp_address_reuse_keeps_retired_owner_ambiguous(native_switch):
+    from threading import Event
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, raw = native_switch
+    retired = site.register_device("Former AP", kind="fit_ap")
+    site.register_management_address(retired, "PRIMARY", "192.0.2.20")
+    approved = prepare(100)
+    assert switch.publish_native_switch_lldp(approved) == 1
+    site.retire_device(retired)
+    successor = site.register_device("Replacement AP", kind="fit_ap")
+    site.register_management_address(successor, "PRIMARY", "192.0.2.20")
+
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    token, launch = "a" * 32, "c" * 32
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_lldp_route(app, view, launch)
+    args = dict(site_id=str(site.site_id), requested_launch_id=launch,
+                device_id=str(approved.request.device_id), address_id=str(approved.request.address_id))
+    raw_before = raw.read_bytes()
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/switch-lldp", params=args,
+                              headers={DESKTOP_SESSION_HEADER: token})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page["items"] == [{"local_interface": "GigabitEthernet1/0/1", "neighbor_sysname": "NEIGHBOR",
+                                 "neighbor_interface": "GigabitEthernet1/0/2", "neighbor_ip": "192.0.2.20"}]
+    assert page["neighbor_associations"] == [
+        dict(state="AMBIGUOUS", device_id=None, address_id=None, role=None),
+    ]
+    assert raw.read_bytes() == raw_before
