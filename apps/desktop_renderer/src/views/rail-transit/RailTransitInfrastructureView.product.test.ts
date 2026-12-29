@@ -67,10 +67,10 @@ async function open(query = "") {
   await router.push('/rail-transit/infrastructure' + query); await router.isReady()
   return mount(View, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
     DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[organizationTree[0].children[0].id])">{{organizationTree[0]?.children[0]?.label}}</button></aside>' },
-    NcDataTable: { props: ['data', 'tableId'], emits: ['selection-change'], template: '<div><button v-if="tableId === \'organization-engineering-attributes-v2\'" data-testid="select-engineering-rows" @click="$emit(\'selection-change\', data)">选择工程设备</button><div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-actions" :row="row"/></div></div>' },
+    NcDataTable: { props: ['data'], template: '<div><slot name="header-selection"/><div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-selection" :row="row"/><slot name="cell-actions" :row="row"/></div></div>' },
     ContextPanel: { template: '<aside><slot/></aside>' },
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
-    'el-select': { props: ['ariaLabel'], emits: ['update:modelValue'], template: '<button type="button" @click="$emit(\'update:modelValue\', \'phase_2\')">set phase</button>' }, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
+    'el-select': { props: ['ariaLabel'], emits: ['update:modelValue'], template: '<button type="button" @click="$emit(\'update:modelValue\', \'phase_2\')">set phase</button>' }, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}<slot/></div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
     'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
     'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
     'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], methods: { flattenTree }, template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">无上级</option><option v-for="item in flattenTree(data || [])" :value="item.id">{{item.label}}</option></select>' },
@@ -455,7 +455,10 @@ describe('mature native organization workspace', () => {
     m.engineeringBatch.mockResolvedValue({ ...scope, items: [{ device_id: row.device_id, status: 'SAVED', engineering_attributes: { ...row.engineering_attributes, project_phase: 'phase_2', updated_at_ns: '9' } }] })
     const wrapper = await open(); await flushPromises()
     await wrapper.findAll('button').find(item => item.text() === '工程属性')!.trigger('click')
-    await wrapper.get('[data-testid="select-engineering-rows"]').trigger('click')
+    const selectPage = wrapper.get('input[aria-label="选择本页设备"]')
+    expect(selectPage.attributes('disabled')).toBeUndefined()
+    await selectPage.setValue(true)
+    expect(wrapper.text()).toContain('修改所选 1 台')
     await wrapper.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
     await button(wrapper, '修改所选 1 台').trigger('click')
     expect(wrapper.text()).toContain('将所选 1 台设备的已选择字段分别写入 V2 Static')
@@ -472,13 +475,125 @@ describe('mature native organization workspace', () => {
     m.engineeringBatch.mockResolvedValue({ ...scope, items: [{ device_id: row.device_id, status: 'CONFLICT' }] })
     const wrapper = await open(); await flushPromises()
     await wrapper.findAll('button').find(item => item.text() === '工程属性')!.trigger('click')
-    await wrapper.get('[data-testid="select-engineering-rows"]').trigger('click')
+    await wrapper.get('input[aria-label="选择本页设备"]').setValue(true)
     await wrapper.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
     await button(wrapper, '修改所选 1 台').trigger('click')
     await button(wrapper, '确认写入').trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('已写入 0 台')
     expect(wrapper.text()).toContain('Station Switch（版本冲突）')
     wrapper.unmount()
+  })
+
+  it('selects engineering updates across pages and sends each exact device revision once', async () => {
+    const second = { ...row, device_id: '9007199254740995', name: 'Second Switch',
+      engineering_attributes: { ...row.engineering_attributes, updated_at_ns: '9' } }
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    m.list.mockImplementation(async (_site, _filters, options) => options.afterId === row.device_id
+      ? pages([second]) : { ...pages([row]), next_cursor: row.device_id, has_more: true })
+    m.engineeringBatch.mockResolvedValue({ ...scope, items: [
+      { device_id: row.device_id, status: 'SAVED' }, { device_id: second.device_id, status: 'CONFLICT' },
+    ] })
+    const wrapper = await open(); await flushPromises()
+    try {
+      await button(wrapper, '工程属性').trigger('click')
+      const engineering = wrapper.get('section[aria-label="工程属性"]')
+      const pageButton = (label: string) => engineering.findAll('button').find(item => item.text() === label)!
+      expect(pageButton('下一页')).toBeDefined()
+      await engineering.get('input[aria-label="选择本页设备"]').setValue(true)
+      await pageButton('下一页').trigger('click'); await flushPromises()
+      expect(m.list.mock.lastCall?.[2].afterId).toBe(row.device_id)
+      await engineering.get('input[aria-label="选择 Second Switch"]').setValue(true)
+      await pageButton('上一页').trigger('click'); await flushPromises()
+      expect((engineering.get('input[aria-label="选择 Station Switch"]').element as HTMLInputElement).checked).toBe(true)
+      await engineering.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
+      await pageButton('修改所选 2 台').trigger('click')
+      expect(m.engineeringBatch).not.toHaveBeenCalled()
+      await button(wrapper, '确认写入').trigger('click'); await flushPromises()
+      expect(m.engineeringBatch).toHaveBeenCalledExactlyOnceWith(site, launch, [
+        { device_id: row.device_id, expected_updated_at_ns: null, fields: { project_phase: 'phase_2' } },
+        { device_id: second.device_id, expected_updated_at_ns: '9', fields: { project_phase: 'phase_2' } },
+      ])
+      expect(engineering.text()).toContain('Second Switch（版本冲突）')
+      expect(pageButton('修改所选 0 台').attributes('disabled')).toBeDefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('blocks submitting after a page read fails and drops a stale selection when revisiting the page', async () => {
+    const second = { ...row, device_id: '9007199254740995', name: 'Second Switch' }
+    let failNext = true
+    let revision: string | null = null
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    m.list.mockImplementation(async (_site, _filters, options) => {
+      if (options.afterId === row.device_id) {
+        if (failNext) throw new Error('设备资料读取中断')
+        return pages([second])
+      }
+      return { ...pages([{ ...row, engineering_attributes: { ...row.engineering_attributes, updated_at_ns: revision } }]),
+        next_cursor: row.device_id, has_more: true }
+    })
+    const wrapper = await open(); await flushPromises()
+    try {
+      await button(wrapper, '工程属性').trigger('click')
+      const engineering = wrapper.get('section[aria-label="工程属性"]')
+      const pageButton = (label: string) => engineering.findAll('button').find(item => item.text() === label)!
+      await engineering.get('input[aria-label="选择本页设备"]').setValue(true)
+      await pageButton('下一页').trigger('click'); await flushPromises()
+      expect(engineering.text()).toContain('设备资料读取中断')
+      expect(pageButton('修改所选 1 台').attributes('disabled')).toBeDefined()
+      failNext = false
+      await pageButton('重新读取本页').trigger('click'); await flushPromises()
+      expect(m.list.mock.lastCall?.[2].afterId).toBe(row.device_id)
+      expect(pageButton('修改所选 1 台').attributes('disabled')).toBeUndefined()
+      revision = '12'
+      await pageButton('上一页').trigger('click'); await flushPromises()
+      expect(engineering.text()).toContain('请核对后重新选择')
+      expect(pageButton('修改所选 0 台').attributes('disabled')).toBeDefined()
+      expect((engineering.get('input[aria-label="选择 Station Switch"]').element as HTMLInputElement).checked).toBe(false)
+      expect(m.engineeringBatch).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('clears engineering selections when the organization filter changes', async () => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    const wrapper = await open(); await flushPromises()
+    try {
+      await button(wrapper, '工程属性').trigger('click')
+      await wrapper.get('input[aria-label="选择本页设备"]').setValue(true)
+      expect(button(wrapper, '修改所选 1 台').attributes('disabled')).toBeUndefined()
+      await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+      expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
+      await button(wrapper, '工程属性').trigger('click')
+      expect(button(wrapper, '修改所选 0 台').attributes('disabled')).toBeDefined()
+      expect(m.engineeringBatch).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('reloads the current page after an unconfirmed engineering write and requires a new selection', async () => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    m.engineeringBatch.mockRejectedValueOnce(new Error('工程属性写入回执连接中断'))
+    const wrapper = await open(); await flushPromises()
+    try {
+      await button(wrapper, '工程属性').trigger('click')
+      const engineering = wrapper.get('section[aria-label="工程属性"]')
+      await engineering.get('input[aria-label="选择本页设备"]').setValue(true)
+      await engineering.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
+      await button(wrapper, '修改所选 1 台').trigger('click')
+      const previousReadCount = m.list.mock.calls.length
+      await button(wrapper, '确认写入').trigger('click'); await flushPromises()
+      expect(m.list).toHaveBeenCalledTimes(previousReadCount + 1)
+      expect(m.engineeringBatch).toHaveBeenCalledTimes(1)
+      expect(engineering.text()).toContain('写入结果未确认，请刷新核对后再操作')
+      expect(button(wrapper, '修改所选 0 台').attributes('disabled')).toBeDefined()
+      expect(wrapper.findAll('button').some(item => item.text() === '确认写入')).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('never repeats an unconfirmed write or reports creation without matching fresh organization data', async () => {
