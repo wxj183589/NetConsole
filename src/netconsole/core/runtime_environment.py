@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from netconsole.core.data_root_configuration import resolve_persistent_data_root
+from netconsole.core.legacy_device_schema_version import CURRENT_SCHEMA_VERSION
 from netconsole.core.runtime_mode import (
     DataEnvironmentInfo,
     DataEnvironmentMode,
@@ -458,8 +459,6 @@ def _validate_existing_development_sites(root: Path, registered: set[Path] | Non
         ):
             raise RuntimeError(f"既有局点 devices.db 不可安全读取：{site.name}")
         try:
-            from netconsole.core.database import CURRENT_SCHEMA_VERSION
-
             with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
                 result = connection.execute("PRAGMA quick_check").fetchone()
                 schema = connection.execute(
