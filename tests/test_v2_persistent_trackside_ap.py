@@ -769,7 +769,7 @@ def test_status_native_verifier_receives_exact_current_and_rejects_without_older
 
     def verify(current):
         currents.append(current)
-        return current["observed_at_ns"] != 111
+        return None if current["observed_at_ns"] == 111 else {}
 
     summary = read_trackside_ap_inventory_summary(scope, _verify_resources=verify)
     assert summary["status_facts"] == "unavailable" and summary["unknown_count"] == 2
@@ -802,6 +802,7 @@ def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeyp
         calls.append((args, kwargs))
         if failure == "raw_missing":
             raise PermissionError("native Raw no longer available")
+        return b"{}"
 
     monkeypatch.setattr(routes, "hold_profile", hold_profile)
     monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: failure != "identity_changed")
@@ -810,7 +811,7 @@ def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeyp
     monkeypatch.setattr(routes, "verify_native_ac_current", verify)
     root, handles = object(), object()
     with routes._hold_native_trackside_status_verifier(runtime, site, root, handles) as check:
-        assert check(current) is (failure is None)
+        assert check(current) == ({} if failure is None else None)
     if failure in (None, "raw_missing"):
         assert calls == [((site, root, handles, current), {"role": "PRIMARY", "address": "192.0.2.200"})]
     else:
@@ -833,7 +834,7 @@ def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(in
 
     monkeypatch.setattr(routes, "hold_profile", hold_profile)
     monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: True)
-    monkeypatch.setattr(routes, "verify_native_ac_current", lambda *args, **kwargs: None)
+    monkeypatch.setattr(routes, "verify_native_ac_current", lambda *args, **kwargs: b"{}")
     monkeypatch.setattr(routes, "_verify_native_lldp_current", lambda *args, **kwargs: None)
 
     @contextmanager

@@ -4,7 +4,7 @@ A FIT-AP inventory is not proof of current network reachability. Report only
 explicit Static links and current, independently published observations. No
 legacy database, name guessing, planning dependency, or synthetic defaults.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from hashlib import sha256
 from ipaddress import ip_address
@@ -574,6 +574,7 @@ def _reported_category(item):
 
 
 def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources):
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import fit_ap_serial_fingerprint
     from netconsole.repositories.v2_integer_foundation import _FIT_AP_RESOURCE_CURRENT_DDL
     from netconsole.repositories.v2_persistent_fit_ap_resources import _qualify, _resources_json
 
@@ -604,15 +605,19 @@ def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources)
         items = json.loads(raw)
         if _resources_json(items) != raw:
             raise ValueError("invalid FIT-AP status observation payload")
-        if verify_resources is not None and not verify_resources({"status": "observed",
+        assignments = {} if verify_resources is None else verify_resources({"status": "observed",
             "ac_id": ac, "address_id": address, "source_id": source, "generation_id": generation,
-            "observed_at_ns": stamp, "evidence": proof, "items": items}):
+            "observed_at_ns": stamp, "evidence": proof, "items": items})
+        if assignments is None:
             raise ValueError("FIT-AP status native evidence is unavailable")
+        fingerprints = [fit_ap_serial_fingerprint(item.get("serial_number")) for item in items]
+        serial_counts = Counter(fingerprints)
         by_mac = {}
-        for item in items:
+        for item, fingerprint in zip(items, fingerprints, strict=True):
             mac = _complete_mac(item.get("ap_mac"))
             if mac is not None:
-                by_mac[mac] = "unknown" if mac in by_mac else _reported_category(item)
+                assignment = assignments.get(fingerprint) if serial_counts[fingerprint] == 1 else None
+                by_mac[mac] = ("unknown", None) if mac in by_mac else (_reported_category(item), assignment)
         cache["reports"][ac].append((source, generation, stamp, by_mac))
 
 
@@ -632,12 +637,17 @@ def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources,
         return {}
     _load_status_reports(static, dynamic, site_id, (ac for ac, _ in targets.values()), cache, verify_resources)
     bindings = _latest_bindings(static, targets)
+    periods = read_fit_ap_assignment_periods(static, tuple(targets))
     reports = defaultdict(list)
     for ap, (ac, mac) in targets.items():
+        period = periods.get(ap, 0)
         for source, generation, stamp, by_mac in cache["reports"][ac]:
             if (ap, source, generation) not in bindings:
                 continue
-            reports[ap].append((stamp, by_mac.get(mac, "unknown")))
+            category, assignment = by_mac.get(mac, ("unknown", None))
+            if period and assignment != (ap, period):
+                category = "unknown"
+            reports[ap].append((stamp, category))
     result = {}
     for ap, observations in reports.items():
         newest = max(stamp for stamp, _ in observations)

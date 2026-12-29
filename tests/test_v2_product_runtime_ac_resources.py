@@ -2030,15 +2030,27 @@ def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled
 
 
 def test_native_fit_ap_detail_requires_current_assignment_after_cold_reopen(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
     from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+    from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
 
-    site, original_target, _, _, other_ac, *_ = enrolled_fit_ap
+    site, original_target, _, peer_keys, other_ac, *_ = enrolled_fit_ap
     ap = original_target.request.fit_ap_id
     ac = original_target.request.ac_id
     address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
     site.register_management_address(other_ac, "PRIMARY", "192.0.2.46")
     write_device_metadata(site, ap, vendor=None, model=None, serial="SN-01", expected_updated_at_ns=None)
+
+    station = site.register_organization("TEST station", "station")
+    site.register_management_address(ap, "PRIMARY", "192.0.2.41")
+    switch = site.register_device("TEST trackside switch", kind="switch", org_id=station)
+    switch_address = site.register_management_address(switch, "PRIMARY", "192.0.2.47")
+    peer = peer_keys[0]
+    site.bind_source_device(SourceDeviceKey(peer.source_id, peer.generation_id, 50), switch)
+    with ordinary.runtime.hold_site() as (view, _, __):
+        _publish_verified_switch_lldp(view, (switch, switch_address, peer.source_id, peer.generation_id,
+            105, "a" * 64, '[{"local_interface":"GE1/0/1","neighbor_ip":"192.0.2.41","neighbor_mac":"00:11:22:33:44:55"}]'))
     for module in (raw, fixed):
         monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
         monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
@@ -2097,9 +2109,18 @@ def test_native_fit_ap_detail_requires_current_assignment_after_cold_reopen(ordi
         assert response.status_code == 200, response.text
         return response.json()
 
+    def trackside_counts(client, params):
+        response = client.get("/api/v2/integer/catalog/trackside-ap/summary", params={
+            key: params[key] for key in ("site_id", "requested_launch_id")
+        }, headers=headers)
+        assert response.status_code == 200, response.text
+        summary = response.json()
+        return summary["last_reported_online_count"], summary["last_reported_offline_count"], summary["unknown_count"]
+
     with open_client(ordinary.runtime) as (owner, client, params):
         prior_task = collect(owner, client, params, "b" * 32)
         assert detail(client, params)["status"] == "observed"
+        assert trackside_counts(client, params) == (1, 0, 1)
         prior_raw = owner.read_collection_evidence(prior_task).payload
         fingerprint = capture.fit_ap_serial_fingerprint("SN-01")
         assert capture.read_capture_fit_ap_identity_periods(json.loads(prior_raw))[fingerprint] == (ap, 0)
@@ -2114,9 +2135,11 @@ def test_native_fit_ap_detail_requires_current_assignment_after_cold_reopen(ordi
         prior = detail(client, params)
         assert (prior["status"], prior["reason"], prior["resource"]) == ("unknown", "ap_assignment_unconfirmed", None)
         assert client.get(path, params=params, headers=headers).json()["items"][0]["state_raw"] == "R/M"
+        assert trackside_counts(client, params) == (0, 0, 2)
         task = collect(owner, client, params, "c" * 32)
         observed = detail(client, params)
         assert observed["status"] == "observed" and observed["resource"]["state_raw"] == "R/M"
+        assert trackside_counts(client, params) == (1, 0, 1)
         payload = owner.read_collection_evidence(task).payload
         assert capture.read_capture_fit_ap_identity_periods(json.loads(payload))[fingerprint] == (ap, 2)
         assert capture.read_capture_fit_ap_identities(json.loads(payload))[fingerprint] == ap

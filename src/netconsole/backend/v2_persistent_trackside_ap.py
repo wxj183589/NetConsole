@@ -1,5 +1,6 @@
 """Trackside AP business surface on the authenticated integer Catalog."""
 from contextlib import ExitStack, closing, contextmanager
+import json
 import math
 import re
 import sqlite3
@@ -7,6 +8,7 @@ import sqlite3
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import _current_ac_history_item, verify_native_ac_current
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import read_capture_fit_ap_identity_periods
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_optical import _verify_native_optical_page
@@ -110,7 +112,7 @@ def _hold_native_trackside_lldp_verifier(runtime, site, root):
 
 @contextmanager
 def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
-    """Verify AC status provenance and recheck local Raw using the native AC reader."""
+    """Return Raw assignment evidence, or None if the observation cannot be verified."""
     with ExitStack() as held:
         try:
             _, _, local, file_id = held.enter_context(hold_profile(runtime))
@@ -122,24 +124,24 @@ def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
                   or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
                 raise ValueError("trackside status source profile differs")
         except _STATUS_PROOF_ERRORS:
-            yield lambda *_: False
+            yield lambda *_: None
             return
 
         def verify(current):
             local_source = current["source_id"] == local.source_id
             if local_source and current["generation_id"] != local.generation_id:
-                return False
+                return None
             try:
                 target = preview_runtime_target(site, current["ac_id"], current["address_id"])
                 if target.kind != "ac":
-                    return False
+                    return None
                 if local_source:
-                    verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
-                else:
-                    _current_ac_history_item(site, current, role=target.role)
+                    payload = verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
+                    return read_capture_fit_ap_identity_periods(json.loads(payload))
+                _current_ac_history_item(site, current, role=target.role)
             except _STATUS_PROOF_ERRORS:
-                return False
-            return True
+                return None
+            return {}
 
         yield verify
 
