@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 import json
 from threading import Event
 
@@ -14,14 +15,17 @@ from netconsole.backend import v2_product_switch_cycle as switch_cycle
 from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-from netconsole.core.v2_unattended_plan_contract import plan_digest
+from netconsole.backend.v2_product_runtime_resident_plan import ResidentPlanIntent
+from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_ground_switch_launch import (  # noqa: F401
-    _GROUND, _LLDP_OPERATION, _TOKEN, _wait, enable_resident_journal, enrolled_fit_ap, ordinary, switch_runtime,
+    _GROUND, _LLDP_OPERATION, _PORT_OPERATION, _TOKEN, _wait, enable_resident_journal, enrolled_fit_ap, ordinary, switch_runtime,
 )
 
 
@@ -56,6 +60,41 @@ def _ground_requests(runtime, guard, *, owners=None):
                                   headers=guard.headers, **kwargs)
 
         yield app, request
+
+
+def _close_observed_switch_launch(f, guard, owners, payload):
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        started = request("POST", "/start", json=payload)
+        assert started.status_code == 202, started.text
+        _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+    active = f.runtime.read_resident_plan_intent()
+    assert active.action == "ACTIVE"
+    return active
+
+
+@pytest.fixture
+def cold_switch_launch(switch_runtime, monkeypatch):  # noqa: F811
+    f, _, _, _, _, budget, sample = switch_runtime
+
+    def launch(*, retired_close=True):
+        if retired_close:
+            _write_closed_launch_fixture(f.runtime, f.launch)
+        monkeypatch.setattr(controls, "_protected_profile", local_source._protected_profile)
+        cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+        owners = {
+            _LLDP_OPERATION: ProductRuntimeSwitchLldpCoordinator(cold, _LLDP_OPERATION, budget=budget, sample=sample),
+            _PORT_OPERATION: ProductRuntimeSwitchPortCoordinator(cold, _PORT_OPERATION, budget=budget, sample=sample),
+        }
+        return cold, owners
+
+    return launch
+
+
+def _origin_progress(site):
+    with closing(site._open("tasks")) as db:
+        return db.execute("""SELECT launch_id, cycle_id, rounds_started, rounds_completed, closed_at_ns
+                             FROM ground_switch_cycle_origins ORDER BY launch_id, cycle_id""").fetchall()
 
 
 @pytest.mark.parametrize("stop_route", ["/cycle/stop", "/stop"])
@@ -94,38 +133,178 @@ def test_saved_switch_plan_activates_before_dispatch_and_revokes_on_exact_stop(s
     assert origin.closed_at_ns is not None and (origin.rounds_started, origin.rounds_completed) == (1, 1)
 
 
-@pytest.mark.parametrize("retired_close", [False, True], ids=["unproven", "confirmed"])
-def test_cold_launch_keeps_exact_switch_intent_without_starting_replacement(saved_switch_runtime, monkeypatch, retired_close):
-    f, guard, owners, payload, _ = saved_switch_runtime
-    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
-        started = request("POST", "/start", json=payload)
-        assert started.status_code == 202, started.text
-        _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
-        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
-    active = f.runtime.read_resident_plan_intent()
-    assert active.action == "ACTIVE"
+@pytest.mark.parametrize("gap", ["close_proof", "cycle_scope", "last_round", "task_origin", "raw", "saved_static", "credential"])
+def test_cold_launch_keeps_exact_intent_when_recovery_evidence_is_incomplete(
+    saved_switch_runtime, cold_switch_launch, gap,
+):
+    f, guard, owners, payload, plan = saved_switch_runtime
+    active = _close_observed_switch_launch(f, guard, owners, payload)
     initial = _events(f.runtime)
-    if retired_close:
-        _write_closed_launch_fixture(f.runtime, f.launch)
-    monkeypatch.setattr(controls, "_protected_profile", local_source._protected_profile)
-    cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
-    with _ground_requests(cold, guard) as (_, request):
+    with closing(f.site._open("tasks", writable=True)) as db, db:
+        if gap == "cycle_scope":
+            db.execute("UPDATE ground_switch_cycle_origins SET generation_id=generation_id+1")
+        elif gap == "last_round":
+            db.execute("UPDATE ground_switch_cycle_origins SET rounds_started=rounds_started+1")
+        elif gap == "task_origin":
+            db.execute("DELETE FROM ground_switch_dispatch_origins WHERE position=2")
+    if gap == "saved_static":
+        save_unattended_plan(f.site, plan | {"period_seconds": plan["period_seconds"] - 1}, plan_digest(plan))
+    if gap == "raw":
+        raw = next((f.site.directory / "raw" / "switch_port_inventory").rglob("*.raw"))
+        raw.write_bytes(b"fixture original Raw changed after the round completed")
+    if gap == "credential":
+        guard.credential_ready = False
+    old_origins = _origin_progress(f.site)
+    cold, cold_owners = cold_switch_launch(retired_close=gap != "close_proof")
+    with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
         status = request("GET", "/status").json()
         assert status["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
         assert not status["aggregate_start_available"] and not status["cycle"]["local_stop_available"]
         assert request("POST", "/start", json=payload).status_code == 409
         assert cold.read_resident_plan_intent() == active and _events(cold) == initial
+        assert _origin_progress(f.site) == old_origins
         assert len(guard.connections) == 2
-        if retired_close:
+        revocable = gap in {"last_round", "saved_static", "credential"}
+        if revocable:
             stopped = _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
         else:
             stopped = request("POST", "/stop")
             assert stopped.status_code == 202
-        assert stopped.json()["state"] == ("DRAINED" if retired_close else "DRAIN_PENDING")
+        assert stopped.json()["state"] == ("DRAINED" if revocable else "DRAIN_PENDING")
     actions = [event["action"] for event in _events(cold)]
     assert actions[:3] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
-    assert actions[3:] == (["REVOKED"] if retired_close else [])
-    assert (cold.read_resident_plan_intent() is None) == retired_close
+    assert actions[3:] == (["REVOKED"] if revocable else [])
+    assert (cold.read_resident_plan_intent() is None) == revocable
+
+
+def test_cold_launch_keeps_zero_round_switch_intent_without_creating_a_successor(
+    saved_switch_runtime, cold_switch_launch, monkeypatch,
+):
+    f, guard, owners, payload, _ = saved_switch_runtime
+    monkeypatch.setattr(ground.GroundSwitchCycle, "run_round", lambda cycle: ([], ground.SWITCH_ROUND_UNCONFIRMED))
+    with _ground_requests(f.runtime, guard, owners=owners) as (_, request):
+        assert request("POST", "/start", json=payload).status_code == 202
+        _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["state"] == "FAILED")
+    old = f.runtime.read_resident_plan_intent()
+    before = _origin_progress(f.site)
+    assert old.action == "ACTIVE" and before[0][2:4] == (0, 0) and before[0][4] is not None
+    cold, cold_owners = cold_switch_launch()
+    with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
+        assert request("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+        assert cold.read_resident_plan_intent() == old and _origin_progress(f.site) == before
+        assert guard.connections == []
+        _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+    assert cold.read_resident_plan_intent() is None
+
+
+def test_switch_claim_shape_excludes_mixed_and_non_active_predecessors(saved_switch_runtime):
+    f, _, _, _, plan = saved_switch_runtime
+    active = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, 1, 1, f.launch, "a" * 64,
+                                switch_cycle_id="b" * 32)
+    other_launch = "c" * 32
+    assert active.can_recover_in(other_launch)
+    assert not active.can_recover_in(f.launch)
+    for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
+        assert not replace(active, action=action).can_recover_in(other_launch)
+    target = {"device_id": 2, "address_id": 3}
+    mixed = {field: [target] for field in ("quick_ping", "heartbeat", "mr_mesh_link")}
+    mixed[AC_PLAN_FIELD] = [target | {"role": "PRIMARY", "address": "192.0.2.1"}]
+    mixed["syslog_enabled"] = True
+    for field, value in mixed.items():
+        assert not replace(active, plan=plan | {field: value}).can_recover_in(other_launch)
+
+
+def test_cold_launch_resumes_complete_switch_plan_under_a_new_cycle(saved_switch_runtime, cold_switch_launch, monkeypatch):
+    f, guard, owners, payload, _ = saved_switch_runtime
+    old = _close_observed_switch_launch(f, guard, owners, payload)
+    closed_origin, = _origin_progress(f.site)
+    cold, cold_owners = cold_switch_launch()
+    old_evidence = switch_cycle.read_ground_switch_round_evidence(cold, launch_id=old.launch_id,
+                                                                 cycle_id=old.switch_cycle_id, round_number=1)
+    dispatch = switch_cycle.SwitchCollectionCycle._dispatch
+    dispatch_intents = []
+
+    def record_cold_intent(cycle, attempt):
+        dispatch_intents.append(cold.read_resident_plan_intent())
+        return dispatch(cycle, attempt)
+
+    monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_dispatch", record_cold_intent)
+    with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
+        status = _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
+        current = cold.read_resident_plan_intent()
+        assert current.action == "ACTIVE" and current.launch_id == cold.launch_id and current.plan == old.plan
+        assert current.switch_cycle_id != old.switch_cycle_id and dispatch_intents == [current, current]
+        assert status["cycle"]["local_stop_available"] and len(guard.connections) == 4
+        new_evidence = switch_cycle.read_ground_switch_round_evidence(cold, launch_id=current.launch_id,
+                                                                     cycle_id=current.switch_cycle_id, round_number=1)
+        assert [(item.operation, item.outcome) for _, item in new_evidence] == [
+            (item.operation, "OBSERVED") for _, item in old_evidence
+        ]
+        assert {item.task_id for _, item in new_evidence}.isdisjoint(item.task_id for _, item in old_evidence)
+        assert {item.session_id for _, item in new_evidence}.isdisjoint(item.session_id for _, item in old_evidence)
+        _wait(lambda: request("POST", "/cycle/stop", json={"generation": status["cycle"]["generation"]}),
+              lambda response: response.status_code == 200)
+    assert cold.read_resident_plan_intent() is None
+    events = _events(cold)
+    assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "ACTIVE",
+                                                       "STOP_REQUESTED", "REVOKED"]
+    assert events[2]["previous_sha256"] == old.record_sha256
+    assert {event["switch_cycle_id"] for event in events[2:]} == {current.switch_cycle_id}
+    assert closed_origin in _origin_progress(f.site)
+    assert switch_cycle.read_ground_switch_round_evidence(cold, launch_id=old.launch_id,
+                                                          cycle_id=old.switch_cycle_id, round_number=1) == old_evidence
+
+
+@pytest.mark.parametrize("failure", ["before_write", "after_write", "before_write_read_unavailable", "old_evidence_changes"])
+def test_recovery_claim_write_failure_stops_the_exact_persisted_owner(
+    saved_switch_runtime, cold_switch_launch, monkeypatch, failure,
+):
+    f, guard, owners, payload, _ = saved_switch_runtime
+    old = _close_observed_switch_launch(f, guard, owners, payload)
+    cold, cold_owners = cold_switch_launch()
+    append, read = ProductRuntimeAdmission.append_resident_plan_event, ProductRuntimeAdmission.read_resident_plan_intent
+    read_unavailable = False
+    reserved_cycles = []
+
+    def fail_claim(runtime, action, **kwargs):
+        nonlocal read_unavailable
+        if action != "RECOVERY_CLAIM":
+            return append(runtime, action, **kwargs)
+        reserved_cycles.append(kwargs["switch_cycle_id"])
+        if failure == "old_evidence_changes":
+            with closing(f.site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE ground_switch_cycle_origins SET rounds_started=rounds_started+1 WHERE launch_id=?", (old.launch_id,))
+            return append(runtime, action, **kwargs)
+        if failure == "after_write":
+            append(runtime, action, **kwargs)
+        read_unavailable = failure == "before_write_read_unavailable"
+        raise OSError("synthetic claim publication failure")
+
+    def read_claim(runtime):
+        if read_unavailable:
+            raise OSError("synthetic unavailable journal")
+        return read(runtime)
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "append_resident_plan_event", fail_claim)
+    monkeypatch.setattr(ProductRuntimeAdmission, "read_resident_plan_intent", read_claim)
+    with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
+        status = request("GET", "/status").json()
+        assert status["cycle"]["fault"] == "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED"
+        assert not status["aggregate_start_available"] and len(guard.connections) == 2
+        successor, = reserved_cycles
+        reserved, = (item for item in _origin_progress(f.site) if item[0] == cold.launch_id)
+        assert reserved[:4] == (cold.launch_id, successor, 0, 0) and reserved[4] is not None
+        if read_unavailable:
+            assert request("POST", "/stop").status_code == 202
+            read_unavailable = False
+        persisted = cold.read_resident_plan_intent()
+        if failure == "after_write":
+            assert (persisted.action, persisted.launch_id, persisted.switch_cycle_id) == ("RECOVERY_CLAIM", cold.launch_id, successor)
+        else:
+            assert persisted == old
+        _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+    assert cold.read_resident_plan_intent() is None and len(guard.connections) == 2
+    assert {event["switch_cycle_id"] for event in _events(cold)[-2:]} == {persisted.switch_cycle_id}
 
 
 @pytest.mark.parametrize("selection", ["id_only", "different_period"])
