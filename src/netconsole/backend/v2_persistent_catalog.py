@@ -4373,13 +4373,14 @@ def open_v2_persistent_catalog(
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         has_probes = bool(targets or heartbeat or heartbeat_targets)
                         mixed_syslog_probes = syslog_revision is not None and period is not None and has_probes
-                        if (resident_recovery is not None and not (ac_targets or switch_targets)
-                                and (mixed_syslog_probes or resident_mr_targets is not None)):
+                        if (resident_recovery is not None and not switch_targets
+                                and (ac_targets or mixed_syslog_probes or resident_mr_targets is not None)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
-                            resident_recovery_fault = ("RESIDENT_ADMISSION_UNCONFIRMED" if mixed_syslog_probes
-                                                       else "RESIDENT_MR_RECOVERY_UNCONFIRMED")
+                            resident_recovery_fault = ("RESIDENT_MR_RECOVERY_UNCONFIRMED"
+                                                       if resident_mr_targets is not None and not mixed_syslog_probes
+                                                       else "RESIDENT_ADMISSION_UNCONFIRMED")
                         if switch_cycle is not None:
                             # A failed claim write may leave either the predecessor or its successor as owner.
                             try:
