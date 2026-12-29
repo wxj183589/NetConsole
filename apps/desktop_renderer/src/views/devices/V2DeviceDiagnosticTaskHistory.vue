@@ -48,23 +48,32 @@ function statusLabel(row: PersistedTaskRow): string {
 
 async function load(next = false): Promise<void> {
   const cursor = next ? nextCursor.value : null
-  if (!scopeMatches() || (next && cursor === null)) return
+  const active = scopeMatches()
+  if (active && next && cursor === null) return
   const scopeKey = currentScopeKey()
   request?.abort()
-  const controller = request = new AbortController()
-  const currentGeneration = ++generation
-  state.value = 'loading'
   error.value = ''
   // Keep verified rows and Raw preview when a same-address refresh fails. A
   // changed device/address is a new evidence scope and must not show the old
   // device's history while the replacement query is in flight.
-  if (!next && rowsScopeKey !== scopeKey) {
+  if (!active || (!next && rowsScopeKey !== scopeKey)) {
     rows.value = []
     nextCursor.value = null
     rawPreview.value = undefined
     rawNotice.value = ''
     rawTask.value = ''
   }
+  if (!active) {
+    generation++
+    request = undefined
+    rowsScopeKey = null
+    state.value = 'error'
+    error.value = '当前站点或启动会话已变更，请重新打开设备诊断。'
+    return
+  }
+  const controller = request = new AbortController()
+  const currentGeneration = ++generation
+  state.value = 'loading'
   try {
     const page = await readPersistedTaskHistory(
       { siteId: props.siteId, launchId: props.launchId },
