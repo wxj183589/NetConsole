@@ -190,6 +190,26 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.get(historySection).text()).toContain(rawOnly.task_id)
   })
 
+  it('clears diagnostic rows, cursor and Raw on refresh outside the active launch', async () => {
+    m.readHistory.mockResolvedValueOnce(page([rawOnly], 100))
+    m.replayRaw.mockResolvedValueOnce(new TextEncoder().encode('previous launch output'))
+    const wrapper = open()
+    await click(wrapper, '备 · 192.0.2.42')
+    const history = wrapper.get(historySection)
+    await history.get('[data-testid=device-diagnostic-raw-replay-' + rawOnly.task_id + ']').trigger('click')
+    await flushPromises()
+    expect(history.text()).toContain('previous launch output')
+    expect(history.find('[data-testid=device-diagnostic-history-next]').exists()).toBe(true)
+
+    m.scope.launchId = 'b'.repeat(32)
+    await history.get('header button').trigger('click')
+    await flushPromises()
+    expect(history.text()).not.toContain(rawOnly.task_id)
+    expect(history.text()).not.toContain('previous launch output')
+    expect(history.find('[data-testid=device-diagnostic-history-next]').exists()).toBe(false)
+    expect(m.readHistory).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps verified diagnostic History after a same-address refresh fails', async () => {
     m.readHistory.mockResolvedValueOnce(page([rawOnly])).mockRejectedValueOnce(new Error('temporary history failure'))
     const wrapper = open()
