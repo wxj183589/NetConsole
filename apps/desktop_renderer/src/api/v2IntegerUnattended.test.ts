@@ -106,16 +106,28 @@ it('allows recovery only for the witnessed launch and exact Syslog run and sessi
     ground_syslog_run: { run_id: 13, session_id: 14, state: 'ARCHIVED' },
     ground_syslog_terminal_recovery: { ...marker, state: 'RECOVERED' },
   }
+  const independent = { ...marker, origin: 'INDEPENDENT' } as const
+  const independentFailed = { ...failed, ground_syslog_terminal_recovery: { ...independent, state: 'RETRY_AVAILABLE' } }
+  const independentRecovered = { ...recovered, ground_syslog_run: undefined,
+    ground_syslog_terminal_recovery: { ...independent, state: 'RECOVERED' } }
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(json(failed))
     .mockResolvedValueOnce(json(recovered))
+    .mockResolvedValueOnce(json(independentFailed))
+    .mockResolvedValueOnce(json(independentRecovered))
+    .mockResolvedValueOnce(json({ ...independentRecovered, ground_syslog_run: recovered.ground_syslog_run }))
     .mockResolvedValueOnce(json({ ...recovered, ground_syslog_run: { ...recovered.ground_syslog_run, session_id: 15 } }))
     .mockResolvedValueOnce(json({ ...failed, owners: { ...failed.owners, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' } } }))
     .mockResolvedValueOnce(json({ ...recovered, launch_id: 'b'.repeat(32) }))
   vi.stubGlobal('fetch', fetchMock)
   expect(isExactGroundSyslogTerminalRecovery(await getIntegerUnattendedStatus(scope), await getIntegerUnattendedStatus(scope))).toBe(true)
-  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
-  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+  const exactIndependentFailure = await getIntegerUnattendedStatus(scope)
+  const exactIndependentRecovery = await getIntegerUnattendedStatus(scope)
+  expect(isExactGroundSyslogTerminalRecovery(exactIndependentFailure, exactIndependentRecovery)).toBe(true)
+  expect(isExactGroundSyslogTerminalRecovery(failed, exactIndependentRecovery)).toBe(false)
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Syslog')
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
   expect(isExactGroundSyslogTerminalRecovery(failed, { ...recovered, ground_syslog_terminal_recovery: undefined })).toBe(false)
   expect(isExactGroundSyslogTerminalRecovery(failed, { ...recovered, launch_id: 'b'.repeat(32) })).toBe(false)
