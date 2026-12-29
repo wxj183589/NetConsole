@@ -3,7 +3,7 @@
 from contextlib import closing
 
 from netconsole.core.v2_integer_identity import encode_id
-from netconsole.repositories.v2_integer_foundation import _name
+from netconsole.repositories.v2_integer_foundation import _management_address, _name
 from netconsole.repositories.v2_persistent_device_batch import (
     BatchScopeChanged,
     _validate_destination,
@@ -38,12 +38,16 @@ def read_vehicle_device_address_assignments(
         "role": row[4], "effective_from": row[5], "effective_until": row[6],
     } for row in rows)
 
-def add_vehicle_device_address_assignment(site, *, vehicle_id: int, device_id: int, address_id: int, role: str, effective_from: str) -> int:
+def add_vehicle_device_address_assignment(
+    site, *, vehicle_id: int, device_id: int, address_id: int, role: str, expected_address: str, effective_from: str,
+) -> int:
     from netconsole.core.v2_integer_identity import require_id
     from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
     vehicle_id, device_id, address_id = require_id(vehicle_id), require_id(device_id), require_id(address_id)
     if type(role) is not str or role not in ("PRIMARY", "BACKUP"):
         raise ValueError("exact MR address role required")
+    if not expected_address or _management_address(expected_address) != expected_address:
+        raise ValueError("canonical expected MR address required")
     from datetime import datetime
     if type(effective_from) is not str or len(effective_from) != 24 or not effective_from.endswith("Z"):
         raise ValueError("vehicle assignment start must be canonical UTC milliseconds")
@@ -58,12 +62,14 @@ def add_vehicle_device_address_assignment(site, *, vehicle_id: int, device_id: i
         if present is None:
             raise ValueError("vehicle MR assignments are unavailable in this Static schema")
         _verify_vehicle_assignment_schema(db)
-        target = db.execute("""SELECT d.kind,m.role,d.retired FROM devices d
+        target = db.execute("""SELECT d.kind,m.role,d.retired,m.address FROM devices d
             JOIN management_addresses m ON m.device_id=d.device_id WHERE d.device_id=? AND m.address_id=?""", (device_id, address_id)).fetchone()
         if target is None or target[:2] != ("mr", role) or db.execute("SELECT 1 FROM vehicles WHERE vehicle_id=?", (vehicle_id,)).fetchone() is None:
             raise ValueError("vehicle assignment requires exact registered vehicle and MR address identity")
         if target[2]:
             raise BatchScopeChanged("selected MR device retired; refresh before assigning its address")
+        if target[3] != expected_address:
+            raise BatchScopeChanged("selected MR address changed; refresh before assigning it")
         if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
             WHERE device_id=? AND address_id=? AND role=?
               AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",

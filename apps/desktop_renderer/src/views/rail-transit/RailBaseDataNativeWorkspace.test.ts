@@ -117,7 +117,7 @@ it('records a confirmed native vehicle to MR address assignment and verifies the
   await wrapper.get('[data-testid="assignment-address"]').setValue('12')
   await wrapper.get('[data-testid="assignment-from"]').setValue(assignment.effective_from)
   await wrapper.get('[data-testid="assignment-save"]').trigger('click');await flushPromises()
-  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicle-assignments?site_id=8'),expect.objectContaining({method:'POST',body:JSON.stringify({vehicle_id:'6',device_id:'9',address_id:'12',role:'PRIMARY',effective_from:assignment.effective_from})}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicle-assignments?site_id=8'),expect.objectContaining({method:'POST',body:JSON.stringify({vehicle_id:'6',device_id:'9',address_id:'12',role:'PRIMARY',expected_address:'192.0.2.9',effective_from:assignment.effective_from})}))
   expect(wrapper.get('[table-id="rail-base-native-vehicle-assignments"]').text()).toContain('192.0.2.9')
   expect(wrapper.text()).toContain('车辆 MR 地址关联已保存并重新读取')
   await wrapper.findAll('button').find(button=>button.text()==='修订失效时间')!.trigger('click')

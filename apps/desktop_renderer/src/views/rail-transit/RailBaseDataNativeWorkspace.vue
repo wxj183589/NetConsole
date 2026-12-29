@@ -155,14 +155,17 @@ async function addVehicleAssignment(){
   const current=scope.value,vehicleId=assignmentVehicle.value,addressId=assignmentAddress.value,effectiveFrom=assignmentFrom.value
   const target=data.value?.mr_addresses.find(row=>identity(row.address_id)===addressId)
   if(!current||!matches(current)||!assignmentAllowed.value||busy.value||!vehicleId||!target||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveFrom))return
+  const deviceId=identity(target.device_id),role=target.role,expectedAddress=target.address
   busy.value=true;error.value='';notice.value=''
   try{
-    if(!await confirm({type:'WARNING',title:'确认车辆 MR 地址关联',message:`将车辆 ${data.value?.vehicles.find(row=>identity(row.vehicle_id)===vehicleId)?.fleet_code??vehicleId} 与 MR ${target.device_name} ${target.address} (${target.role}) 从 ${effectiveFrom} 起建立有效关联。`,confirmText:'确认关联'}))return
+    if(!await confirm({type:'WARNING',title:'确认车辆 MR 地址关联',message:`将车辆 ${data.value?.vehicles.find(row=>identity(row.vehicle_id)===vehicleId)?.fleet_code??vehicleId} 与 MR ${target.device_name} ${expectedAddress} (${role}) 从 ${effectiveFrom} 起建立有效关联。`,confirmText:'确认关联'}))return
     if(scope.value!==current||!matches(current)||!await recheckAuthorization(current,'rail_vehicle_assignment_write_enabled'))return
-    const refreshed=await addVehicleMrAssignment(current,{vehicle_id:vehicleId,device_id:identity(target.device_id),address_id:addressId,role:target.role,effective_from:effectiveFrom})
+    const refreshed=await addVehicleMrAssignment(current,{vehicle_id:vehicleId,device_id:deviceId,address_id:addressId,role,expected_address:expectedAddress,effective_from:effectiveFrom})
     if(scope.value!==current||!matches(current))return
     verify(current,refreshed)
-    if(!refreshed.vehicle_assignments.some(row=>identity(row.assignment_id)===identity(refreshed.assignment_id)))throw Error('车辆 MR 地址关联写入结果未核实，请刷新确认。')
+    if(!refreshed.vehicle_assignments.some(row=>identity(row.assignment_id)===identity(refreshed.assignment_id)
+      &&identity(row.vehicle_id)===vehicleId&&identity(row.device_id)===deviceId&&identity(row.address_id)===addressId
+      &&row.role===role&&row.address===expectedAddress&&row.effective_from===effectiveFrom))throw Error('车辆 MR 地址关联写入结果未核实，请刷新确认。')
     data.value=refreshed;notice.value='车辆 MR 地址关联已保存并重新读取';assignmentVehicle.value='';assignmentAddress.value='';assignmentFrom.value=''
   }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
   finally{if(scope.value===current)busy.value=false}
