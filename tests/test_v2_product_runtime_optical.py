@@ -569,7 +569,14 @@ def test_dispatched_optical_recovery_serializes_with_late_collect(ordinary, monk
 
 
 @pytest.mark.parametrize("mutation", ["address", "role"])
-def test_single_optical_target_change_before_dispatch_finishes_admission_without_capture(ordinary, mutation):
+@pytest.mark.parametrize("terminal_write", ["normal", "locked", "lost_ack"])
+def test_single_optical_target_change_before_dispatch_finishes_admission_without_capture(
+    ordinary, monkeypatch, mutation, terminal_write,
+):
+    from sqlite3 import OperationalError, connect
+
+    from netconsole.backend import v2_product_runtime_optical as runtime_optical
+
     f = ordinary
     dispatch = "e" * 32
     prepared = f.private({
@@ -599,21 +606,68 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
                   "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
         headers = {DESKTOP_SESSION_HEADER: "b"*32, "x-netconsole-optical-request": dispatch}
         with TestClient(app) as client:
-            response = client.post("/api/v2/integer/catalog/fit-ap-optical/collect", params=params, headers=headers)
-            assert response.status_code == 403
+            path = "/api/v2/integer/catalog/fit-ap-optical"
+            finish = runtime_optical.finish_collection_task
+            owner = f.coordinator.batch_owner_token(dispatch)
+            admission = owner._runtime_binding.admission
+            attempts = []
 
-    task = f.coordinator.task_snapshot()["tasks"][0]
-    assert task["state"] == "FAILED" and task["outcome"] == "FAILED"
-    assert not f.calls
-    with closing(f.site._open("history")) as db:
-        assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
-                          (int(task["task_id"]),)).fetchone() == ("FAILED", None, None)
-    assert not f.coordinator._prepared[dispatch].owner.pending.ready
-    assert f.private({
-        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "d" * 32,
-        "site_id": str(f.site.site_id), "launch_id": f.launch,
-        "device_id": str(f.ap), "address_id": str(f.backup),
-    })["status"] == "prepared"
+            def interrupted_finish(site, exact_admission, **kwargs):
+                assert exact_admission == admission
+                assert kwargs["error_code"] == "target_changed_before_dispatch"
+                attempts.append(kwargs["observed_at_ns"])
+                if terminal_write == "locked":
+                    with closing(connect(f.site.directory / "tasks.sqlite3", timeout=0)) as blocker:
+                        blocker.execute("BEGIN IMMEDIATE")
+                        return finish(site, exact_admission, **kwargs)
+                finish(site, exact_admission, **kwargs)
+                raise OperationalError("synthetic terminal write acknowledgement loss")
+
+            with monkeypatch.context() as write:
+                if terminal_write != "normal":
+                    write.setattr(runtime_optical, "finish_collection_task", interrupted_finish)
+                response = client.post(path + "/collect", params=params, headers=headers)
+            assert response.status_code == (403 if terminal_write == "normal" else 503)
+            assert not owner.pending.ready
+            assert scheduler.budget_snapshot()["parked_native_slots"] == int(terminal_write != "normal")
+            assert client.post(path + "/recover", params=params | {"address_id": str(f.other_address)}, headers=headers).status_code == 403
+            for _ in range(2):
+                recovered = client.post(path + "/recover", params=params, headers=headers)
+                assert recovered.status_code == 200, recovered.text
+                assert recovered.json()["status"] == "drained"
+            assert scheduler.budget_snapshot()["parked_native_slots"] == 0
+            assert client.post(path + "/collect", params=params, headers=headers).status_code == 403
+            assert not f.calls
+            with f.runtime.hold_site() as (site, _, __):
+                task = runtime_optical.read_collection_task(site, admission.task_id)
+                history = runtime_optical.read_collection_history_task(site, admission.task_id)
+                assert task.session_id == admission.session_id and (task.state, task.outcome) == ("FAILED", "FAILED")
+                assert (history.session_id, history.device_id, history.address_id, history.role) == (
+                    admission.session_id, f.ap, f.backup, "BACKUP",
+                )
+                assert history.fact_count is history.raw_receipt_sha256 is history.raw_locator is None
+                assert task.completed_at_ns == history.observed_at_ns
+                if terminal_write != "normal":
+                    assert attempts == [history.observed_at_ns]
+
+            fresh = "d" * 32
+            prepared = f.private({
+                "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": fresh,
+                "site_id": str(f.site.site_id), "launch_id": f.launch,
+                "device_id": str(f.ap), "address_id": str(f.backup),
+            })
+            assert prepared["status"] == "prepared"
+            assert f.private({
+                "command": "provide-fit-ap-credential", "request_id": fresh,
+                "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "test-only-secret",
+            })["status"] == "accepted"
+            f.host.host = "192.0.2.99" if mutation == "address" else f.host.host
+            result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": fresh})
+            assert result.status_code == 200, result.text
+            row = result.json()
+            assert row["status"] == "observed" and int(row["task_id"]) != admission.task_id
+            assert int(row["session_id"]) != admission.session_id and row["raw_receipt_sha256"]
+            assert f.calls == ["display transceiver diagnosis interface", "closed"]
 
 
 @pytest.mark.parametrize("setup", ["connection_failure", "cancelled", "corrupt_relay", "missing_target_key"])
