@@ -12,7 +12,7 @@ from tempfile import TemporaryFile
 from fastapi import HTTPException,Request
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
-from netconsole.application.rail_transit.v2_legacy_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
+from netconsole.application.rail_transit.v2_imported_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
 from netconsole.backend.v2_unattended_history_export import iter_enrolled_export

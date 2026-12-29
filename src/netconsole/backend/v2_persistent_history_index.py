@@ -434,7 +434,7 @@ def install_persistent_history_index_route(
         response.headers.update(_NO_STORE)
         def cursor_for(row):
             return dict(zip(("received_ns","session_id","raw_stream_id","sequence"),(str(row[8]),*(encode_id(value) for value in row[:3])),strict=True))
-        from netconsole.application.rail_transit.v2_legacy_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
+        from netconsole.application.rail_transit.v2_imported_wmesh_history import ORIGIN as LEGACY_WMESH_ORIGIN
         evidence = ("ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED" if LEGACY_WMESH_ORIGIN in origins
                     else "ENROLLED_TASKS_RAW_FACTS_RECONCILED")
         return {"model":"netconsole-v2-integer","schema_version":1,"site_id":encode_id(enrollment.site_id),"launch_id":launch_id,

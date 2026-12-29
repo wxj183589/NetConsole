@@ -7,7 +7,7 @@ import re
 import sqlite3
 from time import sleep
 
-from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
+from netconsole.application.rail_transit.v2_imported_wmesh_history import (
     read_held_legacy_wmesh_segment, read_legacy_wmesh_control_approval,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object

@@ -6,17 +6,17 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from threading import Event
 
-from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
-    LegacyWmeshCandidate,
-    require_legacy_wmesh_site_id,
-)
-from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
+from netconsole.application.rail_transit.v2_imported_wmesh_history import (
     LegacyWmeshHistoryGrant,
     _digest,
     _json,
+    read_held_legacy_wmesh_segment,
+    require_legacy_wmesh_site_id,
+)
+from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import LegacyWmeshCandidate
+from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
     encode_legacy_wmesh_segment,
     publish_held_legacy_wmesh_segment,
-    read_held_legacy_wmesh_segment,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode

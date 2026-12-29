@@ -22,6 +22,7 @@ from test_v2_legacy_wmesh_conversion import (
 )
 from test_v2_persistent_syslog_raw_run import _fixture, _native_id, rolling
 
+from netconsole.application.rail_transit import v2_imported_wmesh_history as reader
 from netconsole.application.rail_transit import v2_legacy_wmesh_history as history
 from netconsole.application.rail_transit import v2_persistent_raw_pair as pair
 from netconsole.backend import v2_product_runtime_syslog_history as replay
@@ -76,7 +77,7 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
 
     install_persistent_history_index_route(app, enrollment, runtime.launch_id, lease_active=site.active,
                                            runtime_admission=runtime)
-    proof = directory / history.legacy_wmesh_approval_name(site.site_id, grant.run_id)
+    proof = directory / reader.legacy_wmesh_approval_name(site.site_id, grant.run_id)
     endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
     query = {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id, "limit": 1,
              "source_ip": "192.0.2.9", "mapping_state": "UNMAPPED",
@@ -87,7 +88,7 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
     selection.update(from_at="2026-12-22T04:00:00.123Z", before_at="2026-12-22T04:00:00.124Z")
 
     def approve(value):
-        proof.write_bytes(history.encode_legacy_wmesh_control_approval(location, value))
+        proof.write_bytes(reader.encode_legacy_wmesh_control_approval(location, value))
 
     with TestClient(app) as client:
         assert client.get(endpoint, params=query).status_code == 401
@@ -124,7 +125,7 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
         assert document["evidence"] == "SELECTED_COMMITTED_UNASSOCIATED_RAW_FACTS_RECONCILED"
         assert [b64decode(item["original_payload_base64"]) for item in document["items"]] == [_UP, _PARTIAL]
         for item in document["items"]:
-            assert item["origin"] == history.ORIGIN and item["received_ns"] == str(_UTC_NS)
+            assert item["origin"] == reader.ORIGIN and item["received_ns"] == str(_UTC_NS)
             assert item["source_id"] is item["generation_id"] is None
             assert item["device_id"] is item["address_id"] is None and item["mapping_state"] == "UNMAPPED"
             assert item["segment_receipt_sha256"] == grant.approved_receipt_sha256
@@ -173,7 +174,7 @@ def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monke
     else:
         directory_id = _native_id(api, run, native=False)
     enrollment = approved.reservation.enrollment
-    grant = history.LegacyWmeshHistoryGrant(
+    grant = reader.LegacyWmeshHistoryGrant(
         source_site, 12, 77, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
         _native_id(api, target / "history.sqlite3", native=native), approved.raw_layer_id, directory_id,
         _native_id(api, run / "1.raw", native=native), _native_id(api, run / "1.receipt", native=native),
@@ -212,7 +213,7 @@ def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monke
         unchanged = (target / "history.sqlite3").read_bytes()
         assert history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt) == result
         assert (target / "history.sqlite3").read_bytes() == unchanged
-        assert history.read_held_legacy_wmesh_segment(site, root, grant) == result
+        assert reader.read_held_legacy_wmesh_segment(site, root, grant) == result
         assert result.origin == "LEGACY_WMESH_CONVERSION"
         assert result.payloads == (_UP, _PARTIAL)
         assert [item.state for item in result.radio_events] == ["PARSED", "PARTIAL"]
@@ -229,7 +230,7 @@ def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monke
         _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, native=native)
         (run / "1.raw").write_bytes(b"different")
         with pytest.raises(ValueError, match="receipt source, target, or Raw"):
-            history.read_held_legacy_wmesh_segment(site, root, grant)
+            reader.read_held_legacy_wmesh_segment(site, root, grant)
     assert {path: path.read_bytes() for path in paths} == untouched
     with closing(sqlite3.connect(target / "history.sqlite3")) as db:
         assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (2,)

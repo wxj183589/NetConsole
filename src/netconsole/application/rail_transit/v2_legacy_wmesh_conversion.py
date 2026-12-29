@@ -19,12 +19,17 @@ import zlib
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from netconsole.application.rail_transit.v2_imported_wmesh_history import (
+    _EVENT_TYPES,
+    _WINDOWS_DEVICE,
+    _receive_ns,
+    require_legacy_wmesh_site_id,
+)
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
@@ -33,11 +38,7 @@ from netconsole.services.local_network_services.v2_syslog_radio_event import (
 )
 from netconsole.storage.quiescent_sqlite import read_quiescent_sqlite
 
-_EVENT_TYPES = frozenset({"MESH_LINKUP", "MESH_LINKDOWN", "MESH_ACTIVELINK_SWITCH"})
-_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", re.ASCII)
 _DIGEST = re.compile(r"[a-f0-9]{64}")
-_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_EVENTS = 10_000
 _MAX_FILE = 40 * 1024 * 1024  # Existing V1 recovered segment ceiling.
 _MAX_LINE = 1024 * 1024
@@ -47,15 +48,6 @@ _MAX_GZIP_OVERHEAD = 64 * 1024
 _MAX_ROW_METADATA = 2048
 _DEVELOPMENT_ROOT = Path("D:/NetConsoleData-dev")
 _INDEX_TAIL = ("files", "rail_transit", "ground_unattended", "index.sqlite")
-
-
-def require_legacy_wmesh_site_id(value: object) -> str:
-    """Preserve the exact V1 ID, including Chinese letters, as one safe directory component."""
-    if (type(value) is not str or not 1 <= len(value) <= 100
-            or any(not (character.isalnum() or character in "-_") for character in value)
-            or _WINDOWS_DEVICE.fullmatch(value)):
-        raise ValueError("one explicit V1 site ID required")
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,20 +89,6 @@ class LegacyWmeshConversion:
 
 class _EvidenceUnavailable(ValueError):
     """A supported scan can continue with other rows or files."""
-
-
-def _receive_ns(value: object) -> int:
-    match = _TIME.fullmatch(value) if isinstance(value, str) else None
-    if match is None or match[3] == "-00:00":
-        raise ValueError("an explicit receive-time offset is required")
-    offset = match[3]
-    if offset != "Z" and (int(offset[1:3]) > 23 or int(offset[4:]) > 59):
-        raise ValueError("invalid receive-time offset")
-    delta = datetime.fromisoformat(match[1] + offset) - _EPOCH
-    ns = (delta.days * 86400 + delta.seconds) * 10**9 + int((match[2] or "").ljust(9, "0"))
-    if not 0 <= ns <= (1 << 63) - 1:
-        raise ValueError("receive time outside V2 integer range")
-    return ns
 
 
 def _archive_path(root: Path, row: sqlite3.Row) -> tuple[Path, bool]:
