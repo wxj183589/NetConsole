@@ -2,6 +2,7 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from sqlite3 import connect
 from subprocess import run
 import sys
@@ -16,14 +17,18 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as heartbeat
 from netconsole.backend import v2_persistent_catalog as catalog, v2_vehicle_quality_report as report
 from netconsole.backend import v2_vehicle_quality_workbook as workbook_renderer
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_foundation import _build_integer_site, _create_vehicle_assignment_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.export.export_job import ExportJob
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogSelection
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
 from test_v2_persistent_heartbeat import _STAMP
+from test_v2_product_collector_source_prepare import native_first_source_site  # noqa: F401
 from test_v2_product_heartbeat_approval import _Child
+from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa: F401
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
 
 
@@ -420,3 +425,85 @@ def test_native_vehicle_export_cancel_persists_before_worker_drains(monkeypatch,
             sleep(0.05)
         assert task["status"] == "CANCELLED" and task["artifact_download"] is None
     assert not list((leaf / "artifacts" / "vehicle-quality").iterdir())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows native Product pins on isolated fixture")
+def test_windows_product_export_inherits_private_acl_and_reopens_original_artifact(native_first_source_site, monkeypatch):  # noqa: F811
+    _, location, receipt, leaf, _, _ = native_first_source_site
+    _seed_assignments(leaf, device_id=11, address_id=13, role="PRIMARY")
+    selection = ApprovedCatalogSelection(location, receipt.site_id)
+    runtime = ProductRuntimeAdmission(selection, receipt, LAUNCH_ID)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(receipt.site_id), "requested_launch_id": LAUNCH_ID}
+    route = "/api/v2/integer/vehicle-quality/exports"
+    request = {
+        "vehicle_id": "11", "assignment_id": "17", "device_id": "11", "address_id": "13", "role": "PRIMARY",
+        "effective_from": EFFECTIVE_FROM, "effective_until": EFFECTIVE_UNTIL,
+        "kind": "HEARTBEAT", "received_from": START, "received_before": BEFORE, "request_key": "2" * 32,
+    }
+    enrollment = runtime.enrollment
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=LAUNCH_ID,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        rejected = client.post(route, params=scope, headers=headers, json=request)
+        assert rejected.status_code == 409 and "登记本机采集来源" in rejected.json()["detail"]
+        assert client.post("/api/v2/integer/runtime/local-source",
+                           params={"site_id": scope["site_id"], "launch_id": LAUNCH_ID}, headers=headers,
+                           json={"device_id": "11", "address_id": "13"}).status_code == 200
+        created = client.post(route, params=scope, headers=headers, json=request)
+        assert created.status_code == 202, created.text
+        task_id = created.json()["task_id"]
+        task = created.json()
+        deadline = monotonic() + 25
+        while task["status"] in {"ADMITTED", "RUNNING"} and monotonic() < deadline:
+            sleep(0.1)
+            result = client.get(f"{route}/{task_id}", params=scope, headers=headers)
+            assert result.status_code == 200, result.text
+            task = result.json()
+        assert task["status"] == "COMPLETED", task
+        artifact = task["artifact_download"]
+        download = client.get(artifact["api_path"], params=scope, headers=headers)
+        assert download.status_code == 200
+        payload = download.content
+        directory = leaf / "artifacts" / "vehicle-quality"
+        assert sorted(path.name for path in directory.iterdir()) == [f"{task_id}.xlsx"]
+        _acl(directory, shared=True)
+        try:
+            assert client.get(artifact["api_path"], params=scope, headers=headers).status_code == 409
+        finally:
+            _acl(directory)
+        prepared = Event()
+        released = Event()
+        prepare = report.prepare_vehicle_quality_snapshot
+
+        def pause_after_snapshot(*args, should_cancel, **kwargs):
+            prepare(*args, should_cancel=should_cancel, **kwargs)
+            prepared.set()
+            assert released.wait(10) and should_cancel()
+            raise ExportCancelled("cancelled")
+
+        monkeypatch.setattr(report, "prepare_vehicle_quality_snapshot", pause_after_snapshot)
+        second = client.post(route, params=scope, headers=headers, json=request | {"request_key": "3" * 32})
+        assert second.status_code == 202, second.text
+        second_route = f"{route}/{second.json()['task_id']}"
+        try:
+            assert prepared.wait(10)
+            assert client.post(f"{second_route}/cancel", params=scope, headers=headers).status_code == 200
+        finally:
+            released.set()
+        deadline = monotonic() + 10
+        cancelled = client.get(second_route, params=scope, headers=headers).json()
+        while cancelled["status"] != "CANCELLED" and monotonic() < deadline:
+            sleep(0.05)
+            cancelled = client.get(second_route, params=scope, headers=headers).json()
+        assert cancelled["status"] == "CANCELLED" and cancelled["artifact_download"] is None
+        assert sorted(path.name for path in directory.iterdir()) == [f"{task_id}.xlsx"]
+
+    next_launch = "c" * 32
+    restarted = ProductRuntimeAdmission(selection, receipt, next_launch)
+    next_scope = scope | {"requested_launch_id": next_launch}
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=next_launch,
+            runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment) as app, TestClient(app) as client:
+        response = client.get(artifact["api_path"], params=next_scope, headers=headers)
+        assert response.status_code == 200 and response.content == payload
+        assert response.headers["X-Content-Sha256"] == sha256(payload).hexdigest() == artifact["sha256"]
