@@ -60,3 +60,30 @@ it('ignores old launch completion and distinguishes unavailable from empty', asy
   expect(wrapper.text()).not.toContain('本页无已验证')
   wrapper.unmount()
 })
+
+it('keeps the verified page when a next-page read fails and retries its cursor', async () => {
+  mocks.getFitApOpticalPage.mockResolvedValueOnce({
+    ...empty,
+    next_cursor: 'GE1/0/2',
+    items: [{
+      interface: 'GE1/0/2', ac_id: 1, source_id: 2, generation_id: 3,
+      observed_at_ns: '900719925474099300', rx_dbm: -2, tx_dbm: -1,
+      module_status: 'ok', optical_status: 'normal',
+    }],
+  }).mockRejectedValueOnce(new Error('next page unavailable')).mockResolvedValueOnce(empty)
+  const wrapper = mount(V2FitApOpticalPanel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role=alert]').text()).toContain('不可用')
+  expect(wrapper.text()).toContain('GE1/0/2')
+  expect(wrapper.text()).not.toContain('本页无已验证')
+  await wrapper.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getFitApOpticalPage).toHaveBeenLastCalledWith({
+    siteId: props.siteId, launchId: props.launchId, fitApId: 9, addressId: '12',
+  }, { after: 'GE1/0/2', signal: expect.any(AbortSignal) })
+  expect(wrapper.text()).toContain('本页无已验证')
+  wrapper.unmount()
+})
