@@ -140,9 +140,11 @@ def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_
         assert scope["实际接收时间终点（不含，UTC）"] == EFFECTIVE_UNTIL
         assert scope["已核验观测数"] == 33
         assert scope["归属不明确"] == 1
+        assert scope["实际窗口相交的 UTC 分钟"] == 32
+        assert scope["有明确归属探测的 UTC 分钟"] == 1
         assert list(workbook["质量汇总"].values)[1:] == [
-            ("MACHINE_RETURN", "32", "42", 16, 16, 1, 0, None, None),
-            ("NATIVE_CAPTURE", "31", "41", 16, 0, 0, 16, 15, 30),
+            ("MACHINE_RETURN", "32", "42", 16, 16, 1, 0, None, None, 1, EFFECTIVE_FROM, EFFECTIVE_FROM),
+            ("NATIVE_CAPTURE", "31", "41", 16, 0, 0, 16, 15, 30, 1, EFFECTIVE_FROM, EFFECTIVE_FROM),
         ]
         detail = workbook["观测明细"]
         assert detail["D2"].value == "=2+2"
@@ -153,6 +155,26 @@ def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_
         assert detail["S34"].value == f"{32:064x}"
         assert detail.freeze_panes == "A2"
         assert detail.auto_filter.ref == "A1:S34"
+
+
+def test_report_counts_distinct_utc_minutes_inside_the_clipped_window(monkeypatch, tmp_path, runtime):
+    first = "2026-12-01T00:30:59.999Z"
+    next_minute = "2026-12-01T00:31:00.000Z"
+    uncertain = "2026-12-01T00:32:59.999Z"
+    with closing(connect(runtime.site.directory / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO vehicle_device_address_assignments VALUES (18,12,21,23,'PRIMARY',?,NULL)", (uncertain,))
+    _seed_probe_rows(runtime, [_item(0, first), _item(1, first), _item(2, next_minute), _item(3, uncertain),
+                               _item(4, EFFECTIVE_UNTIL)])
+    monkeypatch.setattr(report, "_read_fact", _read_mock)
+    staging = tmp_path / "report.xlsx"
+    assert _build(staging, runtime, received_from=first).row_count == 4
+    with closing(load_workbook(staging)) as workbook:
+        scope = dict(workbook["报告范围"].values)
+        assert scope["实际窗口相交的 UTC 分钟"] == 3
+        assert scope["有明确归属探测的 UTC 分钟"] == 2
+        machine, native = list(workbook["质量汇总"].values)[1:]
+        assert machine[-3:] == (1, first, first)
+        assert native[-3:] == (2, first, next_minute)
 
 
 @pytest.mark.parametrize("changes", [
@@ -184,7 +206,9 @@ def test_empty_report_records_zero_verified_observations(tmp_path, runtime):
     staging = tmp_path / "report.xlsx"
     assert _build(staging, runtime).row_count == 0
     with closing(load_workbook(staging)) as workbook:
-        assert dict(workbook["报告范围"].values)["已核验观测数"] == 0
+        scope = dict(workbook["报告范围"].values)
+        assert scope["已核验观测数"] == 0
+        assert scope["有明确归属探测的 UTC 分钟"] == 0
         assert workbook["观测明细"].max_row == 1
 
 

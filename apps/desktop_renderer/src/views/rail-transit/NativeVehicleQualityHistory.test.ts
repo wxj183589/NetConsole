@@ -32,9 +32,9 @@ const catalog = {
 
 function probe(query: NativeVehicleHistoryQuery, options: {
   taskId: string; outcome: 'REPLY' | 'NO_REPLY'; rtt: number | null; origin?: string;
-  assignment?: 'MATCHED' | 'AMBIGUOUS' | 'UNASSIGNED';
+  assignment?: 'MATCHED' | 'AMBIGUOUS' | 'UNASSIGNED'; received?: string;
 }): NativeVehicleHistoryItem {
-  const received = new Date(Date.parse(query.receivedFrom) + 1_000).toISOString()
+  const received = options.received ?? new Date(Date.parse(query.receivedFrom) + 1_000).toISOString()
   const receipt = options.taskId.padStart(64, 'b')
   const taskId = options.taskId
   const sessionId = String(Number(taskId) + 1)
@@ -213,9 +213,10 @@ it('keeps full-window statistics stable across cursor pagination', async () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     const summary = wrapper.get('[data-testid="quality-summary"]')
+    const received = new Date(Date.parse(api.history.mock.calls[0]![0].receivedFrom) + 1000).toISOString()
     expect(summary.findAll('tr').map(row => row.findAll('td').map(cell => cell.text()))).toEqual([
-      ['本机采集 · Source 5 · Generation 6', '2', '2', '0', '0.0%', '2', '16.5 ms', '33.0 ms'],
-      ['其他电脑回传 · Source 5 · Generation 6', '1', '0', '1', '100.0%', '0', '—', '—'],
+      ['本机采集 · Source 5 · Generation 6', '2', '2', '0', '0.0%', '2', '16.5 ms', '33.0 ms', '1', received, received],
+      ['其他电脑回传 · Source 5 · Generation 6', '1', '0', '1', '100.0%', '0', '—', '—', '1', received, received],
     ])
     expect(wrapper.text()).toContain('本页核验证据 4 条 · 归属冲突 1 条 · 未归属 1 条')
     expect(wrapper.text()).toContain('第 1 页')
@@ -248,6 +249,34 @@ it('keeps full-window statistics stable across cursor pagination', async () => {
   } finally { wrapper.unmount() }
 })
 
+it('counts matched UTC minutes across sources and leaves an ambiguous-only minute uncovered', async () => {
+  const from = '2026-12-22T01:00:59.999Z'
+  const nextMinute = '2026-12-22T01:01:00.000Z'
+  const before = '2026-12-22T01:03:00.000Z'
+  api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => ({
+    ...page(query, [
+      probe(query, { taskId: '31', outcome: 'REPLY', rtt: 0, received: from }),
+      probe(query, { taskId: '32', outcome: 'NO_REPLY', rtt: null, received: from, origin: 'MACHINE_RETURN' }),
+      probe(query, { taskId: '33', outcome: 'NO_REPLY', rtt: null, received: nextMinute }),
+      probe(query, { taskId: '34', outcome: 'REPLY', rtt: 9, received: '2026-12-22T01:02:59.999Z', assignment: 'AMBIGUOUS' }),
+    ]),
+    received_before: before,
+  }))
+  const wrapper = mountPage({ range: [from, '2026-12-22T01:04:00.000Z'], effectiveUntil: before })
+  try {
+    await flushPromises()
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('有明确归属探测的 UTC 分钟 2 / 3')
+    const rows = wrapper.get('[data-testid="quality-summary"]').findAll('tr')
+    expect(rows[0]!.get('[data-label="有探测的 UTC 分钟"]').text()).toBe('2')
+    expect(rows[0]!.get('[data-label="首条探测 UTC"]').text()).toBe(from)
+    expect(rows[0]!.get('[data-label="末条探测 UTC"]').text()).toBe(nextMinute)
+    expect(rows[1]!.get('[data-label="有探测的 UTC 分钟"]').text()).toBe('1')
+  } finally { wrapper.unmount() }
+})
+
 it('uses Heartbeat reply outcomes and counts only its valid nonnegative RTT samples', async () => {
   api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => page(query, [
     probe(query, { taskId: '41', outcome: 'NO_REPLY', rtt: null }),
@@ -260,8 +289,9 @@ it('uses Heartbeat reply outcomes and counts only its valid nonnegative RTT samp
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(api.history.mock.calls[0]?.[0]).toMatchObject({ kind: 'HEARTBEAT', limit: 32 })
+    const received = new Date(Date.parse(api.history.mock.calls[0]![0].receivedFrom) + 1000).toISOString()
     expect(wrapper.get('[data-testid="quality-summary"]').findAll('tr')[0]?.findAll('td').map(cell => cell.text()))
-      .toEqual(['本机采集 · Source 5 · Generation 6', '2', '1', '1', '50.0%', '1', '14.5 ms', '14.5 ms'])
+      .toEqual(['本机采集 · Source 5 · Generation 6', '2', '1', '1', '50.0%', '1', '14.5 ms', '14.5 ms', '1', received, received])
   } finally { wrapper.unmount() }
 })
 
