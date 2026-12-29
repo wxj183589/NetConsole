@@ -379,14 +379,25 @@ const nativeAcBatchCanStart = computed(() => nativeAcBatchSupported.value && nat
   && nativeAcBatchSelection.value.every(row => !!selectedNativeAcBatchAddress(row)))
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
-const nativeApArchiveRoute = computed(() => {
+const nativeApRouteTarget = computed(() => {
   const scope = nativeScope.value
   const controller = nativeController.value
   const detail = nativeApDetail.value
   if (!scope || !controller || !detail || detail.device.kind !== 'fit_ap' || detail.controller_id === null
     || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
     || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return undefined
-  return scopedDeviceArchiveRoute(scope.siteId, detail.device.device_id)
+  return { ...scope, deviceId: nativeId(detail.device.device_id), retired: detail.device.retired }
+})
+const nativeApArchiveRoute = computed(() => {
+  const target = nativeApRouteTarget.value
+  if (target) return scopedDeviceArchiveRoute(target.siteId, target.deviceId)
+})
+const nativeApPlacementRoute = computed(() => {
+  const target = nativeApRouteTarget.value
+  if (!target || target.retired) return undefined
+  return { name: 'rail-transit-ap-design', query: {
+    site_id: target.siteId, requested_launch_id: target.launchId, fit_ap_id: target.deviceId,
+  } }
 })
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
@@ -2473,6 +2484,8 @@ function formatBytes(value: number): string {
         <template v-if="nativeApDetail"><h3>{{ nativeApDetail.device.name }}</h3>
           <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
           <RouterLink v-if="nativeApArchiveRoute" :to="nativeApArchiveRoute">查看 FIT-AP 档案</RouterLink>
+          <el-divider v-if="nativeApPlacementRoute" direction="vertical" />
+          <RouterLink v-if="nativeApPlacementRoute" :to="nativeApPlacementRoute">区间布点</RouterLink>
           <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
             {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
             <el-button v-if="address.role === 'PRIMARY' || address.role === 'BACKUP'" link type="primary"
