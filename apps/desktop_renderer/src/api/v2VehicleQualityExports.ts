@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import { validIntegerId } from './v2IntegerCatalog'
 import type { RailBaseData } from './v2RailBaseData'
 import type { TaskItem } from '../types/task'
 
@@ -12,6 +13,15 @@ export interface NativeVehicleQualityExport {
   task_id: string
   status: NativeExportStatus
   artifact_download: Download | null
+}
+export interface NativeVehicleQualityExportRecord extends NativeVehicleQualityExport {
+  selection: {
+    vehicle_id: string
+    assignment_id: string
+    kind: 'QUICK_PING' | 'HEARTBEAT'
+    received_from: string
+    received_before: string
+  }
 }
 
 const prefix = '/api/v2/integer/vehicle-quality/exports'
@@ -41,6 +51,25 @@ function verified(scope: ExportScope, result: NativeVehicleQualityExport, taskId
   return result
 }
 
+function canonicalUtcMillis(value: unknown): number {
+  if (typeof value !== 'string') return NaN
+  const millis = Date.parse(value)
+  return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
+}
+
+function verifiedHistoryRecord(scope: ExportScope, record: NativeVehicleQualityExportRecord) {
+  verified(scope, record)
+  const selection = record.selection
+  if (!selection || typeof selection.vehicle_id !== 'string' || !validIntegerId(selection.vehicle_id)
+    || typeof selection.assignment_id !== 'string' || !validIntegerId(selection.assignment_id)
+    || (selection.kind !== 'QUICK_PING' && selection.kind !== 'HEARTBEAT')) {
+    throw new Error('车辆探测报告范围无效')
+  }
+  const duration = canonicalUtcMillis(selection.received_before) - canonicalUtcMillis(selection.received_from)
+  if (!(duration > 0 && duration <= 31 * 86_400_000)) throw new Error('车辆探测报告范围无效')
+  return record
+}
+
 export function vehicleQualityExportBindingId(scope: ExportScope, taskId: string) {
   return ['vehicle-quality', scope.siteId, scope.launchId, taskId].join('-')
 }
@@ -64,11 +93,11 @@ export async function readNativeVehicleQualityExport(scope: ExportScope, taskId:
 }
 
 export async function listNativeVehicleQualityExports(scope: ExportScope, cursor?: string) {
-  const result = await apiRequest<{ site_id: string; launch_id: string; items: NativeVehicleQualityExport[]; next_before_task_id: string | null }>(
+  const result = await apiRequest<{ site_id: string; launch_id: string; items: NativeVehicleQualityExportRecord[]; next_before_task_id: string | null }>(
     path(scope, '', cursor), { coalesce: false },
   )
   if (result.site_id !== scope.siteId || result.launch_id !== scope.launchId) throw new Error('车辆探测报告局点已变化')
-  return { items: result.items.map(task => verified(scope, task)), cursor: result.next_before_task_id }
+  return { items: result.items.map(record => verifiedHistoryRecord(scope, record)), cursor: result.next_before_task_id }
 }
 
 export async function cancelNativeVehicleQualityExport(scope: ExportScope, taskId: string) {

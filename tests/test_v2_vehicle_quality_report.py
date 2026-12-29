@@ -323,7 +323,26 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
         "effective_from": EFFECTIVE_FROM, "effective_until": EFFECTIVE_UNTIL,
         "kind": "HEARTBEAT", "received_from": START, "received_before": BEFORE, "request_key": "7" * 32,
     }
+    second_request = request | {
+        "kind": "QUICK_PING", "received_from": EFFECTIVE_FROM, "received_before": EFFECTIVE_UNTIL, "request_key": "8" * 32,
+    }
     route = "/api/v2/integer/vehicle-quality/exports"
+
+    def complete_export(client, payload):
+        admitted = client.post(route, params=scope, headers=headers, json=payload)
+        assert admitted.status_code == 202, admitted.text
+        task_id = admitted.json()["task_id"]
+        deadline = monotonic() + 25
+        while monotonic() < deadline:
+            result = client.get(f"{route}/{task_id}", params=scope, headers=headers)
+            assert result.status_code == 200, result.text
+            task = result.json()
+            if task["status"] not in {"ADMITTED", "RUNNING"}:
+                break
+            sleep(0.1)
+        assert task["status"] == "COMPLETED", task
+        return task_id, task["artifact_download"]
+
     with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
             runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
         local_scope = {"site_id": scope["site_id"], "launch_id": launch}
@@ -340,37 +359,39 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
                            json=request).status_code == 409
         assert client.post(route, params=scope, headers=headers, json=request | {"output_path": "escape.xlsx"}).status_code == 422
         assert client.get(route, params=scope, headers=headers).json()["items"] == []
-        admitted = client.post(route, params=scope, headers=headers, json=request)
-        assert admitted.status_code == 202, admitted.text
-        task_id = admitted.json()["task_id"]
-        task_route = f"{route}/{task_id}"
-        deadline = monotonic() + 25
-        while monotonic() < deadline:
-            result = client.get(task_route, params=scope, headers=headers)
-            assert result.status_code == 200, result.text
-            task = result.json()
-            if task["status"] not in {"ADMITTED", "RUNNING"}:
-                break
-            sleep(0.1)
-        assert task["status"] == "COMPLETED", task
-        artifact = task["artifact_download"]
+        task_id, artifact = complete_export(client, request)
         output = client.get(artifact["api_path"], params=artifact["query"], headers=headers)
         assert output.status_code == 200, output.text
         assert output.headers["X-Content-Sha256"] == artifact["sha256"] == sha256(output.content).hexdigest()
         assert len(output.content) == artifact["size_bytes"]
-        assert client.get(f"{task_route}/artifacts/{int(task_id) + 1}", params=scope, headers=headers).status_code == 404
+        assert client.get(f"{route}/{task_id}/artifacts/{int(task_id) + 1}", params=scope, headers=headers).status_code == 404
         with closing(load_workbook(BytesIO(output.content))) as workbook:
             assert dict(workbook["报告范围"].values)["已核验观测数"] == 0
-    assert sorted(path.name for path in (leaf / "artifacts" / "vehicle-quality").iterdir()) == [f"{task_id}.xlsx"]
+        second_id, second_artifact = complete_export(client, second_request)
+        assert second_id != task_id and second_artifact["sha256"] != artifact["sha256"]
+    assert {path.name for path in (leaf / "artifacts" / "vehicle-quality").iterdir()} == {
+        f"{task_id}.xlsx", f"{second_id}.xlsx",
+    }
 
     next_launch = "9" * 32
     restarted = type(runtime)(runtime._selection, runtime._receipt, next_launch)
     with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=next_launch,
             runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment) as app, TestClient(app) as client:
         next_scope = scope | {"requested_launch_id": next_launch}
+        assert client.get(route, params=next_scope).status_code == 401
+        assert client.get(route, params=scope, headers=headers).status_code == 409
         records = client.get(route, params=next_scope, headers=headers).json()["items"]
-        assert len(records) == 1 and records[0]["origin_launch_id"] == launch
-        recovered = records[0]["artifact_download"]
+        assert [record["task_id"] for record in records] == [second_id, task_id]
+        for record, payload in zip(records, (second_request, request), strict=True):
+            assert record["origin_launch_id"] == launch
+            assert record["selection"] == {
+                key: payload[key] for key in ("vehicle_id", "assignment_id", "kind", "received_from", "received_before")
+            }
+        recovered_second = records[0]["artifact_download"]
+        assert recovered_second == second_artifact | {"query": next_scope}
+        second_output = client.get(recovered_second["api_path"], params=next_scope, headers=headers)
+        assert second_output.status_code == 200 and sha256(second_output.content).hexdigest() == second_artifact["sha256"]
+        recovered = records[1]["artifact_download"]
         assert recovered == artifact | {"query": next_scope}
         assert client.get(recovered["api_path"], params=scope, headers=headers).status_code == 409
         assert client.get(recovered["api_path"], params=next_scope, headers=headers).content == output.content
