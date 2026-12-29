@@ -8,6 +8,8 @@ import os
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 from types import SimpleNamespace
 
@@ -29,6 +31,29 @@ Peer Name             Peer Mac        Local Mac        Status   RSSI  Rx/Tx
 MR-02                 0011-2233-4455  6677-8899-aabb  Forwarding -52   123/456
 <AC>
 """
+
+
+def test_native_ac_mesh_import_avoids_legacy_runtime():
+    src = Path(__file__).resolve().parents[1] / "src"
+    check = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from netconsole.application.rail_transit import v2_persistent_ac_mesh_link
+
+legacy = {
+    'netconsole.services.ac.mesh_link_v2',
+    'netconsole.services.vehicle_mr_online',
+    'netconsole.repositories.device_repository',
+}
+loaded = sorted(legacy.intersection(sys.modules))
+assert not loaded, loaded
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(src)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 @pytest.fixture
