@@ -1199,6 +1199,8 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     ("dispatched-raw", "RAW_ONLY"), ("dispatched-empty", "FAILED"),
     ("dispatched-no-origin", "RUNNING"), ("dispatched-unsealed", "RUNNING"),
     ("dispatched-replaced", "RUNNING"), ("dispatched-missing-close", "RUNNING"),
+    ("dispatched-retired-ac", "RAW_ONLY"), ("dispatched-retired-ac-empty", "RUNNING"),
+    ("dispatched-retired-ac-altered-receipt", "RUNNING"),
 ])
 def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     native_ac, native_ac_runtime, fixed_ac_prepare, monkeypatch, tmp_path, evidence, expected_state,
@@ -1274,7 +1276,7 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     elif evidence == "nonempty-raw":
         (folder / "1.raw").write_bytes(b"preserved")
     projection = None
-    if evidence.startswith("dispatched-") and evidence != "dispatched-empty":
+    if evidence.startswith("dispatched-") and evidence not in {"dispatched-empty", "dispatched-retired-ac-empty"}:
         projection = _capture(ordinary, host)
     if evidence == "dispatched-unsealed":
         (folder / "1.receipt").write_bytes(b"")
@@ -1286,6 +1288,18 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
             return handle, "f" * 32 if path == folder / "1.raw" else file_id
 
         monkeypatch.setattr(recovery, "_pin_raw_object", replaced_raw)
+    if evidence.startswith("dispatched-retired-ac"):
+        assert site.retire_managed_device(target.ac_id)
+        successor = site.register_device("AC replacement", kind="ac")
+        successor_address = site.register_management_address(successor, target.role, ordinary.address)
+        assert (successor, successor_address) != (target.ac_id, target.address_id)
+        source = ordinary.target.source
+        site.bind_source_device(replace(source, local_device_id=source.local_device_id + 1), successor)
+        if evidence == "dispatched-retired-ac-altered-receipt":
+            receipt_file = folder / "1.receipt"
+            altered = json.loads(receipt_file.read_bytes())
+            altered["target"]["source"]["local_device_id"] += 1
+            receipt_file.write_bytes(json.dumps(altered, sort_keys=True, separators=(",", ":")).encode("ascii"))
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
     with closing(site._open("tasks", writable=True)) as db, db:
         assert db.execute("SELECT task_id, session_id, request_sha256 FROM ac_mesh_runtime_origins").fetchall() == [
@@ -1364,6 +1378,10 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
                     ordinary.session_id, expected_state, recovered.completed_at_ns, expected_locator,
                 )
                 if projection is not None:
+                    assert (history.source_id, history.generation_id, history.device_id, history.address_id, history.role) == (
+                        ordinary.target.source.source_id, ordinary.target.source.generation_id,
+                        target.ac_id, target.address_id, target.role,
+                    )
                     assert (history.observed_at_ns, history.raw_receipt_sha256) == (
                         projection.received_ns, projection.receipt_sha256,
                     )
@@ -1396,6 +1414,14 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
             assert result.status_code == 200, result.text
             assert result.content == _RESPONSE.encode()
             assert result.headers["x-netconsole-raw-receipt-sha256"] == projection.receipt_sha256
+            exact = client.get(
+                f"/api/v2/integer/tasks/history/{ordinary.task_id}/raw",
+                params={"site_id": str(site.site_id), "requested_launch_id": new_launch,
+                        "session_id": str(ordinary.session_id), "receipt_sha256": projection.receipt_sha256},
+                headers={"x-netconsole-session": token},
+            )
+            assert exact.status_code == 200, exact.text
+            assert exact.content == _RESPONSE.encode()
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
 
