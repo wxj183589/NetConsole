@@ -16,6 +16,7 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.ap_identity.normalizers import normalize_mac_key
 from netconsole.services import vehicle_mr_online as vehicle_mr_online_service
+from netconsole.services.rail_transit.vehicle_mr_online_query_service import VehicleMrOnlineQueryService
 from netconsole.services.export.export_handlers import run_generic_export_handler
 from netconsole.services.export.export_task_builders import vehicle_mr_history_xlsx_spec
 from tests.support.legacy_export_task_models import ExportJob
@@ -522,6 +523,43 @@ def test_pass_events_store_policy_reason_fields(tmp_path: Path) -> None:
     assert event["online_policy"] == ONLINE_POLICY_DUAL_ACTIVE
     assert event["status_reason"] == "tc2_missing"
     assert event["status"] == "异常单端"
+
+
+def test_vehicle_mr_history_page_reports_total_and_non_overlapping_pages(tmp_path: Path) -> None:
+    paths = PathResolver(tmp_path)
+    store = VehicleMrOnlineStore(paths, "demo")
+    with store.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO vehicle_mr_train_pass_events (
+                train_id, train_display_name, train_no, car_end_label, event_time,
+                status, station, ap_name, rssi, event_type, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "列车06", "06车", "06", "TC1", f"2026-06-26 01:0{index}:00",
+                    "在线", "鼓楼站", f"AP-{index}", 40 + index, "online",
+                    f"2026-06-26 01:0{index}:00",
+                )
+                for index in range(3)
+            ],
+        )
+
+    service = VehicleMrOnlineQueryService(paths)
+    first = service.list_events("demo", "列车06", page=1, page_size=2)
+    second = service.list_events("demo", "列车06", page=2, page_size=2)
+
+    assert first.total == 3
+    assert first.page == 1
+    assert first.page_size == 2
+    assert first.has_more is True
+    assert second.total == 3
+    assert second.page == 2
+    assert second.has_more is False
+    assert {row["id"] for row in first.items}.isdisjoint({row["id"] for row in second.items})
+    assert len(first.items) == 2
+    assert len(second.items) == 1
 
 
 def test_vehicle_mr_store_persists_unregistered_current_state(tmp_path: Path) -> None:
@@ -1299,6 +1337,7 @@ def test_vehicle_mr_history_export_matches_history_filters_and_limit(tmp_path: P
         "station": "鼓楼",
         "ap_name": "AP-A",
         "limit": 2,
+        "all_matching": False,
     }
     request = VehicleMrHistoryExportRequestDTO(train_id="列车06", **filters)
     assert request.model_dump(exclude={"train_id"}) == filters
@@ -1321,6 +1360,17 @@ def test_vehicle_mr_history_export_matches_history_filters_and_limit(tmp_path: P
     assert sheet.max_row == len(history_rows) + 1
     assert [sheet.cell(row, 3).value for row in range(2, sheet.max_row + 1)] == ["在线", "双端在线"]
     assert [sheet.cell(row, 6).value for row in range(2, sheet.max_row + 1)] == [41, 42]
+
+    full_path = tmp_path / "history-full.xlsx"
+    full_spec = vehicle_mr_history_xlsx_spec(
+        full_path, app_root=paths.app_root, data_root=paths.data_root, site_name="demo",
+        train_id="列车06", filters={"limit": 1, "all_matching": True}, title="导出完整历史",
+    )
+    full_job = full_spec.to_job("vehicle-mr-history-full-test")
+    full_job = ExportJob.from_dict({**full_job.to_dict(), "tmp_path": str(tmp_path / "history-full.xlsx.tmp")})
+    run_generic_export_handler(full_job)
+    full_sheet = load_workbook(full_path).active
+    assert full_sheet.max_row == 6
 
     latest_rows = store.list_history_events("列车06", limit=2)
     latest_path = tmp_path / "history-latest.xlsx"

@@ -143,7 +143,9 @@ def events(
     event_status: list[str] | None = Query(default=None),
     station: str = Query(default="", max_length=100),
     ap_name: str = Query(default="", max_length=100),
-    limit: int = Query(default=200, ge=1, le=2000),
+    limit: int | None = Query(default=None, ge=1, le=2000),
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=2000),
 ) -> VehicleMrEventPageDTO:
     return _query_service(request).list_events(
         _site_id(request),
@@ -154,7 +156,9 @@ def events(
         status=event_status or "",
         station=station,
         ap_name=ap_name,
-        limit=limit,
+        limit=page_size or limit or 200,
+        page=page,
+        page_size=page_size,
     )
 
 

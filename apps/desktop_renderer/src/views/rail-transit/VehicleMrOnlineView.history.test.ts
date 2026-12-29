@@ -40,21 +40,43 @@ it('keeps evidence and history rows on the newest selected train when requests f
   w.unmount()
 })
 
-it('warns when the vehicle history query reaches its fixed result cap', async () => {
+it('uses the backend total for native history pagination', async () => {
   const train = { train_id: 'alpha', train_name: 'alpha', ct: { endpoint: 'CT' }, tc: { endpoint: 'TC' } }
   api.listVehicleMrOnline.mockResolvedValue({ site_id: 'demo', items: [train] })
   api.getVehicleMrOnlineDetail.mockResolvedValue(train)
-  api.listVehicleMrEvents.mockResolvedValue({ items: Array.from({ length: 1000 }, (_, id) => ({ id })), total: 1000 })
+  api.listVehicleMrEvents.mockResolvedValue({ items: [{ id: 1 }], total: 201, page: 1, page_size: 100 })
   const w = shallowMount(View, { global: {
     config: { warnHandler: () => {} },
-    stubs: {
-      NcFloatingWindow: { template: '<div><slot /></div>' }, VehicleHistorySignalEvidence: false,
-      'el-alert': { props: ['title'], template: '<div data-testid="vehicle-history-limit-warning">{{ title }}</div>' },
-    },
+    stubs: { NcFloatingWindow: { template: '<div><slot /></div>' }, VehicleHistorySignalEvidence: false },
   } })
   await flushPromises()
   w.findAllComponents({ name: 'NcDataTable' })[0].vm.$emit('row-dblclick', train)
   await flushPromises()
-  expect(w.get('[data-testid=vehicle-history-limit-warning]').text()).toContain('可能还有更多记录')
+  expect(w.find('.history-pagination').exists()).toBe(true)
+  expect(w.text()).toContain('当前第 1 页，共 201 条历史记录')
+  expect(api.listVehicleMrEvents).toHaveBeenLastCalledWith('alpha', expect.objectContaining({ page: 1, page_size: 100 }))
+  w.unmount()
+})
+
+it('keeps history evidence when detail or a later history retry fails', async () => {
+  const train = { train_id: 'alpha', train_name: 'alpha', ct: { endpoint: 'CT' }, tc: { endpoint: 'TC' } }
+  api.listVehicleMrOnline.mockResolvedValue({ site_id: 'demo', items: [train] })
+  api.getVehicleMrOnlineDetail.mockRejectedValue(new Error('detail unavailable'))
+  api.listVehicleMrEvents
+    .mockResolvedValueOnce({ items: [{ id: 1, car_end_label: 'TC1', rssi: 42 }], total: 1, page: 1, page_size: 100 })
+    .mockRejectedValueOnce(new Error('history unavailable'))
+  const w = shallowMount(View, { global: {
+    config: { warnHandler: () => {} },
+    stubs: { NcFloatingWindow: { template: '<div><slot /></div>' }, VehicleHistorySignalEvidence: false },
+  } })
+  await flushPromises()
+  const list = w.findAllComponents({ name: 'NcDataTable' })[0]
+  list.vm.$emit('row-dblclick', train)
+  await flushPromises()
+  const history = w.findAllComponents({ name: 'NcDataTable' }).find(t => t.props('tableId') === 'rail-vehicle-mr-online-history')
+  expect(history?.props('data')).toEqual([{ id: 1, car_end_label: 'TC1', rssi: 42 }])
+  list.vm.$emit('row-dblclick', train)
+  await flushPromises()
+  expect(history?.props('data')).toEqual([{ id: 1, car_end_label: 'TC1', rssi: 42 }])
   w.unmount()
 })

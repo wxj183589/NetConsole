@@ -320,7 +320,12 @@ class VehicleMrOnlineQueryService:
         station: str = "",
         ap_name: str = "",
         limit: int = 200,
+        page: int = 1,
+        page_size: int | None = None,
     ) -> VehicleMrEventPageDTO:
+        current_page = max(int(page), 1)
+        size = min(max(int(page_size if page_size is not None else limit), 1), 2000)
+        offset = (current_page - 1) * size
         rows = self._store(site_id).list_history_events(
             train_id,
             start_time=start_time,
@@ -329,9 +334,25 @@ class VehicleMrOnlineQueryService:
             status=status,
             station=station,
             ap_name=ap_name,
-            limit=limit,
+            limit=size,
+            offset=offset,
         )
-        return VehicleMrEventPageDTO(items=rows, total=len(rows))
+        total = self._store(site_id).count_history_events(
+            train_id,
+            start_time=start_time,
+            end_time=end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+        )
+        return VehicleMrEventPageDTO(
+            items=rows,
+            total=total,
+            page=current_page,
+            page_size=size,
+            has_more=offset + len(rows) < total,
+        )
 
     def _store(self, site_id: str) -> VehicleMrOnlineStore:
         return VehicleMrOnlineStore(self.paths, site_id)

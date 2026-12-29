@@ -388,16 +388,34 @@ def export_vehicle_mr_history_xlsx(
     store = VehicleMrOnlineStore(_path_resolver_from_payload(payload), str(payload.get("site_name") or ""))
     _emit(progress, "query_vehicle_mr_history", 0, 1, "正在查询车载 MR 历史")
     _check_cancel(should_cancel)
-    rows = store.list_history_events(
-        str(payload.get("train_id") or ""),
-        start_time=str(filters.get("start_time") or ""),
-        end_time=str(filters.get("end_time") or ""),
-        car_end_label=filters.get("car_end_label") or "",
-        status=filters.get("status") or "",
-        station=str(filters.get("station") or ""),
-        ap_name=str(filters.get("ap_name") or ""),
-        limit=int(filters.get("limit") or 1000),
-    )
+    train_id = str(payload.get("train_id") or "")
+    query_filters = {
+        "start_time": str(filters.get("start_time") or ""),
+        "end_time": str(filters.get("end_time") or ""),
+        "car_end_label": filters.get("car_end_label") or "",
+        "status": filters.get("status") or "",
+        "station": str(filters.get("station") or ""),
+        "ap_name": str(filters.get("ap_name") or ""),
+    }
+    requested_limit = min(max(int(filters.get("limit") or 1000), 1), 2000)
+    if filters.get("all_matching"):
+        requested_limit = store.count_history_events(train_id, **query_filters)
+    rows: list[dict[str, object]] = []
+    offset = 0
+    while offset < requested_limit:
+        batch_limit = min(2000, requested_limit - offset)
+        batch = store.list_history_events(
+            train_id,
+            **query_filters,
+            limit=batch_limit,
+            offset=offset,
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < batch_limit:
+            break
     headers = ["时间", "端别", "状态", "车站", "轨旁AP", "RSSI", "事件类型", "判断说明"]
     workbook = Workbook()
     sheet = workbook.active
