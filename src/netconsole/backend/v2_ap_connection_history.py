@@ -13,6 +13,7 @@ from netconsole.application.rail_transit.v2_persistent_history_index import _req
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collector_source import read_registered_source_names
+from netconsole.repositories.v2_persistent_syslog_facts import read_verified_native_syslog_reporter_roles
 
 _PATH = "/api/v2/integer/history-index/ap-connection-events"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -111,6 +112,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 )
                 items = []
                 item_sources = []
+                reporter_items = []
                 selected_payload=None
                 for row, origin, event, original, bound in zip(
                     rows, origins, events, originals, collections, strict=True,
@@ -125,6 +127,9 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     if item is not None:
                         items.append(item)
                         item_sources.append(evidence_source)
+                        if (raw_selection is None and origin == "NATIVE_CAPTURE" and event.family == "WMESH"
+                                and item["event_kind"] is not None):
+                            reporter_items.append((item, row))
                         if raw_selection is not None and item["origin"]==selected_origin and (
                             int(item["task_id"]),int(item["task_session_id"]),int(item["raw_session_id"]),
                             int(item["raw_stream_id"]),int(item["sequence"]),item["raw_sha256"],item["segment_receipt_sha256"],
@@ -135,6 +140,10 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 if raw_selection is not None and selected_payload is None:
                     raise PermissionError("selected Raw event is not in the verified page for the requested origin")
 
+                reporter_roles = read_verified_native_syslog_reporter_roles(site, tuple(row for _, row in reporter_items))
+                for item, row in reporter_items:
+                    if (reported_role := reporter_roles.get(row[:3])) is not None:
+                        item["reporter_role_evidence"] = reported_role
                 labels = read_registered_source_names(site, tuple(item_sources))
                 for item, key in zip(items, item_sources, strict=True):
                     label = labels.get(key)

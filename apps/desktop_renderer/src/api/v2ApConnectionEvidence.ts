@@ -14,6 +14,7 @@ const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SW
 export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
+  reporter_role_evidence?:'PRIMARY'|'BACKUP'
   raw_session_id:IntegerWireId;raw_stream_id:IntegerWireId;run_id:IntegerWireId;segment_id:IntegerWireId;sequence:IntegerWireId
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
   raw_locator:string;raw_sha256:string;segment_receipt_sha256:string;raw_bytes:number;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN'
@@ -69,6 +70,8 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
     !validCursor(cursorOf(row),from,before)||!Object.hasOwn(events,row.reported_event_type)||
     !['PARSED','PARTIAL','MALFORMED'].includes(row.evidence_state)||
     row.event_kind!==(row.evidence_state==='PARSED'?events[row.reported_event_type]:null)||
+    (row.reporter_role_evidence!==undefined&&(row.origin!=='NATIVE_CAPTURE'||row.evidence_state!=='PARSED'||
+      !row.reported_event_type.startsWith('MESH_')||!['PRIMARY','BACKUP'].includes(row.reporter_role_evidence)))||
     !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
     (row.evidence_state==='PARSED'&&expectedApReportedState!==null&&row.ap_reported_state!==expectedApReportedState)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||

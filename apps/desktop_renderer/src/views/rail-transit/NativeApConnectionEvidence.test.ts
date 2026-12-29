@@ -33,6 +33,33 @@ const header={model:'netconsole-v2-ap-connection-events',schema_version:1,site_i
   coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE',
   cursor_scope:'SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS',scan_limit:32}
 const stubs={ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'}}
+it('shows the captured WMESH reporter role independently of the current address role',async()=>{
+  const sha='a'.repeat(64)
+  const old={...row(sha),sequence:35,received_ns:String(BigInt(received)+1n)}
+  m.api.mockResolvedValue({...header,items:[{...row(sha),reporter_role_evidence:'PRIMARY'},old],
+    scanned_count:2,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    const rows=wrapper.findAll('[data-testid="ap-connection-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('当前目录备用地址')
+    expect(rows[0]!.text()).toContain('采集时报告地址：主用')
+    expect(rows[1]!.text()).toContain('采集时地址角色未核证')
+  }finally{wrapper.unmount()}
+})
+
+it.each([
+  {reporter_role_evidence:'OTHER'},
+  {reporter_role_evidence:'PRIMARY',origin:'MACHINE_RETURN',raw_session_id:32,raw_stream_id:32,run_id:32,segment_id:1,
+    raw_locator:'machine-transfer/0123456789abcdef-31.raw'},
+  {reporter_role_evidence:'PRIMARY',reported_event_type:'APMGR_AP_ONLINE',event_kind:'AP_ONLINE',
+    ap_name:'Station-AP-01',ap_reported_state:'RUN'},
+])('rejects reporter roles without exact native WMESH evidence',async(change)=>{
+  m.api.mockResolvedValue({...header,items:[{...row('a'.repeat(64)),...change}],scanned_count:1,has_more:false,next_cursor:null})
+  await expect(readApConnectionEvents(target,{signal:new AbortController().signal})).rejects.toThrow()
+})
+
 it('exports the exact selected AP connection scope through the V2 Artifact save flow',async()=>{
   m.download.mockResolvedValue({status:'saved'})
   const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})

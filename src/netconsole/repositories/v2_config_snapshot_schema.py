@@ -141,6 +141,48 @@ def require_online_mr_session_schema(site):
         raise ValueError("Online MR session Tasks schema upgrade required")
 
 
+def syslog_reporter_role_schema_upgrade_needed(site):
+    if not site.active() or "history" not in site.domains:
+        raise PermissionError("Syslog History lease required")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        f._verify_formal_syslog_schema(db, "history")
+        return not f._syslog_reporter_role_schema_present(db)
+
+
+def _upgrade_stopped_syslog_reporter_role_schema(site, *, backup_root, recheck_stopped):
+    if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
+            or "history" not in site.domains or not callable(recheck_stopped)):
+        raise PermissionError("stopped Syslog History schema maintenance required")
+    history = site.directory / "history.sqlite3"
+    backup = backup_root / history.name
+    _verify_stopped_backup(history, backup)
+    if recheck_stopped() is not True:
+        raise PermissionError("stopped Syslog History maintenance pin changed")
+    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, timeout=0)) as db, db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("Syslog History maintenance requires rollback-format SQLite")
+        db.execute("BEGIN IMMEDIATE")
+        if _digest(history) != _digest(backup):
+            raise PermissionError("stopped Syslog History source changed")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "history", f._SCHEMA_VERSION),
+        ]:
+            raise PermissionError("stopped Syslog History identity changed")
+        f._verify_formal_syslog_schema(db, "history")
+        if f._syslog_reporter_role_schema_present(db):
+            raise ValueError("Syslog reporter role schema is already upgraded")
+        db.execute(f._SYSLOG_REPORTER_ROLE_DDL)
+        f._syslog_reporter_role_schema_present(db)
+        _integrity(db, "main")
+        if recheck_stopped() is not True:
+            raise PermissionError("stopped Syslog History maintenance pin changed before commit")
+    if syslog_reporter_role_schema_upgrade_needed(site):
+        raise ValueError("Syslog reporter role schema readback unavailable")
+
+
 def _upgrade_stopped_online_mr_session_schema(site, *, backup_root, recheck_stopped):
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or "tasks" not in site.domains or not callable(recheck_stopped)):
@@ -174,8 +216,12 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "CONFIG_SAVE_FORCE_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
                           "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1",
-                          "MR_ONLINE_SESSION_SCHEMA_V1"}:
+                          "MR_ONLINE_SESSION_SCHEMA_V1", "SYSLOG_REPORTER_ROLE_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
+    if capability == "SYSLOG_REPORTER_ROLE_SCHEMA_V1":
+        return _upgrade_stopped_syslog_reporter_role_schema(
+            site, backup_root=backup_root, recheck_stopped=recheck_stopped,
+        )
     if capability == "MR_ONLINE_SESSION_SCHEMA_V1":
         return _upgrade_stopped_online_mr_session_schema(
             site, backup_root=backup_root, recheck_stopped=recheck_stopped,

@@ -126,12 +126,17 @@ def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
     return tuple(result)
 
 
-def _published(rows, verified) -> tuple[PublishedSyslogFact, ...]:
+def _radio_events(rows, verified):
+    return tuple(classify_verified_syslog_radio_event(envelope.payload, parsed=row[13] == "PARSED")
+                 for row, (envelope, _proof) in zip(rows, verified, strict=True))
+
+
+def _published(rows, events) -> tuple[PublishedSyslogFact, ...]:
     return tuple(PublishedSyslogFact(
         row[2], row[5], row[6], row[7], row[8], row[10], row[9], row[11],
         row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20], row[21],
-        classify_verified_syslog_radio_event(envelope.payload, parsed=row[13] == "PARSED"),
-    ) for row, (envelope, _proof) in zip(rows, verified, strict=True))
+        event,
+    ) for row, event in zip(rows, events, strict=True))
 
 
 def _verify_closed_marker(root, run, held, slot, closed):
@@ -180,8 +185,7 @@ def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=Fals
     if include_radio_events:
         if not include_raw:
             raise ValueError("radio evidence requires original held Raw")
-        events = tuple(classify_verified_syslog_radio_event(envelope.payload, parsed=row[13]=="PARSED")
-                       for row,(envelope,_proof) in zip(rows,verified,strict=True))
+        events = _radio_events(rows, verified)
         result=(rows,payload,receipt,events)
         if include_original_payloads:
             result+=(tuple(envelope.payload for envelope,_proof in verified),)
@@ -287,11 +291,18 @@ def publish_closed_syslog_history_group(approvals: tuple[TrustedPersistentSyslog
     """Commit at most four independently approved sealed segments together."""
     with _held_projection_group(approvals,writer=True) as (site,history,groups):
         capture_sha256 = approvals[0].slot.reservation.enrollment.approved_snapshot_sha256
+        events = tuple(_radio_events(base, verified) for base, verified in groups)
+        reporter_sequences = tuple(
+            frozenset(row[2] for row, event in zip(base, group_events, strict=True)
+                      if event.family == "WMESH" and event.state == "PARSED")
+            for (base, _), group_events in zip(groups, events, strict=True)
+        )
         rows = _publish_verified_native_syslog_fact_group(
             site, history, tuple(base for base, _ in groups),
             verify_capture_static=lambda: _capture_static_matches(site, capture_sha256),
+            reporter_sequences=reporter_sequences,
         )
-        return tuple(_published(row,verified) for row,(_,verified) in zip(rows,groups,strict=True))
+        return tuple(_published(row, group_events) for row, group_events in zip(rows, events, strict=True))
 
 
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
@@ -306,7 +317,8 @@ def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> t
 def read_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
     """Cold-read an exact segment under the same independent Raw and run pins."""
     with _held_projection(approval, writer=False) as (site, _history, rows, verified):
-        return _published(_read_verified_syslog_facts(site, rows), verified)
+        committed = _read_verified_syslog_facts(site, rows)
+        return _published(committed, _radio_events(committed, verified))
 
 
 def read_closed_syslog_history_raw(approval: TrustedPersistentSyslogHistory) -> bytes:

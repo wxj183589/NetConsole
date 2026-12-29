@@ -1104,6 +1104,7 @@ def serve_from_parent(
     device_diagnostic_schema_upgrade_available = False
     mr_mesh_link_current_schema_upgrade_available = False
     mr_online_session_schema_upgrade_available = False
+    syslog_reporter_role_schema_upgrade_available = False
     copy_reader_scope = None
     try:
         request = _read_control(control)
@@ -1514,6 +1515,12 @@ def serve_from_parent(
                 )
             except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
                 pass
+            try:
+                syslog_reporter_role_schema_upgrade_available=config_upgrade_needed(
+                    runtime_admission,"SYSLOG_REPORTER_ROLE_SCHEMA_V1",
+                )
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                pass
 
         if runtime_admission is not None and "CONFIG_SNAPSHOT" not in runtime_finite_owners:
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
@@ -1853,7 +1860,8 @@ def serve_from_parent(
                                                "MR_CHANNEL_BUSY_SCHEMA_V1":mr_channel_busy_upgrade_available,
                                                "DEVICE_DIAGNOSTIC_SCHEMA_V1":device_diagnostic_schema_upgrade_available,
                                                "MR_MESH_LINK_CURRENT_SCHEMA_V1":mr_mesh_link_current_schema_upgrade_available,
-                                               "MR_ONLINE_SESSION_SCHEMA_V1":mr_online_session_schema_upgrade_available}.get(capability,False)
+                                               "MR_ONLINE_SESSION_SCHEMA_V1":mr_online_session_schema_upgrade_available,
+                                               "SYSLOG_REPORTER_ROLE_SCHEMA_V1":syslog_reporter_role_schema_upgrade_available}.get(capability,False)
                                     fields={"command","request_id","site_id","launch_id","backup_parent"}
                                     if (not available or not server.started or server.should_exit
                                             or command.keys() not in (fields, fields|{"capability"})
@@ -2103,6 +2111,7 @@ def serve_from_parent(
                 **({"device_diagnostic_schema_upgrade":True} if device_diagnostic_schema_upgrade_available else {}),
                 **({"mr_mesh_link_current_schema_upgrade":True} if mr_mesh_link_current_schema_upgrade_available else {}),
                 **({"mr_online_session_schema_upgrade":True} if mr_online_session_schema_upgrade_available else {}),
+                **({"syslog_reporter_role_schema_upgrade":True} if syslog_reporter_role_schema_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),

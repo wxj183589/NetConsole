@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import sqlite3
 from threading import Event
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as 
 from netconsole.application.rail_transit import v2_persistent_syslog_segment as segment
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
-from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _build_integer_site
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SYSLOG_REPORTER_ROLE_DDL, _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, TrustedV2CatalogEnrollment
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogEnvelope, IntegerSyslogRawAdmission, IntegerSyslogTransport,
@@ -418,6 +419,40 @@ def test_history_publishes_and_cold_reads_exact_receipt_with_original_clocks_and
     assert (run / "1.raw").read_bytes() == raw
     with closing(sqlite3.connect(site / "history.sqlite3")) as db:
         assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (5,)
+
+
+@pytest.mark.parametrize("prior_schema", [False, True], ids=["capture-evidence", "prior-facts"])
+def test_wmesh_reporter_role_preserves_first_publication_on_retry(monkeypatch, tmp_path, prior_schema):
+    approval, api, run, _ = _fixture(monkeypatch, tmp_path, with_history=True)
+    directory = run.parents[2]
+    history_path = directory / "history.sqlite3"
+    if prior_schema:
+        with closing(sqlite3.connect(history_path)) as db, db:
+            db.execute("DROP TABLE syslog_reporter_roles")
+    payload = (Path(__file__).parent / "fixtures/ground_unattended/h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[1]
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12, run_id=21)
+        batch = writer.persist_batch((_env(1, payload),))
+        closed = writer.close()
+    permit = history.TrustedPersistentSyslogHistory(
+        batch.slot, batch.seal, closed, _native_id(api, directory / "static.sqlite3", native=False),
+        _native_id(api, history_path, native=False),
+    )
+    report = history.publish_closed_syslog_history(permit)
+    assert report[0].radio_event.event_type == "MESH_LINKUP"
+    with closing(sqlite3.connect(history_path)) as db, db:
+        if prior_schema:
+            db.execute(_SYSLOG_REPORTER_ROLE_DDL)
+        roles = db.execute("SELECT device_id,address_id,receipt_sha256,role FROM syslog_reporter_roles").fetchall()
+        assert roles == ([] if prior_schema else [(1, 1, report[0].receipt_sha256, "PRIMARY")])
+    history_before = history_path.read_bytes()
+    assert history.publish_closed_syslog_history(permit) == report
+    assert history_path.read_bytes() == history_before
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET role='BACKUP' WHERE device_id=1 AND address_id=1")
+    assert history.publish_closed_syslog_history(permit) == report
+    assert history.read_closed_syslog_history(permit) == report
+    assert history_path.read_bytes() == history_before
 
 
 @pytest.mark.parametrize("fault", ["raw", "marker", "conflict", "no-schema"])
@@ -1078,10 +1113,10 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
             patch.setattr(desktop,"publish_closed_syslog_history_group",corrupt_last)
         elif fault=="mapping":
             mapping=repo._map_approved_static
-            def fail_last(current,base,**kwargs):
+            def fail_last(base,db,**kwargs):
                 if base[0][4]==8:
                     raise OSError("fixture second group mapping interruption")
-                return mapping(current,base,**kwargs)
+                return mapping(base,db,**kwargs)
             patch.setattr(repo,"_map_approved_static",fail_last)
         elif fault=="missing-facts":
             promote=handoff._promote_collection_group
