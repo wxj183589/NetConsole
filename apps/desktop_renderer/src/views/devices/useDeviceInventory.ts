@@ -6,6 +6,19 @@ export { organizationTree } from './deviceInventoryIdentity'
 
 export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string; focusedDeviceId?: string }
 export interface InventoryDetailPosition { fitApSearch: string; fitApCount: number }
+interface InventoryPageState {
+  page: number
+  cursors: (IntegerWireId | undefined)[]
+  next: IntegerWireId | null
+  rows: InventoryDevice[]
+}
+interface InventoryDetailState {
+  selected: string
+  detail: InventoryDetail
+  detailError: string
+  fitApSearchInput: string
+  fitApSearch: string
+}
 export function useDeviceInventory(scope: InventoryScope, includeReplacements = false) {
   const rows = ref<InventoryDevice[]>([])
   const organizations = ref<IntegerCatalogOrganization[]>([])
@@ -78,14 +91,21 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
     }
   }
 
-  async function load(reset = false): Promise<boolean> {
+  async function load(reset = false, rollback?: InventoryPageState): Promise<boolean> {
+    const previousPage: InventoryPageState = {
+      page: page.value, cursors: [...cursors.value], next: next.value, rows: rows.value,
+    }
+    const previousDetail: InventoryDetailState | undefined = !reset && detail.value && selected.value
+      ? { selected: selected.value, detail: detail.value, detailError: detailError.value,
+          fitApSearchInput: fitApSearchInput.value, fitApSearch: fitApSearch.value }
+      : undefined
     rowRequest?.abort()
     closeDetail()
     if (reset) { page.value = 1; cursors.value = [undefined]; next.value = null }
     const request = rowRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId
     loading.value = true
-    rows.value = []
+    if (reset) rows.value = []
     error.value = ''
     next.value = null
     try {
@@ -104,7 +124,23 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
       loaded.value = true
       return true
     } catch (cause) {
-      if (!request.signal.aborted && rowRequest === request) error.value = cause instanceof Error ? cause.message : '设备目录读取失败'
+      if (!request.signal.aborted && rowRequest === request) {
+        if (!reset) {
+          const state = rollback ?? previousPage
+          page.value = state.page
+          cursors.value = [...state.cursors]
+          next.value = state.next
+          rows.value = state.rows
+          if (previousDetail) {
+            selected.value = previousDetail.selected
+            detail.value = previousDetail.detail
+            detailError.value = previousDetail.detailError
+            fitApSearchInput.value = previousDetail.fitApSearchInput
+            fitApSearch.value = previousDetail.fitApSearch
+          }
+        }
+        error.value = cause instanceof Error ? cause.message : '设备目录读取失败'
+      }
       return false
     } finally {
       if (rowRequest === request) loading.value = false
@@ -112,12 +148,19 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
   }
   function searchDevices() { search.value = searchInput.value.trim(); void load(true) }
   function selectGroup(selection: string[]) { group.value = selection[0] ?? ''; void load(true) }
-  function previousPage() { if (!loading.value && page.value > 1) { page.value--; void load() } }
+  function previousPage() {
+    if (!loading.value && page.value > 1) {
+      const previous = { page: page.value, cursors: [...cursors.value], next: next.value, rows: rows.value }
+      page.value--
+      void load(false, previous)
+    }
+  }
   function nextPage() {
     if (!loading.value && next.value !== null) {
+      const previous = { page: page.value, cursors: [...cursors.value], next: next.value, rows: rows.value }
       cursors.value = [...cursors.value.slice(0, page.value), next.value]
       page.value++
-      void load()
+      void load(false, previous)
     }
   }
 
