@@ -92,6 +92,105 @@ def test_native_terminal_integer_live_scope_replay_and_confirmed_cleanup(ordinar
     assert terminal.list_sessions()==[]
 
 
+@pytest.mark.parametrize("release_from_handle", [False, True])
+def test_private_terminal_failed_open_retains_exact_handle_until_drain(ordinary, release_from_handle):  # noqa: F811
+    from io import StringIO
+    import json
+
+    from netconsole.backend.v2_product_runtime_terminal import (
+        ProductTerminalPrivateRequests, runtime_terminal_private_command,
+    )
+
+    class FailedOpen(Transport):
+        def connect(self, cols, rows):
+            super().connect(cols, rows)
+            raise ConnectionError("synthetic connect failure after resource acquisition")
+
+    transports = []
+
+    def factory(target, credential):
+        transport_type = FailedOpen if len(transports) < 2 else Transport
+        transport = transport_type(target, credential)
+        transport.close_failure = len(transports) == 1
+        transports.append(transport)
+        return transport
+
+    budget = ResourceBudget()
+    terminal = ProductRuntimeTerminal(ordinary.runtime, budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), factory=factory)
+    private = ProductTerminalPrivateRequests(terminal)
+    site_id, launch = ordinary.runtime.enrollment.site_id, ordinary.runtime.launch_id
+
+    def request(command, token, **fields):
+        output = StringIO()
+        message = {"command": command, "request_id": token, **fields}
+        assert runtime_terminal_private_command(message, requests=private, site_id=site_id, launch_id=launch,
+            running=lambda: True, output=output)
+        assert message == {}
+        return json.loads(output.getvalue())
+
+    def attempt(token, protocol="SSH"):
+        prepared = request("prepare-runtime-terminal", token, site_id=str(site_id), launch_id=launch,
+            device_id=str(ordinary.ap), address_id=str(ordinary.backup), protocol=protocol)
+        assert prepared["status"] == "prepared"
+        return request("provide-runtime-terminal-credential", token, scope=prepared["scope"], port=22,
+            username="fixture", password="synthetic", cols=120, rows=32)
+
+    try:
+        assert attempt("a" * 32) == {"event": "runtime-terminal-open", "request_id": "a" * 32, "status": "failed"}
+        assert terminal.list_sessions() == []
+        pending = attempt("b" * 32)
+        assert pending["status"] == "unconfirmed"
+        retained = {
+            "session_handle": 2, "device_id": ordinary.ap, "address_id": ordinary.backup,
+            "role": "BACKUP", "address": terminal.selection(ordinary.ap, ordinary.backup, "SSH").address,
+            "protocol": "SSH", "state": "DRAIN_UNCONFIRMED",
+        }
+        assert pending["session"] == {**retained, "session_handle": "2", "device_id": str(ordinary.ap),
+                                      "address_id": str(ordinary.backup)}
+        assert "synthetic" not in repr(pending)
+        assert terminal.close(2) is False
+        assert attempt("c" * 32) == {**pending, "request_id": "c" * 32}
+        assert attempt("e" * 32, "TELNET") == {**pending, "request_id": "e" * 32}
+        assert len(transports) == 2
+        assert terminal.list_sessions() == [retained]
+
+        transports[1].close_failure = False
+        if release_from_handle:
+            assert terminal.close(2) is True
+        opened = attempt("d" * 32)
+        assert opened["status"] == "opened"
+        assert opened["session"]["session_handle"] == 3
+        assert terminal.list_sessions() == [opened["session"]]
+        assert not transports[1].connected
+        assert terminal.close(2) is True
+    finally:
+        for transport in transports:
+            transport.close_failure = False
+        assert terminal.shutdown_drained
+
+
+def test_native_terminal_shutdown_before_open_receipt_drains_the_connection(ordinary, monkeypatch):  # noqa: F811
+    from contextlib import contextmanager
+
+    budget = ResourceBudget()
+    terminal = ProductRuntimeTerminal(ordinary.runtime, budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), factory=Transport)
+    selected = terminal.selection(ordinary.ap, ordinary.backup, "SSH")
+    hold_site = terminal.admission.hold_site
+
+    @contextmanager
+    def stop_on_site_exit():
+        with hold_site() as held:
+            yield held
+        terminal.request_shutdown()
+
+    monkeypatch.setattr(terminal.admission, "hold_site", stop_on_site_exit)
+    with pytest.raises(RuntimeError, match="native terminal connection unavailable"):
+        terminal.open(selected, NativeTerminalCredential(22, "fixture", "synthetic"))
+    assert terminal.shutdown_drained
+
+
 def test_native_terminal_factory_does_not_import_legacy_transport_dependencies():
     script = """
 import sys
