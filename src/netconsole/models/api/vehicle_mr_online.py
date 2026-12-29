@@ -102,6 +102,7 @@ class VehicleMrCollectionStartRequestDTO(ApiModel):
 class VehicleMrHistoryExportRequestDTO(ApiModel):
     train_id: str
     limit: int = Field(default=1000, ge=1, le=2000)
+    all_matching: bool = False
     start_time: str = ""
     end_time: str = ""
     car_end_label: str | list[str] = ""
@@ -134,6 +135,9 @@ class VehicleMrMappingPreviewDTO(ApiModel):
 class VehicleMrEventPageDTO(ApiModel):
     items: list[dict[str, object]] = Field(default_factory=list)
     total: int = 0
+    page: int = 1
+    page_size: int = 200
+    has_more: bool = False
 
 
 __all__ = [name for name in globals() if name.startswith("VehicleMr")]

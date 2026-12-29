@@ -1336,18 +1336,33 @@ class VehicleMrOnlineStore:
                 conn.execute("DELETE FROM vehicle_mr_train_current_state WHERE train_id = ?", (duplicate_id,))
 
 
-    def list_events(self, train_id: str, limit: int = 200) -> list[dict[str, object]]:
+    def list_events(
+        self, train_id: str, limit: int = 200, offset: int = 0
+    ) -> list[dict[str, object]]:
+        size = min(max(int(limit), 1), 2000)
+        start = max(int(offset), 0)
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM vehicle_mr_train_pass_events
                 WHERE train_id = ? OR (train_no != '' AND train_no = ?)
                 ORDER BY id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (train_id, normalize_train_no(train_id), int(limit)),
+                (train_id, normalize_train_no(train_id), size, start),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def count_events(self, train_id: str) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total FROM vehicle_mr_train_pass_events
+                WHERE train_id = ? OR (train_no != '' AND train_no = ?)
+                """,
+                (train_id, normalize_train_no(train_id)),
+            ).fetchone()
+        return int(row["total"] or 0)
 
     def list_history_events(
         self,
@@ -1360,10 +1375,11 @@ class VehicleMrOnlineStore:
         station: str = "",
         ap_name: str = "",
         limit: int = 200,
+        offset: int = 0,
     ) -> list[dict[str, object]]:
         size = min(max(int(limit), 1), 2000)
         if not any((start_time, end_time, car_end_label, status, station, ap_name)):
-            return self.list_events(train_id, size)
+            return self.list_events(train_id, size, offset)
         return self.query_events(
             train_id,
             start_time,
@@ -1373,22 +1389,58 @@ class VehicleMrOnlineStore:
             station=station,
             ap_name=ap_name,
             limit=size,
+            offset=offset,
         )
 
-    def query_events(
+    def count_history_events(
         self,
-        train_identifier: str,
-        start_time: str,
-        end_time: str,
+        train_id: str,
+        *,
+        start_time: str = "",
+        end_time: str = "",
         car_end_label: str | Sequence[str] = "",
         status: str | Sequence[str] = "",
         station: str = "",
         ap_name: str = "",
-        limit: int = 5000,
-    ) -> list[dict[str, object]]:
+    ) -> int:
+        if not any((start_time, end_time, car_end_label, status, station, ap_name)):
+            return self.count_events(train_id)
+        where, params = self._history_event_query_parts(
+            train_id,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+        )
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM vehicle_mr_train_pass_events WHERE {where}",
+                params,
+            ).fetchone()
+        return int(row["total"] or 0)
+
+    def _history_event_query_parts(
+        self,
+        train_identifier: str,
+        start_time: str,
+        end_time: str,
+        *,
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+    ) -> tuple[str, list[object]]:
         train_no = normalize_train_no(train_identifier)
-        clauses = ["(train_id = ? OR (train_no != '' AND train_no = ?) OR train_display_name = ?)"]
-        params: list[object] = [train_identifier, train_no, f"{train_no}车" if train_no else train_identifier]
+        clauses = [
+            "(train_id = ? OR (train_no != '' AND train_no = ?) OR train_display_name = ?)"
+        ]
+        params: list[object] = [
+            train_identifier,
+            train_no,
+            f"{train_no}车" if train_no else train_identifier,
+        ]
         if start_time:
             clauses.append("event_time >= ?")
             params.append(start_time)
@@ -1413,14 +1465,37 @@ class VehicleMrOnlineStore:
         if ap_name:
             clauses.append("ap_name LIKE ?")
             params.append(f"%{ap_name}%")
-        params.append(int(limit))
+        return " AND ".join(clauses), params
+
+    def query_events(
+        self,
+        train_identifier: str,
+        start_time: str,
+        end_time: str,
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+        limit: int = 5000,
+        offset: int = 0,
+    ) -> list[dict[str, object]]:
+        where, params = self._history_event_query_parts(
+            train_identifier,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+        )
+        params.extend((min(max(int(limit), 1), 2000), max(int(offset), 0)))
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM vehicle_mr_train_pass_events
-                WHERE {' AND '.join(clauses)}
+                WHERE {where}
                 ORDER BY event_time ASC, id ASC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
                 params,
             ).fetchall()

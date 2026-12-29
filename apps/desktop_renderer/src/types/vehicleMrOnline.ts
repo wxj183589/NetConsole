@@ -26,13 +26,15 @@ export interface VehicleMrTrainMapping {
   tc1_peer_name: string; tc2_peer_name: string; online_policy: string; remark: string
   created_at: string; updated_at: string
 }
-export interface VehicleMrEventPage { items: Array<Record<string, unknown>>; total: number }
+export interface VehicleMrEventPage {
+  items: Array<Record<string, unknown>>; total: number; page: number; page_size: number; has_more: boolean
+}
 export interface VehicleMrController {
   controller_id: string; device_id: number; name: string; primary_address: string; protocol: string; connection_ready: boolean
 }
 export interface VehicleMrHistoryFilters {
   start_time?: string; end_time?: string; car_end_label?: string | string[]; event_status?: string | string[]
-  station?: string; ap_name?: string; limit?: number
+  station?: string; ap_name?: string; limit?: number; all_matching?: boolean; page?: number; page_size?: number
 }
 export interface VehicleMrMappingPreviewRow {
   row_number: number; status: 'valid' | 'duplicate' | 'error'; key: string; message: string
