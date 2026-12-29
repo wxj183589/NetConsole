@@ -13,6 +13,10 @@ from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.core.v2_integer_identity import require_id, SourceDeviceKey
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+    finish_retired_mr_runtime_dispatch, read_retired_mr_runtime_dispatch_origins,
+    require_mr_runtime_dispatch_scope,
+)
 from netconsole.repositories.v2_online_mr_sessions import (
     ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
     confirm_recovered_online_mr_terminal_round,
@@ -139,6 +143,60 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
         _logger.info("Online MR dispatched round recovery recovered=%d unconfirmed=%d", recovered, unconfirmed)
 
 
+def _recover_ordinary_mr_dispatch(runtime, site, root, source):
+    after_task_id = 0
+    while True:
+        try:
+            origins = read_retired_mr_runtime_dispatch_origins(
+                site, current_launch=runtime.launch_id, source=source.source_id, generation=source.generation_id,
+                after_task_id=after_task_id, limit=_PAGE_SIZE,
+            )
+        except _DISPATCH_RECOVERY_ERRORS as exc:
+            _logger.warning("ordinary MR dispatch recovery page unavailable: %s", type(exc).__name__)
+            return
+        for origin in origins:
+            admitted = origin.admission
+            after_task_id = admitted.task_id
+            try:
+                target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
+                                                source_id=admitted.source_id, generation_id=admitted.generation_id)
+                if (target.kind, target.role, target.address) != ("mr", admitted.role, origin.address):
+                    raise PermissionError("ordinary MR dispatch target differs from its original endpoint")
+                with _hold_retired_mr_launch(runtime, origin.launch_id) as held:
+                    raw, raw_id, receipt, receipt_id, directory_id = _hold_online_mr_raw_pair(
+                        runtime, site, root, held, admitted.session_id,
+                    )
+                    pins = runtime.pins
+                    slot = ApprovedMrMeshRawSlot(
+                        pins.reservation,
+                        IntegerMrMeshTarget(admitted.site_id, SourceDeviceKey(target.source_id, target.generation_id,
+                                                                             target.local_device_id),
+                                            admitted.device_id, admitted.address_id, admitted.role),
+                        target.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
+                        pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
+                    )
+                    require_mr_runtime_dispatch_scope(origin, slot)
+                    raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
+                    receipt_length = root.api.snapshot_length(receipt, 4096)
+                    projection = None
+                    if raw_length or receipt_length:
+                        if not (raw_length and receipt_length):
+                            raise PermissionError("ordinary MR dispatch lacks its complete Raw pair")
+                        payload = root.api.read_snapshot(raw, raw_length)
+                        body = root.api.read_snapshot(receipt, receipt_length)
+                        fields = json.loads(body)
+                        received = require_id(fields.get("received_ns") if type(fields) is dict else None)
+                        if received < origin.started_at_ns or body != canonical_mr_mesh_receipt(slot, payload, received):
+                            raise PermissionError("ordinary MR receipt differs from its original capture")
+                        projection = ApprovedMrMeshProjection(slot, sha256(body).hexdigest(), received)
+                    finish_retired_mr_runtime_dispatch(site, origin, slot, projection)
+            except _DISPATCH_RECOVERY_ERRORS as exc:
+                _logger.warning("ordinary MR dispatch unconfirmed task_id=%s reason=%s",
+                                admitted.task_id, type(exc).__name__)
+        if len(origins) < _PAGE_SIZE:
+            return
+
+
 def _recover_online_mr_terminal_rounds(runtime, site, root, *, source_id, generation_id):
     from netconsole.backend.v2_product_runtime_mr_history import _read_pinned_command_pair, _verified_command
 
@@ -210,6 +268,7 @@ def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
                 generation_id=identity.generation_id,
             )
             _recover_online_mr_dispatched_rounds(runtime, site, root, identity)
+            _recover_ordinary_mr_dispatch(runtime, site, root, identity)
             after_task_id = 0
             while True:
                 candidates = read_online_mr_pre_dispatch_recovery_candidates(

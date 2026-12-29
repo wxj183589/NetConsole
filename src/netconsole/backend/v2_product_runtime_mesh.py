@@ -33,13 +33,14 @@ from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import record_mr_runtime_dispatch_origin
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
     read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
-from netconsole.repositories.v2_persistent_mr_mesh_link import require_mr_device_dispatch_clear
+from netconsole.repositories.v2_persistent_mr_mesh_link import require_mr_device_dispatch_clear, start_mr_mesh_dispatch
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
@@ -124,6 +125,21 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
 
     _pending_closed_index: tuple[ApprovedMrMeshProjection, str] | None = None
     _pending_closed_failure: tuple[str, str] | None = None
+
+    def __init__(self, admission, binding, *, budget, sample, ordinary_dispatch=False):
+        self._ordinary_dispatch = ordinary_dispatch
+        super().__init__(admission, binding, budget=budget, sample=sample)
+
+    def _start_dispatch(self, site, admission):
+        if not self._ordinary_dispatch:
+            return super()._start_dispatch(site, admission)
+        slot = self._runtime_binding.slot
+        launch_id = self._runtime_binding.launch_id
+        start_mr_mesh_dispatch(
+            site, admission, record_origin=lambda db: record_mr_runtime_dispatch_origin(db, admission, slot, launch_id),
+        )
+        self._used = True
+        self._terminal_unconfirmed = True
 
     @classmethod
     def _read_task(cls, *args):
@@ -694,8 +710,10 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         try:
             owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
                           else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)
+            origin_options = ({"ordinary_dispatch": True}
+                              if self.operation == "MR_MESH_LINK" and online_session is None else {})
             return owner_type(
-                self._admission, binding, budget=self._budget, sample=self._sample,
+                self._admission, binding, budget=self._budget, sample=self._sample, **origin_options,
             )
         except BaseException as exc:
             with self._admission.hold_site() as (site, _, __):
