@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 from threading import Event, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -143,7 +144,7 @@ def _serve_after_exit_bound(folder):
     @contextmanager
     def pin_root(path):
         assert path == root
-        yield SimpleNamespace(volume_id=volume, file_id=receipt.root_file_id)
+        yield SimpleNamespace(volume_id=volume, file_id=receipt.root_file_id, canonical_root=root)
 
     class Acl:
         def check(self, *_args, **_kwargs):
@@ -213,14 +214,11 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
             assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
 
-    # Exercise the admitted successor's recovery check separately. This does not
-    # grant either subprocess a closed proof or relax the formal rotation gate.
+    # Check fallback before constructing a write-capable successor. Admission
+    # performs terminal recovery and would change the fixture under test.
     watched = (*leaf.glob("*.sqlite3*"), *raw.parent.iterdir(), *profile.glob("*"))
     retained = {path: path.read_bytes() for path in watched if path.is_file()}
-    if boundary == "before-write":
-        successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
-        assert successor.local_source_state() == "READY"
-    else:
+    if boundary == "before-commit":
         with pytest.raises(ValueError, match="closed, checkpointed"):
             runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
     assert {path: path.read_bytes() for path in retained} == retained
@@ -250,6 +248,18 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
                 return
             assert listening["event"] == "listening", listening
             with closing(HTTPConnection("127.0.0.1", listening["port"], timeout=3)) as conn:
+                # The child announces its bound port before Uvicorn starts accepting.
+                # Retry only the connection, never an HTTP request.
+                deadline = monotonic() + 5
+                while True:
+                    try:
+                        conn.connect()
+                        break
+                    except ConnectionRefusedError:
+                        if process.poll() is not None or monotonic() >= deadline:
+                            raise
+                        sleep(0.025)
+
                 def request(method, path, headers=_HEADERS):
                     conn.request(method, path, headers=headers)
                     response = conn.getresponse()
@@ -289,6 +299,27 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
     assert not closed.exists()
     assert sorted(p.name for p in profile.iterdir() if p.is_file()) == sorted(p.name for p in retained if p.parent == profile)
     assert {path: path.read_bytes() for path in retained} == retained
+
+    # Only a separately admitted runtime can settle these abandoned slots.
+    # An unconfirmed drain must never manufacture a sample or a Raw binding.
+    successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
+    assert successor.local_source_state() == "READY"
+    with closing(sqlite3.connect((leaf / "tasks.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        abandoned = db.execute(
+            "SELECT task_id FROM tasks WHERE state='DRAIN_UNCONFIRMED' ORDER BY task_id"
+        ).fetchall()
+        assert (int(binding["task_id"]),) in abandoned
+        assert len(abandoned) == db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    with closing(sqlite3.connect((leaf / "history.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute(
+            "SELECT task_id FROM collection_history_index WHERE operation='HEARTBEAT' "
+            "AND outcome='DRAIN_UNCONFIRMED' AND fact_count IS NULL AND raw_receipt_sha256 IS NULL "
+            "ORDER BY task_id"
+        ).fetchall() == abandoned
+    for path, content in retained.items():
+        if path.name not in {"tasks.sqlite3", "history.sqlite3"}:
+            assert path.read_bytes() == content
 
 
 def _product_child_command(folder):
