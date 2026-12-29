@@ -110,6 +110,9 @@ V2_REQUIRED_BACKEND_MODULES = frozenset(
         "netconsole.backend.v2_product_quick_ping_prepare",
         "netconsole.backend.v2_product_syslog_prepare",
         "netconsole.core.mr_collect.parser.online_mr_parser",
+        "netconsole.services.job_center.job_events",
+        "netconsole.services.job_center.process_budget",
+        "netconsole.services.job_center.windows_process_tree",
     }
 )
 V2_RETIRED_BACKEND_MODULES = (
@@ -128,8 +131,11 @@ V2_RETIRED_BACKEND_MODULES = (
     "netconsole.launcher",
     "netconsole.services.ground_unattended.application_service",
     "netconsole.services.ground_unattended.supervisor",
+    "netconsole.services.job_center.job_context",
     "netconsole.services.job_center.local_process_adapter",
     "netconsole.services.job_center.task_application_service",
+    "netconsole.services.site_import_scope",
+    "netconsole.services.storage_production_authority",
     "netconsole.storage.quiescent_sqlite",
 )
 
