@@ -66,6 +66,31 @@ const summaryColumns = [
   { key: 'averageRtt', label: '平均 RTT', width: 110 },
   { key: 'p95Rtt', label: 'P95 RTT', width: 110 },
 ]
+const observationColumns = [
+  { key: 'received', label: '接收时间 UTC', minWidth: 210 },
+  { key: 'source', label: '采集来源', minWidth: 220 },
+  { key: 'vehicle', label: '车辆归属', minWidth: 115 },
+  { key: 'outcome', label: '探测结果', width: 100 },
+  { key: 'rtt', label: 'RTT', width: 105 },
+  { key: 'taskId', label: '任务 ID', minWidth: 120 },
+  { key: 'sequence', label: '序号', minWidth: 100 },
+]
+const observations = computed(() => (page.value?.items ?? []).flatMap(item => {
+  const { fact, raw_ref: raw, vehicle_location: location } = item
+  if (!('rtt_ms' in fact)) return []
+  const replied = fact.outcome === 'REPLY'
+  const source = sources.find(entry => entry.id === fact.origin)?.label ?? fact.origin
+  const vehicle = location.status === 'AMBIGUOUS' ? '归属冲突'
+    : location.status === 'UNASSIGNED' ? '未归属' : location.fleet_code || String(location.vehicle_id)
+  return [{
+    id: [item.received_utc, raw.collection_id, raw.sequence].join(':'),
+    received: item.received_utc, source: `${source} · Source ${item.source_id} · Generation ${item.generation_id}`,
+    vehicle, outcome: replied ? '回复' : '未回复',
+    rtt: replied && fact.rtt_ms !== null && fact.rtt_ms >= 0 ? `${fact.rtt_ms} ms` : '—',
+    taskId: String(raw.task_id), sequence: String(raw.sequence),
+  }]
+}))
+
 function resetPage(): void {
   pageRequest?.abort()
   pageRequest = undefined
@@ -319,7 +344,6 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
     </p>
     <template v-if="page && report">
       <p class="scope">接收时间 UTC {{ page.received_from }} 至 {{ page.received_before }}（不含结束）</p>
-      <p role="status">第 {{ pageNumber }} 页 · 本页核验证据 {{ page.items.length }} 条 · 归属冲突 {{ ambiguous }} 条 · 未归属 {{ unassigned }} 条</p>
       <p>完整窗口核验证据 {{ report.total }} 条 · 归属冲突 {{ report.ambiguous }} 条 · 未归属 {{ report.unassigned }} 条。仅统计明确归属的样本，缺失记录不计为未回复。</p>
       <NcDataTable v-if="report.summaries.length" table-id="vehicle-probe-quality-history" route-key="vehicle-history"
         :data="report.summaries" :columns="summaryColumns" row-key="id" :show-column-settings="false" compact>
@@ -328,6 +352,9 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
         <template #cell-p95Rtt="{ row }">{{ milliseconds(row.p95Rtt) }}</template>
       </NcDataTable>
       <p v-else>所选窗口没有归属明确的探测样本。</p>
+      <p role="status">第 {{ pageNumber }} 页 · 本页核验证据 {{ page.items.length }} 条 · 归属冲突 {{ ambiguous }} 条 · 未归属 {{ unassigned }} 条</p>
+      <NcDataTable v-if="observations.length" table-id="vehicle-probe-quality-observations" route-key="vehicle-history"
+        aria-label="本页探测明细" :data="observations" :columns="observationColumns" row-key="id" compact />
       <nav class="pages" aria-label="车辆质量历史分页">
         <el-button v-if="pageNumber > 1" :disabled="loadingPage" @click="loadPage(undefined, true)">返回第一页</el-button>
         <el-button v-if="page.next_cursor" :loading="loadingPage" @click="loadPage(page.next_cursor)">下一页</el-button>

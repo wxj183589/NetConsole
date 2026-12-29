@@ -84,9 +84,9 @@ function datePicker(selectedRange: [string, string]) {
   })
 }
 const table = defineComponent({
-  props: { data: { type: Array, default: () => [] }, columns: { type: Array, default: () => [] } },
+  props: { tableId: String, data: { type: Array, default: () => [] }, columns: { type: Array, default: () => [] } },
   setup(props, { slots }) {
-    return () => h('table', { 'data-testid': 'quality-summary' }, (props.data as Record<string, unknown>[]).map(row =>
+    return () => h('table', { 'data-testid': props.tableId === 'vehicle-probe-quality-history' ? 'quality-summary' : props.tableId }, (props.data as Record<string, unknown>[]).map(row =>
       h('tr', (props.columns as { key: string; label: string }[]).map(column => h('td', { 'data-label': column.label },
         slots['cell-' + column.key]?.({ row }) ?? String(row[column.key]))))))
   },
@@ -130,12 +130,30 @@ it('keeps full-window statistics stable across cursor pagination', async () => {
     expect(wrapper.text()).toContain('本页核验证据 4 条 · 归属冲突 1 条 · 未归属 1 条')
     expect(wrapper.text()).toContain('第 1 页')
     expect(wrapper.text()).toContain('完整窗口核验证据 5 条')
+    const observations = () => wrapper.get('[data-testid="vehicle-probe-quality-observations"]').findAll('tr')
+    const cells = (label: string) => observations().map(row => row.get(`[data-label="${label}"]`).text())
+    expect(cells('任务 ID')).toEqual(['31', '32', '33', '34'])
+    expect(cells('探测结果')).toEqual(['回复', '未回复', '未回复', '回复'])
+    expect(cells('RTT')).toEqual(['0 ms', '—', '—', '99 ms'])
+    expect(cells('车辆归属')).toEqual(['T-071', 'T-071', '归属冲突', '未归属'])
+    expect(cells('采集来源')[1]).toBe('其他电脑回传 · Source 5 · Generation 6')
     const summaryBefore = summary.text()
+    api.history.mockImplementationOnce(async (query: NativeVehicleHistoryQuery) => page(query, [
+      { ...probe(query, { taskId: '99', outcome: 'REPLY', rtt: 8 }), address_id: '24' },
+    ]))
     await wrapper.get('.pages button:last-child').trigger('click')
     await flushPromises()
-    expect(api.history).toHaveBeenCalledTimes(3)
+    expect(wrapper.get('[role="alert"]').text()).toContain('地址')
+    expect(cells('任务 ID')).toEqual(['31', '32', '33', '34'])
+    expect(wrapper.get('[data-testid="quality-summary"]').text()).toBe(summaryBefore)
+    await wrapper.get('.pages button:last-child').trigger('click')
+    await flushPromises()
+    expect(api.history).toHaveBeenCalledTimes(4)
     expect(api.history.mock.calls[1]?.[0].cursor).toEqual({ received_utc: new Date(Date.parse(api.history.mock.calls[0]![0].receivedFrom) + 1000).toISOString(), collection_id: '35', sequence: 0 })
     expect(wrapper.text()).toContain('第 2 页 · 本页核验证据 1 条')
+    expect(cells('任务 ID')).toEqual(['61'])
+    expect(cells('序号')).toEqual(['0'])
+    expect(cells('RTT')).toEqual(['33 ms'])
     expect(wrapper.get('[data-testid="quality-summary"]').text()).toBe(summaryBefore)
   } finally { wrapper.unmount() }
 })
