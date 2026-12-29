@@ -1,6 +1,7 @@
 from contextlib import closing
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.repositories import v2_integer_foundation as foundation
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
 
@@ -44,3 +45,56 @@ def test_exact_organization_move_keeps_references_across_restart(admitted):
             assert db.execute("SELECT org_id FROM devices WHERE device_id=?",(device,)).fetchone()==(station,)
             assert db.execute("SELECT from_org_id,to_org_id FROM rail_segments WHERE segment_id=?",(segment,)).fetchone()==(station,other)
     assert all(f.read_bytes()==raw for f,raw in other_db.items())
+
+
+def test_organization_move_rolls_back_when_static_snapshot_is_full(admitted, monkeypatch):
+    owner = admitted.owner
+    line = admitted.line
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        station = writer.mutate(lambda site: site.register_managed_organization("Station", "station", line))
+        endpoint = writer.mutate(lambda site: site.register_managed_organization("Endpoint", "station", line))
+        segment = writer.mutate(lambda site: site.register_rail_segment(station, endpoint, "UP"))
+        for index in range(6):
+            writer.mutate(lambda site: site.register_managed_organization(f"Region {index}", "other", line))
+        parent = writer.mutate(lambda site: site.register_managed_organization("Destination", "other", line))
+    assert line < 10 <= parent
+    receipt = owner.static_receipt
+    snapshot = admitted.site._export_complete_static_snapshot()
+    paths = (admitted.marker, admitted.receipt_path, *admitted.site.directory.glob("*.sqlite3"))
+    original_bytes = {path: path.read_bytes() for path in paths}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    route = f"/api/v2/integer/catalog/organizations/{station}/move"
+    rail_base = "/api/v2/integer/catalog/rail-base-data"
+    payload = {
+        "expected": {"name": "Station", "kind": "station", "parent_id": line},
+        "target_id": parent,
+        "expected_target": {"name": "Destination", "kind": "other", "parent_id": line},
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        original = client.get(rail_base, params=scope, headers=headers)
+        assert original.status_code == 200, original.text
+        with monkeypatch.context() as limits:
+            limits.setattr(foundation, "_STATIC_EXPORT_BYTES", len(snapshot))
+            rejected = client.put(route, params=scope, headers=headers, json=payload)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED"
+            assert rejected.headers["cache-control"] == "no-store"
+            assert all(path.read_bytes() == content for path, content in original_bytes.items())
+            assert owner.static_receipt == admitted.admission().static_receipt == receipt
+            assert client.get(rail_base, params=scope, headers=headers).json() == original.json()
+
+        saved = client.put(route, params=scope, headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert (saved.json()["org_id"], saved.json()["parent_id"]) == (station, parent)
+
+    restarted = admitted.admission()
+    assert restarted.static_receipt != receipt
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT parent_org_id FROM organizations WHERE org_id=?", (station,)).fetchone() == (parent,)
+        assert db.execute(
+            "SELECT from_org_id,to_org_id,direction FROM rail_segments WHERE segment_id=?", (segment,),
+        ).fetchone() == (station, endpoint, "UP")
