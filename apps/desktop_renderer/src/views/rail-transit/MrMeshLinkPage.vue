@@ -88,7 +88,10 @@ const channelBusyScope = computed(() => {
     <NativeMrChannelBusyPanel v-if="channelBusyScope" v-bind="channelBusyScope" :disabled="native.busy.value || switchFenced" />
     <section v-if="native.historyItems.value.length" class="history-panel" aria-labelledby="mr-mesh-task-history">
       <h3 id="mr-mesh-task-history">此地址全部来源的采集记录</h3>
-      <div v-if="native.taskHistoryHasMore.value" class="history-meta">此范围显示前 100 条任务，缩小时间范围可查看其余任务。</div>
+      <div v-if="native.taskHistoryHasMore.value" class="history-meta">
+        此范围还有未读取的任务 History。
+        <el-button data-testid="mr-mesh-task-history-next" size="small" :disabled="native.busy.value || native.taskHistoryLoading.value" @click="native.loadMoreTaskHistory">读取更多任务 History</el-button>
+      </div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
         <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
         <div class="history-meta">来源 ID {{ item.source_id ?? '未登记' }} · 采集代 ID {{ item.generation_id ?? '未登记' }}</div>
