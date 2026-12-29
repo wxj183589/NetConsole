@@ -1,4 +1,5 @@
 from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,9 +21,11 @@ from netconsole.backend import v2_product_mr_mesh_approval as approvals
 from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_runtime_mr_mesh_recovery as recovery
+from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample
+from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 from netconsole.repositories import v2_mr_runtime_dispatch_origins as mr_origins
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -43,6 +46,7 @@ from netconsole.repositories.v2_persistent_rail_base_data import (
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_integer_catalog import isolated  # noqa: F401
 from test_v2_persistent_mr_mesh_link import _CHANNEL_BUSY_RESPONSE, _RESPONSE
+from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
@@ -580,3 +584,64 @@ def test_mr_private_preparation_cannot_bypass_a_later_dispatch_claim(mr_admissio
         assert calls == [(next_task.task_id, mesh.mr_command_contract("MR_CHANNEL_BUSY", 2)[2])]
         with runtime.hold_site() as (site, _, __):
             assert read_collection_task(site, next_task.task_id).state == "FAILED"
+
+
+def test_mr_duplicate_resource_hold_preserves_original_queued_owner(mr_admission, monkeypatch):
+    runtime, _, prior, calls, owner = mr_admission
+    ticket = "d" * 32
+    dispatch_owner = owner.exact_dispatch_owner(11, 21, ticket)
+    owner.provide(ticket, dispatch_owner.pending.scope, 22, "fixture", "fixture-secret")
+    session_token = "a" * 32
+    launch_id = runtime.launch_id
+    job_id = catalog_collection_job_id("MR_MESH_LINK", prior.site_id, 11)
+    route = "/api/v2/integer/catalog/mr-mesh-link/collect"
+    params = {"site_id": str(prior.site_id), "requested_launch_id": launch_id,
+              "device_id": "11", "address_id": "21"}
+    headers = {"x-netconsole-session": session_token, "x-netconsole-mr-mesh-request": ticket}
+    scheduler_ref = []
+    open_scheduler = catalog.open_catalog_collection_scheduler
+
+    @contextmanager
+    def expose_scheduler(**options):
+        with open_scheduler(**options) as scheduler:
+            scheduler_ref.append(scheduler)
+            yield scheduler
+
+    monkeypatch.setattr(catalog, "open_catalog_collection_scheduler", expose_scheduler)
+    hold, release = Event(), Event()
+    with (
+        catalog.open_v2_persistent_catalog(
+            runtime.enrollment, session_token=session_token, launch_id=launch_id,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment,
+            runtime_finite_owners={"MR_MESH_LINK": owner},
+        ) as app,
+        TestClient(app) as client,
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        scheduler, = scheduler_ref
+        monkeypatch.setattr(scheduler, "resource_pressure", lambda: Pressure(
+            ResourceAction.HOLD_NEW_CAPTURE if hold.is_set() else ResourceAction.NORMAL, (),
+        ))
+        admitted, blocker = scheduler.submit("fixture-blocker", "fixture-device", lambda _: release.wait(10), exclusive=True)
+        assert admitted == ScheduleAdmission.ACCEPTED
+        try:
+            _wait(lambda: scheduler.job_state("fixture-blocker") == "RUNNING")
+            original = worker.submit(client.post, route, params=params, headers=headers)
+            _wait(lambda: scheduler.job_state(job_id) == "QUEUED")
+            hold.set()
+            duplicate = client.post(route, params=params, headers=headers)
+            assert duplicate.status_code == 503 and "RESOURCE_HOLD" in duplicate.text
+            assert scheduler.owns_job(job_id, dispatch_owner) and not calls
+            with runtime.hold_site() as (site, _, __):
+                assert read_collection_task(site, prior.task_id).state == "ADMITTED"
+                assert read_collection_history_task(site, prior.task_id) is None
+        finally:
+            hold.clear()
+            release.set()
+        assert blocker.result(timeout=5) is True
+        assert original.result(timeout=5).status_code == 503
+        assert calls == [(prior.task_id, mesh.mr_command_contract("MR_MESH_LINK")[2])]
+        with runtime.hold_site() as (site, _, __):
+            assert read_collection_task(site, prior.task_id).state == "FAILED"
+            history = read_collection_history_task(site, prior.task_id)
+            assert history.outcome == "FAILED" and history.raw_locator is None

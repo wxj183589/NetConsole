@@ -564,11 +564,11 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
             device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,run=capture,owner_token=exact_owner)
-    except CatalogCollectionNotStarted as exc:
-        duplicate_owned_ticket = exc.admission == "ALREADY_ACTIVE" and scheduler.job_state(
-            catalog_collection_job_id(operation,site.site_id,device_id),
-        ) is not None
-        if runtime_owner is not None and not duplicate_owned_ticket:
+    except CatalogCollectionNotStarted:
+        # Resource checks can reject a duplicate before the scheduler reports ALREADY_ACTIVE.
+        if runtime_owner is not None and not scheduler.owns_job(
+            catalog_collection_job_id(operation, site.site_id, device_id), exact_owner,
+        ):
             try:
                 runtime_owner.cancel_rejected(device_id,address_id,dispatch_id)
             except (OSError, RuntimeError, ValueError, DatabaseError):
