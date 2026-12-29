@@ -34,8 +34,8 @@ const opticalPage = (next_cursor: string | null, name: string) => ({
 })
 
 const wrappers: ReturnType<typeof mount>[] = []
-function open() {
-  const wrapper = mount(DeviceInventoryFacts, { props: { siteId: '8', launchId: launch, detail }, global: { stubs: {
+function open(inventoryDetail: InventoryDetail = detail) {
+  const wrapper = mount(DeviceInventoryFacts, { props: { siteId: '8', launchId: launch, detail: inventoryDetail }, global: { stubs: {
     V2CollectionHistoryPanel: true,
     V2SwitchLldpPanel: true,
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
@@ -54,6 +54,28 @@ beforeEach(() => { vi.resetAllMocks() })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()) })
 
 describe('FIT-AP optical facts in device inventory', () => {
+  it('uses only the retained device and address for optical history after retirement', async () => {
+    let finishCurrent!: (page: ReturnType<typeof opticalPage>) => void
+    m.optical.mockImplementationOnce(() => new Promise(resolve => { finishCurrent = resolve }))
+    const wrapper = open()
+    await button(wrapper, '主 · 192.0.2.3').trigger('click')
+    const current = m.optical.mock.calls[0][1].signal as AbortSignal
+
+    await wrapper.setProps({ detail: { ...detail, device: { ...detail.device, retired: true } } })
+    expect(current.aborted).toBe(true)
+    finishCurrent(opticalPage(null, 'GE1'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('GE1')
+
+    await button(wrapper, '主 · 192.0.2.3').trigger('click')
+    expect(m.optical).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('AP 光衰历史')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.getComponent({ name: 'V2CollectionHistoryPanel' }).props()).toMatchObject({
+      siteId: '8', launchId: launch, operation: 'FIT_AP_OPTICAL', deviceId, addressId: '3', addressRole: 'PRIMARY',
+    })
+  })
+
   it('keeps the verified page and retry cursor when a refresh page fails', async () => {
     m.optical.mockResolvedValueOnce(opticalPage('2', 'GE1'))
       .mockRejectedValueOnce(new Error('temporary history failure'))

@@ -210,11 +210,11 @@ def test_fit_ap_controller_write_cannot_acknowledge_a_later_assignment(admitted,
 
 
 @pytest.mark.parametrize(
-    ("return_to_original", "check_late_publish"),
-    [(False, False), (True, False), (True, True)],
-    ids=["new-controller", "return-to-original-controller", "late-publish-after-new-capture"],
+    ("return_to_original", "check_late_publish", "retire"),
+    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
+    ids=["new-controller", "return-to-original-controller", "late-publish-after-new-capture", "retired-ap"],
 )
-def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypatch, return_to_original, check_late_publish):
+def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypatch, return_to_original, check_late_publish, retire):
     owner = admitted.owner
     with owner.metadata_writer().open(runtime=owner) as writer:
         old_ac = writer.mutate(lambda site: site.save_device("Old AC", kind="ac", primary_address="192.0.2.10"))
@@ -323,6 +323,14 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
                 "expected_ac_id": str(new_ac), "expected_assignment_period": "1",
             })
             assert restored.status_code == 200 and restored.json()["ac_id"] == old_ac, restored.text
+        if retire:
+            retired = client.post(
+                "/api/v2/integer/catalog/devices/batch-retire", params=scope, headers=headers,
+                json={"targets": [{"device_id": str(ap), "name": "AP", "kind": "fit_ap", "org_id": None,
+                                   "primary_address": "192.0.2.30", "backup_address": "192.0.2.31"}]},
+            )
+            assert retired.status_code == 200 and retired.json()["device_ids"] == [ap], retired.text
+            assert all(p.read_bytes() == content for p, content in other_domains.items())
 
     expected_controller = old_ac if return_to_original else new_ac
     reopened = admitted.admission()
@@ -339,6 +347,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         detail = client.get(relation_path.removesuffix("/fit-ap-controller"),
                             params={"site_id": "8", "inventory": "true"}, headers=headers)
         assert detail.status_code == 200 and detail.json()["controller_id"] == expected_controller, detail.text
+        assert detail.json()["device"]["retired"] is retire
         assert detail.json()["controller_assignment_period"] == ("2" if return_to_original else "1")
         history = client.get(optical_path + "/local-history", params={
             **cold_optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
@@ -365,6 +374,10 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         assert raw_replay.headers["Cache-Control"] == "no-store"
         assert raw_replay.headers["X-NetConsole-Raw-Receipt-SHA256"] == row["raw_receipt_sha256"]
         assert raw_replay.headers["X-NetConsole-Raw-Payload-SHA256"] == sha256(before_raw.content).hexdigest()
+        if retire:
+            assert client.get(optical_path, params=cold_optical_query, headers=headers).status_code == 403
+            assert calls == ["192.0.2.30", "192.0.2.32"]
+            return
         with restarted.hold_site() as (site, _, __):
             item = read_collection_history_task(site, int(task_id))
         stored_raw = admitted.site.directory / "raw" / item.raw_locator
