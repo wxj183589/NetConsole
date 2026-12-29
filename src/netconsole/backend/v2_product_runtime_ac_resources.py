@@ -80,14 +80,14 @@ class ParentChildUnresolved:
 class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner):
     """Actual source provenance and durable admission replace per-operation grant files."""
 
-    def __init__(self, runtime, binding, *, budget, sample, ordinary_preparation):
+    def __init__(self, runtime, binding, *, budget, sample, ordinary_preparation, batch_preparation):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self.ordinary_preparation = ordinary_preparation
         self._cancelled_unstarted = False
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingAcResourceCredential(runtime.launch_id,binding.slot),
-                         budget=budget,sample=sample)
+                         budget=budget,sample=sample, allow_stopped_failed_raw=batch_preparation)
         self._last_task_id = binding.admission.task_id
 
     @property
@@ -247,20 +247,23 @@ class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner)
         return True
 
     def recover_dispatch(self) -> bool:
-        """Recover an exact dispatch and verify its durable terminal state."""
+        return self.recover_dispatch_result() is not None
+
+    def recover_dispatch_result(self) -> CollectionHistoryItem | None:
+        """Recover an exact dispatch and return its verified terminal History."""
         if self._parked_guard is not None and not self.recover_drain():
-            return False
+            return None
         if not self._runtime_capture_lock.acquire(blocking=False):
-            return False
+            return None
         try:
             # Hold the same outer lock as run() through cancellation/readback.
             # This also covers a late collect that already passed route lookup.
             if self._parked_guard is not None:
-                return False
+                return None
             if not self._used and not self.cancel_unstarted_after_rejection():
-                return False
+                return None
             if self._close_unconfirmed:
-                return False
+                return None
             admission = self._drain_admission()
             with self._runtime_admission.hold_site() as (site, root, held):
                 with site.transaction_guard():
@@ -273,24 +276,25 @@ class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner)
                     admission.task_id, admission.session_id, admission.operation, admission.site_id, admission.source_id,
                     admission.generation_id, admission.device_id, admission.address_id, admission.role,
                 ):
-                    return False
+                    return None
                 if task.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}:
-                    return False
+                    return None
                 if task.raw_receipt_sha256 is None:
-                    return self._readback is None and task.fact_count is None and all(value is None for value in (
+                    empty = self._readback is None and task.fact_count is None and all(value is None for value in (
                         history.raw_locator, history.raw_file_id, history.receipt_file_id,
                     ))
+                    return history if empty else None
                 proof = self._readback
                 if proof is None or proof.admission != admission:
-                    return False
+                    return None
                 verified = read_exact_finite_collection(
                     root, site, held, proof=proof, forbidden_ids=self._drain_forbidden_ids(),
                 )
                 if (verified.task, verified.item) != (task, history):
-                    return False
+                    return None
                 if task.outcome == "OBSERVED":
                     verify_ac_resource_readback(site, history, verified.payload)
-                return True
+                return history
         finally:
             self._runtime_capture_lock.release()
 
@@ -444,28 +448,29 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             owner = self._get(dispatch).owner
         return owner.read_collection_evidence(owner.last_task_id)
 
-    def recover_parked_owner(self, owner, scheduler, device_id):
+    def recover_parked_owner(self, owner, scheduler, device_id) -> CollectionHistoryItem | None:
         with self._lock:
             if not any(item.owner is owner and item.device_id == device_id for item in self._prepared.values()):
-                return False
+                return None
         try:
             key = f"{self._admission.enrollment.site_id}:{device_id}"
-            if not owner.recover_dispatch():
-                return False
+            result = owner.recover_dispatch_result()
+            if result is None:
+                return None
             # Native drain already releases its bound scheduler reservation.
             # An unstarted task may only have the batch's scheduler reservation.
             if scheduler.owns_parked_device(key, owner):
                 scheduler.release_parked_device(key, owner)
-            return not scheduler.owns_parked_device(key, owner)
+            return None if scheduler.owns_parked_device(key, owner) else result
         except (OSError, RuntimeError, ValueError, DatabaseError):
-            return False
+            return None
 
     def recover_target(self, dispatch, device_id, address_id, scheduler):
         with self._lock:
             owner = self._get(dispatch, device_id, address_id).owner
         if self.batch is not None and self.batch.owns_parked_owner(owner):
             return False
-        return self.recover_parked_owner(owner, scheduler, device_id)
+        return self.recover_parked_owner(owner, scheduler, device_id) is not None
 
     def recover_exact(self, device_id, address_id, dispatch_id):
         owner = self.exact_dispatch_owner(device_id, address_id, dispatch_id)
@@ -551,6 +556,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             return RuntimeAcResourceOwner(
                 runtime, binding, budget=self._budget, sample=self._sample,
                 ordinary_preparation=parent_child is None and not batch_preparation,
+                batch_preparation=batch_preparation,
             )
         except BaseException as exc:
             with runtime.hold_site() as (site,_,__):

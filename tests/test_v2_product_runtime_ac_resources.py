@@ -1128,6 +1128,9 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         parked = next(item.owner for item in owner._prepared.values() if item.owner.last_task_id == task_id)
         scheduler = owner.batch.scheduler
         device_key = f"{site.site_id}:{target['ac_id']}"
+        raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
+        exact_history = scope | {"operation": "AC_FIT_AP_RESOURCES", "device_id": target["ac_id"],
+            "address_id": target["address_id"], "role": target["role"], "task_id": str(task_id), "collection_id": str(session_id)}
         try:
             assert scheduler.owns_parked_device(device_key, parked)
             assert scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
@@ -1137,6 +1140,8 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
                 task = collection_tasks.read_closed_collection_task(native, task_id)
             assert (task.session_id, task.state, task.outcome) == (session_id, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED")
             assert task.raw_receipt_sha256
+            assert row["raw_receipt_sha256"] is None
+            assert client.get(raw_path, params=scope, headers=headers).status_code == 403
             assert client.post(path + "/batch/stop", params=batch_stop | {"batch_id": "0" * 32}, headers=headers).status_code == 409
             assert client.post(path + "/batch/stop", params=batch_stop, headers=headers).json() == pending | {
                 "site_id": scope["site_id"], "launch_id": scope["requested_launch_id"],
@@ -1158,6 +1163,25 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
             assert recovered.status_code == 200 and recovered.json()["status"] == "partial", recovered.text
             closed_row = recovered.json()["items"][0]
             assert (int(closed_row["task_id"]), int(closed_row["session_id"]), closed_row["state"]) == (task_id, session_id, "failed")
+            assert closed_row["raw_receipt_sha256"] == task.raw_receipt_sha256 and closed_row["fact_count"] is None
+            assert client.post(path + "/batch/stop", params=batch_stop, headers=headers).json() == recovered.json()
+            original_raw = client.get(raw_path, params=scope, headers=headers)
+            assert original_raw.status_code == 200 and json.loads(original_raw.content) == _OUTPUTS
+            assert original_raw.headers["x-netconsole-raw-receipt-sha256"] == closed_row["raw_receipt_sha256"]
+            assert client.get(raw_path, params=scope | {"requested_launch_id": "0" * 32}, headers=headers).status_code == 409
+            history_path = "/api/v2/integer/collection-history"
+            response = client.get(history_path, params=exact_history, headers=headers)
+            assert response.status_code == 200, response.text
+            item, = response.json()["items"]
+            assert item["outcome"] == "FAILED" and item["raw_receipt_sha256"] == closed_row["raw_receipt_sha256"]
+            assert client.get(history_path, params=exact_history | {"role": "PRIMARY"}, headers=headers).json()["items"] == []
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?", ("0" * 64, task_id))
+            try:
+                assert client.get(raw_path, params=scope, headers=headers).status_code == 403
+            finally:
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?", (task.raw_receipt_sha256, task_id))
             with f.runtime.hold_site() as (native, _, __):
                 failed = collection_tasks.read_closed_collection_task(native, task_id)
                 history = collection_tasks.read_collection_history_task(native, task_id)
@@ -1185,6 +1209,11 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
                 parked.bind_parked_scheduler(scheduler, device_key)
                 parked.recover_drain()
     assert owner.shutdown_drained
+
+    fresh = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "9" * 32)
+    with fresh.hold_site() as (native, _, __):
+        reopened, payload = collection_tasks.read_closed_collection_raw(native, task_id)
+    assert reopened == history and payload == original_raw.content
 
 
 def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary, monkeypatch):
