@@ -199,22 +199,34 @@ def export_rail_base_data(site,category):
     import csv
     from io import StringIO
     data=read_rail_base_data(site)
-    headers={
-        "stations":("已登记车站（非站序）","上级组织"),
-        "segments":("登记起点站","起点上级组织","登记终点站","终点上级组织","登记方向"),
-        "vehicles":("列车/车辆编号","所属车辆段/停车场"),
+    columns = {
+        "stations": (
+            ("已登记车站（非站序）", "name"), ("上级组织", "parent_name"),
+            ("局点 ID", "site_id"), ("站点 ID", "org_id"), ("上级组织 ID", "parent_org_id"),
+        ),
+        "segments": (
+            ("登记起点站", "from_station"), ("起点上级组织", "from_parent"),
+            ("登记终点站", "to_station"), ("终点上级组织", "to_parent"), ("登记方向", "direction"),
+            ("局点 ID", "site_id"), ("区间 ID", "segment_id"), ("起点站 ID", "from_org_id"), ("终点站 ID", "to_org_id"),
+        ),
+        "vehicles": (
+            ("列车/车辆编号", "fleet_code"), ("所属车辆段/停车场", "home_name"),
+            ("局点 ID", "site_id"), ("车辆 ID", "vehicle_id"), ("归属组织 ID", "home_org_id"),
+        ),
     }
-    if category not in headers:raise ValueError("invalid rail base-data export category")
-    keys={
-        "stations":("name","parent_name"),"segments":("from_station","from_parent","to_station","to_parent","direction"),"vehicles":("fleet_code","home_name"),
-    }
+    if category not in columns:
+        raise ValueError("invalid rail base-data export category")
+    fields = columns[category]
+
     def cell(value):
         value="" if value is None else str(value)
         return "'"+value if value.startswith(("\t","\r","\n")) or value.lstrip().startswith(("=","+","-","@")) else value
     output=StringIO(newline="")
     writer=csv.writer(output,quoting=csv.QUOTE_ALL)
-    writer.writerow(("局点",*headers[category]))
-    for row in data[category]:writer.writerow([cell(data["site_name"]),*[cell(row[key]) for key in keys[category]]])
+    writer.writerow(["局点", *(label for label, _ in fields)])
+    for row in data[category]:
+        values = row | {"site_id": site.site_id}
+        writer.writerow([cell(data["site_name"]), *(cell(values[key]) for _, key in fields)])
     payload=output.getvalue().encode("utf-8-sig")
     if len(payload)>8*1024*1024:raise ValueError("rail base-data export exceeds 8 MiB")
     return payload

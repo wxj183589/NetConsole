@@ -56,8 +56,8 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
             rows=list(csv.reader(StringIO(export.content.decode("utf-8-sig"))))
             assert rows[0][0]=="局点" and rows[1][0]=="test primary"
             if category=="stations":assert "非站序" in rows[0][1]
-            if category=="segments":assert rows[1][1:]==["A","line","B","line","UP"]
-            if category=="vehicles":assert rows[1][1:]==["Train-A-corrected",""]
+            if category=="segments":assert rows[1][1:6]==["A","line","B","line","UP"]
+            if category=="vehicles":assert rows[1][1:3]==["Train-A-corrected",""]
         assert c.get(path+"/export",params=scope|{"category":"history"},headers=headers).status_code==400
         assert c.get(path+"/export",params=scope|{"category":"vehicles","path":"anything"},headers=headers).status_code==409
         station = old["stations"][0]
@@ -73,6 +73,48 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
     with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
         assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
     assert all(p.read_bytes()==raw for p,raw in other.items())
+
+def test_native_rail_csv_keeps_exact_static_identity(admitted):  # noqa: F811
+    owner = admitted.owner
+    station, endpoint, depot, segment, vehicle = range(2**53 + 1, 2**53 + 6)
+
+    def prepare(site):
+        with closing(site._open("static", writable=True)) as db, db:
+            db.executemany("INSERT INTO organizations(org_id, parent_org_id, kind, name) VALUES (?,?,?,?)", [
+                (station, admitted.line, "station", "同名站"),
+                (endpoint, admitted.line, "station", "同名站"),
+                (depot, admitted.line, "depot", "同名站"),
+            ])
+            db.execute("INSERT INTO rail_segments VALUES (?,?,?,?)", (segment, station, endpoint, "UP"))
+            db.execute("INSERT INTO vehicles VALUES (?,?,?)", (vehicle, "=Train", depot))
+
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        writer.mutate(prepare)
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    expected = {
+        "stations": (["站点 ID", "上级组织 ID"], [(station, admitted.line), (endpoint, admitted.line)]),
+        "segments": (["区间 ID", "起点站 ID", "终点站 ID"], [(segment, station, endpoint)]),
+        "vehicles": (["车辆 ID", "归属组织 ID"], [(vehicle, depot)]),
+    }
+    static_path = admitted.site.directory / "static.sqlite3"
+    static_before_export = static_path.read_bytes()
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        for category, (columns, identities) in expected.items():
+            response = client.get("/api/v2/integer/catalog/rail-base-data/export",
+                                  params=scope | {"category": category}, headers=headers)
+            assert response.status_code == 200, response.text
+            rows = list(csv.reader(StringIO(response.content.decode("utf-8-sig"))))
+            width = len(columns) + 1
+            assert rows[0][-width:] == ["局点 ID", *columns]
+            assert [row[-width:] for row in rows[1:]] == [["8", *map(str, ids)] for ids in identities]
+            if category == "vehicles":
+                assert rows[1][1:3] == ["'=Train", "同名站"]
+    assert static_path.read_bytes() == static_before_export
+
 
 def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted):  # noqa: F811
     owner=admitted.owner
