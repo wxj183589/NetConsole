@@ -350,7 +350,7 @@ class TracksideOpticalParentService:
                     fresh = self._repository.read_parent_journal(site, parent.parent_task_id)
                     current = self._repository.finish_pending_child(
                         site, parent.parent_task_id, child.child_ref,
-                        expected_revision=fresh.revision, outcome="FAILED",
+                        expected_revision=fresh.revision, outcome="CANCELLED" if fresh.cancel_intent else "FAILED",
                     )
                     continue
             if len(admitted) != 1:

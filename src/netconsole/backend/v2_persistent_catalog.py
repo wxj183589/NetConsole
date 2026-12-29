@@ -1174,6 +1174,9 @@ def open_v2_persistent_catalog(
                 quick_ping_stopping.set()
             syslog_stopping.set()
             actions = []
+            trackside_parent_stop = getattr(app.state, "request_trackside_parent_shutdown", None)
+            if trackside_parent_stop is not None:
+                actions.append(("trackside_parent", trackside_parent_stop))
             if runtime_quick_ping_batch is not None:
                 actions.append(("quick_ping_batch", runtime_quick_ping_batch.request_shutdown))
             actions.append(("heartbeat", heartbeat_owner.request_shutdown))

@@ -172,10 +172,12 @@ def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypa
     path = "/api/v2/integer/catalog/fit-ap-optical/parent"
     entered = Event()
     release = Event()
+    calls = []
     to_thread = route.asyncio.to_thread
 
     async def pause_before_native_work(function, *args):
         if function.__name__ == paused_worker:
+            calls.append(args)
             entered.set()
             assert await to_thread(release.wait, 5)
         return await to_thread(function, *args)
@@ -193,6 +195,12 @@ def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypa
                 parent = started.json()["parent_task_id"]
 
             assert entered.wait(timeout=2)
+            if parent is not None:
+                replay = client.post(
+                    f"{path}/start", params=product.parent_scope,
+                    headers=product.headers | {"Idempotency-Key": "d" * 32}, json={"role": "PRIMARY"},
+                )
+                assert replay.status_code == 202 and replay.json()["parent_task_id"] == parent
             stopped = client.post("/api/v2/integer/unattended/stop", params=product.stop_scope, headers=product.headers)
             assert stopped.status_code == 202, stopped.text
             assert stopped.json()["state"] == "DRAIN_PENDING"
@@ -204,10 +212,12 @@ def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypa
             assert rejected.status_code == 409, rejected.text
             if parent is not None:
                 scope = product.parent_scope | {"parent_task_id": parent}
-                cancelled = client.post(f"{path}/stop", params=scope, headers=product.headers)
-                assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
-                status = client.get(f"{path}/status", params=scope, headers=product.headers)
-                assert status.status_code == 200 and status.json()["parent_task_id"] == parent
+                with closing(product.site._open("tasks")) as db:
+                    assert db.execute(
+                        "SELECT cancel_intent FROM parent_task_journals WHERE parent_task_id=?", (int(parent),),
+                    ).fetchone() == (1,)
+                readback = client.get(f"{path}/status", params=scope, headers=product.headers)
+                assert readback.status_code == 200 and readback.json()["status"] == "cancel_requested"
         finally:
             release.set()
 
@@ -217,6 +227,13 @@ def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypa
             sleep(0.01)
             result = product.app.state.probe_owned_shutdown()
         assert result == "closed"
+        assert len(calls) == 1
+        if parent is not None:
+            readback = client.get(f"{path}/status", params=scope, headers=product.headers)
+            assert readback.status_code == 200, readback.text
+            assert readback.json()["parent_task_id"] == parent
+            assert readback.json()["status"] == "cancelled"
+            assert {row["state"] for row in readback.json()["items"]} == {"cancelled"}
     with closing(product.site._open("tasks")) as db:
         assert db.execute("SELECT COUNT(*) FROM parent_task_journals").fetchone() == (int(parent is not None),)
         assert db.execute("SELECT COUNT(*) FROM parent_child_attempts").fetchone() == (0,)
@@ -610,7 +627,7 @@ def test_parent_reads_ac_raw_while_close_remains_unconfirmed(ordinary, monkeypat
     response = client.post(f"{base}/stop", params=stop_scope)
     assert response.status_code == 200, response.text
     uncertain = response.json()
-    assert uncertain["status"] == "running"
+    assert uncertain["status"] == "drain_unconfirmed"
     ac_item = next(row for row in uncertain["items"] if row["kind"] == "AC_RESOURCES")
     assert ac_item["state"] == "drain_unconfirmed"
     assert (ac_item["task_id"], ac_item["session_id"], ac_item["fact_count"], ac_item["raw_receipt_sha256"]) == (
@@ -631,8 +648,9 @@ def test_parent_reads_ac_raw_while_close_remains_unconfirmed(ordinary, monkeypat
     assert read_collection_task(view, newer.task_id).state == "ADMITTED"
 
 
-@pytest.mark.parametrize("with_raw", [False, True], ids=["before-capture", "after-capture"])
-def test_parent_keeps_live_ac_scheduler_reservation_until_close(catalog_parent, monkeypatch, with_raw):
+@pytest.mark.parametrize("with_raw,unified", [(False, False), (True, False), (True, True)],
+                         ids=["before-capture", "after-capture", "unified-stop"])
+def test_parent_keeps_live_ac_scheduler_reservation_until_close(catalog_parent, monkeypatch, with_raw, unified):
     from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
     from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
@@ -727,6 +745,36 @@ def test_parent_keeps_live_ac_scheduler_reservation_until_close(catalog_parent, 
             assert history.outcome == "DRAIN_UNCONFIRMED" and history.fact_count is None
             stale = client.post(f"{base}/stop", params=scope | {"requested_launch_id": "0" * 32}, headers=product.headers)
             assert stale.status_code == 409
+            if unified:
+                def stop_launch():
+                    return client.post("/api/v2/integer/unattended/stop", params=product.stop_scope, headers=product.headers)
+
+                pending = stop_launch()
+                assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                assert scheduler.owns_parked_device(device_key, parked)
+                with closing(site._open("tasks")) as db:
+                    assert db.execute(
+                        "SELECT cancel_intent FROM parent_task_journals WHERE parent_task_id=?",
+                        (int(scope["parent_task_id"]),),
+                    ).fetchone() == (1,)
+                close_confirmed.set()
+                deadline = monotonic() + 5
+                while pending.status_code == 202 and monotonic() < deadline:
+                    pending = stop_launch()
+                    if pending.status_code == 202:
+                        sleep(0.01)
+                assert pending.status_code == 200 and pending.json()["state"] == "DRAINED", pending.text
+                settled = client.get(f"{base}/status", params=scope, headers=product.headers)
+                assert settled.status_code == 200 and ac_item(settled.json())["state"] == "failed"
+                assert not scheduler.owns_parked_device(device_key, parked)
+                assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0 and runtime.collector_guard_drained
+                with runtime.hold_site() as (native, _, __):
+                    final_history = read_collection_history_task(native, task_id)
+                    assert (final_history.outcome, final_history.raw_receipt_sha256) == ("FAILED", history.raw_receipt_sha256)
+                    assert read_collection_raw_evidence(native, task_id) == (final_history, payload, receipt)
+                    assert read_fit_ap_resource_current(native, ac_id=ac, address_id=address) == before_current
+                assert calls == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
+                return
             pending = client.post(f"{base}/stop", params=scope, headers=product.headers)
             assert (pending.status_code, scheduler.owns_parked_device(device_key, parked),
                     scheduler.budget_snapshot()["reserved_raw_bytes"] > 0) == (200, True, True), pending.text

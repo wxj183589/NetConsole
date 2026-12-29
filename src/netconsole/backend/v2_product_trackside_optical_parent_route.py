@@ -228,8 +228,14 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
             "ac_id": (str(identity.resource_id) if kind == "FIT_AP_OPTICAL" else
                         str(identity.target_id) if kind == "AC_RESOURCES" else None),
         })
-    aggregate = {**_TERMINAL_STATES, "PENDING": "preparing", "RUNNING": "running",
-                 "CANCEL_REQUESTED": "cancel_requested", "DRAIN_UNCONFIRMED": "drain_unconfirmed"}.get(parent.aggregate_state, "preparing")
+    aggregate = _TERMINAL_STATES.get(parent.aggregate_state)
+    if aggregate is None:
+        if any(item["state"] == "drain_unconfirmed" for item in items):
+            aggregate = "drain_unconfirmed"
+        elif parent.cancel_intent:
+            aggregate = "cancel_requested"
+        else:
+            aggregate = "running" if parent.aggregate_state == "RUNNING" else "preparing"
     summary = {key: sum(row[key] for row in by_kind.values()) for key in ("total", "completed", "failed", "cancelled", "active")}
     summary["by_kind"] = by_kind
     return {
@@ -261,6 +267,7 @@ def install_persistent_trackside_optical_parent_route(
     lifetime_lock = Lock()
     starts_in_progress = 0
     dispatch_tasks: set[asyncio.Task] = set()
+    owned_parents: set[int] = set()
     recovery_task: asyncio.Task | None = None
 
     @contextmanager
@@ -299,7 +306,7 @@ def install_persistent_trackside_optical_parent_route(
         try:
             with held_site() as journal_site:
                 parent = read_parent_journal(journal_site, parent_task_id)
-                if parent.site_id != journal_site.site_id:
+                if parent.site_id != journal_site.site_id or launch_stopping():
                     return
                 scope = parent.restore_scope()
                 request_sequence = 0
@@ -312,9 +319,12 @@ def install_persistent_trackside_optical_parent_route(
                     request_sequence += 1
                     return value
 
-                service.start_pending(
+                parent, _ = service.start_pending(
                     journal_site, parent, scope, request_id_factory=next_request_id,
                 )
+                if parent.aggregate_state in _TERMINAL_STATES:
+                    with lifetime_lock:
+                        owned_parents.discard(parent_task_id)
         except Exception:
             # The durable parent and owner attempt remain the source of truth.
             # Startup recovery reconciles exact admitted owners without replay.
@@ -351,10 +361,36 @@ def install_persistent_trackside_optical_parent_route(
             if not launch_stopping():
                 recovery_task = asyncio.create_task(asyncio.to_thread(recover_unfinished_parents))
 
+    def request_parent_shutdown() -> None:
+        with lifetime_lock:
+            parent_ids = tuple(owned_parents)
+        if parent_ids:
+            with held_site() as journal_site:
+                for parent_id in parent_ids:
+                    with journal_site.transaction_guard():
+                        parent = read_parent_journal(journal_site, parent_id)
+                        if parent.aggregate_state not in _TERMINAL_STATES and not parent.cancel_intent:
+                            request_parent_cancel(journal_site, parent_id, expected_revision=parent.revision)
+
     def parent_work_drained() -> bool:
         with lifetime_lock:
-            return (not starts_in_progress and not dispatch_tasks
-                    and (recovery_task is None or recovery_task.done()))
+            if starts_in_progress or dispatch_tasks or (recovery_task is not None and not recovery_task.done()):
+                return False
+            parent_ids = tuple(owned_parents)
+        if not launch_stopping() or not parent_ids:
+            return True
+        with held_site() as journal_site:
+            for parent_id in parent_ids:
+                parent = read_parent_journal(journal_site, parent_id)
+                if parent.aggregate_state not in _TERMINAL_STATES:
+                    if not parent.cancel_intent:
+                        return False
+                    parent = service.cancel(journal_site, parent_id, request_cancel=False)
+                if parent.aggregate_state in _TERMINAL_STATES:
+                    with lifetime_lock:
+                        owned_parents.discard(parent_id)
+        with lifetime_lock:
+            return not owned_parents
 
     def forget_dispatch(task: asyncio.Task) -> None:
         with lifetime_lock:
@@ -369,6 +405,7 @@ def install_persistent_trackside_optical_parent_route(
 
     app.router.add_event_handler("startup", schedule_startup_recovery)
     app.router.add_event_handler("shutdown", drain_dispatch_tasks)
+    app.state.request_trackside_parent_shutdown = request_parent_shutdown
 
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)
     async def start(request: Request, response: Response, selector: OpticalParentSelector = Body(...), site_id: str = Query(...), requested_launch_id: str = Query(...), idempotency_key: str = Header(..., alias="Idempotency-Key")):
@@ -398,14 +435,15 @@ def install_persistent_trackside_optical_parent_route(
                 )
                 parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
                 start_revision = parent.revision
-                # Persist the complete frozen parent first, then let Starlette send
-                # the 202 response before dispatching any child owner.
-                task = asyncio.create_task(asyncio.to_thread(
-                    dispatch_parent, parent.parent_task_id, start_revision,
-                ))
                 with lifetime_lock:
-                    dispatch_tasks.add(task)
-                task.add_done_callback(forget_dispatch)
+                    if parent.aggregate_state == "PENDING" and parent.parent_task_id not in owned_parents:
+                        owned_parents.add(parent.parent_task_id)
+                        # Starlette sends the 202 before dispatching any child owner.
+                        task = asyncio.create_task(asyncio.to_thread(
+                            dispatch_parent, parent.parent_task_id, start_revision,
+                        ))
+                        dispatch_tasks.add(task)
+                        task.add_done_callback(forget_dispatch)
                 return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except HTTPException:
             raise
@@ -477,6 +515,9 @@ def install_persistent_trackside_optical_parent_route(
                 if parent.site_id != native_site.site_id:
                     raise HTTPException(404, detail="parent task not found")
                 parent = service.cancel(native_site, parent.parent_task_id)
+                if parent.aggregate_state in _TERMINAL_STATES:
+                    with lifetime_lock:
+                        owned_parents.discard(parent.parent_task_id)
                 return _wire(parent, read_parent_children(native_site, parent.parent_task_id), launch_id, static_site)
         except (KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc

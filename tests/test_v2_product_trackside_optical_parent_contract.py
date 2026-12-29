@@ -261,15 +261,25 @@ def test_parent_start_uses_one_atomic_admission_and_records_exact_terminal_recei
     assert results[0].raw_receipt_sha256 == "b" * 64
 
 
-def test_parent_pre_admission_failure_terminalizes_without_inventing_owner():
-    repository, adapter = _FakeRepository(), _FakeAdapter(fail_before_admit=True)
+@pytest.mark.parametrize("cancel_during_preparation", [False, True])
+def test_parent_pre_admission_failure_terminalizes_without_inventing_owner(cancel_during_preparation):
+    repository = _FakeRepository()
+
+    class Adapter(_FakeAdapter):
+        def prepare_parent_child_target(self, **kwargs):
+            if cancel_during_preparation:
+                repository.request_parent_cancel(None, repository.parent.parent_task_id, expected_revision=0)
+            return super().prepare_parent_child_target(**kwargs)
+
+    adapter = Adapter(fail_before_admit=True)
     parent, results = _parent_service(repository, adapter).start_pending(
         SimpleNamespace(site_id=1), repository.parent, "frozen-scope", request_id_factory=lambda: "d" * 32,
     )
     assert not results
     assert adapter.dispatched == 0
-    assert repository.calls == [("finish-pending", "FAILED", 0)]
-    assert parent.aggregate_state == "FAILED"
+    outcome = "CANCELLED" if cancel_during_preparation else "FAILED"
+    assert repository.calls == [("finish-pending", outcome, int(cancel_during_preparation))]
+    assert parent.aggregate_state == outcome
 
 
 def test_parent_dispatch_failure_does_not_strand_independent_pending_child():
