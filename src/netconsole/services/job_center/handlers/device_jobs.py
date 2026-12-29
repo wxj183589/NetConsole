@@ -15,7 +15,6 @@ from netconsole.services.device_task_service import DEVICE_TASK_TYPE, run_device
 device_csv_import = run_device_csv_import
 device_list_page = legacy_handler(legacy_tasks._device_list_page)
 device_object_history_page = legacy_handler(legacy_tasks._device_object_history_page)
-device_detail_load_all = legacy_handler(legacy_tasks._device_detail_load_all)
 device_mutation = legacy_handler(legacy_tasks._device_mutation)
 device_lookup = legacy_handler(legacy_tasks._device_lookup)
 device_group_refresh = legacy_handler(legacy_tasks._device_group_refresh)
@@ -28,7 +27,6 @@ HANDLERS = {
     "device_csv_import": device_csv_import,
     "device_list_page": device_list_page,
     "device_object_history_page": device_object_history_page,
-    "device_detail_load_all": device_detail_load_all,
     "device_mutation": device_mutation,
     "device_lookup": device_lookup,
     "device_group_refresh": device_group_refresh,

@@ -7,9 +7,9 @@
 | 项目 | 当前事实 |
 | --- | --- |
 | Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1491 行、55 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 38 个仍保留的 `job.task_type` 分支 |
+| Legacy 分支 | `run_background_task` 中 37 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 35 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 34 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
 | 本表覆盖 | 40 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
@@ -51,6 +51,8 @@ W055 退役无消费者的 `trackside_fit_ap_detail_resolve`：全仓没有正�
 
 W056 退役无消费者的 `trackside_device_detail_resolve`：全仓没有正式 Renderer、IPC、API、动态任务生产者或测试配置引用；V2 设备目录、整数身份 Catalog 和 `DeviceManagementInventory` 已提供正式设备详情读取链。旧 `rail_transit_jobs` Registry 项及 legacy 分支/helper 已删除。
 
+W057 退役无消费者的 `device_detail_load_all`：全仓只有旧 `device_jobs` Registry 与 legacy dispatch 引用，没有正式 Renderer、IPC、API、动态任务生产者或测试配置消费者；V2 `getIntegerInventoryDetail`、`DeviceManagementInventory` 和设备详情 Application/Query Service 已提供正式读取链。旧 `device_jobs` Registry 项、legacy 分支/helper 已删除。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -91,7 +93,6 @@ W056 退役无消费者的 `trackside_device_detail_resolve`：全仓没有正�
 | `mesh_log_import` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 原始 MESH 日志导入、解析和映射 shadow | HIGH |
 | `mesh_derived_rebuild` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 派生分析库重建 | HIGH |
 | `online_mr_report_export` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR parsed 数据导出 | HIGH |
-| `device_detail_load_all` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备详情资料本地读取 | LOW |
 | `fit_ap_detail_load` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | FIT-AP 详情读取 | LOW |
 | `online_mr_collection_devices_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线采集设备范围刷新 | HIGH |
 | `online_mr_mark_stale_sessions` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR 会话过期标记 | HIGH |
