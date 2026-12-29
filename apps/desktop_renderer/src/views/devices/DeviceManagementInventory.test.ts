@@ -2050,6 +2050,23 @@ describe('mature inventory write authorization', () => {
     expect(wrapper.text()).toContain('未执行写入')
     wrapper.unmount()
   })
+  it.each([0, 1])('stops ID-only retirement when exact authorization takes over after %i writes', async completed => {
+    batchFixture()
+    m.retireSelection.mockReset()
+    const wrapper = open(); await flushPromises()
+    try {
+      if (completed) m.ready.mockResolvedValueOnce(ready)
+      m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true,
+        device_retire_enabled: true, device_batch_retire_enabled: true })
+      await chooseBatch(wrapper)
+      expect(m.retire.mock.calls).toEqual(completed ? [['8', highId]] : [])
+      expect(m.retireSelection).not.toHaveBeenCalled()
+      expect(wrapper.get('[aria-label="已选设备操作"]').text()).toContain(`已选 ${2 - completed} 台`)
+      expect(wrapper.text()).toContain(`已核验退役 ${completed} 台`)
+      expect(wrapper.text()).toContain('退役权限已变化，请刷新后按当前权限重新确认。')
+      expect(m.success).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
   it.each(['success', 'write-failure', 'readback-failure'])('removes only confirmed cross-page retirements, outcome=%s', async outcome => {
     batchFixture()
     const partial = outcome !== 'success'

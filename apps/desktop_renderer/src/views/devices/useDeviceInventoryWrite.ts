@@ -495,8 +495,6 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     }
   }
 
-  // Native API supports individually confirmed retirement, not an atomic batch.
-  // Freeze selection before confirmation; never retry an uncertain write.
   async function retireBatch(rows: InventoryDevice[]) {
     if (!capability.value.retire || busy.value || rows.length < 2 || rows.length > 100 || rows.some(row => row.retired)) return
     if(batchRetireAtomicAllowed.value)return await batchEdit(rows,null,"",true) ? rows.map(row => identity(row.device_id)) : []
@@ -511,6 +509,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     const completedIds: string[] = []
     let stopped = false
     let dispatched = false
+    let recoveryMessage = '请刷新核对，不要重复提交。'
     try {
       if (!await confirm({ type: 'WARNING', title: '批量退役设备',
         message: `确定逐项退役所选 ${selection.length} 台设备？
@@ -536,6 +535,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) {
           throw new Error('当前运行范围未授权退役')
         }
+        if (metadataOnly.value || batchRetireAtomicAllowed.value) {
+          recoveryMessage = '退役权限已变化，请刷新后按当前权限重新确认。'
+          throw new Error('当前运行范围未授权逐项退役')
+        }
         dispatched = true
         const result = await retireIntegerCatalogDevice(site, row.id)
         if (!active(site, launch, stamp)) return
@@ -555,7 +558,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       stopped = true
       if (!active(site, launch, stamp)) return
       const name = selection[completed]?.name
-      batchRetireSummary.value = `已核验退役 ${completed} 台；${name ? `「${name}」` : '下一台设备'}${dispatched ? '结果未确认' : '校验失败（未执行写入）'}；未执行后续 ${selection.length - completed - (name ? 1 : 0)} 台。请刷新核对，不要重复提交。`
+      batchRetireSummary.value = `已核验退役 ${completed} 台；${name ? `「${name}」` : '下一台设备'}${dispatched ? '结果未确认' : '校验失败（未执行写入）'}；未执行后续 ${selection.length - completed - (name ? 1 : 0)} 台。${recoveryMessage}`
       ElMessage.warning(batchRetireSummary.value)
     } finally {
       if (active(site, launch, stamp)) {
