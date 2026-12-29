@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.repositories import v2_history_location_devices, v2_persistent_rail_placement
 from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
 
 
@@ -95,6 +96,69 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
 
 
     assert all(p.read_bytes()==old for p,old in untouched.items())
+
+
+def test_retired_stations_do_not_consume_active_location_capacity(admitted, monkeypatch):
+    monkeypatch.setattr(v2_history_location_devices, "_MAX_CHOICES", 2)
+    monkeypatch.setattr(v2_persistent_rail_placement, "_MAX", 2)
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        retired = session.mutate(lambda site: site.register_organization("Retired", "station", admitted.line))
+        session.mutate(lambda site: site.retire_unused_organization(
+            retired, expected_name="Retired", expected_kind="station", expected_parent_id=admitted.line,
+        ), organization_retirement=True)
+        start = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        end = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        ap = session.mutate(lambda site: site.save_device(
+            "AP1", kind="fit_ap", org_id=start, primary_address="192.0.2.31",
+        ))
+
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    placement = "/api/v2/integer/catalog/rail-placement"
+    locations = "/api/v2/integer/history-index/locations"
+    devices = "/api/v2/integer/history-index/location-devices"
+    nonstatic = {file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")
+                 if file.name != "static.sqlite3"}
+    pair = {"from_org_id": str(start), "to_org_id": str(end), "direction": "UP"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        engineering = client.get(placement, params=scope, headers=headers)
+        history = client.get(locations, params=scope, headers=headers)
+        retired_pair = client.post(f"{placement}/segments", params=scope, headers=headers,
+                                   json=pair | {"from_org_id": str(retired)})
+        registered = client.post(f"{placement}/segments", params=scope, headers=headers, json=pair)
+        assert (engineering.status_code, history.status_code, retired_pair.status_code, registered.status_code) == (
+            200, 200, 400, 200,
+        )
+        active = [{"org_id": start, "name": "A"}, {"org_id": end, "name": "B"}]
+        assert engineering.json()["stations"] == history.json()["stations"] == active
+
+        segment = registered.json()["segment_id"]
+        linked = client.put(placement, params=scope, headers=headers,
+                            json={"device_id": str(ap), "segment_id": str(segment)})
+        assert linked.status_code == 200, linked.text
+        interval = client.get(devices, params=scope | {"kind": "SEGMENT", "location_id": str(segment)}, headers=headers)
+        assert interval.status_code == 200, interval.text
+        assert [item["device_id"] for item in interval.json()["items"]] == [ap]
+
+        with owner.metadata_writer().open(runtime=owner) as session:
+            extra = session.mutate(lambda site: site.register_organization("C", "station", admitted.line))
+        assert client.get(placement, params=scope, headers=headers).status_code == 503
+        assert client.get(locations, params=scope, headers=headers).status_code == 503
+        too_many = client.post(f"{placement}/segments", params=scope, headers=headers,
+                               json=pair | {"to_org_id": str(extra)})
+        assert too_many.status_code == 400
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT name FROM organizations WHERE org_id=?", (retired,)).fetchone() == ("Retired",)
+        assert db.execute("SELECT org_id FROM organization_retirements").fetchall() == [(retired,)]
+        assert db.execute("SELECT fit_ap_id,segment_id FROM fit_ap_segments").fetchall() == [(ap, segment)]
+        assert db.execute("SELECT from_org_id,to_org_id FROM rail_segments").fetchall() == [(start, end)]
+    assert all(file.read_bytes() == before for file, before in nonstatic.items())
 
 
 def test_rail_placement_replace_and_remove_exact_references(admitted):
