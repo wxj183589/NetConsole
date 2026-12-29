@@ -667,9 +667,9 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 raise PermissionError("configuration group owns the operation")
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_batch_target(self,device_id,address_id,request_id):
+    def prepare_batch_target(self, device_id, address_id, request_id, *, expected_target):
         with self._lock:
-            scope=super().prepare(device_id,address_id,request_id)
+            scope = super().prepare(device_id, address_id, request_id, expected_target=expected_target)
             return scope,self._get(request_id,device_id,address_id).owner
 
     def request_shutdown(self):
@@ -691,9 +691,9 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
 
     operations = frozenset(_CONFIG_READ_TARGETS)
 
-    def _make_owner(self, device_id, address_id):
+    def _make_owner(self, device_id, address_id, *, expected_target=None):
         runtime = self._admission
-        preview = runtime.preview_target(device_id,address_id)
+        preview = expected_target if expected_target is not None else runtime.preview_target(device_id, address_id)
         diagnostic = self.operation == "DEVICE_DIAGNOSTIC"
         supported_kinds, operation_directory = _CONFIG_READ_TARGETS[self.operation]
         if preview.kind not in supported_kinds:
