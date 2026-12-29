@@ -37,11 +37,20 @@ def prior_closed(monkeypatch,request):
                  "root_volume_id":env.receipt.root_volume_id,"root_file_id":env.receipt.root_file_id,
                  "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
     online_mr = request.param in {"online-mr-primary", "online-mr-additive"}
+    reporter_role = request.param in {"reporter-role-primary", "reporter-role-additive"}
+    if reporter_role:
+        prior_fact = (11, 12, 1, 13, 1, "UDP", "192.0.2.9", 514, 1797897600000000000,
+                      24, "a"*64, "c"*64, "fixture", "PARSED", "RFC5424", 14, "WMESH/MESH_LINKUP",
+                      None, None, 1, 1, "MAPPED")
+        with sqlite3.connect(source.directory / "history.sqlite3") as db:
+            for _, _, _, ddl in f._FORMAL_SYSLOG_SCHEMA["history"]:
+                db.execute(ddl)
+            db.execute("INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", prior_fact)
     if online_mr:
         with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
             db.execute("DROP TABLE mr_online_session_rounds")
             db.execute("DROP TABLE mr_online_sessions")
-    if request.param is True or request.param == "online-mr-additive":
+    if request.param is True or request.param in {"online-mr-additive", "reporter-role-additive"}:
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
         (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
@@ -94,6 +103,7 @@ def prior_closed(monkeypatch,request):
     capability=("MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else
                 "QUICK_PING_HISTORY_SCHEMA_V1" if request.param=="quick-ping" else
                 "MR_ONLINE_SESSION_SCHEMA_V1" if online_mr else
+                "SYSLOG_REPORTER_ROLE_SCHEMA_V1" if reporter_role else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
@@ -225,4 +235,48 @@ def test_explicit_online_mr_upgrade_preserves_cold_data_and_requires_verified_cl
         assert (target / name).read_bytes() == content
         assert ((env.source.directory / name).read_bytes() != content) == (name == "tasks.sqlite3")
     assert (target / "raw/capture.sealed").read_bytes() == (env.source.directory / "raw/capture.sealed").read_bytes()
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
+
+
+@pytest.mark.parametrize(("prior_closed", "rollback"), [
+    ("reporter-role-primary", False), ("reporter-role-additive", False), ("reporter-role-primary", True),
+], indirect=["prior_closed"])
+def test_explicit_syslog_reporter_role_upgrade_preserves_prior_facts(prior_closed, rollback, monkeypatch):
+    from netconsole.repositories.v2_config_snapshot_schema import syslog_reporter_role_schema_upgrade_needed
+
+    env, receipt, action = prior_closed
+    source = env.source.directory
+    reopened = _ReadOnlySite(source, receipt.site_id, Event())
+    assert action.capability == "SYSLOG_REPORTER_ROLE_SCHEMA_V1"
+    assert syslog_reporter_role_schema_upgrade_needed(reopened)
+    target = action.destination.parent / action.destination.name
+    before = {p.name: p.read_bytes() for p in source.glob("*.sqlite3")}
+    with sqlite3.connect(source / "history.sqlite3") as db:
+        facts = db.execute("SELECT * FROM syslog_facts").fetchall()
+    assert len(facts) == 1
+    assert launch.consume_product_native_launch(env.selection, receipt) == _LAUNCH
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection, receipt, _LAUNCH)
+    if rollback:
+        original = upgrade.upgrade_stopped_config_schema
+
+        def force_rollback(site, *, backup_root, recheck_stopped, capability):
+            pins = iter((True, False))
+            return original(site, backup_root=backup_root, recheck_stopped=lambda: next(pins), capability=capability)
+
+        monkeypatch.setattr(upgrade, "upgrade_stopped_config_schema", force_rollback)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action) == (
+        "rolled_back" if rollback else "upgraded"
+    )
+    assert syslog_reporter_role_schema_upgrade_needed(reopened) is rollback
+    for name, content in before.items():
+        assert (target / name).read_bytes() == content
+        assert ((source / name).read_bytes() != content) == (name == "history.sqlite3" and not rollback)
+    assert (target / "raw/capture.sealed").read_bytes() == (source / "raw/capture.sealed").read_bytes()
+    with sqlite3.connect(source / "history.sqlite3") as db:
+        assert db.execute("SELECT * FROM syslog_facts").fetchall() == facts
+        if not rollback:
+            assert db.execute("SELECT * FROM syslog_reporter_roles").fetchall() == []
     upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)

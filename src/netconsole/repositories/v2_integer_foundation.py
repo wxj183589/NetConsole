@@ -752,6 +752,17 @@ _SYSLOG_UNASSOCIATED_RANGE_DDL = (
 )
 _SYSLOG_BY_SEGMENT_DDL = "CREATE INDEX syslog_facts_segment ON syslog_facts(session_id,raw_stream_id,segment_id,sequence)"
 _SYSLOG_ADDRESS_LOOKUP_DDL = "CREATE INDEX syslog_management_addr_lookup ON management_addresses(address)"
+_SYSLOG_REPORTER_ROLE_DDL = """CREATE TABLE syslog_reporter_roles (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    raw_stream_id INTEGER NOT NULL CHECK(raw_stream_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    PRIMARY KEY(session_id, raw_stream_id, sequence),
+    FOREIGN KEY(session_id, raw_stream_id, sequence) REFERENCES syslog_facts(session_id, raw_stream_id, sequence)
+) STRICT, WITHOUT ROWID"""
 _FORMAL_SYSLOG_SCHEMA = {
     "static": (("index", "syslog_management_addr_lookup", "management_addresses", _SYSLOG_ADDRESS_LOOKUP_DDL),),
     "history": (
@@ -759,6 +770,13 @@ _FORMAL_SYSLOG_SCHEMA = {
         ("index", "syslog_facts_segment", "syslog_facts", _SYSLOG_BY_SEGMENT_DDL),
     ),
 }
+
+
+def _syslog_reporter_role_schema_present(connection: sqlite3.Connection) -> bool:
+    if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='syslog_reporter_roles'").fetchone() is None:
+        return False
+    _verify_exact_table(connection, "syslog_reporter_roles", _SYSLOG_REPORTER_ROLE_DDL, "Syslog reporter role")
+    return True
 
 
 def _verify_formal_syslog_schema(connection: sqlite3.Connection, domain: str) -> None:
@@ -2516,6 +2534,7 @@ def _build_integer_site(
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
                 if domain == "history":
+                    connection.execute(_SYSLOG_REPORTER_ROLE_DDL)
                     connection.execute(_SYSLOG_HISTORY_RANGE_DDL)
                     connection.execute(_SYSLOG_SITE_RANGE_DDL)
                     connection.execute(_SYSLOG_UNASSOCIATED_RANGE_DDL)

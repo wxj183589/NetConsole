@@ -393,6 +393,13 @@ test('Product schema upgrade requires a valid capability and confirmed close', a
     { name: 'withholds Online MR session upgrade confirmation without the closed receipt',
       fields: { mr_online_session_schema_upgrade: true }, closed: false,
       method: 'prepareMrOnlineSessionSchemaUpgrade', capability: 'MR_ONLINE_SESSION_SCHEMA_V1' },
+    { name: 'rejects non-boolean Syslog reporter role upgrade', fields: { syslog_reporter_role_schema_upgrade: 'true' } },
+    { name: 'prepares the exact Syslog reporter role upgrade and confirms the clean close',
+      fields: { syslog_reporter_role_schema_upgrade: true }, closed: true,
+      method: 'prepareSyslogReporterRoleSchemaUpgrade', capability: 'SYSLOG_REPORTER_ROLE_SCHEMA_V1' },
+    { name: 'withholds Syslog reporter role upgrade confirmation without the closed receipt',
+      fields: { syslog_reporter_role_schema_upgrade: true }, closed: false,
+      method: 'prepareSyslogReporterRoleSchemaUpgrade', capability: 'SYSLOG_REPORTER_ROLE_SCHEMA_V1' },
   ]
   for (const { name, fields, closed, method = 'prepareConfigSaveForceSchemaUpgrade',
     capability = 'CONFIG_SAVE_FORCE_SCHEMA_V1' } of cases) {

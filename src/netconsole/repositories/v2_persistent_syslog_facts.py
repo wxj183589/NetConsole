@@ -1,12 +1,15 @@
 """Bounded formal Syslog Facts transactions under independently pinned stores."""
 
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 from ipaddress import ip_address
 import sqlite3
 import re
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema, _SYSLOG_SITE_RANGE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_UNASSOCIATED_RANGE_DDL
+from netconsole.repositories.v2_integer_foundation import (
+    _SYSLOG_SITE_RANGE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_UNASSOCIATED_RANGE_DDL,
+    _syslog_reporter_role_schema_present, _verify_formal_syslog_schema,
+)
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 _MAX_BATCH = 64
@@ -45,30 +48,58 @@ def _read_exact(db, key, base, *, required: bool) -> tuple[tuple, ...]:
     return rows
 
 
-def _map_approved_static(site, base, *, static_db=None) -> tuple[tuple, ...]:
+def _map_approved_static(base, db, *, reporter_sequences):
     by_ip = {}
-    result = []
-    with closing(site._open("static")) if static_db is None else nullcontext(static_db) as db:
-        if static_db is None:
-            db.execute("PRAGMA trusted_schema=OFF")
-            _verify_formal_syslog_schema(db, "static")
-        for row in base:
-            ip = str(ip_address(row[6]))
-            if ip not in by_ip:
-                candidates = db.execute(
-                    """SELECT d.device_id, a.address_id
-                       FROM management_addresses AS a INDEXED BY syslog_management_addr_lookup
-                       JOIN devices AS d USING(device_id)
-                       WHERE a.address=? AND d.retired=0 LIMIT 2""",
-                    (ip,),
-                ).fetchall()
-                if len(candidates) == 1:
-                    device, address = candidates[0]
-                    by_ip[ip] = (require_id(device), require_id(address), "MAPPED")
-                else:
-                    by_ip[ip] = (None, None, "AMBIGUOUS" if candidates else "UNMAPPED")
-            result.append((*row, *by_ip[ip]))
-    return tuple(result)
+    rows, reporter_roles = [], []
+    for row in base:
+        ip = str(ip_address(row[6]))
+        if ip not in by_ip:
+            candidates = db.execute(
+                """SELECT d.device_id, a.address_id, a.role
+                   FROM management_addresses AS a INDEXED BY syslog_management_addr_lookup
+                   JOIN devices AS d USING(device_id)
+                   WHERE a.address=? AND d.retired=0 LIMIT 2""",
+                (ip,),
+            ).fetchall()
+            if len(candidates) == 1:
+                device, address, role = candidates[0]
+                by_ip[ip] = (require_id(device), require_id(address), "MAPPED", role)
+            else:
+                by_ip[ip] = (None, None, "AMBIGUOUS" if candidates else "UNMAPPED", None)
+        device, address, mapping, role = by_ip[ip]
+        rows.append((*row, device, address, mapping))
+        if mapping == "MAPPED" and row[2] in reporter_sequences:
+            reporter_roles.append((*row[:3], device, address, row[11], role))
+    return tuple(rows), reporter_roles
+
+
+def _read_reporter_roles(db, rows):
+    roles = {}
+    for row in rows:
+        stored = db.execute(
+            """SELECT device_id,address_id,receipt_sha256,role FROM syslog_reporter_roles
+               WHERE session_id=? AND raw_stream_id=? AND sequence=?""", row[:3],
+        ).fetchone()
+        if stored is not None:
+            if stored[:3] != (*row[-3:-1], row[11]) or row[-1] != "MAPPED" or stored[3] not in ("PRIMARY", "BACKUP"):
+                raise ValueError("Syslog reporter role differs from the verified native Fact")
+            roles[row[:3]] = stored[3]
+    return roles
+
+
+def read_verified_native_syslog_reporter_roles(site, rows):
+    """The caller supplies only already reconciled native WMESH Facts from one held site."""
+    if not rows:
+        return {}
+    if not site.active() or len(rows) > 32:
+        raise PermissionError("bounded Syslog reporter role History lease required")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        roles = _read_reporter_roles(db, rows) if _syslog_reporter_role_schema_present(db) else {}
+    if not site.active():
+        raise PermissionError("Syslog reporter role History lease ended")
+    return roles
 
 
 def _read_verified_syslog_facts(site, base: tuple[tuple, ...], *, required=True) -> tuple[tuple, ...]:
@@ -91,22 +122,23 @@ def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, ma
             require_id(address)
         elif state not in {"UNMAPPED", "AMBIGUOUS"} or device is not None or address is not None:
             raise ValueError("invalid immutable imported Syslog mapping")
-    return _commit_verified_syslog_fact_plans(site, history, ((key, base, mapped_rows),))[0]
+    return _commit_verified_syslog_fact_plans(site, history, ((key, base, mapped_rows, ()),))[0]
 
 
-def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple[tuple, ...], ...], *, verify_capture_static):
+def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple[tuple, ...], ...], *,
+                                               verify_capture_static, reporter_sequences):
     """Publish a small contiguous local group only; peer mappings remain single-segment."""
     if type(bases) is not tuple or not 1 <= len(bases) <= NATIVE_SYSLOG_FACTS_GROUP:
         raise ValueError("native Syslog Facts group outside bound")
     plans = []
     prior = None
-    for base in bases:
+    for base, sequences in zip(bases, reporter_sequences, strict=True):
         key = _check_scope(base)
         session, stream, first, run, segment = base[0][:5]
         if prior is not None and (session, stream, run, segment, first) != prior:
             raise ValueError("native Syslog Facts group must be contiguous in one run")
         prior = (session, stream, run, segment + 1, first + len(base))
-        plans.append((key, base, None))
+        plans.append((key, base, None, sequences))
     return _commit_verified_syslog_fact_plans(site, history, tuple(plans), verify_capture_static=verify_capture_static)
 
 
@@ -115,8 +147,10 @@ def _commit_verified_syslog_fact_plans(site, history, plans, *, verify_capture_s
         raise ValueError("Syslog Facts History is outside the held site")
     _no_live_journals(history)
     committed = []
+    expected_roles = []
     with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db, ExitStack() as held:
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise ValueError("Syslog Facts requires rollback-format History")
@@ -129,9 +163,11 @@ def _commit_verified_syslog_fact_plans(site, history, plans, *, verify_capture_s
             _verify_formal_syslog_schema(db, "history")
             static_db = None
             same_capture_static = False
-            for key, base, mapped_rows in plans:
+            has_reporter_schema = verify_capture_static is not None and _syslog_reporter_role_schema_present(db)
+            for key, base, mapped_rows, sequences in plans:
                 rows = _read_exact(db, key, base, required=False)
                 if not rows:
+                    roles = []
                     if mapped_rows is not None:
                         rows = mapped_rows
                     else:
@@ -143,9 +179,17 @@ def _commit_verified_syslog_fact_plans(site, history, plans, *, verify_capture_s
                             # snapshot until digest and IP lookup are complete.
                             _verify_formal_syslog_schema(static_db, "static")
                             same_capture_static = verify_capture_static()
-                        rows = (_map_approved_static(site, base, static_db=static_db) if same_capture_static
-                                else tuple((*row, None, None, "AMBIGUOUS") for row in base))
+                        if same_capture_static:
+                            rows, roles = _map_approved_static(
+                                base, static_db, reporter_sequences=sequences if has_reporter_schema else (),
+                            )
+                        else:
+                            rows = tuple((*row, None, None, "AMBIGUOUS") for row in base)
                     db.executemany(_INSERT, rows)
+                    if roles:
+                        db.executemany("INSERT INTO syslog_reporter_roles VALUES (?,?,?,?,?,?,?)", roles)
+                        by_key = {row[:3]: row for row in rows}
+                        expected_roles.extend((by_key[role[:3]], role[-1]) for role in roles)
                 elif mapped_rows is not None and rows != mapped_rows:
                     raise ValueError("imported Syslog saved mapping changed")
                 committed.append(rows)
@@ -160,9 +204,13 @@ def _commit_verified_syslog_fact_plans(site, history, plans, *, verify_capture_s
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
-        for (key, base, _), rows in zip(plans, committed, strict=True):
+        for (key, base, _, _), rows in zip(plans, committed, strict=True):
             if _read_exact(db, key, base, required=True) != rows:
                 raise ValueError("Syslog Facts cold History readback did not verify")
+        if expected_roles:
+            actual = _read_reporter_roles(db, [row for row, _ in expected_roles])
+            if actual != {row[:3]: role for row, role in expected_roles}:
+                raise ValueError("Syslog reporter role cold History readback did not verify")
     return tuple(committed)
 
 

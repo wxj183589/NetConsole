@@ -574,6 +574,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let quickPingHistorySchemaUpgrade = false
   let mrMeshLinkCurrentSchemaUpgrade = false
   let mrOnlineSessionSchemaUpgrade = false
+  let syslogReporterRoleSchemaUpgrade = false
   let configUpgradeRequest
   let importSiteId
   let importPreview
@@ -747,6 +748,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           capability==='QUICK_PING_HISTORY_SCHEMA_V1'?quickPingHistorySchemaUpgrade:
           capability==='MR_MESH_LINK_CURRENT_SCHEMA_V1'?mrMeshLinkCurrentSchemaUpgrade:
           capability==='MR_ONLINE_SESSION_SCHEMA_V1'?mrOnlineSessionSchemaUpgrade:
+          capability==='SYSLOG_REPORTER_ROLE_SCHEMA_V1'?syslogReporterRoleSchemaUpgrade:
           capability==='CONFIG_SAVE_FORCE_SCHEMA_V1'?configSaveForceSchemaUpgrade:
           capability==='DEVICE_DIAGNOSTIC_SCHEMA_V1'?deviceDiagnosticSchemaUpgrade:
           capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
@@ -1429,6 +1431,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if(surface!=='product'||msg.mr_online_session_schema_upgrade!==true||copyReadonly) throw new Error('Invalid Online MR session upgrade capability')
               mrOnlineSessionSchemaUpgrade=true
             }
+            if (msg.syslog_reporter_role_schema_upgrade !== undefined) {
+              if(surface!=='product'||msg.syslog_reporter_role_schema_upgrade!==true||copyReadonly) throw new Error('Invalid Syslog reporter role upgrade capability')
+              syslogReporterRoleSchemaUpgrade=true
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -1735,7 +1741,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(quickPingHistorySchemaUpgrade ? {prepareQuickPingHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'QUICK_PING_HISTORY_SCHEMA_V1')} : {}),
             ...(mrMeshLinkCurrentSchemaUpgrade ? {prepareMrMeshLinkCurrentSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_MESH_LINK_CURRENT_SCHEMA_V1')} : {}),
             ...(mrOnlineSessionSchemaUpgrade ? {prepareMrOnlineSessionSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_ONLINE_SESSION_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||deviceDiagnosticSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade||mrOnlineSessionSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            ...(syslogReporterRoleSchemaUpgrade ? {prepareSyslogReporterRoleSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'SYSLOG_REPORTER_ROLE_SCHEMA_V1')} : {}),
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||deviceDiagnosticSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade||mrOnlineSessionSchemaUpgrade||syslogReporterRoleSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

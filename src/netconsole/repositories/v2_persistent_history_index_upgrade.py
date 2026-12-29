@@ -10,6 +10,7 @@ from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
     _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _MR_SWITCH_HISTORY_RANGE_DDL, _AC_MESH_HISTORY_RANGE_DDL, _MR_MESH_HISTORY_RANGE_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL, _SYSLOG_UNASSOCIATED_RANGE_DDL,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
+    _syslog_reporter_role_schema_present,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_history_index import _KINDS
@@ -26,6 +27,7 @@ _ORDER = {
     "quick_ping_completion_evidence": "session_id",
     "heartbeat_facts": "run_id,sequence",
     "syslog_facts": "session_id,raw_stream_id,sequence",
+    "syslog_reporter_roles": "session_id,raw_stream_id,sequence",
     "fit_ap_resource_facts": "task_id,session_id,observation_id",
     "switch_port_facts": "task_id,session_id,fact_id",
     "config_snapshot_facts": "task_id,config_type",
@@ -119,6 +121,7 @@ def _logical_snapshot(db, site_id, *, kinds=None, exclude_empty_mr=False, exclud
         _verify_formal_heartbeat_schema(db)
     if "syslog_facts" in selected:
         _verify_formal_syslog_schema(db, "history")
+    _syslog_reporter_role_schema_present(db)
     if "collection_history_index" in selected:
         _verify_collection_schema(db, "history")
     _index_state(db)

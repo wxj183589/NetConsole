@@ -269,6 +269,8 @@ def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_su
 
 @pytest.mark.parametrize("additive", [False, True])
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
+    import sqlite3
+    from contextlib import closing
     from pathlib import Path
     from netconsole.services.ground_unattended import integer_syslog_ingress
     monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", 0.075)
@@ -503,6 +505,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         doc=data.json()
         assert doc["summary"]=={"scanned_committed_rows":4,"matched_rows":3,"complete_selected_committed_range":True}
         assert {row["radio_event"]["event_type"] for row in doc["items"]}=={"MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH"}
+        assert all("reporter_role_evidence" not in row for row in doc["items"])
         assert {base64.b64decode(row["original_payload_base64"]) for row in doc["items"]}=={datagrams[0],datagrams[1],streams[0]}
         assert all(sha256(base64.b64decode(row["original_payload_base64"])).hexdigest()==row["raw_sha256"] for row in doc["items"])
         filtered=client.get(path,params=export_scope|{"event_type":"MESH_LINKUP","mac":"0200-0000-0001","mac_field":"PEER"},headers=headers)
@@ -572,6 +575,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 assert item["source_catalog_name"]==local_identity.name
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
             assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
+            assert item["reporter_role_evidence"]=="BACKUP"
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
             from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
             from threading import Event
@@ -581,6 +585,20 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         selected_source={"source_id":str(seen[0]["source_id"]),"generation_id":str(seen[0]["generation_id"])}
         full=client.get(ap_endpoint,params=ap_query|selected_source|{"scan_limit":32},headers=headers)
         assert full.status_code==200 and full.json()["items"]==seen
+        selected=next(item for item in seen if raw_queries[item["raw_locator"]]["raw_sequence"]==str(item["sequence"]))
+        role_key=(selected["raw_session_id"],selected["raw_stream_id"],selected["sequence"])
+        with closing(sqlite3.connect(leaf/"history.sqlite3")) as db, db:
+            db.execute("UPDATE syslog_reporter_roles SET receipt_sha256=? WHERE (session_id,raw_stream_id,sequence)=(?,?,?)",
+                       ("f"*64,*role_key))
+        try:
+            denied=client.get(ap_endpoint,params=ap_query|{"scan_limit":32},headers=headers)
+            assert denied.status_code==503 and "items" not in denied.json()
+            exact=client.get(ap_endpoint,params=raw_queries[selected["raw_locator"]],headers=headers)
+            assert exact.status_code==200 and sha256(exact.content).hexdigest()==selected["raw_sha256"]
+        finally:
+            with closing(sqlite3.connect(leaf/"history.sqlite3")) as db, db:
+                db.execute("UPDATE syslog_reporter_roles SET receipt_sha256=? WHERE (session_id,raw_stream_id,sequence)=(?,?,?)",
+                           (selected["segment_receipt_sha256"],*role_key))
         other=client.get(ap_endpoint,params=ap_query|selected_source|{"generation_id":str(int(seen[0]["generation_id"])+1)},headers=headers)
         assert other.status_code==200 and not other.json()["items"] and other.json()["has_more"]
         assert other.json()["next_cursor"] is not None

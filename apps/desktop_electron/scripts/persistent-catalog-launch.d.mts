@@ -193,6 +193,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareQuickPingHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrMeshLinkCurrentSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrOnlineSessionSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
+  readonly prepareSyslogReporterRoleSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly configSchemaUpgradeConfirmed?: boolean
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
