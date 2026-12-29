@@ -148,6 +148,16 @@ def test_fit_ap_extension_commit_uses_native_handler_not_legacy_dispatch() -> No
         )
 
 
+def test_ac_ap_extension_save_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+
+    assert ac_jobs.HANDLERS["ac_ap_extension_save"] is ac_jobs.ac_ap_extension_save
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="ac_ap_extension_save", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

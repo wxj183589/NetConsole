@@ -87,8 +87,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_delete_many":
         return _ac_fit_ap_delete_many(params, progress_callback, should_cancel)
-    if job.task_type == "ac_ap_extension_save":
-        return _ac_ap_extension_save(params, progress_callback, should_cancel)
     if job.task_type == "ac_ap_extension_delete":
         return _ac_ap_extension_delete(params, progress_callback, should_cancel)
     if job.task_type == "ac_ap_extension_clear":
@@ -1440,12 +1438,6 @@ def _ac_fit_ap_delete_many(params: dict[str, Any], progress: ProgressCallback | 
     count = _ac_repository(params).delete_fit_aps(str(params.get("ac_uuid") or ""), [str(value) for value in params.get("names") or []])
     _rebuild_ap_identity_index(params, "ac_fit_ap_deleted")
     return {"count": count}
-
-
-def _ac_ap_extension_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    row = _ac_repository(params).upsert_ap_extension_point(dict(params.get("row") or {}))
-    _rebuild_ap_identity_index(params, "base_data_saved")
-    return {"row": row}
 
 
 def _ac_ap_extension_delete(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
