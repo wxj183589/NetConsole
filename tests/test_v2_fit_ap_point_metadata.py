@@ -80,6 +80,7 @@ def test_native_point_metadata_exact_patch_and_cold_snapshot(admitted, monkeypat
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": 8, "launch_id": owner.launch_id, "fit_ap_id": ap, "ac_id": ac,
             "assignment_period": "0", "updated_at_ns": None, "mileage": None, "location_note": None, "editable": True,
+            "station_override": None, "effective_station": None,
         }
         assert patch({"mileage": None}).json() == initial.json()
         assert patch({"location_note": "test"}, params=query | {"ac_id": str(other_ac)}).status_code == 409
@@ -178,3 +179,111 @@ def test_native_point_metadata_exact_patch_and_cold_snapshot(admitted, monkeypat
     preview = _snapshot_preview(canonical, preflight_static_snapshot(canonical, expected_site_id=8), "v2-Static.json")
     assert (preview.snapshot_schema, preview.fit_ap_segment_assignment_periods,
             preview.management_address_periods, preview.fit_ap_point_metadata) == (17, 1, 2, None)
+    schema17_root = tmp_path / "schema17"
+    schema17_root.mkdir()
+    restored17 = foundation.initialize_integer_site_from_snapshot(schema17_root, 8, canonical)
+    assert restored17._export_complete_static_snapshot() == canonical
+    assert read_fit_ap_point_metadata(restored17, ap, ac).station_override is None
+
+
+@pytest.mark.parametrize("existing_point", [True, False])
+def test_native_current_station_override_does_not_change_organization_or_history(admitted, monkeypatch, tmp_path, existing_point):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        station = writer.mutate(lambda site: site.register_organization("登记车站", "station", admitted.line))
+        override = writer.mutate(lambda site: site.register_organization("覆盖车站", "station", admitted.line))
+        retired = writer.mutate(lambda site: site.register_organization("已停用车站", "station", admitted.line))
+        writer.mutate(lambda site: site.retire_unused_organization(retired, expected_name="已停用车站",
+                      expected_kind="station", expected_parent_id=admitted.line), organization_retirement=True)
+        ac = writer.mutate(lambda site: site.save_device("AC1", kind="ac", primary_address="192.0.2.41"))
+        ap = writer.mutate(lambda site: site.save_device("AP1", kind="fit_ap", org_id=station))
+        writer.mutate(lambda site: site.enroll_fit_ap(ap, ac))
+    headers = {"x-netconsole-session": "a" * 32}
+    params = {"site_id": "8", "requested_launch_id": owner.launch_id, "ac_id": str(ac)}
+    path = f"/api/v2/integer/catalog/devices/{ap}/fit-ap-point-metadata"
+    fallback = {"org_id": station, "name": "登记车站"}
+    chosen = {"org_id": override, "name": "覆盖车站"}
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def patch(fields, revision=None):
+            return client.patch(path, params=params, headers=headers, json={
+                "expected_updated_at_ns": revision, "expected_assignment_period": "0", "fields": fields,
+            })
+
+        initial = client.get(path, params=params, headers=headers).json()
+        assert initial["station_override"] is None and initial["effective_station"] == fallback
+        assert patch({"station_org_id": None}).json() == initial
+        if existing_point:
+            first = patch({"mileage": "1234", "location_note": "设备箱"})
+            assert first.status_code == 200, first.text
+            initial = first.json()
+        revision = initial["updated_at_ns"]
+        previous = admitted.site._export_complete_static_snapshot()
+        previous_receipt = owner.static_receipt
+        if existing_point:
+            assert json.loads(previous)["schema"] == 18
+        for invalid in (str(admitted.line), str(retired), "9999999"):
+            assert patch({"station_org_id": invalid}, revision).status_code == 409
+        assert patch({"station_org_id": override}, revision).status_code == 422
+        fields = {"station_org_id": str(override)}
+        with monkeypatch.context() as cap:
+            cap.setattr(foundation, "_STATIC_EXPORT_BYTES", len(previous))
+            refused = patch(fields, revision)
+            assert refused.status_code == 409 and refused.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED"
+        assert admitted.site._export_complete_static_snapshot() == previous and owner.static_receipt == previous_receipt
+        written = patch(fields, revision)
+        assert written.status_code == 200, written.text
+        saved = written.json()
+        assert saved["station_override"] == saved["effective_station"] == chosen
+        assert saved["mileage"] == initial["mileage"] and saved["location_note"] == initial["location_note"]
+        assert client.get(path, params=params, headers=headers).json() == saved
+        assert patch(fields, saved["updated_at_ns"]).json() == saved
+        assert patch({"station_org_id": None}, revision).status_code == 409
+
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            with pytest.raises(ValueError, match="referenced by a FIT-AP station override"):
+                writer.mutate(lambda site: site.retire_unused_organization(override, expected_name="覆盖车站",
+                              expected_kind="station", expected_parent_id=admitted.line), organization_retirement=True)
+        current_snapshot = admitted.site._export_complete_static_snapshot()
+        removed = patch({"station_org_id": None}, saved["updated_at_ns"])
+        assert removed.status_code == 200, removed.text
+        cleared = removed.json()
+        assert cleared["station_override"] is None and cleared["effective_station"] == fallback
+        assert int(cleared["updated_at_ns"]) > int(saved["updated_at_ns"])
+        assert cleared["mileage"] == saved["mileage"] and cleared["location_note"] == saved["location_note"]
+        assert client.get(path, params=params, headers=headers).json() == cleared
+
+    assert len(list(admitted.control.glob("fit-ap-station-override-before-*.sqlite3"))) == 1
+    parsed = preflight_static_snapshot(current_snapshot, expected_site_id=8)
+    assert parsed.schema == 19
+    assert _snapshot_preview(current_snapshot, parsed, "Static.json").fit_ap_station_overrides == 1
+    point, = parsed.records["fit_ap_point_metadata"]
+    assert point["station_org_id"] == override
+    for rejected_station in (admitted.line, retired):
+        invalid_snapshot = json.loads(current_snapshot)
+        invalid_snapshot["records"]["fit_ap_point_metadata"][0]["station_org_id"] = rejected_station
+        data = json.dumps(invalid_snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        with pytest.raises(ValueError, match="active registered station"):
+            preflight_static_snapshot(data, expected_site_id=8)
+    assert next(row["org_id"] for row in parsed.records["devices"] if row["device_id"] == ap) == station
+    assert parsed.records["fit_ap_segments"] == ()
+    target = tmp_path / "restored-override"
+    target.mkdir()
+    restored = foundation.initialize_integer_site_from_snapshot(target, 8, current_snapshot)
+    assert restored._export_complete_static_snapshot() == current_snapshot
+    assert read_fit_ap_point_metadata(restored, ap, ac).station_override == (override, "覆盖车站")
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __):
+        with closing(site._open("static")) as db:
+            _validate(db, site.site_id, "static")
+        restored_clear = read_fit_ap_point_metadata(site, ap, ac)
+        snapshot = export_static_catalog(site, site_id=site.site_id)
+        assert restored_clear.station_override is None and restored_clear.registered_station == (station, "登记车站")
+        assert snapshot == admitted.site._export_complete_static_snapshot()
+    clear = preflight_static_snapshot(snapshot, expected_site_id=8)
+    assert clear.schema == 19
+    assert _snapshot_preview(snapshot, clear, "Static.json").fit_ap_station_overrides == 0

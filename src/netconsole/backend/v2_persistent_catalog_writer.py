@@ -19,7 +19,8 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment, _ADDITIVE_MARKER, _ready_marker, _no_live_journals, _rollback_header,
 )
 from netconsole.repositories.v2_persistent_device_replacement import replacement_schema_present
-from netconsole.repositories.v2_integer_foundation import fit_ap_point_metadata_schema_present, fit_ap_segment_period_schema_present
+from netconsole.core.v2_static_snapshot_validation import FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
+from netconsole.repositories.v2_integer_foundation import fit_ap_point_metadata_schema, fit_ap_segment_period_schema_present
 from netconsole.repositories.v2_persistent_fit_ap_point_metadata import FitApPointSchemaRequired
 from netconsole.repositories.v2_persistent_management_address import (
     ManagementAddressPeriodSchemaRequired, management_address_period_schema_present,
@@ -390,7 +391,7 @@ class PersistentCatalogWriteSession:
                     replacement_before = replacement_schema_present(db)
                     segment_periods_before = fit_ap_segment_period_schema_present(db)
                     address_periods_before = management_address_period_schema_present(db)
-                    point_metadata_before = fit_ap_point_metadata_schema_present(db)
+                    point_metadata_before = fit_ap_point_metadata_schema(db)
                 new_extensions = [
                     name for requested, present, name in (
                         (unattended_plan, plan_before[0], "unattended-plan"),
@@ -411,7 +412,7 @@ class PersistentCatalogWriteSession:
                 committed = False
                 segment_period_schema_approved = False
                 address_period_schema_approved = False
-                point_schema_approved = False
+                point_schema_approved = None
                 try:
                     try:
                         result = operation(self.site)
@@ -427,11 +428,13 @@ class PersistentCatalogWriteSession:
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension="management-address-periods")
                         address_period_schema_approved = True
                         result = operation(self.site, allow_period_schema=True)
-                    except FitApPointSchemaRequired:
-                        if not fit_ap_point_metadata or point_metadata_before:
+                    except FitApPointSchemaRequired as exc:
+                        if not fit_ap_point_metadata or exc.schema <= point_metadata_before:
                             raise
-                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-point-metadata")
-                        point_schema_approved = True
+                        extension = ("fit-ap-station-override" if exc.schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
+                                     else "fit-ap-point-metadata")
+                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension=extension)
+                        point_schema_approved = exc.schema
                         result = operation(self.site, allow_point_schema=True)
                     committed = True
                     if not metadata_before and self._metadata_extension_present() and not (device_metadata or organization_retirement):
@@ -451,7 +454,7 @@ class PersistentCatalogWriteSession:
                         replacement_after = replacement_schema_present(db)
                         segment_periods_after = fit_ap_segment_period_schema_present(db)
                         address_periods_after = management_address_period_schema_present(db)
-                        point_metadata_after = fit_ap_point_metadata_schema_present(db)
+                        point_metadata_after = fit_ap_point_metadata_schema(db)
                     if (replacement_before and not replacement_after
                             or not replacement_before and replacement_after and not device_replacement):
                         raise PermissionError("unapproved Static device replacement extension change")
@@ -460,7 +463,7 @@ class PersistentCatalogWriteSession:
                     if (address_periods_before != address_periods_after
                             and (not address_periods_after or not address_period_schema_approved)):
                         raise PermissionError("unapproved Static management address period extension change")
-                    if point_metadata_before != point_metadata_after and (not point_metadata_after or not point_schema_approved):
+                    if point_metadata_before != point_metadata_after and point_metadata_after != point_schema_approved:
                         raise PermissionError("unapproved Static FIT-AP point metadata extension change")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)

@@ -20,14 +20,14 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
 )
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
 )
 from netconsole.repositories.v2_persistent_management_address import (
     MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_integer_foundation import (
-    FIT_AP_POINT_METADATA_PROJECTIONS, fit_ap_point_metadata_schema_present,
+    fit_ap_point_metadata_projections, fit_ap_point_metadata_schema,
     _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS,
     _STATIC_ENGINEERING_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
     _DEVICE_ENGINEERING_REASON_DDL, _STATIC_ENGINEERING_REASON_PROJECTIONS,
@@ -133,10 +133,10 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             include_fit_ap_assignment = _fit_ap_assignment_schema_present(connection)
             include_fit_ap_segment_periods = fit_ap_segment_period_schema_present(connection)
             include_address_periods = management_address_period_schema_present(connection)
-            include_fit_ap_point_metadata = fit_ap_point_metadata_schema_present(connection)
+            point_schema = fit_ap_point_metadata_schema(connection)
             include_engineering_reasons = (
                 include_replacements or include_unattended_ac or include_fit_ap_assignment or include_unattended_switch
-                or include_fit_ap_segment_periods or include_address_periods or include_fit_ap_point_metadata
+                or include_fit_ap_segment_periods or include_address_periods or point_schema
             ) and connection.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'"
             ).fetchone() is not None
@@ -159,7 +159,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_FIT_AP_ASSIGNMENT_PROJECTION if include_fit_ap_assignment else ())
                 + (_STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION if include_fit_ap_segment_periods else ())
                 + (MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS if include_address_periods else ())
-                + (FIT_AP_POINT_METADATA_PROJECTIONS if include_fit_ap_point_metadata else ())
+                + fit_ap_point_metadata_projections(point_schema)
             )
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
@@ -195,7 +195,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    schema = (FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA if include_fit_ap_point_metadata else
+    schema = (point_schema if point_schema else
               MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA if include_address_periods else
               FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA if include_fit_ap_segment_periods else
               SWITCH_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_switch else

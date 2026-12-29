@@ -41,7 +41,8 @@ def _canonical(value):
     return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
 
 
-def _projections(records):
+def _projections(snapshot):
+    records = snapshot.records
     return (foundation._STATIC_EXPORT_PROJECTIONS+foundation._STATIC_RAIL_PROJECTIONS
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
             +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
@@ -51,7 +52,7 @@ def _projections(records):
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
             +foundation.MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
-            +foundation.FIT_AP_POINT_METADATA_PROJECTIONS
+            +foundation.fit_ap_point_metadata_projections(snapshot.schema)
             +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
               if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods",
                   "fit_ap_segment_assignment_periods", "management_address_periods", "fit_ap_point_metadata"} & records.keys() else ()))
@@ -102,7 +103,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         # guesses about omitted targets, and never starts collection.
         delta["unattended_plan_changes"]=[following.records["unattended_plan_options"][0]]
     retired_previous_orgs={row["org_id"] for row in previous.records.get("organization_retirements",())}
-    for table,columns,_ in _projections(following.records):
+    for table,columns,_ in _projections(following):
         if table in _PLAN_TABLES:
             continue
         if table not in previous.records:
@@ -306,8 +307,9 @@ def read_static_upgrade(raw:bytes,*,site_id:int):
     return value["base_snapshot_sha256"],value["target_snapshot_sha256"],target
 
 
-def _verify_rows(db,records):
-    for table,columns,_ in _projections(records):
+def _verify_rows(db,snapshot):
+    records = snapshot.records
+    for table,columns,_ in _projections(snapshot):
         if table not in records:
             continue
         order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
@@ -337,7 +339,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             foundation._create_vehicle_assignment_schema(db)
         if "device_replacements" in delta and not replacement_schema_present(db):
             db.execute(DEVICE_REPLACEMENTS_DDL)
-        _verify_rows(db,previous.records)
+        _verify_rows(db,previous)
         if delta.get("site_renames"):
             if not callable(site_label_guard) or len(delta["site_renames"])!=1:
                 raise PermissionError("site label version upgrade requires the registered sibling name guard")
@@ -363,7 +365,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
                        WHERE device_id=?""",
                        tuple(row[key] for key in ("project_phase","debugging_status","work_scope_status","updated_at_ns","device_id")))
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
-        for table,columns,_ in _projections(following.records):
+        for table,columns,_ in _projections(following):
             if table in _PLAN_TABLES:
                 continue
             rows=delta.get(table,())
@@ -401,7 +403,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             _replace_plan(db,plan)
             if _read_plan(db,site_id,present=True)!=plan:
                 raise ValueError("Static upgrade saved unattended plan readback differs")
-        _verify_rows(db,following.records)
+        _verify_rows(db,following)
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None or db.execute("PRAGMA quick_check").fetchall()!=[("ok",)]:
             raise ValueError("upgraded Static database integrity check failed")
     if sha256(_static_snapshot(site)).hexdigest()!=target_digest:

@@ -1390,6 +1390,9 @@ def open_v2_persistent_catalog(
         )
         from netconsole.repositories.v2_persistent_device_batch import _id as _point_id
 
+        def point_station_view(station):
+            return None if station is None else {"org_id": encode_id(station[0]), "name": station[1]}
+
         def point_metadata_view(ap, ac, *, writable):
             if runtime_metadata is None:
                 value = read_fit_ap_point_metadata(site, ap, ac)
@@ -1401,6 +1404,8 @@ def open_v2_persistent_catalog(
                 "assignment_period": str(value.assignment_period),
                 "updated_at_ns": None if value.updated_at_ns is None else str(value.updated_at_ns),
                 "mileage": value.mileage, "location_note": value.location_note, "editable": writable,
+                "station_override": point_station_view(value.station_override),
+                "effective_station": point_station_view(value.station_override or value.registered_station),
             }, value
 
         @app.get("/api/v2/integer/catalog/devices/{device_id}/fit-ap-point-metadata")
@@ -1432,9 +1437,12 @@ def open_v2_persistent_catalog(
                     period = payload["expected_assignment_period"]
                     period = 0 if period == "0" else _point_id(period)
                     revision = _point_id(payload["expected_updated_at_ns"], True)
+                    fields = payload["fields"]
+                    if type(fields) is dict and "station_org_id" in fields:
+                        fields = {**fields, "station_org_id": _point_id(fields["station_org_id"], True)}
                     saved = mutate(writer, lambda current, **options: write_fit_ap_point_metadata(
                         current, ap, ac, expected_assignment_period=period, expected_updated_at_ns=revision,
-                        fields=payload["fields"], **options,
+                        fields=fields, **options,
                     ), fit_ap_point_metadata=True)
                     result, observed = point_metadata_view(ap, ac, writable=True)
                     if saved != observed:

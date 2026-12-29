@@ -227,24 +227,31 @@ test('schema-16 Static import confirms closed FIT-AP segment periods and optiona
   }), 'imported')
 })
 
-test('schema-17 and schema-18 Static import require exact bounded extension counts', async () => {
+test('schemas 17 through 19 require exact bounded Static extension counts', async () => {
   const address = { ...summary, snapshot_schema: 17, management_address_periods: 2, fit_ap_segment_assignment_periods: 3 }
   const point = { ...summary, snapshot_schema: 18, fit_ap_point_metadata: 2 }
   const combined = { ...address, ...point, fit_ap_segment_assignment_periods: 3, management_address_periods: 2 }
   assert.deepEqual(validateStaticImportPreview(address, summary.site_id), address)
   assert.deepEqual(validateStaticImportPreview(point, summary.site_id), point)
   assert.deepEqual(validateStaticImportPreview(combined, summary.site_id), combined)
+  const override = { ...combined, snapshot_schema: 19, fit_ap_station_overrides: 1 }
+  const { fit_ap_station_overrides, ...missingOverride } = override
+  assert.deepEqual(validateStaticImportPreview(override, summary.site_id), override)
+  assert.deepEqual(validateStaticImportPreview({ ...override, fit_ap_station_overrides: 0 }, summary.site_id),
+    { ...override, fit_ap_station_overrides: 0 })
   const { management_address_periods, ...noAddress } = address
   const { fit_ap_point_metadata, ...noPoint } = combined
   for (const invalid of [noAddress, noPoint, { ...address, management_address_periods: 1 },
     { ...address, management_address_periods: summary.management_addresses + 1 },
     { ...combined, fit_ap_point_metadata: 0 }, { ...combined, fit_ap_point_metadata: 1.5 },
     { ...combined, fit_ap_point_metadata: summary.devices + 1 },
-    { ...point, fit_ap_segment_assignment_periods: 0 }, { ...combined, snapshot_schema: 16 }]) {
+    { ...point, fit_ap_segment_assignment_periods: 0 }, { ...combined, snapshot_schema: 16 },
+    missingOverride, { ...override, fit_ap_station_overrides: -1 }, { ...override, fit_ap_station_overrides: 3 },
+    { ...override, fit_ap_station_overrides: 0.5 }, { ...override, snapshot_schema: 18 }]) {
     assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid/)
   }
   const previewId = 'c'.repeat(32)
-  for (const preview of [address, combined]) {
+  for (const preview of [address, combined, override]) {
     assert.equal(await runSelectedStaticImport({
       owned: { siteChoices: ['1'], previewSelectedStatic: async () => ({ previewId, preview }),
         importSelectedStatic: async token => { assert.equal(token, previewId); return 'imported' } },

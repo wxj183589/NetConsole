@@ -95,6 +95,12 @@ AC 总览、轨旁 AP 业务和 AP 扩展的本地重建终态也只保留行数
 
 Radio State/Usage/Clients 来自真实 `display wlan ap all radio` fixture；Mode/Band 只从 H3C `display wlan ap all radio type` 原文提取，缺失时显示“--”，不按 RID 或信道推断。connection-record 与 radio type 已用 H3C 官方样例做契约测试，仍需真实 AC 验收。普通批量更新在固定命令序列中执行 `display wlan ap all radio verbose filter bbssid`，该命令使用独立 120 秒读取超时并属于可选增强证据：成功时合并 Radio BBSSID，空结果或失败时记录 `bbssid_collect_status/bbssid_error` 并保留原始命令回显，不得丢弃已经由必需命令采集到的 FIT-AP 资源。已有 BSSID 会被保留。单 AP 深度更新使用同一受控命令并只 upsert 所选 AP，不删除同 AC 的其他 AP，也不猜测尚无事实源的 name 作用域 verbose 命令。Web DTO 不返回 AP/设备序列号，不显示 Radio 3。
 
+## V2 FIT-AP 点位资料
+
+AC 管理的已登记 FIT-AP 详情可维护里程、点位说明与当前车站覆盖。选择当前局点中有效的正式车站，保存时校验启动实例、AP 与 AC 归属及点位版本。清除覆盖后显示仍有效的直属车站，没有符合条件的直属车站时留空。覆盖只用于当前点位；正式区间、设备组织和历史观测使用各自的登记资料。
+
+首次保存覆盖前备份 Static。完整快照 schema 19 含车站覆盖字段，导入确认显示覆盖数量。schema 17 和 18 可以恢复既有资料，旧包中的点位初始没有车站覆盖。
+
 ## AP 详细采集、LLDP 与站点边界
 
 - AP 详细信息使用固定 `display wlan ap name <AP 名称> verbose` 命令，支持当前 AC 全量或页面选中 AP；只写入 `ac_fit_ap_details`、Radio 详细表和相应 raw/命令记录，不覆盖其他 FIT-AP 资源。目标 AP 必须属于当前 AC，名称只由后端从已持久化资源生成，Renderer 不提交任意命令文本。
