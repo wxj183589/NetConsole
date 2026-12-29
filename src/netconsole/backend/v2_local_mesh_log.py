@@ -27,6 +27,7 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 _BLOCK = 64 * 1024
 _INPUT_SPOOL_MEMORY_BYTES = 1024 * 1024
 _REPORT_TTL_SECONDS = 300
+_INSPECTION_TIMEOUT_SECONDS = 60
 _ANALYSIS_TIMEOUT_SECONDS = 120
 
 
@@ -55,6 +56,13 @@ class _ReportDownload(StreamingResponse):
 def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> None:
     active = Lock()
 
+    def release_preview(finished: asyncio.Task | None) -> None:
+        try:
+            if finished is not None and not finished.cancelled():
+                finished.exception()
+        finally:
+            active.release()
+
     @app.post(LOCAL_MESH_INSPECT_PATH)
     async def inspect(request: Request, response: Response, site_id: str, requested_launch_id: str,
                       format: str, expected_sha256: str | None = None, search_from: int | None = None):
@@ -81,17 +89,22 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         if not active.acquire(blocking=False):
             raise HTTPException(409, "another MESH inspection is running", headers=_HEADERS)
 
+        worker = None
         try:
             scanner = LocalMeshLogInspection(compressed=format == "gzip", search_from=search_from)
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(_INSPECTION_TIMEOUT_SECONDS):
                 async for chunk in request.stream():
                     for start in range(0, len(chunk), _BLOCK):
                         if not site.active():
                             raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
-                        await run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK])
+                        worker = asyncio.create_task(run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK]))
+                        await asyncio.shield(worker)
+                        worker = None
                 if length is not None and scanner.raw_size != int(length):
                     raise ValueError("incomplete MESH file upload")
-                result = await run_in_threadpool(scanner.result, expected_sha256=expected_sha256)
+                worker = asyncio.create_task(run_in_threadpool(scanner.result, expected_sha256=expected_sha256))
+                result = await asyncio.shield(worker)
+                worker = None
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
             return {"site_id": site_id, "launch_id": launch_id, **result}
@@ -104,7 +117,11 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         except ValueError as exc:
             raise HTTPException(422, str(exc), headers=_HEADERS) from None
         finally:
-            active.release()
+            if worker is not None and not worker.done():
+                # The request can time out before its last blocking operation stops.
+                worker.add_done_callback(release_preview)
+            else:
+                release_preview(worker)
 
     report: _MeshReport | None = None
     downloading: _MeshReport | None = None

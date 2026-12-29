@@ -594,6 +594,71 @@ def test_disconnected_upload_does_not_leave_an_active_inspection(app, suffix):
         assert client.post(path, params=params, headers=_HEADERS, content=_CLOCK + _ACTIVE).status_code == 200
 
 
+@pytest.mark.parametrize("phase", ("feed", "result"))
+def test_preview_timeout_keeps_slot_until_the_interrupted_worker_exits(app, monkeypatch, phase):
+    monkeypatch.setattr(mesh, "MESH_PREVIEW_BYTES", 1024)
+    raw = gzip.compress(
+        _CLOCK + _ACTIVE + _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+        + b"unused output\r\n" * 12000 + _CLOCK.replace(b"33.579 (3)", b"35.579 (5)") + _STANDBY,
+        mtime=1,
+    )
+    initial = _post(app, raw, format="gzip")
+    assert initial.status_code == 200 and initial.json()["next_preview_offset"] is not None
+    before = initial.json()
+    scope = {**_SCOPE, "format": "gzip", "search_from": before["next_preview_offset"],
+             "expected_sha256": before["raw_sha256"]}
+    entered = Event()
+    release = Event()
+    original = getattr(mesh.LocalMeshLogInspection, phase)
+
+    def wait_on_first_call(scanner, *args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(scanner, *args, **kwargs)
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, phase, wait_on_first_call)
+    monkeypatch.setattr(backend_mesh, "_INSPECTION_TIMEOUT_SECONDS", 1)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async def resume():
+                return await client.post(LOCAL_MESH_INSPECT_PATH, params=scope, headers=_HEADERS, content=raw)
+
+            interrupted = asyncio.create_task(resume())
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert (await asyncio.wait_for(interrupted, 2)).status_code == 408
+                assert (await resume()).status_code == 409
+                assert (await client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+                    **_SCOPE, "format": "gzip", "source_name": "mr.log.gz",
+                }, headers=_HEADERS, content=raw)).status_code == 409
+            finally:
+                release.set()
+
+            async with asyncio.timeout(2):
+                while (retry := await resume()).status_code == 409:
+                    await asyncio.sleep(0.01)
+            assert retry.status_code == 200
+            result = retry.json()
+            assert (result["site_id"], result["launch_id"]) == (_SCOPE["site_id"], _SCOPE["requested_launch_id"])
+            assert result["raw_sha256"] == before["raw_sha256"] == sha256(raw).hexdigest()
+            assert result["content_sha256"] == before["content_sha256"]
+            assert result["preview_search"] == "FOUND"
+            assert result["next_preview_offset"] is None
+            observation, = result["observations"]
+            assert observation["line"] == 12005
+
+            different = gzip.compress(_CLOCK + _ACTIVE, mtime=1)
+            changed = await client.post(LOCAL_MESH_INSPECT_PATH, params=scope, headers=_HEADERS, content=different)
+            assert changed.status_code == 422
+            fresh = await client.post(LOCAL_MESH_INSPECT_PATH, params={**_SCOPE, "format": "gzip"},
+                                      headers=_HEADERS, content=different)
+            assert fresh.status_code == 200 and fresh.json()["raw_sha256"] == sha256(different).hexdigest()
+
+    asyncio.run(run())
+
+
 def test_analysis_disconnect_discards_staged_report_and_keeps_slot_until_worker_exits(app, monkeypatch):
     original = mesh.LocalMeshLogInspection.analyze_report
     staged = Event()
