@@ -75,6 +75,13 @@ def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
         device = None
     else:
         device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
+        if fault == "syslog-old-offsets":
+            from contextlib import closing
+            import sqlite3
+
+            with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
+                db.execute("UPDATE syslog_facts SET reported_time_text=?,device_time_with_offset=? WHERE sequence IN (2,6)",
+                           ("2026-12-22T08:00:00+00:60", "2026-12-22T08:00:00+01:00"))
     source_before = _directory_rows(f.source.directory)
     assert f.consume() == "a"*32
     f.close()
@@ -370,6 +377,7 @@ def test_copy_heartbeat_fact_is_exact_selected_committed_observation(reader_copy
     assert _directory_rows(result.directory) == copy_before
 
 
+@pytest.mark.parametrize("reader_copy", ["syslog-old-offsets"], indirect=True)
 def test_copy_syslog_manifest_bound_saved_identity_and_bounded_cursor(reader_copy):
     f, result, device, _, record, stage, source_before, copy_before = reader_copy
     stage(record)
@@ -398,6 +406,8 @@ def test_copy_syslog_manifest_bound_saved_identity_and_bounded_cursor(reader_cop
                 assert not tail["has_more"] and tail["next_cursor"] is None
                 assert tail["items"][0]["transport"] == "UDP"
                 assert tail["items"][0]["message"] == "unclassified radio text"
+                assert tail["items"][0]["reported_time_text"] == "2026-12-22T08:00:00+00:60"
+                assert tail["items"][0]["device_time_with_offset"] is None
                 for changes, code in [
                     ({"site_id": "1"}, 409), ({"requested_launch_id": "0"*32}, 409),
                     ({"role": "PRIMARY"}, 400), ({"capture_launch_id": "a"*32}, 400),
@@ -415,6 +425,7 @@ def test_copy_syslog_manifest_bound_saved_identity_and_bounded_cursor(reader_cop
     assert _directory_rows(result.directory) == copy_before
 
 
+@pytest.mark.parametrize("reader_copy", ["syslog-old-offsets"], indirect=True)
 def test_copy_unassociated_syslog_preserves_exact_source_state_and_cursor(reader_copy):
     f, result, device, operator, record, stage, source_before, copy_before = reader_copy
     stage(record)
@@ -439,6 +450,8 @@ def test_copy_unassociated_syslog_preserves_exact_source_state_and_cursor(reader
                 tail = client.get(path, params={**query, **cursor}, headers=_HEADERS).json()
                 assert not tail["has_more"] and tail["next_cursor"] is None
                 assert tail["items"][0]["message"] == "second unmapped"
+                assert tail["items"][0]["reported_time_text"] == "2026-12-22T08:00:00+00:60"
+                assert tail["items"][0]["device_time_with_offset"] is None
                 ambiguous = client.get(path, params={**query, "mapping_state": "AMBIGUOUS"}, headers=_HEADERS).json()
                 assert [row["message"] for row in ambiguous["items"]] == ["ambiguous"]
                 other = client.get(path, params={**query, "source_ip": "192.0.2.10"}, headers=_HEADERS).json()

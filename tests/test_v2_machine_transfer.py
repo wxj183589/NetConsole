@@ -1671,6 +1671,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
             from pathlib import Path
             data=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[4]
+            data = b"<189>1 2026-07-26T05:25:36+00:60 TEST-MR-CT WMESH - - - " + data[data.index(b"%%10WMESH"):]
             tcp.sendall(str(len(data)).encode()+b" "+data)
         # A sealed segment may contain both messages. Task fact counts are set on stop.
         _wait(lambda: client.get(url+"/status",params=params,headers=headers).json()["storage"]["sealed_records"]==2)
@@ -1714,6 +1715,16 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         altered = transfer._canonical({**packet, "facts": []})
         with pytest.raises(ValueError, match="Syslog returned Raw container invalid"):
             transfer._verified_return_syslog({**fact, "raw_sha256": sha256(altered).hexdigest()}, altered, **verify_scope)
+    mapped_packet = next(fact for fact in facts if any(row["mapping_state"] == "MAPPED" for row in fact["items"]))
+    mapped_row = next(row for row in mapped_packet["items"] if row["mapping_state"] == "MAPPED")
+    assert mapped_row["reported_time_text"] == "2026-07-26T05:25:36+00:60"
+    assert mapped_row["device_time_with_offset"] is None
+    # Emulate persisted Facts from an earlier sender while retaining the sealed Raw.
+    mapped_row["device_time_with_offset"] = "2026-07-26T05:25:36+01:00"
+    member = mapped_packet["raw_member"]
+    packet = json.loads(raws[member])
+    raws[member] = transfer._canonical({**packet, "facts": mapped_packet["items"]})
+    mapped_packet["raw_sha256"] = sha256(raws[member]).hexdigest()
     root=tmp_path/"host";root.mkdir()
     host=foundation.PersistentIntegerSite(root,enrollment.site_id);host.directory.mkdir()
     foundation._build_integer_site(host.directory,host.site_id,include_formal_syslog=True)
@@ -1790,6 +1801,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
                 rows,_=read_stopped_copy_syslog_facts(view,device_id=mapped,address_id=mapping[1],
                         received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
                 assert len(rows)==1 and rows[0][-1]=="MAPPED"
+                assert rows[0][16:18] == ("2026-07-26T05:25:36+00:60", None)
     duplicate=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
     assert not duplicate.imported and duplicate.task_bindings==result.task_bindings
     # The private product transport must choose the source from protected
@@ -1891,6 +1903,8 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         returned,=doc["items"]
         assert returned["origin"]=="MACHINE_RETURN" and returned["source_id"]==str(registered)
         assert base64.b64decode(returned["original_payload_base64"])==data
+        assert returned["reported_time_text"] == "2026-07-26T05:25:36+00:60"
+        assert returned["device_time_with_offset"] is None
         assert doc["summary"]["scanned_committed_rows"]==1
         ap_query=window|{"device_id":"11","address_id":"22","role":"BACKUP",
                          "source_id":str(registered),"generation_id":str(gen)}
@@ -1911,6 +1925,8 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert observation["raw_locator"].startswith("machine-transfer/")
         assert (observation["raw_sha256"],observation["segment_receipt_sha256"])==(returned["raw_sha256"],returned["segment_receipt_sha256"])
         assert observation["received_ns"]==returned["received_ns"]
+        assert observation["reported_time_text"] == "2026-07-26T05:25:36+00:60"
+        assert observation["device_time_with_offset"] is None
         assert sha256(data).hexdigest()==observation["raw_sha256"]
         with reopened.hold_site() as (read_site,_root,_held):
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task

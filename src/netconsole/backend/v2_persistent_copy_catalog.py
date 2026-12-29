@@ -44,8 +44,14 @@ from netconsole.repositories.v2_persistent_heartbeat_facts import read_stopped_c
 from netconsole.repositories.v2_persistent_syslog_facts import (
     read_stopped_copy_syslog_facts, read_stopped_copy_unassociated_syslog_facts,
 )
+from netconsole.services.local_network_services.syslog_facts_parser import reported_device_time_with_offset
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _copied_syslog_device_time(row: tuple) -> str | None:
+    reported = reported_device_time_with_offset(row[16])
+    return reported if reported == row[17] else None
 
 
 class _ReadOnlyCopyMethods:
@@ -323,7 +329,7 @@ def open_v2_stopped_copy_catalog(
                     "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
                                "transport": row[5], "source_ip": row[6], "source_port": row[7],
                                "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
-                               "reported_time_text": row[16], "device_time_with_offset": row[17],
+                               "reported_time_text": row[16], "device_time_with_offset": _copied_syslog_device_time(row),
                                "device_id": encode_id(row[18]), "address_id": encode_id(row[19]),
                                "mapping_state": row[20]} for row in rows],
                     "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None}
@@ -383,7 +389,7 @@ def open_v2_stopped_copy_catalog(
                     "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
                                "transport": row[5], "source_ip": row[6], "source_port": row[7],
                                "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
-                               "reported_time_text": row[16], "device_time_with_offset": row[17],
+                               "reported_time_text": row[16], "device_time_with_offset": _copied_syslog_device_time(row),
                                "device_id": None, "address_id": None, "mapping_state": row[20]} for row in rows],
                     "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None}
 

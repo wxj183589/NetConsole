@@ -11,6 +11,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _syslog_reporter_role_schema_present, _verify_formal_syslog_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
 
 _MAX_BATCH = 64
 NATIVE_SYSLOG_FACTS_GROUP = 4
@@ -37,7 +38,12 @@ def _read_exact(db, key, base, *, required: bool) -> tuple[tuple, ...]:
     rows = tuple(db.execute(_SELECT, key))
     if rows or required:
         if tuple(row[:-3] for row in rows) != base:
-            raise ValueError("Syslog History differs from the exact approved Raw receipt projection")
+            if len(rows) != len(base):
+                raise ValueError("Syslog History differs from the exact approved Raw receipt projection")
+            projected = tuple((*expected, *row[-3:]) for row, expected in zip(rows, base, strict=True))
+            if any(not matches_verified_syslog_fact(row, expected) for row, expected in zip(rows, projected, strict=True)):
+                raise ValueError("Syslog History differs from the exact approved Raw receipt projection")
+            rows = projected
         for row in rows:
             device, address, state = row[-3:]
             if state == "MAPPED":

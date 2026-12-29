@@ -1,12 +1,48 @@
 """Pure versioned Syslog payload interpretation without storage or ownership."""
 
 import re
+from datetime import datetime
 
 from netconsole.services.local_network_services.protocols import parse_syslog_record
 
 PARSER = "ground.syslog.event.v1"
 _PARSER_LIMIT = 2048  # Product parser's source byte limit; decline silent truncation.
 _PRI = re.compile(rb"^<([0-9]{1,3})>")
+_AWARE_DEVICE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?P<offset>Z|[+-][0-9]{2}:[0-9]{2})"
+)
+_RFC5424_OFFSET = re.compile(r"Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def _parse_device_time(text: str | None, *, strict_offset: bool) -> str | None:
+    match = _AWARE_DEVICE_TIME.fullmatch(text) if text is not None else None
+    if match is None or match["offset"] == "-00:00":
+        return None
+    if strict_offset and _RFC5424_OFFSET.fullmatch(match["offset"]) is None:
+        return None
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return value.isoformat() if value.utcoffset() is not None else None
+
+
+def reported_device_time_with_offset(text: str | None) -> str | None:
+    return _parse_device_time(text, strict_offset=True)
+
+
+def matches_verified_syslog_fact(stored: tuple, projected: tuple) -> bool:
+    """Allow only the previous offset normalization after exact Raw reconciliation."""
+    if stored == projected:
+        return True
+    # The three identity fields follow device_time_with_offset in both Fact row layouts.
+    return (
+        stored[:-4] == projected[:-4] and stored[-3:] == projected[-3:]
+        and projected[-8] == "rfc5424" and projected[-4] is None and stored[-4] is not None
+        and reported_device_time_with_offset(projected[-5]) is None
+        and _parse_device_time(projected[-5], strict_offset=False) == stored[-4]
+    )
 
 
 def _payload_fields(payload: bytes) -> dict:

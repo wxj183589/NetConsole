@@ -1051,6 +1051,7 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
     from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import ClosedSyslogRawRun,_close_payload
     from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
     from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+    from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
     packet=json.loads(payload)
     if type(packet) is not dict or packet.keys()!={"allocation","segment","closed","raw","receipt","facts"} or _canonical(packet)!=payload or packet["facts"]!=fact["items"]:
         raise ValueError("Syslog returned Raw container invalid")
@@ -1099,13 +1100,14 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
         if item.keys()!=set(_SYSLOG_RETURN_FIELDS):
             raise ValueError("invalid source Syslog Fact shape")
         row=tuple(item[key] for key in _SYSLOG_RETURN_FIELDS)
-        if row[:-3]!=expected:
+        projected=(*expected,*row[-3:])
+        if not matches_verified_syslog_fact(row, projected):
             raise ValueError("Syslog returned Fact differs from original segment")
         if row[-1]=="MAPPED":
             require_id(row[-3]);require_id(row[-2])
         elif row[-1] not in {"UNMAPPED","AMBIGUOUS"} or row[-3] is not None or row[-2] is not None:
             raise ValueError("Syslog returned source identity was not originally mapped")
-        rows.append(row)
+        rows.append(projected)
     if min(row[8] for row in rows)!=fact["observed_at_ns"] or fact["terminal_at_ns"]<max(row[8] for row in rows):
         raise ValueError("Syslog original receive/terminal clocks differ")
     if include_radio_events:

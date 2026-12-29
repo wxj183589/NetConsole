@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
 from hashlib import sha256
 import re
 
@@ -21,15 +20,13 @@ from netconsole.repositories.v2_persistent_syslog_facts import (
     NATIVE_SYSLOG_FACTS_GROUP, _publish_verified_native_syslog_fact_group,
     _read_verified_syslog_facts,
 )
-from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
+from netconsole.services.local_network_services.syslog_facts_parser import (
+    PARSER, _payload_fields, reported_device_time_with_offset,
+)
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
     SyslogRadioEvent, classify_verified_syslog_radio_event,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
-
-_AWARE_DEVICE_TIME = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,16 +91,6 @@ class PublishedSyslogFact:
     radio_event: SyslogRadioEvent
 
 
-def _device_time(text: str | None) -> str | None:
-    if text is None or _AWARE_DEVICE_TIME.fullmatch(text) is None or text.endswith("-00:00"):
-        return None
-    try:
-        value = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return value.isoformat() if value.utcoffset() is not None else None
-
-
 def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
     result = []
     for envelope, proof in records:
@@ -115,7 +102,8 @@ def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
             parsed = ("UNINTERPRETED", None, None, None, None, None)
         else:
             stamp = fields["reported_time_text"]
-            parsed = ("PARSED", fields["format"], fields["priority"], fields["message"], stamp, _device_time(stamp))
+            parsed = ("PARSED", fields["format"], fields["priority"], fields["message"], stamp,
+                      reported_device_time_with_offset(stamp))
         result.append((
             envelope.session_id, envelope.raw_stream_id, envelope.sequence, envelope.run_id,
             slot.segment_id, envelope.transport.value, envelope.source_ip, envelope.source_port,

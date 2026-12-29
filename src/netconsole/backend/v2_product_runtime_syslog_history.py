@@ -28,6 +28,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
 from netconsole.storage.v2_catalog_operator_receipt import _hex, _protected_profile
 
 
@@ -529,6 +530,7 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
         radio = {}
         originals={}
         collections={}
+        corrected_times = {}
         from netconsole.application.rail_transit.v2_machine_transfer import _PinnedSyslogPageLedger, read_imported_syslog_segment
         page_ledger = _PinnedSyslogPageLedger(site, root, proofs)
         for row in rows:
@@ -581,8 +583,12 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                 # Compare only selected rows and release the full segment
                 # before opening the next one. No accumulated Raw or Facts.
                 by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
-                if any(by_sequence.get(row[2]) != row for row in selected):
-                    raise ValueError("selected Syslog row differs from original Raw projection")
+                for row in selected:
+                    projected = by_sequence.get(row[2])
+                    if projected is None or not matches_verified_syslog_fact(row, projected):
+                        raise ValueError("selected Syslog row differs from original Raw projection")
+                    if row != projected:
+                        corrected_times[row[:5]] = projected
                 if include_radio_events:
                     by_event={item[2]:event for item,event in zip(full,events,strict=True)}
                     for row in selected: radio[row[:5]]=by_event[row[2]]
@@ -593,6 +599,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
                     for row in selected: collections[row[:5]]=_bound
                 del full, by_sequence
         page_ledger.verify_unchanged()
+        if corrected_times:
+            rows = tuple(corrected_times.get(row[:5], row) for row in rows)
         result=(rows,more)
         if include_origins:
             result+= (tuple(origins[(row[3],row[0],row[1],row[4])] for row in rows),)
