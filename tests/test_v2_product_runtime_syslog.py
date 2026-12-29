@@ -673,6 +673,7 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         v2_product_native_launch as native,
         v2_product_ssh_credentials as local_ssh,
     )
+    from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
     from netconsole.storage import v2_host_operator_approval as grants
@@ -709,7 +710,18 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
 
     ping_entered, heartbeat_entered, mr_entered = Event(), Event(), Event()
     release_ping, release_heartbeat, release_mr, hb_stopping = Event(), Event(), Event(), Event()
+    heartbeat_tasks_blocked = Event()
     calls = Counter()
+
+    read_heartbeat_tasks = IntegerHeartbeatDesktopApplication.collection_tasks
+
+    def read_tasks(application):
+        if heartbeat_tasks_blocked.is_set():
+            raise OSError("injected temporary Heartbeat Task read failure")
+        return read_heartbeat_tasks(application)
+
+    if restart:
+        monkeypatch.setattr(IntegerHeartbeatDesktopApplication, "collection_tasks", read_tasks)
 
     class PingChild:
         def __init__(self, target):
@@ -864,6 +876,11 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
 
             assert post(ground + "cycle/stop", json={"generation": generation + 1}).status_code == 409
             assert owned.read_resident_plan_intent().action == "ACTIVE"
+            if restart:
+                running_tasks = get(ground + "tasks")
+                ping_task, = running_tasks["quick_ping_batch_tasks"]
+                heartbeat_window, = running_tasks["heartbeat_batch_windows"]
+                heartbeat_tasks_blocked.set()
             with monkeypatch.context() as delayed:
                 delayed.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
                 pending = stop()
@@ -873,6 +890,38 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
                 assert not list(control.glob("syslog-runtime-*-closed.proof"))
                 assert post(ground + "start", json=request).status_code == 409
                 if restart:
+                    release_heartbeat.set()
+                    _wait(lambda: get(base + "ready")["collection_finite_budget"]["parked_native_slots"] == 1)
+                    heartbeat_tasks_blocked.clear()
+
+                    def local_sibling_settled():
+                        local = stop()
+                        assert local.status_code == 202 and local.json()["cycle"]["local_stop_pending"], local.text
+                        assert owned.read_resident_plan_intent().action == "STOP_REQUESTED"
+                        window, = get(ground + "tasks")["heartbeat_batch_windows"]
+                        assert window["run_id"] == heartbeat_window["run_id"]
+                        return not window["individual_stop_available"]
+
+                    _wait(local_sibling_settled)
+                    assert get(base + "ready")["collection_finite_budget"]["parked_native_slots"] == 0
+                    assert not list(control.glob("syslog-runtime-*-closed.proof"))
+
+                    def sibling_drains_confirmed():
+                        assert app.state.probe_owned_shutdown() == "pending"
+                        state = get(ground + "status")
+                        owners = state["owners"]
+                        assert state["state"] == "DRAIN_PENDING"
+                        assert owners["syslog"]["drain"] == "UNCONFIRMED"
+                        return all(owners[source]["drain"] == "DRAINED" for source in ("quick_ping", "heartbeat"))
+
+                    _wait(sibling_drains_confirmed)
+                    drained = get(ground + "tasks")
+                    stopped_window, = drained["heartbeat_batch_windows"]
+                    stopped_ping, = drained["quick_ping_batch_tasks"]
+                    assert stopped_window["run_id"] == heartbeat_window["run_id"]
+                    assert not stopped_window["individual_stop_available"]
+                    assert (stopped_ping["task_id"], stopped_ping["session_id"]) == (ping_task["task_id"], ping_task["session_id"])
+                    assert stopped_ping["state"] == "CANCELLED" and not stopped_ping["individual_cancel_available"]
                     assert app.state.probe_owned_shutdown() == "pending"
                     assert not list(control.glob("product-native-launch-*-closed.proof"))
         finally:
