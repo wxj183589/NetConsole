@@ -313,7 +313,7 @@ def test_app_dir_requires_final_artifact_evidence(
     app_dir = tmp_path / "dist" / "Demo"
     app_dir.mkdir(parents=True)
     monkeypatch.setattr(
-        inventory, "_read_final_archive_names", lambda _path: (set(), set())
+        inventory, "read_final_archive_names", lambda _path: (set(), set())
     )
 
     with pytest.raises(
@@ -347,7 +347,7 @@ def test_app_dir_accepts_pyz_module_evidence(
     app_dir.mkdir(parents=True)
     monkeypatch.setattr(
         inventory,
-        "_read_final_archive_names",
+        "read_final_archive_names",
         lambda _path: ({"PYZ.pyz"}, {"demo.module"}),
     )
 

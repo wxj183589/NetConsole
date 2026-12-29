@@ -414,7 +414,8 @@ def test_dirty_release_build_fails_but_development_is_marked_dirty(tmp_path: Pat
     assert development["build_source"] == "git-development"
 
 
-def test_clean_build_spec_scans_runtime_import_graph():
+def test_clean_build_spec_scans_runtime_import_graph(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     imports = clean_build_spec.scan_import_graph()
 
     assert {
@@ -462,16 +463,46 @@ def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     assert "__pycache__" not in imports
 
 
-def test_clean_build_import_graph_is_entry_file_driven():
+def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     text = (root / "scripts" / "build" / "clean_build_spec.py").read_text(
         encoding="utf-8"
     )
 
-    assert "pending_sources = [ENTRY_FILE]" in text
+    assert "pending_sources = [backend_entry_file()]" in text
     assert ".rglob(" not in text
     assert '(ROOT / "netconsole").rglob' not in text
     assert "(ROOT / 'netconsole').rglob" not in text
+
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    entry = root / "src/netconsole/backend/v2_product_entrypoint.py"
+    assert build_release.load_config().entry_file == entry
+    imports = clean_build_spec.build_runtime_module_map().keys()
+    assert clean_build_spec.V2_REQUIRED_BACKEND_MODULES <= imports
+    assert not any(
+        name == prefix or name.startswith(prefix + ".")
+        for name in imports
+        for prefix in clean_build_spec.V2_RETIRED_BACKEND_MODULES
+    )
+
+
+def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, monkeypatch):
+    pyz = set(clean_build_spec.V2_REQUIRED_BACKEND_MODULES)
+    monkeypatch.setattr(
+        clean_build_spec, "read_final_archive_names", lambda _path: ({"v2_product_entrypoint"}, pyz)
+    )
+    clean_build_spec.validate_v2_backend_archive(tmp_path)
+
+    pyz.add("netconsole.backend.electron_runtime")
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.electron_runtime"):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
+    pyz.remove("netconsole.backend.electron_runtime")
+
+    source = tmp_path / "_internal/netconsole/backend/api/main.py"
+    source.parent.mkdir(parents=True)
+    source.touch()
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.api.main"):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
 
 
 def test_clean_build_runtime_subset_copies_only_imported_modules_and_assets(
@@ -1114,6 +1145,7 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     calls: list[dict[str, str]] = []
     contract_roots: list[Path] = []
 
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
     monkeypatch.setattr(
         build_release,
@@ -1136,6 +1168,25 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     assert all(env["NETCONSOLE_STORAGE_MODE"] == "isolated_test" for env in calls)
     assert all(env["NETCONSOLE_PROJECT_ROOT"] == str(build_release.REPOSITORY_ROOT) for env in calls)
     assert all(not root.exists() for root in roots)
+
+
+def test_packaged_v2_smoke_uses_the_native_contract(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    smoke_base = tmp_path / "NetConsoleTestData"
+    monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
+    calls = []
+    monkeypatch.setattr(
+        build_release, "run_packaged_v2_smoke", lambda *args: calls.append(args)
+    )
+    exe = tmp_path / "NetConsoleBackend.exe"
+
+    build_release.run_packaged_smoke(exe, tmp_path)
+
+    (called_exe, called_cwd, root), = calls
+    assert called_exe == exe
+    assert called_cwd == tmp_path
+    assert root.is_relative_to(smoke_base) and root != smoke_base
+    assert not root.exists()
 
 
 def test_packaged_release_contract_uses_an_isolated_data_root(tmp_path, monkeypatch) -> None:

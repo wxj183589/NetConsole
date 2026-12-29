@@ -18,6 +18,7 @@ from netconsole.core.device_credential_store import (
     repair_device_credential_states,
 )
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
+from netconsole.core.legacy_device_schema_version import CURRENT_SCHEMA_VERSION
 from netconsole.core.storage.lldp_incidents import LLDP_INCIDENT_SCHEMA, backfill_missing_incidents
 from netconsole.core.rail_infrastructure_schema import (
     rail_infrastructure_schema,
@@ -35,8 +36,6 @@ from netconsole.core.startup_detailed_profile import startup_profile
 from netconsole.models.device_address import InvalidDeviceAddressError, normalize_ip_address
 from netconsole.utils.interface_normalize import normalize_interface_name
 
-
-CURRENT_SCHEMA_VERSION = "2026.12.15.trackside_ap_optical_lifecycle_v1"
 
 DEVICE_CLASSIFICATION_COLUMNS = (
     "project_phase",

@@ -375,9 +375,13 @@ let smokeFailed = false
 const smokeUserDataRoot = resolve(smokeDataRoot, 'runtime', 'electron', 'user-data')
 mkdirSync(smokeUserDataRoot, { recursive: true })
 try {
-  validateFrozenWorkerTextProtocol(smokeRoot)
-  await validateFrozenGroundUnattendedStatus(resolve(smokeRoot, 'frozen-ground-status'))
-  validateFrozenDeviceDatabaseMigration(resolve(smokeRoot, 'frozen-device-database'))
+  if (v2ProductPackageSmoke) {
+    validateFrozenV2Backend(smokeRoot)
+  } else {
+    validateFrozenWorkerTextProtocol(smokeRoot)
+    await validateFrozenGroundUnattendedStatus(resolve(smokeRoot, 'frozen-ground-status'))
+    validateFrozenDeviceDatabaseMigration(resolve(smokeRoot, 'frozen-device-database'))
+  }
   const result = spawnSync(
     executable,
     [`--user-data-dir=${smokeUserDataRoot}`],
@@ -407,8 +411,8 @@ try {
     }
   } else {
     validatePackagedRuntimeIdentityLogs(smokeDataRoot)
+    validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
   }
-  validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
 } catch (error) {
   smokeFailed = true
   try {
@@ -426,8 +430,40 @@ try {
   }
 }
 
-const editionSmokeScope = 'ground unattended status HTTP 200'
-console.log(`Electron packaged smoke passed with frozen timezone data, device compatibility profiles, device database migration/list HTTP 200, ${editionSmokeScope}, MESH import context idempotency, four duplicate basenames, duplicate-safe archive naming, frozen Worker Chinese protocol, no Qt residue, and NOTICE/SBOM metadata.`)
+if (v2ProductPackageSmoke) {
+  console.log('Electron V2 package passed first-run entry, frozen Backend admission, and package resource checks.')
+} else {
+  const editionSmokeScope = 'ground unattended status HTTP 200'
+  console.log(`Electron packaged smoke passed with frozen timezone data, device compatibility profiles, device database migration/list HTTP 200, ${editionSmokeScope}, MESH import context idempotency, four duplicate basenames, duplicate-safe archive naming, frozen Worker Chinese protocol, no Qt residue, and NOTICE/SBOM metadata.`)
+}
+
+function validateFrozenV2Backend(dataRoot) {
+  const cwd = resolve(unpackedRoot, 'resources', 'backend')
+  const backend = resolve(cwd, 'NetConsoleBackend.exe')
+  const env = {
+    ...process.env,
+    NETCONSOLE_DATA_ROOT: dataRoot,
+    NETCONSOLE_RUNTIME_MODE: 'desktop-packaged',
+    NETCONSOLE_STORAGE_MODE: 'persistent',
+    NETCONSOLE_DEV_REAL_DATA: '0',
+    NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0',
+  }
+  // The empty object cannot select an enrollment or authorize first-run writes.
+  for (const [command, status, marker] of [
+    ['--v2-product-child', 1, '"event":"startup-blocked"'],
+    ['--v2-product-first-run', 1, '"event":"failed"'],
+    ['--electron-backend', 2, 'NETCONSOLE_V2_BACKEND_REQUIRES_PRODUCT_COMMAND'],
+  ]) {
+    const result = spawnSync(backend, [command], {
+      cwd, env, input: '{}\n', encoding: 'utf8', timeout: 30_000, windowsHide: true,
+    })
+    if (result.error) throw result.error
+    const output = result.stdout + result.stderr
+    if (result.status !== status || !output.includes(marker)) {
+      throw new Error('Frozen V2 Backend probe failed for ' + command + ' with exit ' + result.status + ': ' + output)
+    }
+  }
+}
 
 function validateFrozenWorkerTextProtocol(dataRoot) {
   const backend = resolve(unpackedRoot, 'resources', 'backend', 'NetConsoleBackend.exe')

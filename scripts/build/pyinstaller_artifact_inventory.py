@@ -490,7 +490,7 @@ def _verify_final_artifact(
 ) -> None:
     if not app_dir.is_dir():
         raise ArtifactInventoryError("PyInstaller app directory does not exist")
-    archive_names, pyz_names = _read_final_archive_names(app_dir)
+    archive_names, pyz_names = read_final_archive_names(app_dir)
     for distribution, entries in owned_entries.items():
         if any(
             _entry_exists_in_final_app(entry, app_dir, archive_names, pyz_names)
@@ -502,7 +502,7 @@ def _verify_final_artifact(
         )
 
 
-def _read_final_archive_names(app_dir: Path) -> tuple[set[str], set[str]]:
+def read_final_archive_names(app_dir: Path) -> tuple[set[str], set[str]]:
     executables = sorted(app_dir.glob("*.exe"))
     if len(executables) != 1:
         raise ArtifactInventoryError(
