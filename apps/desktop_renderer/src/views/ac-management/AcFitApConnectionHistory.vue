@@ -8,7 +8,7 @@ import { getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 
-const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName: string; acName: string }>()
+const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName?: string; acName: string }>()
 const emit = defineEmits<{ close: [] }>()
 
 const visible = ref(true)
@@ -132,7 +132,7 @@ onBeforeUnmount(() => {
 
 <template>
   <el-dialog v-model="visible" title="FIT-AP 连接记录历史" width="min(960px, 92vw)">
-    <p>{{ apName }} · {{ target.apMac }}</p>
+    <p><template v-if="apName">{{ apName }} · </template>{{ target.apMac }}</p>
     <p>{{ acName }} · {{ target.role === 'PRIMARY' ? '主管理' : '备用' }} {{ target.address }}</p>
     <label>
       采集时间

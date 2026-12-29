@@ -1748,7 +1748,7 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
   }
 })
 
-it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connection history'] as const)('keeps FIT-AP resource details usable during %s', async scenario => {
+it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connection history', 'history by MAC'] as const)('keeps FIT-AP resource details usable during %s', async scenario => {
   const scope = { siteId: '12', launchId: 'a'.repeat(32) }
   const wire = { site_id: scope.siteId, launch_id: scope.launchId }
   const empty = { items: [], next_cursor: null, has_more: false }
@@ -1800,6 +1800,56 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
   }
   try {
     await flushPromises()
+    if (scenario === 'history by MAC') {
+      const priorObservation = String(BigInt(Date.now() - 8 * 86_400_000) * 1_000_000n)
+      const read = mocks.getNativeConnectionHistory.mockReset()
+        .mockResolvedValueOnce({ next_cursor: null, observations: [] })
+        .mockResolvedValueOnce({ next_cursor: null, observations: [{
+          task_id: '51', session_id: '61', observed_at_ns: priorObservation,
+          record: { ap_name: 'Former AP', apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:01' },
+          reason: null, raw_receipt_sha256: 'a'.repeat(64), fact_count: 1,
+        }] })
+        .mockResolvedValueOnce({ next_cursor: null, observations: [] })
+      await click(acA.name)
+      await click('AC 详情')
+      expect(wrapper.find('[data-testid="native-ac-fit-ap-connection-history-open"]').exists()).toBe(false)
+      const query = wrapper.get('[data-testid="native-ac-connection-history-query"]')
+      await query.get('input').setValue('0011-2233')
+      await query.trigger('submit')
+      await flushPromises()
+      expect(read).not.toHaveBeenCalled()
+      await query.get('input').setValue('00:11:22:33:44:55')
+      await query.trigger('submit')
+      await flushPromises()
+      const primary = { ...scope, acId: '21', addressId: '121', role: 'PRIMARY',
+        address: acA.primary_address, apMac: '001122334455' }
+      expect(read.mock.calls[0]?.[0]).toEqual(primary)
+      const history = () => wrapper.get('[data-testid="ac-fit-ap-connection-history"]')
+      expect(history().text()).toContain('该采集时间范围无完整 AC 资源历史')
+      const window = wrapper.findAll('select').find(select => select.text().includes('近 31 天'))!
+      await window.setValue('31')
+      await flushPromises()
+      expect(read.mock.calls[1]?.[0]).toEqual(primary)
+      expect(BigInt(read.mock.calls[0]![1].fromNs)).toBeGreaterThan(BigInt(priorObservation))
+      expect(BigInt(read.mock.calls[1]![1].fromNs)).toBeLessThan(BigInt(priorObservation))
+      expect(history().text()).toContain('Former AP / 7')
+      expect(history().text()).toContain('12-28 15:00:01')
+      expect(history().text()).toContain('另存当次 AC Raw')
+
+      await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('125')
+      await flushPromises()
+      expect(read.mock.calls[1]?.[1].signal.aborted).toBe(true)
+      expect(wrapper.find('[data-testid="ac-fit-ap-connection-history"]').exists()).toBe(false)
+      expect(query.get('input').element.value).toBe('')
+      await query.get('input').setValue('0011-2233-4455')
+      await query.trigger('submit')
+      await flushPromises()
+      expect(read.mock.calls[2]?.[0]).toEqual({
+        ...primary, addressId: '125', role: 'BACKUP', address: acA.backup_address,
+      })
+      expect(history().text()).toContain('该采集时间范围无完整 AC 资源历史')
+      return
+    }
     if (scenario === 'connection history') {
       mocks.getNativeAcResourceCurrent.mockImplementation(async ({ acId, addressId }) => ({
         ...currentFor(acId, addressId), total_count: 1, filtered_total_count: 1,
