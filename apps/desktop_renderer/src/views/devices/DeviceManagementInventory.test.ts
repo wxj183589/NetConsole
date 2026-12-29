@@ -139,6 +139,31 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('keeps the last verified device page and detail when the next page fails', async () => {
+    const wrapper = open()
+    await flushPromises()
+    await clickText(wrapper, '详情')
+    await flushPromises()
+    expect(wrapper.text()).toContain('GE1/0/1')
+
+    m.list.mockRejectedValueOnce(new Error('下一页读取失败'))
+    await clickText(wrapper, '下一页')
+    await flushPromises()
+
+    expect(m.list.mock.lastCall?.[2].afterId).toBe(highId)
+    expect(wrapper.text()).toContain('下一页读取失败')
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.text()).toContain('Station switch')
+    expect(wrapper.text()).toContain('GE1/0/1')
+
+    m.list.mockResolvedValueOnce(page([], null))
+    await clickText(wrapper, '下一页')
+    await flushPromises()
+    expect(wrapper.text()).toContain('第 2 页')
+    expect(wrapper.text()).not.toContain('Station switch')
+    wrapper.unmount()
+  })
+
   it('opens the original organization workspace from a trusted device readback, never an editable identifier', async () => {
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
