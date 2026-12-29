@@ -297,6 +297,7 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
         )):
             raise ValueError(_INSTALLATION_IDENTITY_CONFLICT)
     attributes = None
+    expected_engineering_revision = None
     engineering_fields_present = []
     if any(source.get(field, "").strip() for field in ("建设阶段", "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明")):
         if not engineering_present:
@@ -304,15 +305,25 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
         prior = None
         if target is not None:
             prior_row = db.execute(
-                "SELECT project_phase,debugging_status,work_scope_status FROM device_engineering_attributes WHERE device_id=?",
+                "SELECT project_phase,debugging_status,work_scope_status,updated_at_ns "
+                "FROM device_engineering_attributes WHERE device_id=?",
                 (target[0],),
             ).fetchone()
             if prior_row is not None:
-                prior = dict(zip(("project_phase", "debugging_status", "work_scope_status"), prior_row, strict=True))
+                prior = dict(zip(_DEFAULTS, prior_row[:3], strict=True))
+            reason_row = None
             if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone():
-                reason_row = db.execute("SELECT work_scope_reason FROM device_engineering_reasons WHERE device_id=?", (target[0],)).fetchone()
+                reason_row = db.execute(
+                    "SELECT work_scope_reason,updated_at_ns FROM device_engineering_reasons WHERE device_id=?",
+                    (target[0],),
+                ).fetchone()
                 if reason_row is not None:
                     prior = {**(prior or {}), "work_scope_reason": reason_row[0] or None}
+            # Imported values can conceal a change to the stored values they replace.
+            expected_engineering_revision = (
+                None if prior_row is None else prior_row[-1],
+                None if reason_row is None else reason_row[-1],
+            )
         attributes = _engineering_values(source, prior)
         engineering_fields_present = [
             key for key, source_field in (
@@ -333,6 +344,8 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
     }
     if target is not None:
         plan["_expected_name"] = target[1]
+    if expected_engineering_revision is not None:
+        plan["_expected_engineering_revision"] = expected_engineering_revision
     if preserved:
         plan["_preserved_addresses"] = preserved
     changes = [
@@ -438,7 +451,7 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
 
 
 def _public_row(row):
-    public = {key: value for key, value in row.items() if key not in {"_expected_name", "_preserved_addresses"}}
+    public = {key: value for key, value in row.items() if not key.startswith("_")}
     if public["device_id"] is not None:
         public["device_id"] = encode_id(public["device_id"])
     return public
