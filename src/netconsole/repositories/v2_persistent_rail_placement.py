@@ -54,24 +54,38 @@ def _close_fit_ap_segment_period(db, fit_ap_id: int, segment_id: int, effective_
                (effective_until, periods[0][0]))
 
 
-def read_fit_ap_segment_assignments_at(site, *, fit_ap_id: int, at: str) -> tuple[tuple[int, int, int], ...]:
-    """Read verified segment IDs and their registered station endpoints at an absolute time."""
+def _read_fit_ap_segment_assignments(site, fit_ap_id, times, *, limit):
     require_id(fit_ap_id)
-    at = history_utc_millis(at)
+    results = {at: () for at in times}
     with site.transaction_guard(), closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        rows = []
         if fit_ap_segment_period_schema_present(db):
-            rows = db.execute("""SELECT p.segment_id,s.from_org_id,s.to_org_id
-                FROM fit_ap_segment_assignment_periods p JOIN rail_segments s USING(segment_id)
-                WHERE p.fit_ap_id=? AND p.effective_from<=? AND (p.effective_until IS NULL OR p.effective_until>?)
-                ORDER BY p.segment_id LIMIT ?""", (fit_ap_id, at, at, _MAX + 1)).fetchall()
+            for at in results:
+                results[at] = tuple(db.execute("""SELECT p.segment_id,s.from_org_id,s.to_org_id
+                    FROM fit_ap_segment_assignment_periods p JOIN rail_segments s USING(segment_id)
+                    WHERE p.fit_ap_id=? AND p.effective_from<=? AND (p.effective_until IS NULL OR p.effective_until>?)
+                    ORDER BY p.segment_id LIMIT ?""", (fit_ap_id, at, at, limit)))
     if not site.active():
         raise PermissionError("FIT-AP segment history scope ended")
+    return results
+
+
+def read_fit_ap_segment_assignments_at(site, *, fit_ap_id: int, at: str) -> tuple[tuple[int, int, int], ...]:
+    """Read verified segment IDs and their registered station endpoints at an absolute time."""
+    at = history_utc_millis(at)
+    rows = _read_fit_ap_segment_assignments(site, fit_ap_id, (at,), limit=_MAX + 1)[at]
     if len(rows) > _MAX or len({row[0] for row in rows}) != len(rows):
         raise ValueError("FIT-AP segment history evidence exceeds bound or overlaps")
-    return tuple(rows)
+    return rows
+
+
+def read_fit_ap_segment_candidates_at_times(site, *, fit_ap_id: int, times: tuple[str, ...]):
+    """Read up to two candidates per observation in one bounded Static snapshot."""
+    if not 1 <= len(times) <= 8:
+        raise ValueError("FIT-AP segment History page exceeds its time bound")
+    times = tuple(history_utc_millis(at) for at in times)
+    return _read_fit_ap_segment_assignments(site, fit_ap_id, times, limit=2)
 
 
 def _has_organization_retirements(db) -> bool:

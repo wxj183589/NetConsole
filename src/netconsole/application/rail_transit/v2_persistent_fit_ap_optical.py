@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 from math import isfinite
@@ -19,6 +20,7 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
+from netconsole.core.v2_history_index_scope import _format_history_utc
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
@@ -27,6 +29,7 @@ from netconsole.repositories.v2_persistent_fit_ap_optical import (
     _publish_verified_fit_ap_optical, commit_terminal_fit_ap_optical,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
+from netconsole.repositories.v2_persistent_rail_placement import read_fit_ap_segment_candidates_at_times
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RECEIPT_LIMIT = 4096
@@ -395,7 +398,7 @@ def read_native_fit_ap_optical_history_raw(
 
 
 def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, role, from_ns, before_ns,
-                                      cursor_ns=None,cursor_task=None,limit=8):
+                                      cursor_ns=None,cursor_task=None,limit=8,include_observation_location=False):
     """Read exact native local Raw history, not later Dynamic Current."""
     from netconsole.core.v2_integer_identity import encode_id
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
@@ -412,10 +415,17 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
         after_observed_at_ns=cursor_ns or from_ns,before_observed_at_ns=before_ns,
         after_task_id=cursor_task,limit=limit+1)
     results=[]
+    capture_times = []
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
     for item in scanned[:limit]:
         if item.outcome!="OBSERVED" or item.raw_locator is None or not item.raw_locator.startswith("fit_ap_optical/"):
             continue
         request, address, stamp, rows, _ = _read_verified_native_optical_record(site, root, item)
+        if (request.fit_ap_id, request.address_id) != (fit_ap_id, address_id):
+            raise PermissionError("native optical History original AP differs from selection")
+        if include_observation_location:
+            # The receipt marks observation time. Task completion is only the page cursor.
+            capture_times.append(_format_history_utc(epoch + timedelta(milliseconds=stamp // 1_000_000)))
         results.append({"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"ac_id":encode_id(request.ac_id),"source_id":encode_id(item.source_id),
                 "generation_id":encode_id(item.generation_id),"captured_at_ns":str(stamp),
                 "completed_at_ns":str(item.observed_at_ns),"role":item.role,"address":address,
@@ -424,6 +434,18 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
                                  "tx_dbm":_power(row["tx_power"]),
                                  "module_status":row.get("module_status") or "unknown",
                                  "optical_status":row.get("optical_status") or "unknown"} for row in rows]})
+    if capture_times:
+        placements = read_fit_ap_segment_candidates_at_times(site, fit_ap_id=fit_ap_id, times=tuple(capture_times))
+        for row, at in zip(results, capture_times, strict=True):
+            matches = placements[at]
+            if len(matches) == 1:
+                segment, start, end = matches[0]
+                row["observation_location"] = {
+                    "status": "LOCATED", "segment_id": encode_id(segment),
+                    "from_station_id": encode_id(start), "to_station_id": encode_id(end),
+                }
+            else:
+                row["observation_location"] = {"status": "AMBIGUOUS" if matches else "UNKNOWN"}
     if not site.active():
         raise PermissionError("native optical History lease ended")
     boundary=scanned[limit-1] if len(scanned)>limit else None

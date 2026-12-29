@@ -835,7 +835,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         with self._admission.hold_site() as (site, root, _):
             role = self._local_optical_history_role(site, fit_ap_id, address_id)
             return read_native_fit_ap_optical_history(site,root,fit_ap_id=fit_ap_id,address_id=address_id,
-                role=role,from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit)
+                role=role,from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit,
+                include_observation_location=True)
 
     def read_local_optical_history_raw(self, *, fit_ap_id, address_id, task_id, session_id, ac_id, receipt_sha256):
         from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history_raw
