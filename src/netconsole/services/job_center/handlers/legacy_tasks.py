@@ -81,8 +81,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _mesh_derived_rebuild(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_report_export":
         return _online_mr_report_export(params, progress_callback, should_cancel)
-    if job.task_type == "ac_devices_refresh":
-        return _ac_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_delete_many":
         return _ac_fit_ap_delete_many(params, progress_callback, should_cancel)
     if job.task_type == "device_detail_load_all":
@@ -1368,22 +1366,6 @@ def _online_mr_report_export(params: dict[str, Any], progress: ProgressCallback 
     result = VehicleMrOfflineExcelReportExporter().export(session_dir, output_path)
     _emit(progress, "online_mr_report_done", 3, 3, "离线分析报告导出完成")
     return {"path": str(result), "row_count": 1 if result.exists() else 0}
-
-
-def _ac_devices_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.ac.ac_models import is_ac_device_type
-    from netconsole.services.device_scope import filter_current_debug_devices
-
-    devices = [
-        device
-        for device in filter_current_debug_devices(
-            DeviceRepository(Database(Path(str(params.get("db_path") or "")))).list(vendor="H3C")
-        )
-        if is_ac_device_type(device.device_type, vendor=device.device_vendor)
-    ]
-    return {"devices": [device.to_record() for device in devices]}
 
 
 def _ac_repository(params: dict[str, Any]):
