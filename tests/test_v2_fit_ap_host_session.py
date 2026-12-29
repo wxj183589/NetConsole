@@ -116,7 +116,7 @@ def simulator(request, simulator_identity):
                         return
                     else:
                         response = b"% Unrecognized command.\r\n"
-                    channel.sendall(command + b"\r\n" + response + _PROMPT)
+                    channel.sendall(command + b"\r\n" + response + prompt)
         except (EOFError, OSError, paramiko.SSHException):
             # An independently aborted setup closes this synthetic connection.
             pass
@@ -214,7 +214,7 @@ def test_actual_netmiko_comware_host_session_raw_projection_and_close(loopback_s
         _ReadOnlySite(site.directory, site.site_id, Event()), fit_ap_id=request.fit_ap_id,
         address_id=request.address_id, after="", limit=5,
     )
-    assert cursor is None and len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09)
+    assert cursor is None and len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09, "unknown", "unknown")
 
 
 @pytest.mark.parametrize("case", ["stop", "pressure", "stale", "wrong_credential"])
@@ -608,7 +608,7 @@ def test_actual_zte_netmiko_transport_uses_explicit_vendor_and_closes(simulator,
     from types import SimpleNamespace
     from netmiko import ConnectHandler
     from netconsole.application.rail_transit import v2_persistent_switch_ports as ports
-    from netconsole.services.netmiko_connection import ZTE_NETMIKO_DEVICE_TYPE
+    from netconsole.services.netmiko_params import ZTE_NETMIKO_DEVICE_TYPE
     port, commands, finished = simulator
     monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     target = ports.IntegerSwitchPortCapture(8, 1, 1, 11, 21, "127.0.0.1", "ZTE")

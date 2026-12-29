@@ -13,8 +13,11 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import App
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
+from netconsole.models.connection_target import ConnectionTarget
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
-from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, ConnectionTarget, build_netmiko_params, encoding_for_vendor
+from netconsole.services.netmiko_params import (
+    H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, build_netmiko_params, encoding_for_vendor,
+)
 from netconsole.services.v2_site_ssh_relay import (
     SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshRelayTransport, SiteSshRelayUnavailable, SiteSshTargetKey,
 )
