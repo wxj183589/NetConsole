@@ -1,6 +1,6 @@
 """Native ordinary read-only configuration collection, one exact credential scope."""
 from dataclasses import dataclass, asdict, field
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from sqlite3 import DatabaseError
 from time import time_ns
 from hashlib import sha256
@@ -205,7 +205,8 @@ class RuntimeConfigSnapshotOwner:
         self._parked_scheduler=None
         self._exit_probe=None
         self._closed_terminal = None
-        self._unstarted_cancel_ns = None
+        self._target_rejected = False
+        self._unstarted_terminal_ns = None
         self.pending = _PendingCollectorCredential(binding.target, _scope(binding.target, runtime.launch_id), _Credential)
 
     def _drain_admission(self):
@@ -281,11 +282,13 @@ class RuntimeConfigSnapshotOwner:
         self._proof = proof
         return True
 
-    def _settle_unstarted_locked(self):
+    def _settle_unstarted_locked(self, native_site=None):
         b = self._runtime_binding
         a = b.admission
-        error_code = "owner_stopped_before_dispatch"
-        with self._runtime.hold_site() as (site, root, held):
+        outcome = "FAILED" if self._target_rejected else "CANCELLED"
+        error_code = "target_changed_before_dispatch" if self._target_rejected else "owner_stopped_before_dispatch"
+        scope = self._runtime.hold_site() if native_site is None else nullcontext(native_site)
+        with scope as (site, root, held):
             raw_root = site.directory / "raw"
             for locator, expected_raw_id, expected_receipt_id in b.unstarted_raw_slots:
                 path = raw_root / locator
@@ -326,25 +329,26 @@ class RuntimeConfigSnapshotOwner:
 
                 status, history = read_tasks_and_history()
                 if status == ("ADMITTED", None, None, None, None, None, None, None, None, None, None) and not history:
-                    if self._unstarted_cancel_ns is None:
-                        self._unstarted_cancel_ns = time_ns()
+                    if self._unstarted_terminal_ns is None:
+                        self._unstarted_terminal_ns = time_ns()
                     prepared = collection_tasks._prepare_collection_finish(
-                        site, a, outcome="CANCELLED", error_code=error_code, observed_at_ns=self._unstarted_cancel_ns,
+                        site, a, outcome=outcome, error_code=error_code, observed_at_ns=self._unstarted_terminal_ns,
                     )
                     collection_tasks._commit_collection_finish(db, site, a, **prepared)
                     status, history = read_tasks_and_history()
 
                 # Require the original write even when its commit acknowledgement was lost.
-                stamp = self._unstarted_cancel_ns
+                stamp = self._unstarted_terminal_ns
                 if stamp is None or status != (
-                    "CANCELLED", None, None, stamp, "CANCELLED", error_code, None, None, None, None, None,
+                    outcome, None, None, stamp, outcome, error_code, None, None, None, None, None,
                 ) or history != [(
                     a.task_id, a.session_id, a.site_id, a.operation, a.source_id, a.generation_id,
-                    a.device_id, a.address_id, a.role, stamp, "CANCELLED", None, None, None, None, None,
+                    a.device_id, a.address_id, a.role, stamp, outcome, None, None, None, None, None,
                 )]:
                     raise PermissionError("undispatched configuration Tasks or History changed")
-        self._unconfirmed = False
-        self._drained = True
+        if native_site is None:
+            self._unconfirmed = False
+            self._drained = True
 
     def recover_drain(self):
         if not self._lock.acquire(blocking=False):return False
@@ -365,7 +369,9 @@ class RuntimeConfigSnapshotOwner:
                 if not scheduler.owns_parked_device(key,self):return False
                 try:
                     with ExitStack() as readheld:
-                        if self._exit_probe is None:
+                        if self._target_rejected:
+                            self._settle_unstarted_locked((site, root, readheld))
+                        elif self._exit_probe is None:
                             if not self._recover_closed_terminal(site, root, readheld):
                                 return False
                         else:
@@ -462,7 +468,15 @@ class RuntimeConfigSnapshotOwner:
             site,root,held=native_held.enter_context(self._runtime.hold_site(exclusive=True))
             with self._site_lock:self._active_site=(site,root,held)
             with self._runtime.hold_local_source(site) as identity:
-                self._validate_target(site, identity)
+                try:
+                    self._validate_target(site, identity)
+                except PermissionError:
+                    # Close the original admission under the same guard before any transport can start.
+                    self._target_rejected = True
+                    self._settle_unstarted_locked((site, root, held))
+                    self._drained = True
+                    return {"task_id": str(a.task_id), "session_id": str(a.session_id), "outcome": "FAILED",
+                            "fact_count": None, "raw_receipt_sha256": None}
                 if a.operation == "DEVICE_DIAGNOSTIC":
                     from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema
                     require_device_diagnostic_schema(site)
