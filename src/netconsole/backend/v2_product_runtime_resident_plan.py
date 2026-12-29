@@ -77,7 +77,7 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
         if plan.get("mr_mesh_link"):
             operations = {row["operation"] for row in plan[SWITCH_PLAN_FIELD]}
             return (mr_cycle is not None
-                    and len(operations) == 1 and operations.issubset(SWITCH_OPERATIONS)
+                    and operations.issubset(SWITCH_OPERATIONS)
                     and not any(plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)))
         return is_unattended_switch_ac_plan(plan) or not any(
             plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)
