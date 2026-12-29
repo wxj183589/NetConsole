@@ -13,6 +13,8 @@ from netconsole.services.rail_transit.base_data_query_service import RailTransit
 from netconsole.services.rail_transit.trackside_ap_location import (
     resolve_trackside_ap_location,
 )
+from netconsole.models.api.rail_transit_base_data import ImportPreviewRowDTO
+from netconsole.services.rail_transit.base_data_import_service import RailTransitBaseDataImportService
 from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 from tests.support.rail_transit_base_data_fixture import (
     build_rail_transit_base_data_fixture,
@@ -137,6 +139,56 @@ def test_edit_snapshot_uses_rail_device_scope_and_station_binding_authority(
             "source": "migration",
         },
     ]
+
+
+def test_base_data_reads_and_import_matching_are_scoped_to_requested_site(
+    tmp_path: Path,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    now = "2026-12-07T12:00:00+08:00"
+    with Database(db_path).connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ap_extension_points(
+                site_id, belong_type, station_name, ap_point_code,
+                ap_name, ap_mac_norm, ap_mac_display, source_file,
+                created_at, updated_at
+            ) VALUES ('other', 'station', '其他局点', 'OTHER-001',
+                      'AP-Other-Scope', '001122334455', '0011-2233-4455',
+                      'other.xlsx', ?, ?)
+            """,
+            (now, now),
+        )
+        connection.execute(
+            """
+            INSERT INTO device_groups(site_id, name, sort_order, created_at, updated_at)
+            VALUES ('other', '车站', 99, ?, ?)
+            """,
+            (now, now),
+        )
+        connection.commit()
+
+    query = RailTransitBaseDataQueryService(paths)
+    assert all(item.name != "AP-Other-Scope" for item in query.list_ap_location_items("demo"))
+    assert all(
+        row.get("ap_name") != "AP-Other-Scope"
+        for row in query.repository.list_ap_records("demo")
+    )
+    snapshot = query.get_edit_snapshot("demo", scope="stations")
+    assert all(item.name != "AP-Other-Scope" for item in snapshot["trackside_aps"])
+
+    plan = RailTransitBaseDataImportService(paths).build_merge_plan(
+        site_id="demo",
+        source_file_name="demo.xlsx",
+        source_file_sha256="a" * 64,
+        rows=[
+            ImportPreviewRowDTO(
+                row_number=1,
+                values={"ap_point_code": "DEMO-001", "ap_mac_norm": "001122334455"},
+            )
+        ],
+    )
+    assert plan.items[0].result == "CREATE"
 
 
 def test_infrastructure_projects_bidirectional_sections_as_one_stable_interval(tmp_path: Path) -> None:
