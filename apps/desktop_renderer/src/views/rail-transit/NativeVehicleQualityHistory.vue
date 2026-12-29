@@ -4,7 +4,7 @@ import { qualityWindow } from './vehicleQualityWindow'
 import { nativeVehicleHistoryTimelineResult } from '../../adapters/historyV2NativeVehicle'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryItem, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 import { getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
-import { getEnrolledHeartbeatRawEvidence } from '../../api/v2IntegerHistoryIndex'
+import { vehicleHeartbeatRawReplay } from './vehicleHeartbeatRawReplay'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import {
   cancelNativeVehicleQualityExport, listNativeVehicleQualityExports, submitNativeVehicleQualityExport,
@@ -120,7 +120,8 @@ async function readRaw(id: string): Promise<void> {
   rawRequest = request
   rawPreview.value = { item, state: 'loading' }
   const scope = currentScope()
-  const { raw_ref: raw, fact, vehicle_location: location } = item
+  const { raw_ref: raw, fact } = item
+  const readHeartbeatRaw = vehicleHeartbeatRawReplay(scope, visiblePage, item)
   try {
     let bytes: Uint8Array
     if (fact.kind === 'QUICK_PING') {
@@ -128,18 +129,8 @@ async function readRaw(id: string): Promise<void> {
         task_id: String(raw.task_id), collection_id: String(raw.collection_id), sequence: raw.sequence,
         capture_launch_id: raw.capture_launch_id, receipt_sha256: raw.receipt_sha256,
       }, request.signal)
-    } else if (fact.kind === 'HEARTBEAT' && fact.sequence !== 0) {
-      bytes = await getEnrolledHeartbeatRawEvidence({
-        ...scope, kind: fact.kind, deviceId: String(item.device_id), addressId: String(item.address_id), role: item.role,
-        from: visiblePage.received_from, before: visiblePage.received_before, collectionId: String(raw.collection_id),
-      }, {
-        run_id: raw.collection_id, sequence: fact.sequence, session_id: null, task_id: null, capture_launch_id: null,
-        source_id: item.source_id, generation_id: item.generation_id, device_id: item.device_id, address_id: item.address_id,
-        role: item.role, received_at: item.received_at, received_utc: item.received_utc,
-        vehicle_location: location.status === 'MATCHED'
-          ? { status: 'MATCHED', vehicle_id: location.vehicle_id, fleet_code: location.fleet_code }
-          : { status: 'UNLOCATED', vehicle_id: null, fleet_code: null },
-      }, raw.receipt_sha256, request.signal)
+    } else if (readHeartbeatRaw) {
+      bytes = await readHeartbeatRaw(request.signal)
     } else {
       throw new Error('该探测缺少可回放的原始证据。')
     }

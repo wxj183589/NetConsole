@@ -4,7 +4,8 @@ import {
   getNativeVehicleHistory, getVehicleOnlineMrRounds, type NativeVehicleHistoryCursor, type NativeVehicleHistoryKind,
   type VehicleOnlineMrRound, type VehicleOnlineMrRoundCursor, type VehicleOnlineMrRoundPage,
 } from '../../api/v2NativeVehicleHistory'
-import { getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getV2PersistedTaskRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { vehicleHeartbeatRawReplay } from './vehicleHeartbeatRawReplay'
 import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
 import { downloadBackendResource } from '../../platform/runtime'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
@@ -17,6 +18,7 @@ import { nativeVehicleHistoryTimelineResult, type NativeVehicleHistoryTimelineEv
 const props = defineProps<{ siteId: string; launchId: string }>()
 type VehicleTimelineEvent = Omit<NativeVehicleHistoryTimelineEvent, 'raw_reference'> & {
   raw_reference?: NativeVehicleHistoryTimelineEvent['raw_reference']
+  readHeartbeatRaw?: ReturnType<typeof vehicleHeartbeatRawReplay>
 }
 type VehicleTimelineCursor = NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor
 const catalog = ref<RailBaseData | null>(null)
@@ -166,6 +168,11 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
       if (controller.signal.aborted) return
       const result = nativeVehicleHistoryTimelineResult(page, factsQuery)
       rows = result.events
+      if (selectedKind === 'HEARTBEAT') {
+        rows.forEach((event, index) => {
+          event.readHeartbeatRaw = vehicleHeartbeatRawReplay(query, page, page.items[index]!)
+        })
+      }
       nextCursor = page.next_cursor
     }
     if (rows.length) {
@@ -236,7 +243,7 @@ function resetQuery(): void {
 
 async function readRaw(event: VehicleTimelineEvent): Promise<void> {
   const reference = event.raw_reference
-  if (!reference || !events.value.includes(event)) return
+  if (!reference || !events.value.includes(event) || (reference.kind === 'HEARTBEAT' && !event.readHeartbeatRaw)) return
   if (selectedEventId.value === event.event_id) closeRaw()
   else selectEvent(event.event_id)
   const controller = new AbortController()
@@ -249,7 +256,9 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
     const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
     let mrDownload: Parameters<typeof downloadBackendResource>[0] | undefined
-    if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
+    if (event.readHeartbeatRaw) {
+      payload = await event.readHeartbeatRaw(controller.signal)
+    } else if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
       const { task_id, collection_id, receipt_sha256 } = reference
       payload = await getV2PersistedTaskRawEvidence(scope, task_id, collection_id, receipt_sha256, controller.signal)
       mrDownload = {
@@ -269,10 +278,8 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
       }
       payload = await getNativeMrArchiveRawEvidence(mrTarget, controller.signal)
       mrDownload = nativeMrArchiveRawDownloadRequest(mrTarget)
-    } else if (operation === 'QUICK_PING') {
-      payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     } else {
-      payload = await getV2CollectionHistoryRawEvidence(scope, reference.task_id, reference.receipt_sha256, controller.signal)
+      payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     }
     if (controller.signal.aborted) return
     rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
@@ -356,7 +363,8 @@ onBeforeUnmount(() => {
             {{ switchDetailsOpen && selectedEventId === row.event_id ? '收起切换详情' : '查看切换详情' }}
           </el-button>
           <template v-if="row.raw_reference">
-            <el-button data-testid="native-vehicle-history-read-raw" link type="primary" @click.stop="readRaw(row)">读取核验 Raw</el-button>
+            <el-button v-if="row.raw_reference.kind !== 'HEARTBEAT' || row.readHeartbeatRaw"
+              data-testid="native-vehicle-history-read-raw" link type="primary" @click.stop="readRaw(row)">读取核验 Raw</el-button>
             <span class="muted">{{ row.raw_reference.task_id }} · {{ row.raw_reference.receipt_sha256.slice(0, 12) }}</span>
           </template>
           <span v-else class="muted">Task {{ row.details.task_id }} · Session {{ row.details.collection_id }}</span>
