@@ -67,9 +67,22 @@ def _use_synthetic_resident_plan_files(monkeypatch):
     monkeypatch.setattr(resident_plan, "_create_file", create_event)
 
 
-@pytest.mark.parametrize("exact_stop", [False, True], ids=["terminal-stop", "exact-stop"])
-def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled, exact_stop):
+@pytest.mark.parametrize(("exact_stop", "initial_activation"), [
+    pytest.param(False, "active", id="terminal-stop"),
+    pytest.param(True, "active", id="exact-stop"),
+    pytest.param(True, "archived", id="pending-archived"),
+    pytest.param(True, "archived-repeat", id="pending-archive-after-two-interruptions"),
+    pytest.param(True, "missing-earlier-close", id="pending-missing-earlier-syslog-close"),
+    pytest.param(True, "missing-close", id="pending-missing-syslog-close"),
+    pytest.param(True, "missing-binding", id="pending-missing-listener-binding"),
+    pytest.param(True, "missing-launch-close", id="pending-missing-launch-close"),
+    pytest.param(True, "explicit-stop", id="pending-explicit-stop"),
+])
+def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled,
+                                                                      exact_stop, initial_activation):
     from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes, synthetic_syslog_task_rows
 
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
@@ -99,6 +112,16 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
             udp.sendto(message, ("127.0.0.1", config.port))
         _wait(lambda: client.get(base + "syslog/status", params=scope, headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"] == 1)
 
+    def interrupt_activation(owner, patches):
+        append = owner.append_resident_plan_event
+
+        def publish(action, **kwargs):
+            if action == "ACTIVE":
+                raise OSError("synthetic failure after listener admission")
+            return append(action, **kwargs)
+
+        patches.setattr(owner, "append_resident_plan_event", publish)
+
     with open_product(owned) as app, TestClient(app) as client:
         source = client.post(base + "runtime/local-source", params=scope, headers=headers, json={"device_id": "11", "address_id": "22"})
         assert source.status_code == 200, source.text
@@ -115,18 +138,80 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         assert saved.status_code == 200, saved.text
         saved_only = client.get(base + "unattended/status", params=scope, headers=headers).json()
         assert "ground_syslog_run" not in saved_only and owned.read_resident_plan_intent() is None
-        started = client.post(base + "unattended/start", params=scope, headers=headers, json=start_plan | {"syslog_revision": revision})
+        with monkeypatch.context() as activation:
+            if initial_activation != "active":
+                interrupt_activation(owned, activation)
+            started = client.post(base + "unattended/start", params=scope, headers=headers,
+                                  json=start_plan | {"syslog_revision": revision})
         assert started.status_code == 202, started.text
-        assert started.json()["cycle"]["state"] == "IDLE", started.text
         prior_run = started.json()["ground_syslog_run"]
+        prior = owned.read_resident_plan_intent()
+        if initial_activation == "active":
+            assert started.json()["cycle"]["state"] == "IDLE", started.text
+            assert prior.action == "ACTIVE"
+        else:
+            assert started.json()["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED", started.text
+            assert (prior.action, prior.switch_syslog_run_id) == ("START_PENDING", int(prior_run["run_id"]))
         first = b"<34>Dec 22 12:00:00 host syslog-before-resident-restart"
         receive_syslog(client, scope, first)
+        if initial_activation == "explicit-stop":
+            stopped = client.post(base + f"unattended/syslog-runs/{prior_run['run_id']}/stop",
+                                  params=scope | {"session_id": str(prior_run["session_id"])}, headers=headers)
+            assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
+            assert owned.read_resident_plan_intent() is None
 
+    if initial_activation != "active":
+        launch_close = _write_closed_launch_fixture(owned, owned.launch_id)
+        first_close = control / f"syslog-runtime-site-{scope['site_id']}-run-{prior_run['run_id']}-{owned.launch_id}-closed.proof"
+        if initial_activation == "missing-close":
+            first_close.unlink()
+        elif initial_activation == "missing-binding":
+            (control / f"resident-claim-syslog-{scope['site_id']}-{prior.record_sha256}.proof").unlink()
+        elif initial_activation == "missing-launch-close":
+            launch_close.unlink()
+
+    messages = [first]
     restarted = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
+    if initial_activation in {"archived-repeat", "missing-earlier-close"}:
+        interrupted_scope = scope | {"launch_id": restarted.launch_id}
+        with monkeypatch.context() as activation:
+            interrupt_activation(restarted, activation)
+            with open_product(restarted) as app, TestClient(app) as client:
+                status = client.get(base + "unattended/status", params=interrupted_scope, headers=headers).json()
+                assert status["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+                current = restarted.read_resident_plan_intent()
+                assert (current.action, current.previous_sha256) == ("RECOVERY_CLAIM", prior.record_sha256)
+                assert current.switch_syslog_run_id > prior.switch_syslog_run_id
+                messages.append(b"<34>Dec 22 12:00:01 host syslog-before-second-interruption")
+                receive_syslog(client, interrupted_scope, messages[-1])
+        _write_closed_launch_fixture(restarted, restarted.launch_id)
+        if initial_activation == "missing-earlier-close":
+            first_close.unlink()
+        prior = current
+        restarted = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "d" * 32)
+
+    original_tasks = synthetic_syslog_task_rows(leaf)
     restarted_scope = scope | {"launch_id": restarted.launch_id}
     with open_product(restarted) as app, TestClient(app) as client:
         status = client.get(base + "unattended/status", params=restarted_scope, headers=headers)
         assert status.status_code == 200, status.text
+        if initial_activation == "explicit-stop":
+            assert status.json()["owners"]["syslog"]["state"] == "NOT_STARTED"
+            assert restarted.read_resident_plan_intent() is None
+            assert synthetic_syslog_task_rows(leaf) == original_tasks
+            assert_synthetic_syslog_raw_hashes(leaf, tuple(messages), expected_runs=1)
+            return
+        if initial_activation.startswith("missing-"):
+            assert status.json()["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+            assert status.json()["owners"]["syslog"]["state"] == "NOT_STARTED"
+            after = restarted.read_resident_plan_intent()
+            assert (after.action, after.record_sha256) == (prior.action, prior.record_sha256)
+            duplicate = client.post(base + "unattended/start", params=restarted_scope, headers=headers,
+                                    json=start_plan | {"syslog_revision": revision})
+            assert duplicate.status_code == 409, duplicate.text
+            assert synthetic_syslog_task_rows(leaf) == original_tasks
+            assert_synthetic_syslog_raw_hashes(leaf, tuple(messages), expected_runs=len(messages))
+            return
         assert status.json()["owners"]["syslog"]["state"] == "RUNNING", status.text
         assert status.json()["cycle"]["state"] == "IDLE", status.text
         current_run = status.json()["ground_syslog_run"]
@@ -134,9 +219,15 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         assert current_run["run_id"] != prior_run["run_id"]
         active = restarted.read_resident_plan_intent()
         assert active.action == "ACTIVE" and active.launch_id == restarted.launch_id
+        if initial_activation.startswith("archived"):
+            assert active.sequence == prior.sequence + 2
+            for task_id, locator in original_tasks:
+                task, raw_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(restarted, task_id)
+                assert (task.outcome, task.raw_locator) == ("OBSERVED", locator)
+                assert raw_bytes == (leaf / "raw" / locator).read_bytes()
         assert active.syslog_revision == revision and active.plan["period_seconds"] is None
-        second = b"<34>Dec 22 12:00:01 host syslog-after-resident-restart"
-        receive_syslog(client, restarted_scope, second)
+        messages.append(b"<34>Dec 22 12:00:02 host syslog-after-resident-restart")
+        receive_syslog(client, restarted_scope, messages[-1])
         stop_endpoint = base + "unattended/stop"
         stop_scope = restarted_scope
         if exact_stop:
@@ -166,9 +257,8 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         status = client.get(base + "unattended/status", params=scope | {"launch_id": revoked.launch_id}, headers=headers).json()
         assert status["owners"]["syslog"]["state"] == "NOT_STARTED" and "ground_syslog_run" not in status
 
-    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
-    assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
-    assert_synthetic_syslog_raw_hashes(leaf, (first, second))
+    assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == len(messages)
+    assert_synthetic_syslog_raw_hashes(leaf, tuple(messages), expected_runs=len(messages))
 
 
 def test_product_syslog_releases_writer_and_guard_after_partial_thread_start(monkeypatch, tmp_path, enrolled):
