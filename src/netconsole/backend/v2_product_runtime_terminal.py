@@ -190,6 +190,12 @@ class ProductRuntimeTerminal:
                 raise PermissionError("native terminal live handle unavailable")
             return session
 
+    def has_live_device(self, device_id: int) -> bool:
+        """Check retained handles while the caller owns the native Static write guard."""
+        require_id(device_id)
+        with self._lock:
+            return any(session.selection.device_id == device_id for session in self._sessions.values())
+
     def list_sessions(self):
         self.admission.require_current()
         with self._lock:

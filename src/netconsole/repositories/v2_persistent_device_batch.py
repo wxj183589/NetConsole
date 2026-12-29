@@ -4,6 +4,7 @@ from contextlib import closing
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
 class BatchScopeChanged(ValueError):
@@ -42,9 +43,10 @@ def _validate_destination(db,d):
 
 def _read_devices(db,targets):
     ids=[r[0] for r in targets];ph=",".join("?" for _ in ids)
+    active = active_management_address_filter(db)
     return {r[0]:r[1:] for r in db.execute(f"""SELECT device_id,name,kind,org_id,
-       (SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1),
-       (SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1),retired
+       (SELECT address FROM management_addresses a WHERE device_id=d.device_id AND role='PRIMARY'{active} ORDER BY address_id LIMIT 1),
+       (SELECT address FROM management_addresses a WHERE device_id=d.device_id AND role='BACKUP'{active} ORDER BY address_id LIMIT 1),retired
        FROM devices d WHERE device_id IN ({ph})""",ids)}
 
 def move_device_organizations(site,targets,destination):
@@ -55,13 +57,14 @@ def move_device_organizations(site,targets,destination):
         changed=[r[0] for r in targets if r[3]!=target]
         if changed:
             marks = ",".join("?" for _ in changed)
+            active = active_management_address_filter(db)
             # Use the same name/type/org/PRIMARY identity as creation, including retired peers.
             # The destination also includes all devices moving there in this transaction.
             conflict = db.execute(f"""
                 WITH moving(device_id) AS (SELECT device_id FROM devices WHERE device_id IN ({marks}))
                 SELECT 1 FROM moving m
                 JOIN devices incoming ON incoming.device_id = m.device_id
-                JOIN management_addresses a ON a.device_id = incoming.device_id AND a.role = 'PRIMARY'
+                JOIN management_addresses a ON a.device_id = incoming.device_id AND a.role = 'PRIMARY'{active}
                 JOIN devices peer ON peer.name = incoming.name AND peer.kind = incoming.kind
                     AND peer.device_id <> incoming.device_id
                 JOIN management_addresses p ON p.device_id = peer.device_id

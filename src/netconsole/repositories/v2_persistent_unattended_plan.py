@@ -2,6 +2,7 @@
 from contextlib import closing
 import re
 
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
     AC_PLAN_FIELD, OPERATIONS, SWITCH_PLAN_FIELD, plan_digest, validate_unattended_plan,
 )
@@ -116,7 +117,8 @@ def _validate_target_pairs(db,plan,*,active):
                 "WHERE d.device_id=? AND a.address_id=?",
                 (target["device_id"],target["address_id"]),
             ).fetchone()
-            if (row is None or row[1] not in {"PRIMARY","BACKUP"} or (active and row[0])
+            if (row is None or row[1] not in {"PRIMARY","BACKUP"}
+                    or active and (row[0] or management_address_is_closed(db, target["address_id"]))
                     or key=="mr_mesh_link" and row[2]!="mr"):
                 raise ValueError("unattended device/address identity missing, mismatched or retired")
     for key, kind in ((AC_PLAN_FIELD, "ac"), (SWITCH_PLAN_FIELD, "switch")):
@@ -126,7 +128,8 @@ def _validate_target_pairs(db,plan,*,active):
                 "WHERE d.device_id=? AND a.address_id=?", (target["device_id"], target["address_id"]),
             ).fetchone()
             if row is None or (not active and key == AC_PLAN_FIELD and row[1] != kind) or (
-                active and row != (0, kind, target["role"], target["address"])
+                active and (row != (0, kind, target["role"], target["address"])
+                            or management_address_is_closed(db, target["address_id"]))
             ):
                 raise ValueError(f"unattended {kind.upper()} endpoint unavailable")
 

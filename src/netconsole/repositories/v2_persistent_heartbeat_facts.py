@@ -14,19 +14,22 @@ from netconsole.repositories.v2_integer_foundation import (
     _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
 def require_current_heartbeat_target(site, slot):
     """Check the selected address, role, device and current source generation together."""
     with closing(site._open("static")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        active = active_management_address_filter(db)
         rows = db.execute(
             """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
                WHERE d.device_id=? AND d.retired=0 AND a.address_id=? AND a.role=? AND a.address=?
                  AND EXISTS (SELECT 1 FROM source_device_bindings b
                     WHERE b.source_id=? AND b.generation_id=? AND b.device_id=d.device_id
-                      AND b.generation_id=(SELECT MAX(g.generation_id) FROM source_generations g WHERE g.source_id=b.source_id))
-               LIMIT 2""",
+                      AND b.generation_id=(SELECT MAX(g.generation_id) FROM source_generations g WHERE g.source_id=b.source_id))"""
+            + active + " LIMIT 2",
             (slot.device_id, slot.address_id, slot.role, slot.target, slot.source_id, slot.generation_id),
         ).fetchall()
     if rows != [(1,)]:
@@ -250,6 +253,7 @@ def read_native_heartbeat_current(site, targets):
                             "Heartbeat Dynamic Current")
         _verify_formal_heartbeat_schema(history)
         result = []
+        active = active_management_address_filter(static)
         for device_id, address_id, role, source_id, generation_id in parsed:
             enrolled = static.execute(
                 """SELECT a.address FROM devices d JOIN management_addresses a USING(device_id)
@@ -257,7 +261,7 @@ def read_native_heartbeat_current(site, targets):
                      AND EXISTS (SELECT 1 FROM source_device_bindings b
                         WHERE b.source_id=? AND b.generation_id=? AND b.device_id=d.device_id
                           AND b.generation_id=(SELECT MAX(g.generation_id) FROM source_generations g
-                                               WHERE g.source_id=b.source_id)) LIMIT 2""",
+                                               WHERE g.source_id=b.source_id))""" + active + " LIMIT 2",
                 (device_id, address_id, role, source_id, generation_id),
             ).fetchall()
             if len(enrolled) != 1:

@@ -1292,6 +1292,7 @@ def open_v2_persistent_catalog(
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_replacement_enabled": ordinary_static_write,
+                "device_primary_address_change_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
@@ -1342,8 +1343,9 @@ def open_v2_persistent_catalog(
 
         from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False):
-            if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement or fit_ap_segment_periods) and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False):
+            if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
+                    or fit_ap_segment_periods or management_address_periods) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1353,6 +1355,7 @@ def open_v2_persistent_catalog(
                                               unattended_plan=unattended_plan, device_engineering=device_engineering,
                                               device_replacement=device_replacement,
                                               **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
+                                              **({"management_address_periods": True} if management_address_periods else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -2532,6 +2535,79 @@ def open_v2_persistent_catalog(
                 except ValueError as exc:
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "old_device_id": encode_id(original_id), "device_id": encode_id(replacement_id)}
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-primary-address")
+            def change_primary_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                       device_id: str, payload: object = Body(...)) -> dict:
+                from netconsole.backend.v2_product_local_source import hold_profile
+                from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
+                from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
+                from netconsole.repositories.v2_persistent_management_address import (
+                    change_switch_primary_address, read_current_primary_successor,
+                )
+
+                writer = write_scope(site_id, response, metadata=True)
+                if (requested_launch_id != launch_id or
+                        sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
+                    raise HTTPException(409, "management address change requires the exact active scope", headers=_NO_STORE)
+                if (type(payload) is not dict or set(payload) != {
+                    "expected_primary_address_id", "expected_primary_address", "replacement_primary_address",
+                } or any(type(value) is not str for value in payload.values())):
+                    raise HTTPException(422, "exact old and new primary management addresses required", headers=_NO_STORE)
+                try:
+                    selected_device = require_id(_optional_id(device_id))
+                    old_id = require_id(_optional_id(payload["expected_primary_address_id"]))
+                except ValueError as exc:
+                    raise HTTPException(400, "invalid management address identity", headers=_NO_STORE) from exc
+                addresses = {
+                    "expected_address_id": old_id, "expected_address": payload["expected_primary_address"],
+                    "replacement_address": payload["replacement_primary_address"],
+                }
+
+                def change(current, **options):
+                    if runtime_terminal is not None and runtime_terminal.has_live_device(selected_device):
+                        raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
+                    resident = _read_pinned_resident_plan_intent(runtime_metadata)
+                    if resident is not None and any(
+                        target["device_id"] == selected_device
+                        for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD)
+                        for target in resident.plan.get(source, ())
+                    ):
+                        raise DeviceEditConflict("stop and drain the resident plan for this device before changing its address")
+                    with hold_profile(runtime_metadata) as (_, __, local, file_id):
+                        if file_id != runtime_metadata._local_profile_id:
+                            raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
+                        if local is not None and (local.device_id, local.address_id) == (selected_device, old_id):
+                            raise DeviceEditConflict("the current primary is the enrolled local collector source endpoint")
+                        return change_switch_primary_address(current, selected_device, **addresses, **options)
+
+                try:
+                    # Confirm a repeated request from the approved snapshot without creating another generation.
+                    with runtime_metadata.hold_site() as (current, _, __):
+                        successor = read_current_primary_successor(current, selected_device, **addresses)
+                    if successor is None:
+                        if not aggregate_start_lock.acquire(blocking=False):
+                            raise DeviceEditConflict("unattended plan admission is in progress")
+                        try:
+                            with live_targets_lock:
+                                if ((unattended_cycles.reserved or aggregate_switch_cycle is not None)
+                                        and any(device == selected_device for _, device, _ in live_targets)):
+                                    raise DeviceEditConflict("drain the unattended plan for this device before changing its address")
+                            successor = mutate(writer, change, management_address_periods=True)
+                            with runtime_metadata.hold_site() as (current, _, __):
+                                readback = read_current_primary_successor(current, selected_device, **addresses)
+                            if readback != successor:
+                                raise DeviceEditConflict("management address successor readback differs; refresh before retrying")
+                        finally:
+                            aggregate_start_lock.release()
+                except DeviceEditConflict as exc:
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
+                except (OSError, sqlite3.DatabaseError) as exc:
+                    raise HTTPException(409, "management address authority or drain could not be verified", headers=_NO_STORE) from exc
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+                return {**binding, "device_id": encode_id(selected_device), "old_address_id": encode_id(old_id),
+                        "address_id": encode_id(successor), "primary_address": addresses["replacement_address"]}
 
         @app.post("/api/v2/integer/catalog/devices/batch-organization")
         @app.post("/api/v2/integer/catalog/devices/batch-retire")

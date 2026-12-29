@@ -4,6 +4,7 @@ from contextlib import closing
 from hashlib import sha256
 from ipaddress import ip_address
 
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 from netconsole.repositories.v2_config_snapshot_schema import (
     require_config_snapshot_schema,
 )
@@ -94,9 +95,11 @@ def preview_config_batch_targets(site,device_ids,role):
     for device_id in device_ids:require_id(device_id)
     slots=",".join("?" for _ in device_ids)
     with site.transaction_guard(),closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        active = active_management_address_filter(db)
         rows=db.execute(
             f"""SELECT d.device_id,d.name,d.kind,d.retired,a.address_id,a.address
-                FROM devices d LEFT JOIN management_addresses a ON a.device_id=d.device_id AND a.role=?
+                FROM devices d LEFT JOIN management_addresses a ON a.device_id=d.device_id AND a.role=?{active}
                 WHERE d.device_id IN ({slots}) ORDER BY d.device_id,a.address_id""",
             (role,*device_ids),
         ).fetchall()

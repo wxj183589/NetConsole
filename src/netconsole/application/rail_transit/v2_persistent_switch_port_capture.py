@@ -121,7 +121,12 @@ def _receipt(target: IntegerSwitchPortCapture, session_id: int, payload: bytes, 
 
 
 def _read_current_address(site, target: IntegerSwitchPortCapture) -> str:
+    from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+
     with site.transaction_guard(), closing(site._open("static")) as static:
+        static.execute("BEGIN")
+        if management_address_is_closed(static, target.address_id):
+            raise LookupError("switch port target is no longer current")
         row = static.execute(
             """SELECT a.address FROM management_addresses AS a JOIN devices AS d USING(device_id)
                WHERE a.address_id=? AND a.device_id=? AND d.kind='switch' AND d.retired=0""",
