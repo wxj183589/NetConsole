@@ -25,6 +25,11 @@ const rawPreview = ref<{ taskId: string; text: string }>()
 const rawNotice = ref('')
 let generation = 0
 let request: AbortController | undefined
+let rowsScopeKey: string | null = null
+
+function currentScopeKey(): string {
+  return [props.siteId, props.launchId, props.deviceId, props.addressId, props.addressRole].join('|')
+}
 
 function scopeMatches(): boolean {
   const runtime = getRuntimeConfig().integerPersistentReadOnly
@@ -44,12 +49,16 @@ function statusLabel(row: PersistedTaskRow): string {
 async function load(next = false): Promise<void> {
   const cursor = next ? nextCursor.value : null
   if (!scopeMatches() || (next && cursor === null)) return
+  const scopeKey = currentScopeKey()
   request?.abort()
   const controller = request = new AbortController()
   const currentGeneration = ++generation
   state.value = 'loading'
   error.value = ''
-  if (!next) {
+  // Keep verified rows and Raw preview when a same-address refresh fails. A
+  // changed device/address is a new evidence scope and must not show the old
+  // device's history while the replacement query is in flight.
+  if (!next && rowsScopeKey !== scopeKey) {
     rows.value = []
     nextCursor.value = null
     rawPreview.value = undefined
@@ -67,6 +76,7 @@ async function load(next = false): Promise<void> {
     if (currentGeneration !== generation || controller.signal.aborted || !scopeMatches()) return
     rows.value = next ? [...rows.value, ...page.items] : page.items
     nextCursor.value = page.next_cursor
+    rowsScopeKey = scopeKey
     state.value = 'ready'
   } catch (cause) {
     if (currentGeneration !== generation || controller.signal.aborted || !scopeMatches()) return
