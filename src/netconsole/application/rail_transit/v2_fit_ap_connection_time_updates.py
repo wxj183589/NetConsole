@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
-    CONNECTION_RECORD_COMMAND, IntegerAcResourceCapture, fit_ap_serial_fingerprint, read_capture_fit_ap_identities,
+    CONNECTION_RECORD_COMMAND, IntegerAcResourceCapture, read_observed_fit_ap_assignments,
 )
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
@@ -22,7 +22,7 @@ class _ReportedTime:
     ap_name: str
     mac: str
     serial_key: str
-    fit_ap_id: int | None
+    assignment: tuple[int, int] | None
     raw_time: str
     clock: datetime
 
@@ -57,10 +57,7 @@ def read_verified_connection_times(
     inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
     apids = Counter(_apid(row.get("apid")) for row in inventory)
     inventory_by_name = _unique_rows_by_name(inventory)
-    capture_identities = read_capture_fit_ap_identities(outputs)
-    serial_counts = Counter()
-    if capture_identities:
-        serial_counts.update(fit_ap_serial_identity_key(row.get("serial_number")) for row in inventory)
+    assignments = read_observed_fit_ap_assignments(outputs, inventory)
     addresses = [row for line in outputs["display wlan ap all address"].splitlines()
                  for row in parse_wlan_ap_addresses(line).values()]
     addresses_by_name = _unique_rows_by_name(addresses)
@@ -93,11 +90,8 @@ def read_verified_connection_times(
             continue
         serial = row.get("serial_number")
         serial_key = fit_ap_serial_identity_key(serial)
-        fit_ap_id = None
-        if serial_key and serial_counts[serial_key] == 1:
-            fit_ap_id = capture_identities.get(fit_ap_serial_fingerprint(serial))
         reported_times[apid] = _ReportedTime(
-            name, mac, serial_key, fit_ap_id, raw_time, clock,
+            name, mac, serial_key, assignments.get(apid), raw_time, clock,
         )
     return AcConnectionTimeSnapshot(capture, observed_at_ns, {
         "observed_at_ns": str(observed_at_ns),
@@ -130,9 +124,9 @@ def project_capwap_establishment_updates(
         update = {**scope, **prior_proof, **current.proof,
                   "apid": encode_id(apid), "ap_name": row.ap_name, "ap_mac": row.mac,
                   "previous_device_time": prior.raw_time, "device_time": row.raw_time}
-        if prior.fit_ap_id is not None and row.fit_ap_id is not None:
-            if prior.fit_ap_id != row.fit_ap_id:
+        if prior.assignment is not None and row.assignment is not None:
+            if prior.assignment != row.assignment:
                 continue
-            update["fit_ap_id"] = encode_id(row.fit_ap_id)
+            update["fit_ap_id"] = encode_id(row.assignment[0])
         updates.append(update)
     return updates

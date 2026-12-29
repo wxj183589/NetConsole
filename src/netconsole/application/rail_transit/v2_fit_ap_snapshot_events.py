@@ -103,6 +103,7 @@ def conflicting_fit_ap_address_names(address_output: str) -> set[str]:
 def project_fit_ap_snapshot_events(
     snapshots: Iterable[dict], *, captures: Mapping[int, IntegerAcResourceCapture],
     address_conflicts: Mapping[int, set[str]],
+    assignments: Mapping[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict:
     """Return state changes only across snapshots with the same verified capture scope.
 
@@ -110,7 +111,8 @@ def project_fit_ap_snapshot_events(
     its matching OBSERVED collection-history entry. Captures are keyed by task
     and verified against their original receipts. A missing capture breaks the
     comparison. Address conflicts are keyed by task and taken from the original
-    address rows. Each transition retains both Raw and receipt digests.
+    address rows. Assignments are keyed by task and APID, from the verified
+    capture inventory. Each transition retains both Raw and receipt digests.
     """
     ordered = [_snapshot(row) for row in snapshots]
     ordered.sort(key=lambda row: (row["observed_at_ns"], row["task_id"]))
@@ -120,6 +122,7 @@ def project_fit_ap_snapshot_events(
     prior_mac_counts: Counter[str | None] = Counter()
     prior_lineage: tuple[int, int, int, int] | None = None
     prior_capture: IntegerAcResourceCapture | None = None
+    assignments = assignments or {}
     for current in ordered:
         lineage = (current["ac_id"], current["address_id"], current["source_id"], current["generation_id"])
         capture = captures.get(current["task_id"])
@@ -143,6 +146,12 @@ def project_fit_ap_snapshot_events(
                 if previous is None:
                     continue
                 old_snapshot, old_item = previous
+                old_assignment = assignments.get(old_snapshot["task_id"], {}).get(apid)
+                new_assignment = assignments.get(current["task_id"], {}).get(apid)
+                if old_assignment is not None and new_assignment is not None and old_assignment != new_assignment:
+                    unresolved.append({"task_id": encode_id(current["task_id"]),
+                                       "apid": encode_id(apid), "reason": "FIT_AP_ASSIGNMENT_CHANGED"})
+                    continue
                 old_mac_value = old_item.get("ap_mac")
                 new_mac_value = item.get("ap_mac")
                 old_mac = _physical_ap_mac(old_mac_value)

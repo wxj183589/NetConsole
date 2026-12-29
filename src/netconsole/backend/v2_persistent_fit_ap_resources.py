@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing, nullcontext
+from functools import partial
 from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -394,41 +395,51 @@ def install_persistent_fit_ap_resources_route(
         if (after_ns is None) != (after_task_id is None):
             raise HTTPException(400, "complete AC resource History cursor required", headers=_NO_STORE)
 
+        from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_ac_resource_history_snapshot
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import read_observed_fit_ap_assignments
+        from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import (
+            project_capwap_establishment_updates, read_verified_connection_times,
+        )
+        from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import (
+            conflicting_fit_ap_address_names, project_fit_ap_snapshot_events,
+        )
+        from netconsole.backend.v2_product_tasks_history import _verify_task_raw_file_identity
+        from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+
         try:
             ac, address = map(_id, (ac_id, address_id))
             start, before = _history_timestamp(from_ns), _history_timestamp(before_ns)
             after = None if after_ns is None else (_history_timestamp(after_ns), _id(after_task_id))
-            predecessor, snapshots, more = read_fit_ap_resource_snapshot_event_page(
-                site, ac_id=ac, address_id=address,
-                from_ns=start, before_ns=before, after=after, limit=limit,
-            )
-            from netconsole.application.rail_transit.v2_persistent_ac_resources import (
-                verify_ac_resource_history_snapshot,
-            )
-            from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import (
-                project_capwap_establishment_updates, read_verified_connection_times,
-            )
-            from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import (
-                conflicting_fit_ap_address_names, project_fit_ap_snapshot_events,
-            )
-            ordered_snapshots = ([predecessor] if predecessor is not None else []) + snapshots
             captures = {}
             address_conflicts = {}
+            assignments = {}
             connection_time_updates = []
             previous_times = None
-            for snapshot in ordered_snapshots:
-                item, payload, capture = verify_ac_resource_history_snapshot(site, snapshot)
-                outputs = json.loads(payload)
-                if capture is not None:
-                    captures[item.task_id] = capture
-                    address_conflicts[item.task_id] = conflicting_fit_ap_address_names(
-                        outputs["display wlan ap all address"],
-                    )
-                current_times = read_verified_connection_times(snapshot, outputs, capture)
-                connection_time_updates.extend(project_capwap_establishment_updates(previous_times, current_times))
-                previous_times = current_times
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, root, _):
+                predecessor, snapshots, more = read_fit_ap_resource_snapshot_event_page(
+                    owned, ac_id=ac, address_id=address,
+                    from_ns=start, before_ns=before, after=after, limit=limit,
+                )
+                ordered_snapshots = ([predecessor] if predecessor is not None else []) + snapshots
+                for snapshot in ordered_snapshots:
+                    item, payload, capture = verify_ac_resource_history_snapshot(owned, snapshot)
+                    if root is not None:
+                        _verify_task_raw_file_identity(root, owned, item, payload)
+                    outputs = json.loads(payload)
+                    if capture is not None:
+                        captures[item.task_id] = capture
+                        address_conflicts[item.task_id] = conflicting_fit_ap_address_names(
+                            outputs["display wlan ap all address"],
+                        )
+                        assignments[item.task_id] = read_observed_fit_ap_assignments(
+                            outputs, parse_wlan_ap_list(outputs["display wlan ap all"]),
+                        )
+                    current_times = read_verified_connection_times(snapshot, outputs, capture)
+                    connection_time_updates.extend(project_capwap_establishment_updates(previous_times, current_times))
+                    previous_times = current_times
             projected = project_fit_ap_snapshot_events(
-                ordered_snapshots, captures=captures, address_conflicts=address_conflicts,
+                ordered_snapshots, captures=captures, address_conflicts=address_conflicts, assignments=assignments,
             )
         except HTTPException:
             raise
@@ -514,20 +525,25 @@ def install_persistent_fit_ap_resources_route(
                 raise ValueError("invalid History cursor")
         except ValueError:
             raise HTTPException(400, "invalid AC connection History window or cursor", headers=_NO_STORE) from None
+        from netconsole.application.rail_transit.v2_persistent_ac_resources import read_ac_connection_observation
+        from netconsole.backend.v2_product_tasks_history import _verify_task_raw_file_identity
+
         try:
-            _, snapshots, more = read_fit_ap_resource_snapshot_event_page(
-                site, ac_id=ac, address_id=address_key, from_ns=start, before_ns=before,
-                after=after, limit=limit, include_predecessor=False,
-            )
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, root, _):
+                _, snapshots, more = read_fit_ap_resource_snapshot_event_page(
+                    owned, ac_id=ac, address_id=address_key, from_ns=start, before_ns=before,
+                    after=after, limit=limit, include_predecessor=False,
+                )
+                verify_raw = partial(_verify_task_raw_file_identity, root, owned) if root is not None else None
+                observations = [read_ac_connection_observation(
+                    owned, snapshot, mac=mac, role=role, address=address, verify_raw=verify_raw,
+                ) for snapshot in snapshots]
         except (PermissionError, LookupError):
             raise HTTPException(404, "AC connection History target is unavailable", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
             raise HTTPException(503, "AC connection History evidence is unavailable", headers=_NO_STORE) from None
 
-        from netconsole.application.rail_transit.v2_persistent_ac_resources import read_ac_connection_observation
-
-        observations = [read_ac_connection_observation(site, snapshot, mac=mac, role=role, address=address)
-                        for snapshot in snapshots]
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         return {

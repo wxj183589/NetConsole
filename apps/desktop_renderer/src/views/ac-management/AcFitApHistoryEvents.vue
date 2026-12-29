@@ -45,6 +45,7 @@ let requestVersion = 0
 const endpointReasonLabels = new Map([
   ['AC_ENDPOINT_CHANGED', '采集时的 AC 地址或主备角色变化'],
   ['AC_ENDPOINT_UNPROVEN', '无法核实当次 AC 采集地址或角色'],
+  ['FIT_AP_ASSIGNMENT_CHANGED', '两次采集的 FIT-AP 身份或归属代次不同'],
 ])
 
 const stateLabel = (state: string) => state === 'online' ? '运行' : state === 'offline' ? '离线' : '未知'
