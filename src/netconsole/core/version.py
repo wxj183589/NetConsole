@@ -3,7 +3,7 @@ from __future__ import annotations
 
 APP_NAME = "NetConsole"
 APP_VERSION = "v1.5.29"
-# Independent V2 prerelease identity; legacy APP_VERSION and PE metadata stay unchanged.
+# Independent version identity for NetConsole V2.
 V2_PRODUCT_VERSION = "1.6.0-dev.0"
 APP_VERSION_DISPLAY = APP_VERSION
 APP_BYLINE = "by WXJ"

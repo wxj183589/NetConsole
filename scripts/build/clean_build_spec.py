@@ -35,8 +35,7 @@ from netconsole.core.changelog import (
     parse_released_sections,
     render_runtime_changelog,
 )
-from netconsole.core.version import APP_VERSION
-from scripts.build.build_config import backend_entry_file
+from scripts.build.build_config import backend_build_version, backend_entry_file
 from scripts.build.check_runtime_deps import (
     check_python_environment,
     check_runtime_deps,
@@ -58,7 +57,6 @@ from scripts.build.pyinstaller_artifact_inventory import (
 from scripts.build.web_frontend_meta import (
     renderer_build_command,
     renderer_build_mode,
-    renderer_build_version,
     validate_web_frontend_meta,
 )
 from scripts.build.build_metadata import (
@@ -524,7 +522,7 @@ def require_build_metadata() -> dict[str, object]:
     try:
         _BUILD_METADATA = collect_build_metadata(
             ROOT,
-            app_version=APP_VERSION,
+            app_version=backend_build_version(),
             release=False,
         )
         return dict(_BUILD_METADATA)
@@ -678,7 +676,7 @@ def ensure_desktop_renderer() -> None:
     try:
         validate_web_frontend_meta(
             dist_index.parent,
-            expected_version=renderer_build_version(APP_VERSION),
+            expected_version=backend_build_version(),
             expected_commit=str(build_metadata["git_commit_full"]),
             expected_build_time=str(build_metadata["build_time_utc"]),
             expected_dirty=bool(build_metadata["build_dirty"]),
@@ -772,11 +770,18 @@ coll = COLLECT(
 
 
 def write_version_info_file() -> Path:
-    from netconsole.core.version import APP_VERSION
-    from scripts.build.version_info import render_version_info
+    from scripts.build.version_info import render_v2_backend_version_info, render_version_info
 
+    app_version = backend_build_version()
+    if renderer_build_mode() == "v2-product":
+        metadata = require_build_metadata()
+        if metadata["app_version"] != app_version:
+            raise CleanBuildLockError("V2 PE version does not match the build metadata")
+        rendered = render_v2_backend_version_info(app_version, int(metadata["build_number"]))
+    else:
+        rendered = render_version_info(app_version)
     VERSION_INFO_FILE.parent.mkdir(parents=True, exist_ok=True)
-    VERSION_INFO_FILE.write_text(render_version_info(APP_VERSION), encoding="utf-8")
+    VERSION_INFO_FILE.write_text(rendered, encoding="utf-8")
     return VERSION_INFO_FILE
 
 
@@ -866,7 +871,7 @@ def validate_packaged_runtime_feature_policy(app_dist: Path) -> None:
         try:
             current_source = collect_build_metadata(
                 ROOT,
-                app_version=APP_VERSION,
+                app_version=backend_build_version(),
                 release=str(build_metadata.get("build_source") or "") == "git-release",
                 build_time_utc=str(build_metadata.get("build_time_utc") or ""),
             )
@@ -912,7 +917,7 @@ def validate_packaged_web_frontend(app_dist: Path) -> None:
     try:
         validate_web_frontend_meta(
             app_dist / "_internal" / "netconsole" / "assets" / "desktop_renderer",
-            expected_version=renderer_build_version(APP_VERSION),
+            expected_version=backend_build_version(),
             expected_commit=str(build_metadata["git_commit_full"]),
             expected_build_time=str(build_metadata["build_time_utc"]),
             expected_dirty=bool(build_metadata["build_dirty"]),

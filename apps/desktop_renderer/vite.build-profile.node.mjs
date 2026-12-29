@@ -28,7 +28,7 @@ function renderMetadata(plugin) {
   return JSON.parse(emitted.source)
 }
 
-test('real Vite build hook preserves V1 and labels only the V2 Renderer with the shared source identity', async () => {
+test('real Vite build hook uses the invocation version for each product profile', async () => {
   const previous = process.env.NETCONSOLE_BUILD_METADATA_JSON
   try {
     process.env.NETCONSOLE_BUILD_METADATA_JSON = JSON.stringify(legacy)
@@ -40,6 +40,9 @@ test('real Vite build hook preserves V1 and labels only the V2 Renderer with the
     assert.equal(legacyPlugin.transformIndexHtml(originalHtml), originalHtml)
 
     const productPlugin = await readPlugin('v2-product')
+    assert.throws(() => renderMetadata(productPlugin), /统一构建元数据不一致/u)
+    const v2Invocation = { ...legacy, app_version: v2, product_version: v2, file_version: `${v2}.${legacy.build_number}` }
+    process.env.NETCONSOLE_BUILD_METADATA_JSON = JSON.stringify(v2Invocation)
     const productMeta = renderMetadata(productPlugin)
     assert.equal(productMeta.app_version, v2)
     assert.equal(productMeta.product_version, v2)
@@ -50,9 +53,9 @@ test('real Vite build hook preserves V1 and labels only the V2 Renderer with the
       assert.equal(productMeta[key], legacy[key])
     }
     assert.match(productPlugin.transformIndexHtml(originalHtml), /<title>NetConsole V2 1\.6\.0-dev\.0<\/title>/u)
-    assert.equal(JSON.parse(process.env.NETCONSOLE_BUILD_METADATA_JSON).app_version, 'v1.5.29')
+    assert.deepEqual(JSON.parse(process.env.NETCONSOLE_BUILD_METADATA_JSON), v2Invocation)
 
-    process.env.NETCONSOLE_BUILD_METADATA_JSON = JSON.stringify({ ...legacy, frontend_commit: 'b'.repeat(40) })
+    process.env.NETCONSOLE_BUILD_METADATA_JSON = JSON.stringify({ ...v2Invocation, frontend_commit: 'b'.repeat(40) })
     assert.throws(() => renderMetadata(productPlugin), /统一构建元数据不一致/u)
   } finally {
     if (previous === undefined) delete process.env.NETCONSOLE_BUILD_METADATA_JSON

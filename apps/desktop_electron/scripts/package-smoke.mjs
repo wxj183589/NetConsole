@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { createServer } from 'node:net'
 import { basename, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { V2_PRODUCT_VERSION } from './build.mjs'
 import { cleanupIsolatedRuntime, createIsolatedRuntime, writeIsolatedRuntimeFailure } from './dev-runtime.mjs'
 import {
   assertProductionApIdentityStartupSmokeLogs,
@@ -1301,6 +1302,15 @@ function validatePackagedBuildMetadata() {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(String(metadata.build_time_utc))) {
     throw new Error('Electron 包构建时间不是秒级 ISO 8601 UTC。')
   }
+  if (v2ProductPackageSmoke && (
+    metadata.app_version !== V2_PRODUCT_VERSION
+    || metadata.product_version !== V2_PRODUCT_VERSION
+    || metadata.file_version !== `${V2_PRODUCT_VERSION}.${metadata.build_number}`
+    || ['app_version', 'product_version', 'file_version', 'build_number']
+      .some((field) => frontend[field] !== metadata[field])
+  )) {
+    throw new Error('Electron 包 Backend 和 Renderer 版本须匹配 V2 产品版本。')
+  }
   console.log(`SOURCE_GIT_HEAD=${sourceHead}`)
   console.log(`PACKAGED_BACKEND_COMMIT=${metadata.backend_commit}`)
   console.log(`PACKAGED_FRONTEND_COMMIT=${metadata.frontend_commit}`)
@@ -1403,12 +1413,13 @@ function validateV2ProductBuildMetadata() {
     metadata.prepared_app_asar_sha256,
   ]
   if (
-    metadata.schema !== 'netconsole.v2-product-build-metadata.v2'
+    metadata.schema !== 'netconsole.v2-product-build-metadata.v3'
     || metadata.source_git_commit !== metadata.backend?.build_git_commit_full
     || metadata.source_git_commit !== metadata.renderer?.build_git_commit_full
     || product?.name !== 'netconsole-v2-product'
     || product?.app_id !== 'com.loveok.netconsole.v2'
-    || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(String(product?.version ?? ''))
+    || product?.version !== V2_PRODUCT_VERSION
+    || metadata.backend?.version !== product.version
     || metadata.renderer?.version !== product.version
     || hashes.some((hash) => !/^[a-f0-9]{64}$/u.test(String(hash ?? '')))
   ) {

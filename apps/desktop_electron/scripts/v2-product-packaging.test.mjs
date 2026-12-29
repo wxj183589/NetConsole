@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { V2_PRODUCT_VERSION } from './build.mjs'
 
 import {
   createPreparedBundleMetadata,
@@ -63,20 +64,20 @@ function createAsar(files) {
   return Buffer.concat([prefix, headerJson, ...payload])
 }
 
-function buildMetadata(commit) {
+function buildMetadata(commit, version = V2_PRODUCT_VERSION) {
+  const productVersion = version.replace(/^v/u, '')
   return {
-    app_version: 'v1.5.29', product_version: '1.5.29', file_version: '1.5.29.0',
+    app_version: version, product_version: productVersion, file_version: `${productVersion}.0`,
     git_commit_full: commit, git_commit_short: commit.slice(0, 8),
     frontend_commit: commit, backend_commit: commit, build_time_utc: '2026-12-22T00:00:00Z',
     build_dirty: false, build_source: 'git-release', build_number: 0, published: false,
   }
 }
 
-function rendererMetadata(commit, version = '1.6.0-dev.0') {
-  const metadata = buildMetadata(commit)
+function rendererMetadata(commit, version = V2_PRODUCT_VERSION) {
+  const metadata = buildMetadata(commit, version)
   return {
-    ...metadata, app_version: version, product_version: version.replace(/^v/u, ''),
-    file_version: `${version.replace(/^v/u, '')}.0`, git_commit: commit,
+    ...metadata, git_commit: commit,
     build_time: metadata.build_time_utc,
     build_id: `${version}+${commit}`, navigation_schema_version: 1,
   }
@@ -89,7 +90,7 @@ async function writeRendererMetadata(backend, commit, version) {
   await writeFile(join(renderer, 'desktop-renderer-build-meta.json'), JSON.stringify(rendererMetadata(commit, version)))
 }
 
-async function createPreparedBundle(root, expected, { sourceCommit = expected.source_git_commit } = {}) {
+async function createPreparedBundle(root, expected, { sourceCommit = expected.source_git_commit, backendVersion } = {}) {
   const resources = join(root, 'resources')
   const backend = join(resources, 'backend')
   const appAsar = createAsar({
@@ -101,7 +102,7 @@ async function createPreparedBundle(root, expected, { sourceCommit = expected.so
   await writeFile(join(resources, 'app.asar'), appAsar)
   await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
   await mkdir(join(backend, '_internal', 'netconsole', 'assets', 'runtime'), { recursive: true })
-  await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), JSON.stringify(buildMetadata(expected.source_git_commit)))
+  await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), JSON.stringify(buildMetadata(expected.source_git_commit, backendVersion)))
   await writeRendererMetadata(backend, expected.source_git_commit)
   await writeFile(
     join(resources, V2_PRODUCT_BUILD_METADATA_NAME),
@@ -120,18 +121,19 @@ function preparedEvidence() {
     source_git_commit: commit,
     product_app: {
       name: 'netconsole-v2-product',
-      version: '1.6.0-dev.0',
+      version: V2_PRODUCT_VERSION,
       app_id: 'com.loveok.netconsole.v2',
       main_sha256: sha256('main'),
       preload_sha256: sha256('preload'),
     },
     backend: {
+      version: V2_PRODUCT_VERSION,
       executable_sha256: sha256('backend'),
       build_metadata_sha256: sha256(JSON.stringify(buildMetadata(commit))),
       build_git_commit_full: commit,
     },
     renderer: {
-      version: '1.6.0-dev.0',
+      version: V2_PRODUCT_VERSION,
       build_metadata_sha256: sha256(JSON.stringify(rendererMetadata(commit))),
       build_git_commit_full: commit,
     },
@@ -310,13 +312,14 @@ test('stages source and native build evidence as a prepared resource', async () 
     )
     await writeFile(join(productApp, 'package.json'), JSON.stringify({
       name: 'netconsole-v2-product',
-      version: '1.6.0-dev.0',
+      version: V2_PRODUCT_VERSION,
       main: 'dist/main/index.cjs',
       build: { appId: 'com.loveok.netconsole.v2', extraResources: [] },
     }))
     await writeRendererMetadata(backend, commit)
     const metadata = createPreparedBundleMetadata(productApp, backend, commit)
-    assert.equal(metadata.renderer.version, '1.6.0-dev.0')
+    assert.equal(metadata.renderer.version, V2_PRODUCT_VERSION)
+    assert.equal(metadata.backend.version, V2_PRODUCT_VERSION)
     await writeRendererMetadata(backend, commit, 'v1.5.29')
     assert.throws(() => createPreparedBundleMetadata(productApp, backend, commit), /Renderer version or provenance/u)
     await writeRendererMetadata(backend, commit)
@@ -337,13 +340,26 @@ test('rejects a prepared bundle with legacy Renderer metadata despite the curren
     await createPreparedBundle(root, expected)
     await writeRendererMetadata(join(root, 'resources', 'backend'), expected.source_git_commit, 'v1.5.29')
     assert.throws(() => verifyPreparedBundle(root, expected), /Renderer version or provenance/u)
-    // Old prepared schema without Renderer evidence must not be reused.
+    // The older schema never bound the Backend version to the product.
     const path = join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME)
     const old = JSON.parse(await readFile(path, 'utf8'))
-    old.schema = 'netconsole.v2-product-build-metadata.v1'
-    delete old.renderer
+    old.schema = 'netconsole.v2-product-build-metadata.v2'
+    delete old.backend.version
     await writeFile(path, JSON.stringify(old))
     assert.throws(() => verifyPreparedBundle(root), /schema mismatch/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('rejects legacy Backend metadata even when the source SHA and its recorded hash match', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-legacy-backend-test-'))
+  try {
+    const expected = preparedEvidence()
+    const backendVersion = 'v1.5.29'
+    expected.backend.build_metadata_sha256 = sha256(JSON.stringify(buildMetadata(expected.source_git_commit, backendVersion)))
+    await createPreparedBundle(root, expected, { backendVersion })
+    assert.throws(() => verifyPreparedBundle(root, expected), /Backend version does not match/u)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
