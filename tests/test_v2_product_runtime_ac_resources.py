@@ -252,6 +252,8 @@ def _large_bbssid_outputs(count):
     ("bbssid_timeout", True, "observed"),
     ("bbssid_raw_budget", True, "observed"),
     ("bbssid_facts_budget", True, "observed"),
+    ("bbssid_unicode_rid", True, "observed"),
+    ("bbssid_oversized_rid", True, "observed"),
 ])
 def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch, tmp_path, variant, command_sent, status):
     from netmiko.exceptions import ReadTimeout
@@ -335,6 +337,11 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
     elif variant == "bbssid_facts_budget":
         fixture_outputs = _large_bbssid_outputs(3072)
         output = output.replace("AP-01", "AP-00000")
+    elif variant in {"bbssid_unicode_rid", "bbssid_oversized_rid"}:
+        rid = "\u00b2" if variant == "bbssid_unicode_rid" else "9" * 4301
+        fixture_outputs[capture.BBSSID_COMMAND] = fixture_outputs[capture.BBSSID_COMMAND].replace(
+            "AP name RID bbssid\n", f"AP name RID bbssid\nAP-01 {rid} 0011-2233-44bb\n",
+        )
 
     calls = []
     def ac_command(command, **_):
@@ -430,6 +437,18 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
             bbssids = capture._bbssid_observations(outputs[capture.BBSSID_COMMAND], inventory)
             with pytest.raises(ValueError, match="FIT-AP resource snapshot exceeds its bounded size"):
                 _resources_json([{**row, "bbssid_observations": bbssids[row["ap_name"]][1]} for row in stored_items])
+        if variant in {"bbssid_unicode_rid", "bbssid_oversized_rid"}:
+            current = client.get(path, params=query | {"ac_id": str(ac), "address_id": str(address)}, headers=headers)
+            assert current.status_code == 200 and current.json()["total_count"] == 1, current.text
+            items = current.json()["items"]
+            assert items[0]["bbssid_observations"] == [
+                {"radio_id": 1, "status": "observed", "reported_macs": ["001122334488"]},
+                {"radio_id": 2, "status": "ambiguous", "reported_macs": ["001122334499", "0011223344aa"]},
+            ]
+            with closing(site._open("history")) as db:
+                stored = db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",
+                                    (int(outcome["task_id"]),)).fetchone()[0]
+            assert json.loads(stored) == items
         item = proof.item
         fact = {"operation": item.operation, "device_local_id": ac, "observed_at_ns": item.observed_at_ns,
                 "items": list(capture._resource_rows(outputs, ac, item.observed_at_ns))}
