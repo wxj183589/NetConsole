@@ -11,7 +11,7 @@ from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.services.job_center.local_process_adapter import ProcessBudget, default_process_budget
+from netconsole.services.job_center.process_budget import ProcessBudget, default_process_budget
 
 
 class HeartbeatDurableRawFacts:

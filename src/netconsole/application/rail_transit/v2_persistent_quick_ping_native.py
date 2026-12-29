@@ -23,7 +23,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.core.test_storage import safe_path
 from netconsole.storage.v2_windows_capture_probe import _Win32
-from netconsole.services.job_center.local_process_adapter import default_process_budget
+from netconsole.services.job_center.process_budget import default_process_budget
 
 _LOOPBACK = "127.0.0.1"
 _PACKET_SIZE = 64
