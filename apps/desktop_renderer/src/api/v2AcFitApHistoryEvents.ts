@@ -76,6 +76,9 @@ export interface AcFitApHistoryEventPage {
 const path = '/api/v2/integer/catalog/ac-fit-ap-resources/history-events'
 const id = (value: unknown): boolean => integerQuickPingIdText(value) !== null
 const digest = (value: unknown): boolean => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+const physicalMac = (value: unknown): value is string => typeof value === 'string'
+  && /^[a-f0-9]{12}$/.test(value) && value !== '000000000000'
+  && (Number.parseInt(value.slice(0, 2), 16) & 1) === 0
 const observationNs = /^(0|[1-9][0-9]{0,18})$/
 const deviceClock = /^(\d{2}-\d{2})\s+((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)$/
 
@@ -101,7 +104,7 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
       || (id(event.session_id) && (event.role === 'PRIMARY' || event.role === 'BACKUP')
         && typeof event.address === 'string' && event.address.length > 0 && event.address.length <= 253
         && !event.address.includes('%')))
-    && (event.ap_mac === null || typeof event.ap_mac === 'string')
+    && (event.ap_mac === null || physicalMac(event.ap_mac))
     && (event.ap_name === null || typeof event.ap_name === 'string')
     && ['online', 'offline'].includes(event.previous_state) && ['online', 'offline'].includes(event.state)
     && event.previous_state !== event.state

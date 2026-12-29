@@ -53,6 +53,21 @@ describe('AC FIT-AP history event API', () => {
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
   })
 
+  it('rejects event identities that cannot be traced to a physical AP MAC', async () => {
+    const event = {
+      event_kind: 'AP_OFFLINE', ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
+      apid: 8, ap_mac: '001122334455', ap_name: 'AP-01', previous_state: 'online', state: 'offline',
+      observed_at_ns: '1400000000', previous_task_id: 30, task_id: 31,
+      previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+      previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+    }
+    const options = { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }
+    for (const ap_mac of ['00112233445g', '01005e000001', '000000000000', '00:11:22:33:44:55']) {
+      mocks.apiRequest.mockResolvedValueOnce({ ...basePage, events: [{ ...event, ap_mac }] })
+      await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
+    }
+  })
+
   it('validates a reported CAPWAP time update independently of state changes', async () => {
     const update = {
       ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
