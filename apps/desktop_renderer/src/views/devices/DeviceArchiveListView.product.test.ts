@@ -221,6 +221,7 @@ it('reads older LLDP tasks and verified Raw in the archive with no live collecti
   m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null })
   m.taskRequest.mockResolvedValueOnce({ ...scope, items: [persistedLldp], unknown_time_count: 0, next_cursor: 9 })
+    .mockRejectedValueOnce(new Error('page unavailable'))
     .mockResolvedValueOnce({ ...scope, items: [{ ...persistedLldp, task_id: 5, session_id: 8, state: 'CANCELLED',
       outcome: 'CANCELLED', fact_count: null, raw_receipt_sha256: null }], unknown_time_count: 0, next_cursor: null })
   m.persistedRaw.mockResolvedValueOnce(new TextEncoder().encode('独立核验的原始 LLDP'))
@@ -241,6 +242,12 @@ it('reads older LLDP tasks and verified Raw in the archive with no live collecti
   expect(m.download.mock.lastCall?.[0]).toMatchObject({ apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
     query: { site_id: site, requested_launch_id: launch, session_id: '9', receipt_sha256: digest } })
   await button(wrapper, '下一页历史').trigger('click'); await flushPromises()
+  const failedPage = m.taskRequest.mock.lastCall?.[0]
+  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(1)
+  expect(button(wrapper, '下一页历史').attributes('disabled')).toBeUndefined()
+  await button(wrapper, '下一页历史').trigger('click'); await flushPromises()
+  expect(m.taskRequest.mock.lastCall?.[0]).toBe(failedPage)
   expect(new URLSearchParams(m.taskRequest.mock.lastCall?.[0].split('?')[1]).get('before_session_id')).toBe('9')
   expect(wrapper.text()).toContain('取消 · 事实 未确认 条')
   expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(2)

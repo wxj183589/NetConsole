@@ -261,7 +261,11 @@ async function loadHistory(nextPage = false) {
   if (nextPage && (!historyMore.value || (persisted ? cursor === null : !last?.recordedAtNs))) return
   const previousItems = nextPage ? [...historyItems.value] : []
   const key = historyKey.value
-  resetEvidence(nextPage)
+  const retained = nextPage && historyState.value === 'ready'
+  const previousCursor = persistedCursor
+  const previousMore = historyMore.value
+  const previousRaw = rawPreview.value
+  resetEvidence(retained)
   const request = historyRequest = new AbortController()
   historyState.value = 'loading'
   const stillCurrent = () => !request.signal.aborted && historyRequest === request && key === historyKey.value
@@ -280,6 +284,7 @@ async function loadHistory(nextPage = false) {
         factCount: row.fact_count, receipt: row.raw_receipt_sha256 ?? null,
       }))]
       persistedCursor = page.next_cursor
+      rawPreview.value = undefined
       historyMore.value = persistedCursor !== null
       historyState.value = 'ready'
       return
@@ -306,16 +311,24 @@ async function loadHistory(nextPage = false) {
       label: outcomeLabels[item.outcome], factCount: item.fact_count, receipt: item.raw_receipt_sha256,
     }))]
     historyMore.value = result.next_cursor !== null && result.next_cursor !== undefined
+    persistedCursor = null
+    rawPreview.value = undefined
     historyState.value = 'ready'
   } catch {
     if (stillCurrent()) {
-      historyState.value = 'error'; historyError.value = '此设备地址的采集档案不可读取或无法核实。'
+      if (retained) {
+        persistedCursor = previousCursor
+        historyMore.value = previousMore
+        rawPreview.value = previousRaw
+      }
+      historyState.value = retained ? 'ready' : 'error'
+      historyError.value = '此设备地址的采集档案不可读取或无法核实。'
     }
   }
 }
 async function readRaw(item: ArchiveHistoryItem) {
   const target = currentTarget()?.collection
-  if (!target || rawBusy.value || !historyItems.value.includes(item) || !item.receipt) return
+  if (!target || historyState.value === 'loading' || rawBusy.value || !historyItems.value.includes(item) || !item.receipt) return
   const key = historyKey.value
   rawRequest?.abort()
   const request = rawRequest = new AbortController()
@@ -490,7 +503,7 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <ul v-if="historyItems.length" data-testid="archive-history-records">
                 <li v-for="item in historyItems" :key="item.taskId">
                   {{ item.recordedAtNs === null ? '完成时间未记录' : time(item.recordedAtNs) }} · {{ item.label }} · 事实 {{ item.factCount ?? '未确认' }} 条
-                  <el-button v-if="item.receipt" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
+                  <el-button v-if="item.receipt" link :disabled="rawBusy || historyState === 'loading'" @click="readRaw(item)">查看原始证据</el-button>
                   <el-button v-if="item.receipt" link :loading="savingRaw === item.taskId"
                     :disabled="!!savingRaw || historyState === 'loading'" @click="saveRaw(item)">保存完整 Raw</el-button>
                 </li>
