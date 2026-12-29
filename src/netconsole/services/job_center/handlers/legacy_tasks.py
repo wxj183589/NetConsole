@@ -87,10 +87,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_delete_many":
         return _ac_fit_ap_delete_many(params, progress_callback, should_cancel)
-    if job.task_type == "ac_ap_extension_delete":
-        return _ac_ap_extension_delete(params, progress_callback, should_cancel)
-    if job.task_type == "ac_ap_extension_clear":
-        return _ac_ap_extension_clear(params, progress_callback, should_cancel)
     if job.task_type == "ac_station_overview_value_save":
         return _ac_station_overview_value_save(params, progress_callback, should_cancel)
     if job.task_type == "device_detail_load_all":
@@ -1437,18 +1433,6 @@ def _ac_fit_ap_delete_many(params: dict[str, Any], progress: ProgressCallback | 
     require_current_debug_device(device)
     count = _ac_repository(params).delete_fit_aps(str(params.get("ac_uuid") or ""), [str(value) for value in params.get("names") or []])
     _rebuild_ap_identity_index(params, "ac_fit_ap_deleted")
-    return {"count": count}
-
-
-def _ac_ap_extension_delete(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    count = _ac_repository(params).delete_ap_extension_points([int(value) for value in params.get("ids") or []])
-    _rebuild_ap_identity_index(params, "base_data_deleted")
-    return {"count": count}
-
-
-def _ac_ap_extension_clear(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    count = _ac_repository(params).clear_ap_extension_points()
-    _rebuild_ap_identity_index(params, "base_data_cleared")
     return {"count": count}
 
 
