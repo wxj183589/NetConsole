@@ -354,6 +354,8 @@ def build_direct_runtime_hidden_imports() -> list[str]:
     """Keep every declared direct runtime distribution reachable in the artifact."""
 
     direct_distributions = set(runtime_direct_dependency_names(ROOT))
+    if renderer_build_mode() == "v2-product":
+        direct_distributions &= load_packaged_distribution_approval().keys()
     modules: dict[str, set[str]] = {name: set() for name in direct_distributions}
     for module, raw_owners in metadata.packages_distributions().items():
         if (
@@ -883,10 +885,15 @@ def validate_packaged_runtime_feature_policy(app_dist: Path) -> None:
 
 
 def load_packaged_distribution_approval() -> dict[str, str]:
+    required = set(runtime_direct_dependency_names(ROOT)) | {
+        canonicalize_name(name) for name in PACKAGED_PYTHON_DISTRIBUTIONS
+    }
     approved = load_approved_distributions(
         APPROVED_DISTRIBUTIONS_PATH,
         platform="windows-x64",
         python_version=f"{sys.version_info.major}.{sys.version_info.minor}",
+        profile=renderer_build_mode(),
+        required=required,
     )
     allowed = required_python_component_versions(ROOT)
     unapproved = sorted(
@@ -896,15 +903,6 @@ def load_packaged_distribution_approval() -> dict[str, str]:
         raise ArtifactInventoryError(
             "Approved artifact contains components outside the locked runtime: "
             + ", ".join(unapproved)
-        )
-    required = set(runtime_direct_dependency_names(ROOT)) | {
-        canonicalize_name(name) for name in PACKAGED_PYTHON_DISTRIBUTIONS
-    }
-    missing = sorted(required - set(approved))
-    if missing:
-        raise ArtifactInventoryError(
-            "Approved artifact omits direct or packaged components: "
-            + ", ".join(missing)
         )
     return approved
 

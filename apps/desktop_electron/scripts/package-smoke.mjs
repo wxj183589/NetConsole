@@ -1472,7 +1472,7 @@ function validatePythonArtifactInventory(backendRoot, sbom) {
   ))
   assertExactKeys(
     approval,
-    ['schema', 'platform', 'python_version', 'distributions'],
+    ['schema', 'platform', 'python_version', 'distributions', 'v2_product_excluded_distributions'],
     'PyInstaller distribution 批准锁',
   )
   if (
@@ -1486,6 +1486,15 @@ function validatePythonArtifactInventory(backendRoot, sbom) {
     approval.distributions,
     'PyInstaller distribution 批准锁',
   )
+  const excluded = approval.v2_product_excluded_distributions
+  if (!Array.isArray(excluded) || excluded.some((name, index) =>
+    typeof name !== 'string' || !approved.has(name) || (index > 0 && excluded[index - 1] >= name)
+  )) {
+    throw new Error('PyInstaller V2 排除清单必须是有序且唯一的已批准发行物。')
+  }
+  if (v2ProductPackageSmoke) {
+    for (const name of excluded) approved.delete(name)
+  }
 
   const inventoryPath = resolve(
     backendRoot,
