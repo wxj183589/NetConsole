@@ -485,6 +485,7 @@ def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     assert build_release.load_config().entry_file == entry
     imports = clean_build_spec.build_runtime_module_map().keys()
     assert clean_build_spec.V2_REQUIRED_BACKEND_MODULES <= imports
+    assert "netconsole.services.interface_discovery_shadow" not in imports
     assert not any(
         name == prefix or name.startswith(prefix + ".")
         for name in imports
