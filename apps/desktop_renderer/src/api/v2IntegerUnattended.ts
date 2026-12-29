@@ -455,18 +455,23 @@ export interface IntegerUnattendedSwitchTarget {
   device_id: string
   address_id: string
 }
-function validSwitchTargets(targets: IntegerUnattendedSwitchTarget[]): boolean {
+export type IntegerReviewedSwitchTarget = IntegerUnattendedSwitchTarget & Pick<IntegerUnattendedAcTarget, 'role' | 'address'>
+function validSwitchTargets(targets: IntegerUnattendedSwitchTarget[], requireReviewed = false): boolean {
   if (!Array.isArray(targets) || targets.length > 4) return false
+  const reviewed = requireReviewed || targets.some(target => target && typeof target === 'object' && ('role' in target || 'address' in target))
   const addresses = new Map<string, string>()
   const operations = new Set<string>()
   const exactId = (value: unknown) => typeof value === 'string' && value.trim() === value && validIntegerId(value)
   for (const target of targets) {
-    if (!target || Object.keys(target).length !== 3 || !exactId(target.device_id) || !exactId(target.address_id)
+    if (!target || Object.keys(target).length !== (reviewed ? 5 : 3) || !exactId(target.device_id) || !exactId(target.address_id)
       || (target.operation !== 'SWITCH_LLDP' && target.operation !== 'SWITCH_PORT_INVENTORY')) return false
+    const endpoint = target as IntegerReviewedSwitchTarget
+    if (reviewed && !validAcEndpoint(endpoint)) return false
+    const address = reviewed ? [target.address_id, endpoint.role, endpoint.address].join('/') : target.address_id
     const selectedAddress = addresses.get(target.device_id)
     const operationKey = target.device_id + '/' + target.operation
-    if ((selectedAddress !== undefined && selectedAddress !== target.address_id) || operations.has(operationKey)) return false
-    addresses.set(target.device_id, target.address_id)
+    if ((selectedAddress !== undefined && selectedAddress !== address) || operations.has(operationKey)) return false
+    addresses.set(target.device_id, address)
     operations.add(operationKey)
   }
   return addresses.size <= 2
@@ -475,7 +480,7 @@ export interface IntegerUnattendedSelection {
   quick_ping_targets: Array<{ device_id: string; address_id: string }>
   mr_mesh_targets?: Array<{device_id:string;address_id:string}>
   ac_resource_targets?: IntegerUnattendedAcTarget[]
-  switch_targets?: IntegerUnattendedSwitchTarget[]
+  switch_targets?: Array<IntegerUnattendedSwitchTarget | IntegerReviewedSwitchTarget>
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -610,6 +615,7 @@ export interface IntegerSavedUnattendedPlan {
   heartbeat_targets:SavedPlanTarget[]
   mr_mesh_targets?:SavedPlanTarget[]
   ac_resource_targets?:IntegerUnattendedAcTarget[]
+  switch_targets?:IntegerReviewedSwitchTarget[]
   syslog:boolean
   period_seconds:number|null
 }
@@ -631,16 +637,17 @@ export interface IntegerSavedUnattendedPlanResponse {
     heartbeat_targets:IntegerSavedPlanReviewedTarget[]
     mr_mesh_targets?:IntegerSavedPlanReviewedTarget[]
     ac_resource_targets?:Array<IntegerSavedPlanReviewedTarget & Pick<IntegerUnattendedAcTarget, 'role' | 'address'>>
+    switch_targets?:Array<IntegerSavedPlanReviewedTarget & Pick<IntegerReviewedSwitchTarget, 'operation' | 'role' | 'address'>>
     syslog:boolean
     period_seconds:number|null
   }
 }
 const validSavedId=(id:unknown):id is string=>typeof id==='string'&&id===id.trim()&&validIntegerId(id)
 const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
-function validSavedOptions(quick:number,heartbeat:number,mesh:number,ac:number,syslog:unknown,period:unknown):boolean {
-  const finite = quick+heartbeat+mesh+ac
+function validSavedOptions(quick:number,heartbeat:number,mesh:number,ac:number,switches:number,syslog:unknown,period:unknown):boolean {
+  const finite = quick+heartbeat+mesh+ac+switches
   return typeof syslog==='boolean'&&(finite>0||syslog)
-    &&(period===null ? ac === 0 : typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&finite>0)
+    &&(period===null ? ac === 0 && switches === 0 : typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&finite>0)
     &&(!mesh||typeof period==='number'&&period>=5)
 }
 function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
@@ -649,19 +656,23 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
     ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
     ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
   if(value.plan===null)return value
-  const validReview=(rows:IntegerSavedPlanReviewedTarget[], frozenEndpoint=false)=>Array.isArray(rows)&&rows.length<=64
-    &&rows.every(row=>!!row&&integerQuickPingIdText(row.device_id)!==null&&integerQuickPingIdText(row.address_id)!==null
+  const validReview=(row:IntegerSavedPlanReviewedTarget, frozenEndpoint=false)=>!!row&&integerQuickPingIdText(row.device_id)!==null&&integerQuickPingIdText(row.address_id)!==null
       &&(row.device_name===null||typeof row.device_name==='string'&&row.device_name.length>0&&row.device_name.length<=255)
       &&(row.state==='READY'?!!row.device_name&&validAcEndpoint(row)&&row.reason===null
         :row.state==='UNAVAILABLE'&&(frozenEndpoint?validAcEndpoint(row):row.address===null&&row.role===null)
-          &&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128))
+          &&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128)
+  const validReviewRows=(rows:IntegerSavedPlanReviewedTarget[], frozenEndpoint=false)=>Array.isArray(rows)&&rows.length<=64
+    &&rows.every(row=>validReview(row,frozenEndpoint))
     &&new Set(rows.map(row=>frozenEndpoint ? String(row.device_id) : String(row.device_id)+'/'+String(row.address_id))).size===rows.length
   const plan=value.plan
   const meshTargets=plan?.mr_mesh_targets??[]
   const acTargets=plan?.ac_resource_targets??[]
-  if(!plan||!validReview(plan.quick_ping_targets)||!validReview(plan.heartbeat_targets)||!validReview(meshTargets)||!validReview(acTargets,true)
+  const switchTargets=plan?.switch_targets === undefined ? [] : plan.switch_targets
+  if(!plan||!validReviewRows(plan.quick_ping_targets)||!validReviewRows(plan.heartbeat_targets)||!validReviewRows(meshTargets)||!validReviewRows(acTargets,true)
+    ||!Array.isArray(switchTargets)||!switchTargets.every(row=>validReview(row,true))
+    ||!validSwitchTargets(switchTargets.map(row=>({operation:row.operation,device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address})),true)
     ||meshTargets.length>2||new Set(meshTargets.map(row=>String(row.device_id))).size!==meshTargets.length
-    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,meshTargets.length,acTargets.length,plan.syslog,plan.period_seconds))
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,meshTargets.length,acTargets.length,switchTargets.length,plan.syslog,plan.period_seconds))
     throw new Error('已保存采集方案内容未确认')
   return value
 }
@@ -670,7 +681,8 @@ export async function getIntegerSavedUnattendedPlan(scope:IntegerUnattendedScope
 }
 export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
   expectedRevision:string|null,syslogRevision:string|null,signal?:AbortSignal){
-  const normalizedPlan={...plan,mr_mesh_targets:plan.mr_mesh_targets??[],ac_resource_targets:plan.ac_resource_targets??[]}
+  const normalizedPlan={...plan,mr_mesh_targets:plan.mr_mesh_targets??[],ac_resource_targets:plan.ac_resource_targets??[],
+    switch_targets:plan.switch_targets === undefined ? [] : plan.switch_targets}
   const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
     &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
     &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
@@ -679,7 +691,8 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
     ||!Array.isArray(normalizedPlan.ac_resource_targets)||normalizedPlan.ac_resource_targets.length>64
     ||normalizedPlan.ac_resource_targets.some(row=>!row||Object.keys(row).length!==4||!validSavedId(row.device_id)||!validSavedId(row.address_id)||!validAcEndpoint(row))
     ||new Set(normalizedPlan.ac_resource_targets.map(row=>row.device_id)).size!==normalizedPlan.ac_resource_targets.length
-    ||!validSavedOptions(normalizedPlan.quick_ping_targets.length,normalizedPlan.heartbeat_targets.length,normalizedPlan.mr_mesh_targets.length,normalizedPlan.ac_resource_targets.length,normalizedPlan.syslog,normalizedPlan.period_seconds)
+    ||!validSwitchTargets(normalizedPlan.switch_targets,true)
+    ||!validSavedOptions(normalizedPlan.quick_ping_targets.length,normalizedPlan.heartbeat_targets.length,normalizedPlan.mr_mesh_targets.length,normalizedPlan.ac_resource_targets.length,normalizedPlan.switch_targets.length,normalizedPlan.syslog,normalizedPlan.period_seconds)
     ||!(expectedRevision===null||validPlanRevision(expectedRevision))
     ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')
   const result=validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{
@@ -690,6 +703,9 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
     &&actual.every((row,i)=>row.state==='READY'&&String(row.device_id)===expected[i]?.device_id&&String(row.address_id)===expected[i]?.address_id)
   if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,normalizedPlan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,normalizedPlan.heartbeat_targets)||!idsMatch(saved.mr_mesh_targets??[],normalizedPlan.mr_mesh_targets)
     ||!idsMatch(saved.ac_resource_targets??[],normalizedPlan.ac_resource_targets)
+    ||!idsMatch(saved.switch_targets??[],normalizedPlan.switch_targets)
+    ||(saved.switch_targets??[]).some((row,i)=>row.operation!==normalizedPlan.switch_targets[i]?.operation
+      ||row.address!==normalizedPlan.switch_targets[i]?.address||row.role!==normalizedPlan.switch_targets[i]?.role)
     ||(saved.ac_resource_targets??[]).some((row,i)=>row.address!==normalizedPlan.ac_resource_targets[i]?.address||row.role!==normalizedPlan.ac_resource_targets[i]?.role)
     ||saved.syslog!==normalizedPlan.syslog||saved.period_seconds!==normalizedPlan.period_seconds)throw new Error('采集方案保存回读未确认')
   return result

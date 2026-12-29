@@ -86,6 +86,15 @@ def test_largest_ac_resident_selection_fits_the_journal_limit():
     assert _parse_event(encoded, _METADATA, sequence=1, previous_sha256="0" * 64) == event
 
 
+def test_resident_consumer_rejects_a_valid_saved_plan_with_switch_targets():
+    plan = _PLAN | {"switch_targets": [{
+        "operation": "SWITCH_LLDP", "device_id": 12, "address_id": 13, "role": "BACKUP", "address": "192.0.2.2",
+    }]}
+    event = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    with pytest.raises(ValueError, match="resident plan"):
+        _parse_event(_canonical(event), _METADATA, sequence=1, previous_sha256="0" * 64)
+
+
 def test_resident_plan_transition_requires_drain_gated_revocation():
     pending = _event("START_PENDING", 1, "0" * 64)
     active = _event("ACTIVE", 2, "1" * 64)

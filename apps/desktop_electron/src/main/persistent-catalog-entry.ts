@@ -408,6 +408,8 @@ async function presentPersistentCatalog(
                 + (preview.organization_retirements !== undefined ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
                 + (preview.unattended_plan_options !== undefined ? `无人值守方案：${preview.unattended_plan_options?'已包含，目标 '+preview.unattended_plan_targets+' 项':'未设置'}（仅保存，不自动启动采集）\n` : '')
                 + (preview.unattended_plan_ac_targets !== undefined ? `AC/FIT-AP 资源目标 ${preview.unattended_plan_ac_targets} 项\n` : '')
+                + (preview.fit_ap_assignment_periods !== undefined ? `FIT-AP 关联周期 ${preview.fit_ap_assignment_periods} 条\n` : '')
+                + (preview.unattended_plan_switch_targets !== undefined ? `交换机采集目标 ${preview.unattended_plan_switch_targets} 项\n` : '')
                 + (preview.device_engineering_attributes !== undefined ? `设备工程属性 ${preview.device_engineering_attributes} 条\n` : '')
                 + (preview.device_replacements !== undefined ? `设备替换关系 ${preview.device_replacements} 条\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`

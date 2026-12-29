@@ -164,3 +164,23 @@ test('schema-14 Static preview validates assignment periods before confirmed sel
     confirm: async value => { assert.deepEqual(value, preview); return true },
   }), 'imported')
 })
+
+
+test('schema-15 Static confirmation preserves bounded switch, AC and FIT-AP period counts', async () => {
+  const preview = {...summary, snapshot_schema:15, unattended_plan_options:1, unattended_plan_targets:0,
+    unattended_plan_switch_targets:4, unattended_plan_ac_targets:2, fit_ap_assignment_periods:1}
+  assert.equal(await runStaticCatalogImport({
+    owned: { importSiteId: preview.site_id, importPreview: preview, importStaticSnapshot: async () => 'imported' },
+    isCurrent: () => true,
+    confirm: async confirmed => { assert.deepEqual(confirmed, preview); return true },
+  }), 'imported')
+  const {unattended_plan_switch_targets, unattended_plan_ac_targets, fit_ap_assignment_periods, ...base} = preview
+  assert.deepEqual(validateStaticImportPreview({...base, unattended_plan_switch_targets}, summary.site_id),
+    {...base, unattended_plan_switch_targets})
+  for (const bad of [base, {...preview, unattended_plan_switch_targets:5}, {...preview, unattended_plan_switch_targets:1.5},
+    {...preview, management_addresses:1}, {...preview, unattended_plan_options:0},
+    {...preview, unattended_plan_ac_targets:-1}, {...preview, fit_ap_assignment_periods:0},
+    {...preview, fit_ap_assignment_periods:preview.fit_ap_ac + 1}, {...preview, snapshot_schema:14}]) {
+    assert.throws(() => validateStaticImportPreview(bad, summary.site_id), /Invalid/)
+  }
+})

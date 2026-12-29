@@ -9,7 +9,7 @@ from collections.abc import Callable
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from netconsole.backend.v2_ground_switch_cycle import parse_unattended_switch_targets
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
-from netconsole.backend.v2_unattended_plan import parse_unattended_ac_targets
+from netconsole.backend.v2_unattended_plan import parse_reviewed_switch_targets, parse_unattended_ac_targets
 from netconsole.core.v2_integer_identity import require_id
 import re
 from threading import Event, Lock, Thread
@@ -93,11 +93,12 @@ def install_persistent_unattended_routes(
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
-                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets = parse_unattended_selection(payload)
+                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets, switch_endpoints = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
             results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision,
-                                 period, ac_targets=ac_targets, switch_targets=switch_targets)
+                                 period, ac_targets=ac_targets, switch_targets=switch_targets,
+                                 **({"switch_endpoints": switch_endpoints} if switch_endpoints is not None else {}))
             return {**binding, **snapshot(), "start_results": results}
 
 
@@ -139,7 +140,14 @@ def parse_unattended_selection(payload):
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
     ac_targets = parse_unattended_ac_targets(payload.get("ac_resource_targets", []))
-    switch_targets = parse_unattended_switch_targets(payload.get("switch_targets", []))
+    raw_switch_targets = payload.get("switch_targets", [])
+    switch_endpoints = None
+    if type(raw_switch_targets) is list and any(type(row) is dict and ({"role", "address"} & row.keys()) for row in raw_switch_targets):
+        reviewed = parse_reviewed_switch_targets(raw_switch_targets)
+        switch_targets = tuple((row["operation"], row["device_id"], row["address_id"]) for row in reviewed)
+        switch_endpoints = {(row["device_id"], row["address_id"]): (row["role"], row["address"]) for row in reviewed}
+    else:
+        switch_targets = parse_unattended_switch_targets(raw_switch_targets)
     if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
@@ -151,7 +159,7 @@ def parse_unattended_selection(payload):
         raise ValueError("AC resource plans require a cycle and batch Heartbeat selection")
     if switch_targets and (period is None or heartbeat is not None):
         raise ValueError("switch collection plans require a cycle and batch Heartbeat selection")
-    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets
+    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets, switch_endpoints
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.

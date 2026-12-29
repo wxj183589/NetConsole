@@ -2,7 +2,9 @@
 from contextlib import closing
 import re
 
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, OPERATIONS, validate_unattended_plan, plan_digest
+from netconsole.core.v2_unattended_plan_contract import (
+    AC_PLAN_FIELD, OPERATIONS, SWITCH_PLAN_FIELD, plan_digest, validate_unattended_plan,
+)
 
 _OPTIONS_DDL = """CREATE TABLE unattended_plan_options (
     site_id INTEGER PRIMARY KEY CHECK(site_id > 0),
@@ -32,16 +34,32 @@ _AC_TARGETS_DDL = """CREATE TABLE unattended_plan_ac_targets (
     role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
     address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45)
 ) STRICT, WITHOUT ROWID"""
+_SWITCH_TARGETS_DDL = """CREATE TABLE unattended_plan_switch_targets (
+    position INTEGER PRIMARY KEY CHECK(position BETWEEN 0 AND 3),
+    operation TEXT NOT NULL CHECK(operation IN ('SWITCH_LLDP','SWITCH_PORT_INVENTORY')),
+    device_id INTEGER NOT NULL REFERENCES devices(device_id),
+    address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45),
+    UNIQUE(operation,device_id)
+) STRICT, WITHOUT ROWID"""
 _STATIC_UNATTENDED_PLAN_PROJECTIONS=(
     ("unattended_plan_options",("site_id","syslog_enabled","period_seconds"),(0,)),
     ("unattended_plan_targets",("operation","position","device_id","address_id"),(2,3)),
 )
 _STATIC_UNATTENDED_MESH_PROJECTION=(("unattended_plan_mesh_targets",("position","device_id","address_id"),(1,2)),)
 _STATIC_UNATTENDED_AC_PROJECTION = (("unattended_plan_ac_targets", ("position", "device_id", "address_id", "role", "address"), (1, 2)),)
+_STATIC_UNATTENDED_SWITCH_PROJECTION = ((
+    "unattended_plan_switch_targets", ("position", "operation", "device_id", "address_id", "role", "address"), (2, 3),
+),)
 
 
 def _ac_plan_schema_present(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name='unattended_plan_ac_targets'").fetchone() is not None
+
+
+def _switch_plan_schema_present(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE name='unattended_plan_switch_targets'").fetchone() is not None
 
 
 def _unattended_schema_present(db):
@@ -49,8 +67,8 @@ def _unattended_schema_present(db):
     names=dict(db.execute(
         "SELECT name,type FROM sqlite_schema WHERE name IN ('unattended_plan_options','unattended_plan_targets')"))
     if not names:
-        if _ac_plan_schema_present(db):
-            raise ValueError("unattended AC targets require the base plan extension")
+        if _ac_plan_schema_present(db) or _switch_plan_schema_present(db):
+            raise ValueError("unattended endpoint targets require the base plan extension")
         return False
     if names!={"unattended_plan_options":"table","unattended_plan_targets":"table"}:
         raise ValueError("incomplete unattended plan Static extension")
@@ -62,18 +80,23 @@ def _unattended_schema_present(db):
     if mesh_present:_verify_exact_table(db,"unattended_plan_mesh_targets",_MESH_TARGETS_DDL,"Static unattended MR Mesh plan targets")
     if _ac_plan_schema_present(db):
         _verify_exact_table(db, "unattended_plan_ac_targets", _AC_TARGETS_DDL, "Static unattended AC plan targets")
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('unattended_plan_options','unattended_plan_targets','unattended_plan_mesh_targets','unattended_plan_ac_targets')").fetchone():
+    if _switch_plan_schema_present(db):
+        _verify_exact_table(db, "unattended_plan_switch_targets", _SWITCH_TARGETS_DDL, "Static unattended switch plan targets")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("
+                  "'unattended_plan_options','unattended_plan_targets','unattended_plan_mesh_targets',"
+                  "'unattended_plan_ac_targets','unattended_plan_switch_targets')").fetchone():
         raise ValueError("unexpected unattended plan Static trigger")
     return True
 
 
-def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False):
+def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,include_switch=False):
     if _unattended_schema_present(db):
         raise ValueError("unattended plan extension already exists")
     db.execute(_OPTIONS_DDL)
     db.execute(_TARGETS_DDL)
     if include_mesh:db.execute(_MESH_TARGETS_DDL)
     if include_ac:db.execute(_AC_TARGETS_DDL)
+    if include_switch:db.execute(_SWITCH_TARGETS_DDL)
     _unattended_schema_present(db)
 
 
@@ -96,13 +119,16 @@ def _validate_target_pairs(db,plan,*,active):
             if (row is None or row[1] not in {"PRIMARY","BACKUP"} or (active and row[0])
                     or key=="mr_mesh_link" and row[2]!="mr"):
                 raise ValueError("unattended device/address identity missing, mismatched or retired")
-    for target in plan.get(AC_PLAN_FIELD, ()):
-        row = db.execute(
-            "SELECT d.retired,d.kind,a.role,a.address FROM devices d JOIN management_addresses a USING(device_id) "
-            "WHERE d.device_id=? AND a.address_id=?", (target["device_id"], target["address_id"]),
-        ).fetchone()
-        if row is None or row[1] != "ac" or (active and (row[0], row[2], row[3]) != (0, target["role"], target["address"])):
-            raise ValueError("unattended AC endpoint unavailable")
+    for key, kind in ((AC_PLAN_FIELD, "ac"), (SWITCH_PLAN_FIELD, "switch")):
+        for target in plan.get(key, ()):
+            row = db.execute(
+                "SELECT d.retired,d.kind,a.role,a.address FROM devices d JOIN management_addresses a USING(device_id) "
+                "WHERE d.device_id=? AND a.address_id=?", (target["device_id"], target["address_id"]),
+            ).fetchone()
+            if row is None or (not active and key == AC_PLAN_FIELD and row[1] != kind) or (
+                active and row != (0, kind, target["role"], target["address"])
+            ):
+                raise ValueError(f"unattended {kind.upper()} endpoint unavailable")
 
 
 def _read_plan(db,site_id,*,present):
@@ -112,8 +138,11 @@ def _read_plan(db,site_id,*,present):
     rows=db.execute("SELECT operation,position,device_id,address_id FROM unattended_plan_targets ORDER BY operation,position LIMIT 129").fetchall()
     ac_rows = db.execute("SELECT position,device_id,address_id,role,address FROM unattended_plan_ac_targets "
                          "ORDER BY position LIMIT 65").fetchall() if _ac_plan_schema_present(db) else ()
+    switch_rows = db.execute(
+        "SELECT position,operation,device_id,address_id,role,address FROM unattended_plan_switch_targets ORDER BY position LIMIT 5"
+    ).fetchall() if _switch_plan_schema_present(db) else ()
     if not options:
-        if rows or ac_rows:
+        if rows or ac_rows or switch_rows:
             raise ValueError("unattended plan targets have no stored options")
         return None
     if len(options)!=1 or options[0][0]!=site_id or options[0][1] not in (0,1) or len(rows)>128:
@@ -139,6 +168,13 @@ def _read_plan(db,site_id,*,present):
                 raise ValueError("unattended AC target positions are not continuous")
             selected.append({"device_id": device, "address_id": address_id, "role": role, "address": address})
         result[AC_PLAN_FIELD] = selected
+    if switch_rows:
+        selected = []
+        for position, operation, device_id, address_id, role, address in switch_rows:
+            if position != len(selected):
+                raise ValueError("unattended switch target positions are not continuous")
+            selected.append({"operation": operation, "device_id": device_id, "address_id": address_id, "role": role, "address": address})
+        result[SWITCH_PLAN_FIELD] = selected
     result=validate_unattended_plan(result)
     # A later retirement must not erase or reassign the saved target.
     # It is preserved and reported unavailable by the ordinary product.
@@ -176,6 +212,14 @@ def _replace_plan(db,plan):
             (position, target["device_id"], target["address_id"], target["role"], target["address"])
             for position, target in enumerate(plan.get(AC_PLAN_FIELD, ()))
         ))
+    if _switch_plan_schema_present(db):
+        db.execute("DELETE FROM unattended_plan_switch_targets")
+        db.executemany("INSERT INTO unattended_plan_switch_targets VALUES (?,?,?,?,?,?)", (
+            (position, target["operation"], target["device_id"], target["address_id"], target["role"], target["address"])
+            for position, target in enumerate(plan.get(SWITCH_PLAN_FIELD, ()))
+        ))
+    elif plan.get(SWITCH_PLAN_FIELD):
+        raise ValueError("unattended switch plan requires its Static extension")
 
 
 def save_unattended_plan(site,plan,expected_digest):
@@ -194,11 +238,13 @@ def save_unattended_plan(site,plan,expected_digest):
             raise ValueError("saved unattended plan changed; refresh before saving")
         _validate_target_pairs(db,plan,active=True)
         if not present:
-            _create_unattended_plan_schema(db, include_ac=AC_PLAN_FIELD in plan)
+            _create_unattended_plan_schema(db, include_ac=AC_PLAN_FIELD in plan, include_switch=SWITCH_PLAN_FIELD in plan)
         elif db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is None:
             db.execute(_MESH_TARGETS_DDL)
         if AC_PLAN_FIELD in plan and not _ac_plan_schema_present(db):
             db.execute(_AC_TARGETS_DDL)
+        if SWITCH_PLAN_FIELD in plan and not _switch_plan_schema_present(db):
+            db.execute(_SWITCH_TARGETS_DDL)
         if prior!=plan:
             _replace_plan(db,plan)
         if _read_plan(db,site.site_id,present=True)!=plan:
