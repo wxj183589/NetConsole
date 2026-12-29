@@ -648,7 +648,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert client.get(endpoint,params=params,headers=headers).status_code == 403
 
 
-def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("restart", [False, True], ids=["four-source-exact-stop", "three-source-retired-stop"])
+def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_path, enrolled, restart):
     """Real loopback Syslog and SQLite with controlled native device children."""
     import sqlite3
     from collections import Counter
@@ -669,14 +670,17 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
         v2_product_mesh_cycle as mesh_cycles,
         v2_product_mr_mesh_approval as approvals,
         v2_product_mr_mesh_dispatch as dispatch,
+        v2_product_native_launch as native,
         v2_product_ssh_credentials as local_ssh,
     )
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.storage import v2_host_operator_approval as grants
     from test_v2_persistent_collector_lease import _RAW_TIME
     from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog
     from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
     from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+    from test_v2_product_native_launch import launch_record, stage
 
     def seed(directory):
         seed_runtime_heartbeat_catalog(directory)
@@ -791,14 +795,26 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
     ground = base + "unattended/"
     qp_target = {"device_id": "11", "address_id": "22"}
     plan = {"quick_ping_targets": [qp_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
-            "mr_mesh_targets": [{"device_id": "33", "address_id": "23"}], "syslog": True, "period_seconds": 3600}
+            "mr_mesh_targets": [] if restart else [{"device_id": "33", "address_id": "23"}],
+            "syslog": True, "period_seconds": 3600}
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    payload = b"<34>Dec 22 12:00:00 host four-source-ground"
-    with catalog.open_v2_persistent_catalog(
-        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
-        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
-        runtime_finite_owners={"MR_MESH_LINK": owner},
-    ) as app, TestClient(app) as client:
+    payload = b"<34>Dec 22 12:00:00 host mixed-ground"
+    expected_owners = {"quick_ping", "heartbeat"} | (set() if restart else {"mr_mesh_link"})
+
+    def open_product(admission, **options):
+        return catalog.open_v2_persistent_catalog(
+            admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
+            runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment, **options,
+        )
+
+    if restart:
+        monkeypatch.setattr(grants, "_protected_profile", protected)
+        monkeypatch.setattr(native, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        original_receipt = owned.static_receipt
+        ticket, _ = stage(control, dict(launch_record(original_receipt), launch_id=owned.launch_id))
+        assert native.consume_product_native_launch(owned._selection, original_receipt) == owned.launch_id
+
+    with open_product(owned, runtime_finite_owners={} if restart else {"MR_MESH_LINK": owner}) as app, TestClient(app) as client:
         def get(path):
             response = client.get(path, params=query, headers=headers)
             assert response.status_code == 200, response.text
@@ -823,7 +839,7 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
         try:
             started = post(ground + "start", json=request)
             assert started.status_code == 202, started.text
-            assert {row["owner"] for row in started.json()["start_results"]} == {"quick_ping", "heartbeat", "mr_mesh_link", "syslog"}
+            assert {row["owner"] for row in started.json()["start_results"]} == expected_owners | {"syslog"}
             generation = started.json()["cycle"]["generation"]
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.sendto(payload, ("127.0.0.1", config.port))
@@ -833,13 +849,15 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
             # both probes can overlap while MR and Syslog are still active.
             release_mr.set()
             assert ping_entered.wait(8) and heartbeat_entered.wait(8), json.dumps(get(ground + "status"))
-            _wait(lambda: get(ground + "status")["mr_mesh_cycle"]["rounds_completed"] == 1)
+            if not restart:
+                _wait(lambda: get(ground + "status")["mr_mesh_cycle"]["rounds_completed"] == 1)
             assert owned.read_resident_plan_intent().action == "ACTIVE"
             running = get(ground + "status")
             assert running["cycle"]["syslog_ownership"] == "OWNED"
             assert running["cycle"]["active"] and running["cycle"]["rounds_started"] == 1
-            assert running["mr_mesh_cycle"]["active"]
-            assert set(running["aggregate_reserved_owners"]) == {"quick_ping", "heartbeat", "mr_mesh_link"}
+            if not restart:
+                assert running["mr_mesh_cycle"]["active"]
+            assert set(running["aggregate_reserved_owners"]) == expected_owners
 
             def stop():
                 return post(ground + "cycle/stop", json={"generation": generation})
@@ -854,24 +872,89 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
                 assert owned.read_resident_plan_intent().action == "STOP_REQUESTED"
                 assert not list(control.glob("syslog-runtime-*-closed.proof"))
                 assert post(ground + "start", json=request).status_code == 409
+                if restart:
+                    assert app.state.probe_owned_shutdown() == "pending"
+                    assert not list(control.glob("product-native-launch-*-closed.proof"))
         finally:
             release_ping.set()
             release_heartbeat.set()
             release_mr.set()
-        _wait(lambda: stop().status_code == 200)
-        stopped = get(ground + "status")
-        assert stopped["state"] == "OPEN", stopped
-        assert stopped["cycle"]["state"] == "STOPPED" and not stopped["cycle"]["active"]
-        assert stopped["ground_syslog_run"]["state"] == "ARCHIVED"
-        assert owner.cycle.shutdown_drained and owned.collector_guard_drained
-        assert owned.read_resident_plan_intent() is None
-        events = [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
-        assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
-        assert calls == {"quick_ping": 1, "heartbeat": 1, "mr_mesh_link": 1}
-        assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
-        assert_synthetic_syslog_raw_hashes(leaf, (payload,), expected_runs=1)
-        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
-            assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
+        if restart:
+            # Terminal drain can finish after the exact cycle stop response,
+            # while the independently durable resident intent remains pending.
+            _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+            successor = app.state.capture_catalog_successor()
+            assert successor == owned.static_receipt and successor != original_receipt
+            stop_intent = owned.read_resident_plan_intent()
+            assert stop_intent.action == "STOP_REQUESTED"
+        else:
+            _wait(lambda: stop().status_code == 200)
+            stopped = get(ground + "status")
+            assert stopped["state"] == "OPEN", stopped
+            assert stopped["cycle"]["state"] == "STOPPED" and not stopped["cycle"]["active"]
+            assert stopped["ground_syslog_run"]["state"] == "ARCHIVED"
+            assert owner.cycle.shutdown_drained
+    assert owned.collector_guard_drained
+    assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+
+    if restart:
+        native.persist_product_native_launch_closed(
+            owned._selection, original_receipt, owned.launch_id, catalog_successor=successor, runtime_successor=True,
+        )
+        retired = ticket.rename(control / f"product-native-launch-{owned.launch_id}-retired.json")
+        closed = control / f"product-native-launch-{owned.launch_id}-closed.proof"
+        restarted = runtime.ProductRuntimeAdmission(owned._selection, successor, "b" * 32)
+        scope = query | {"launch_id": restarted.launch_id}
+        with open_product(restarted) as app, TestClient(app) as client:
+            status = client.get(ground + "status", params=scope, headers=headers).json()
+            assert status["cycle"]["rounds_started"] == 0 and "ground_syslog_run" not in status
+            overlapping = client.post(ground + "start", params=scope, headers=headers, json=request)
+            assert overlapping.status_code == 409, overlapping.text
+
+            def retry_stop(expected_status, expected_state):
+                response = client.post(ground + "stop", params=scope, headers=headers)
+                assert response.status_code == expected_status and response.json()["state"] == expected_state, response.text
+
+            def assert_pending_stop():
+                retry_stop(202, "DRAIN_PENDING")
+                assert restarted.read_resident_plan_intent() == stop_intent
+
+            wrong_launch_proof = closed.rename(control / f"product-native-launch-{restarted.launch_id}-closed.proof")
+            try:
+                assert_pending_stop()
+            finally:
+                wrong_launch_proof.rename(closed)
+            original_proof = closed.read_bytes()
+            closed.write_bytes(original_proof[:-1])
+            try:
+                assert_pending_stop()
+            finally:
+                closed.write_bytes(original_proof)
+            original_ticket = retired.read_bytes()
+            retired.write_bytes(native._canonical(dict(json.loads(original_ticket), launch_id=restarted.launch_id)))
+            try:
+                assert_pending_stop()
+            finally:
+                retired.write_bytes(original_ticket)
+            retry_stop(200, "DRAINED")
+            retry_stop(200, "DRAINED")
+            assert restarted.read_resident_plan_intent() is None
+
+        reopened = runtime.ProductRuntimeAdmission(owned._selection, successor, "e" * 32)
+        with open_product(reopened) as app, TestClient(app) as client:
+            status = client.get(ground + "status", params=query | {"launch_id": reopened.launch_id}, headers=headers).json()
+            assert status["cycle"]["rounds_started"] == 0 and "ground_syslog_run" not in status
+    assert owned.read_resident_plan_intent() is None
+    events = [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+    assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+    if restart:
+        assert events[-1]["launch_id"] == restarted.launch_id
+        assert events[-1]["previous_sha256"] == stop_intent.record_sha256
+    assert calls == {source: 1 for source in expected_owners}
+    assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+    assert_synthetic_syslog_raw_hashes(leaf, (payload,), expected_runs=1)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("additive", [False, True])
