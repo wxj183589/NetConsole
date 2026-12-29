@@ -18,9 +18,13 @@ from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 
 
-@pytest.mark.parametrize("schema6,filename",[(False,"Static.json"),(True,"Static.json"),("empty","Static.json"),(True,"杭州9号线-基础资料.json"),("plan","无人值守轻量包.json")])
+@pytest.mark.parametrize("schema6,filename",[
+    (False,"Static.json"),(True,"Static.json"),("empty","Static.json"),(True,"杭州9号线-基础资料.json"),
+    ("plan","无人值守轻量包.json"),("legacy-plan","旧版无人值守轻量包.json"),
+])
 def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6,filename):
     empty=schema6=="empty"
+    has_plan=schema6 in ("plan","legacy-plan")
     site_id=1 if empty else 55
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
@@ -40,14 +44,22 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
         with closing(source._open("static",writable=True)) as db,db:
             db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(device,"Company","Model","Serial","USER_CONFIRMED",101))
         raw=writer._static_snapshot(source)
-    elif schema6=="plan":
+    elif has_plan:
         from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan
         source.set_syslog_settings()
         with closing(source._open("static")) as db:
             address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=?",(device,)).fetchone()[0]
-        saved_plan={"site_id":55,"syslog_enabled":True,"period_seconds":None,"quick_ping":[{"device_id":device,"address_id":address}],"heartbeat":[]}
-        save_unattended_plan(source,saved_plan,None)
-        raw=writer._static_snapshot(source)
+        saved_plan={"site_id":55,"syslog_enabled":True,"period_seconds":None,
+            "quick_ping":[{"device_id":device,"address_id":address}],"heartbeat":[],"mr_mesh_link":[]}
+        if schema6=="legacy-plan":
+            # Exported by b4dfd51ad before Schema 10 introduced MR MESH plan targets.
+            raw=(Path(__file__).parent/"fixtures"/"ground_unattended"/"first-run-plan-schema7.json").read_bytes()
+            legacy=json.loads(raw)
+            assert legacy["schema"]==7 and "unattended_plan_mesh_targets" not in legacy["records"]
+        else:
+            save_unattended_plan(source,saved_plan,None)
+            raw=writer._static_snapshot(source)
+            assert json.loads(raw)["schema"]==10
     else:
         raw=source.export_static_snapshot(include_site_profile=True)
     downloads=tmp_path/"Downloads";downloads.mkdir()
@@ -125,7 +137,7 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     assert status==0,events
     assert [e["event"] for e in events]==["preview","created"]
     assert events[0]["preview"]["source_snapshot_sha256"]==(None if empty else sha256(raw).hexdigest())
-    assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is (schema6 is True or schema6=="plan")
+    assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is (schema6 is True or has_plan)
     assert package.read_bytes()==raw
     assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="COMMITTED"
     assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==site_id
@@ -142,9 +154,14 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
                 assert db.execute("SELECT source FROM device_metadata").fetchall()==[("USER_CONFIRMED",)]
                 assert db.execute("SELECT org_id FROM organization_retirements").fetchall()==[(blank,)]
         from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
-        assert read_unattended_plan(site)==(saved_plan if schema6=="plan" else None)
+        assert read_unattended_plan(site)==(saved_plan if has_plan else None)
         for domain in ("dynamic","tasks","history"):
             with closing(site._open(domain)):pass
+        if has_plan:
+            from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+            assert export_static_catalog(site,site_id=site_id)==raw
+            with closing(site._open("tasks")) as db:
+                assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()==(0,)
     before={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}
     status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
     assert status!=0 and [e["event"] for e in events]==["failed"]
