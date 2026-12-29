@@ -35,18 +35,12 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _trackside_ap_plan_save(params, progress_callback, should_cancel)
     if job.task_type == "vehicle_mr_mapping_import":
         return _vehicle_mr_mapping_import(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_mapping_load":
-        return _vehicle_mr_mapping_load(params, progress_callback, should_cancel)
     if job.task_type == "vehicle_mr_mapping_save":
         return _vehicle_mr_mapping_save(params, progress_callback, should_cancel)
     if job.task_type == "vehicle_mr_online_refresh_all":
         return _vehicle_mr_online_refresh_all(params, progress_callback, should_cancel)
     if job.task_type == "vehicle_mr_ap_mapping_refresh":
         return _vehicle_mr_ap_mapping_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_event_page":
-        return _vehicle_mr_event_page(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_history_query":
-        return _vehicle_mr_history_query(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
         return _ac_overview_refresh(params, progress_callback, should_cancel)
     if job.task_type == "omnipeek_name_table_preview":
@@ -409,32 +403,6 @@ def _vehicle_mr_mapping_import(params: dict[str, Any], progress: ProgressCallbac
     return {"count": count, "mappings": [asdict(mapping) for mapping in mappings]}
 
 
-def _vehicle_mr_mapping_load(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
-
-    _emit(progress, "vehicle_mr_mapping_load", 0, 1, "正在读取车载 MR 映射表")
-    _check_cancel(should_cancel)
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), str(params.get("site_name") or ""))
-    mappings = store.list_mappings()
-    result = {"mappings": [asdict(mapping) for mapping in mappings], "count": len(mappings)}
-    try:
-        from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
-
-        service = MrMeshIdentityShadowService()
-        candidates = _mr_mesh_shadow_candidates(params, str(params.get("site_name") or ""), service)
-        result["identity_shadow"] = service.shadow_vehicle_mr_mapping_result(result, candidates).to_payload()
-    except Exception as exc:
-        from netconsole.services.mr_mesh_identity_shadow import unavailable_mr_mesh_identity_shadow
-
-        shadow_total = sum(
-            bool(str(mapping.tc1_peer_name or "").strip()) + bool(str(mapping.tc2_peer_name or "").strip())
-            for mapping in mappings
-        )
-        result["identity_shadow"] = unavailable_mr_mesh_identity_shadow(shadow_total, exc)
-    _emit(progress, "vehicle_mr_mapping_load", 1, 1, "车载 MR 映射表读取完成")
-    return result
-
-
 def _vehicle_mr_mapping_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore, VehicleMrTrainMapping
 
@@ -526,39 +494,6 @@ def _vehicle_mr_ap_mapping_refresh(params: dict[str, Any], progress: ProgressCal
         "train_id": train_id,
         "events": events,
     }
-
-
-def _vehicle_mr_event_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
-
-    _emit(progress, "vehicle_mr_event_page", 0, 1, "正在读取车载 MR 历史经过")
-    _check_cancel(should_cancel)
-    train_id = str(params.get("train_id") or "")
-    limit = int(params.get("limit") or 200)
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), str(params.get("site_name") or ""))
-    rows = store.list_events(train_id, limit)
-    _emit(progress, "vehicle_mr_event_page", 1, 1, "车载 MR 历史经过读取完成")
-    return {"train_id": train_id, "rows": rows, "limit": limit}
-
-
-def _vehicle_mr_history_query(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
-
-    _emit(progress, "vehicle_mr_history_query", 0, 1, "正在查询车载 MR 历史")
-    _check_cancel(should_cancel)
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), str(params.get("site_name") or ""))
-    rows = store.query_events(
-        str(params.get("train_id") or ""),
-        str(params.get("start_time") or ""),
-        str(params.get("end_time") or ""),
-        car_end_label=str(params.get("car_end_label") or ""),
-        status=str(params.get("status") or ""),
-        station=str(params.get("station") or ""),
-        ap_name=str(params.get("ap_name") or ""),
-        limit=int(params.get("limit") or 1000),
-    )
-    _emit(progress, "vehicle_mr_history_query", 1, 1, "车载 MR 历史查询完成")
-    return {"rows": rows, "limit": int(params.get("limit") or 1000)}
 
 
 def _jsonable_vehicle_ap_lookup(ap_lookup: object) -> dict[str, object]:

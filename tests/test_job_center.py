@@ -172,6 +172,15 @@ def test_retired_trackside_interface_history_preserves_trackside_jobs() -> None:
         )
 
 
+@pytest.mark.parametrize("task_type", ("vehicle_mr_mapping_load", "vehicle_mr_event_page", "vehicle_mr_history_query"))
+def test_retired_vehicle_mr_read_tasks_use_native_query_api(task_type: str) -> None:
+    from netconsole.services.job_center.handlers import legacy_tasks
+
+    assert task_type not in set(registered_task_types())
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
+
+
 def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
     from netconsole.services.job_center.handlers import legacy_tasks
 

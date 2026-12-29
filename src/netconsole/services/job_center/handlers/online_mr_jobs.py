@@ -95,12 +95,9 @@ def _required_text(context: JobContext, key: str) -> str:
 
 
 vehicle_mr_mapping_import = legacy_handler(legacy_tasks._vehicle_mr_mapping_import)
-vehicle_mr_mapping_load = legacy_handler(legacy_tasks._vehicle_mr_mapping_load)
 vehicle_mr_mapping_save = legacy_handler(legacy_tasks._vehicle_mr_mapping_save)
 vehicle_mr_online_refresh_all = legacy_handler(legacy_tasks._vehicle_mr_online_refresh_all)
 vehicle_mr_ap_mapping_refresh = legacy_handler(legacy_tasks._vehicle_mr_ap_mapping_refresh)
-vehicle_mr_event_page = legacy_handler(legacy_tasks._vehicle_mr_event_page)
-vehicle_mr_history_query = legacy_handler(legacy_tasks._vehicle_mr_history_query)
 online_mr_parse = legacy_handler(legacy_tasks._online_mr_parse)
 online_mr_report_export = legacy_handler(legacy_tasks._online_mr_report_export)
 online_mr_collection_devices_refresh = legacy_handler(legacy_tasks._online_mr_collection_devices_refresh)
@@ -109,12 +106,9 @@ HANDLERS = {
     name: globals()[name]
     for name in (
         "vehicle_mr_mapping_import",
-        "vehicle_mr_mapping_load",
         "vehicle_mr_mapping_save",
         "vehicle_mr_online_refresh_all",
         "vehicle_mr_ap_mapping_refresh",
-        "vehicle_mr_event_page",
-        "vehicle_mr_history_query",
         "online_mr_parse",
         "online_mr_report_export",
         "online_mr_collection_devices_refresh",
