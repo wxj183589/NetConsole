@@ -10,6 +10,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
@@ -55,6 +56,17 @@ def _serve_fixture(folder: Path) -> int:
         monkeypatch.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
         monkeypatch.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
         monkeypatch.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
+
+
+        @contextmanager
+        def synthetic_data_root(candidate):
+            assert candidate == enrollment.root
+            yield SimpleNamespace(
+                canonical_root=candidate, volume_id=enrollment.approved_root_volume_id,
+                file_id=enrollment.approved_root_file_id,
+            )
+
+        monkeypatch.setattr(storage, "pin_persistent_windows_root", synthetic_data_root)
         monkeypatch.setattr(managed, "_mount_fixed_renderer", lambda _: None)
 
         # This synthetic product has a verified range grant but deliberately
