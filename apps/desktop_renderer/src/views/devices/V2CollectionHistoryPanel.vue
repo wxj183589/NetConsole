@@ -207,6 +207,10 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
   }
   if (!target || (next && cursor === null)) return
   const previousItems = items.value
+  const previousRawPreview = rawPreview.value
+  const previousSwitchHistory = switchHistory.value
+  const previousSwitchHistoryError = switchHistoryError.value
+  const previousRawSaveNotice = rawSaveNotice.value
   reset()
   persistedTarget.value = target
   state.value = 'loading'
@@ -234,6 +238,10 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
     if (next) {
       items.value = previousItems
       persistedCursor.value = cursor
+      rawPreview.value = previousRawPreview
+      switchHistory.value = previousSwitchHistory
+      switchHistoryError.value = previousSwitchHistoryError
+      rawSaveNotice.value = previousRawSaveNotice
     }
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '交换机历史读取失败'
