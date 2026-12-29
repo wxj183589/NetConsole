@@ -588,7 +588,11 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
             assert (observation["record"]["state"], observation["record"]["device_time"]) == ("Run", "12-28 15:00:00")
         site.retire_device(other_ap)
         restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
-        assert restored.status_code == 200 and restored.json() == bound
+        assert restored.status_code == 200
+        if serials[1] is None:
+            assert restored.json() == bound | {"status": "unknown", "reason": "ap_serial_unconfirmed", "resource": None}
+        else:
+            assert restored.json() == bound
     site.retire_device(ac_id)
     with TestClient(app) as client:
         response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params | {"limit": "100"},
@@ -631,6 +635,129 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
         response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=evidence_params,
                              headers={DESKTOP_SESSION_HEADER: token})
         assert response.status_code == 503
+
+
+def test_ac_fit_ap_detail_requires_distinct_serial_after_retired_name_reuse(enrolled_fit_ap, monkeypatch):  # noqa: F811
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, approval, *_ = enrolled_fit_ap
+    request = approval.request
+    ac = request.ac_id
+    address = site.register_management_address(ac, "PRIMARY", "192.0.2.13")
+    scope = capture.IntegerAcResourceCapture(
+        site.site_id, request.target.source_id, request.target.generation_id, ac, address, "PRIMARY", "192.0.2.13",
+    )
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    serial_metadata = {"vendor": None, "model": None}
+
+    def publish(session, serial, mac):
+        observed = session * 1000
+        admission = admit_collection_task(
+            view, operation="AC_FIT_AP_RESOURCES", session_id=session, source_id=scope.source_id,
+            generation_id=scope.generation_id, device_id=ac, address_id=address, role=scope.role,
+            admitted_at_ns=observed - 1,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        outputs = {
+            "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
+                                   f"same name AP 7 R/M WA6624X {serial} default 1:00:00\n",
+            "display wlan ap all address": f"AP name IP address MAC address\nsame name AP 192.0.2.12 {mac}\n",
+            "display wlan ap all radio":
+                "AP name RID State Channel BW Usage TxPower Clients\nsame name AP 1 Up 149 40 27 17 0\n",
+        }
+        payload = capture._raw_payload(outputs)
+        evidence = sha256(payload).hexdigest()
+        receipt = ac_resources._receipt(scope, session, payload, observed)
+        receipt_sha = sha256(receipt).hexdigest()
+        folder = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{session}"
+        folder.mkdir(parents=True)
+        (folder / "1.raw").write_bytes(payload)
+        (folder / "1.receipt").write_bytes(receipt)
+        resources = list(capture._resource_rows(outputs, ac, observed))
+        publish_fit_ap_resource_snapshot(
+            view, task_id=admission.task_id, session_id=session, ac_id=ac, address_id=address,
+            source_id=scope.source_id, generation_id=scope.generation_id, observed_at_ns=observed,
+            evidence=evidence, resources=resources,
+        )
+        finish_collection_task(
+            view, admission, outcome="OBSERVED", fact_count=len(resources), raw_receipt_sha256=receipt_sha,
+            raw_file_id=f"{session * 2:032x}", receipt_file_id=f"{session * 2 + 1:032x}",
+            raw_locator=f"ac_fit_ap_resources/session-{session}/1.raw", observed_at_ns=observed,
+        )
+        return admission.task_id, receipt_sha, payload, {
+            "source_id": str(scope.source_id), "generation_id": str(scope.generation_id),
+            "observed_at_ns": str(observed), "evidence": evidence,
+        }
+
+    original = request.fit_ap_id
+    write_device_metadata(site, original, **serial_metadata, serial="SN-OLD", expected_updated_at_ns=None)
+    old_task, old_receipt, old_payload, old_proof = publish(91, "SN-OLD", "0011-2233-4455")
+    token, launch_id = "e" * 32, "f" * 32
+    headers = {DESKTOP_SESSION_HEADER: token}
+    launch_scope = {"site_id": str(site.site_id), "requested_launch_id": launch_id}
+    detail_params = launch_scope | {"ac_id": str(ac), "address_id": str(address)}
+    detail_path = "/api/v2/integer/catalog/ac-fit-ap-resources/detail"
+    monkeypatch.setattr(product, "open_pinned_catalog_scope", lambda *_args, **_kwargs: nullcontext(view))
+    with (
+        product.open_v2_persistent_catalog(approval.reservation.enrollment, session_token=token, launch_id=launch_id,
+                                           prior_launch_close_proof_missing=True) as app,
+        TestClient(app) as client,
+    ):
+        def detail(ap, proof=None):
+            return client.get(detail_path, headers=headers,
+                              params=detail_params | {"fit_ap_id": str(ap)} | (proof or {}))
+
+        initial = detail(original, old_proof)
+        assert initial.status_code == 200
+        assert initial.json()["resource"]["serial_number"] == "SN-OLD"
+        assert site.retire_device(original)
+        successor = site.register_device("same name AP", kind="fit_ap")
+        site.enroll_fit_ap(successor, ac)
+        site.register_management_address(successor, "PRIMARY", "192.0.2.12")
+        assert detail(original, old_proof).status_code == 404
+
+        missing = detail(successor, old_proof)
+        assert missing.status_code == 200
+        assert (missing.json()["status"], missing.json()["reason"], missing.json()["resource"]) == (
+            "unknown", "ap_serial_unconfirmed", None,
+        )
+        shared_serial = write_device_metadata(
+            site, successor, **serial_metadata, serial="ｓｎ-ｏｌｄ", expected_updated_at_ns=None,
+        )
+        shared = detail(successor, old_proof).json()
+        assert (shared["status"], shared["reason"], shared["resource"]) == ("unknown", "ap_serial_conflict", None)
+        write_device_metadata(site, successor, **serial_metadata, serial="ＳＮ-ＮＥＷ",
+                              expected_updated_at_ns=shared_serial.updated_at_ns)
+        stale = detail(successor).json()
+        assert (stale["status"], stale["reason"], stale["resource"]) == ("unknown", "ap_serial_conflict", None)
+        _, _, _, incomplete_proof = publish(92, "-", "0011-2233-4466")
+        incomplete = detail(successor, incomplete_proof).json()
+        assert (incomplete["status"], incomplete["reason"], incomplete["resource"]) == (
+            "unknown", "ap_serial_unconfirmed", None,
+        )
+
+        _, _, _, new_proof = publish(93, "sn-new", "0011-2233-4466")
+        assert detail(successor, old_proof).status_code == 409
+        recovered = detail(successor, new_proof)
+        assert recovered.status_code == 200
+        payload = recovered.json()
+        assert (payload["fit_ap_id"], payload["status"], payload["evidence"]) == (
+            successor, "observed", new_proof["evidence"],
+        )
+        assert payload["resource"]["serial_number"] == "sn-new"
+        assert payload["resource"]["ap_mac"] == "0011-2233-4466"
+
+        snapshots = resource_repository.read_fit_ap_resource_snapshot_event_page(
+            view, ac_id=ac, address_id=address, from_ns=0, before_ns=100_000,
+        )[1]
+        assert [item["resources"][0].get("serial_number") for item in snapshots] == ["SN-OLD", None, "sn-new"]
+        original_raw = client.get(f"/api/v2/integer/tasks/history/{old_task}/raw", headers=headers,
+                                  params=launch_scope | {"session_id": "91", "receipt_sha256": old_receipt})
+        assert original_raw.status_code == 200 and original_raw.content == old_payload
 
 
 def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):  # noqa: F811
