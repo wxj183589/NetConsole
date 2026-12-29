@@ -2,34 +2,23 @@
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from threading import BoundedSemaphore
 
+from netconsole.core.v2_history_index_scope import history_epoch_nanos
 from netconsole.models.api.ground_unattended import GroundHistoryPageDTO, GroundHistoryRecordDTO
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError
 from netconsole.services.v2_syslog_history_replay import PARSER, PublishedSyslogEvent
 
 _SLOTS = BoundedSemaphore(2)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_TIME = re.compile(
-    r"(?P<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
-    r"(?:\.(?P<fraction>[0-9]{1,9}))?"
-    r"(?P<zone>Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z"
-)
 
 
 def _utc_ns(value: str) -> int | None:
-    if not value:
-        return None
     try:
-        stamp = _TIME.fullmatch(value)
-        if stamp is None or stamp["zone"] == "-00:00":
-            raise ValueError("explicit UTC offset required")
-        seconds = datetime.fromisoformat(stamp["dt"] + stamp["zone"]) - _EPOCH
-        return (seconds.days * 86400 + seconds.seconds) * 10**9 + int((stamp["fraction"] or "").ljust(9, "0"))
+        return history_epoch_nanos(value)
     except (ValueError, OverflowError) as exc:
         raise GroundHistoryQueryError("GROUND_V2_HISTORY_TIME_INVALID", "请提供带时区的 ISO 时间", status_code=422) from exc
 

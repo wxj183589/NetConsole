@@ -7,6 +7,11 @@ import re
 from netconsole.core.v2_integer_identity import require_id
 
 _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})", re.ASCII)
+_NANOSECOND_STAMP = re.compile(
+    r"(?P<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]{1,9}))?"
+    r"(?P<zone>Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 
 def _parse_history_utc(value: str) -> datetime:
@@ -35,6 +40,17 @@ def history_utc_millis(value: str) -> str:
 def history_epoch_millis(value: str) -> int:
     """Exact UTC integer key; no float timestamp rounding or assumed zone."""
     return _history_epoch(_parse_history_utc(value))
+
+
+def history_epoch_nanos(value: str) -> int | None:
+    """Read an optional offset-aware bound without losing nanosecond precision."""
+    if not value:
+        return None
+    stamp = _NANOSECOND_STAMP.fullmatch(value)
+    if stamp is None or stamp["zone"] == "-00:00":
+        raise ValueError("explicit UTC offset required")
+    seconds = datetime.fromisoformat(stamp["dt"] + stamp["zone"]) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (seconds.days * 86400 + seconds.seconds) * 10**9 + int((stamp["fraction"] or "").ljust(9, "0"))
 
 
 def _history_timestamp_parts(value: str) -> tuple[int, str]:
