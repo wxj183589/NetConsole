@@ -111,12 +111,26 @@ def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, recei
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
+def _pin_approved_mr_raw_pair(site, root, held, slot):
+    domain_name, _, _, _ = mr_command_contract(slot.operation, slot.radio)
+    raw_layer = site.directory / "raw"
+    domain = raw_layer / domain_name
+    folder = domain / f"session-{slot.session_id}"
+    _pin_raw_object(root, raw_layer, held, directory=True)
+    _pin_raw_object(root, domain, held, directory=True)
+    _, directory_id = _pin_raw_object(root, folder, held, directory=True)
+    raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
+    if (directory_id, raw_id, receipt_id) != (slot.directory_id, slot.raw_file_id, slot.receipt_file_id):
+        raise PermissionError("MR Mesh-Link Raw directory or files differ from approved identities")
+    return raw, receipt
+
+
 @contextmanager
 def _held_verified_mr_raw(approval, *, publish, allow_raw_only):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
         raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
     slot = approval.slot
-    domain_name, _, _, _ = mr_command_contract(slot.operation, slot.radio)
     enrollment = slot.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
@@ -131,16 +145,7 @@ def _held_verified_mr_raw(approval, *, publish, allow_raw_only):
             enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
         ):
             raise PermissionError("MR Mesh-Link approved root or management address changed")
-        raw_layer = site.directory / "raw"
-        domain = raw_layer / domain_name
-        folder = domain / f"session-{slot.session_id}"
-        _pin_raw_object(root, raw_layer, held, directory=True)
-        _pin_raw_object(root, domain, held, directory=True)
-        _, directory_id = _pin_raw_object(root, folder, held, directory=True)
-        raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
-        receipt_handle, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
-        if (directory_id, raw_id, receipt_id) != (slot.directory_id, slot.raw_file_id, slot.receipt_file_id):
-            raise PermissionError("MR Mesh-Link Raw directory or files differ from approved identities")
+        raw, receipt_handle = _pin_approved_mr_raw_pair(site, root, held, slot)
         payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, MAX_MR_MESH_RAW))
         receipt = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, _RECEIPT_LIMIT))
         if not payload or sha256(receipt).hexdigest() != approval.receipt_sha256:
