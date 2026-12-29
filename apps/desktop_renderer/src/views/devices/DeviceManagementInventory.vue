@@ -19,7 +19,7 @@ import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayo
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDetail, InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
-import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
+import { activeSwitchPrimary, canonicalPrimaryAddress, useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { identity } from './deviceInventoryIdentity'
@@ -93,6 +93,24 @@ const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 const { addressListRequired, addressListNotice, editorAddresses, replacementAllowed, replaceRetired } = writer
+const { changePrimaryAddress, primaryAddressChangeAllowed } = writer
+const primaryAddressEditor = ref<InventoryDetail>()
+const replacementPrimaryAddress = ref('')
+const primaryAddressDialog = computed({
+  get: () => Boolean(primaryAddressEditor.value),
+  set: (open: boolean) => { if (!open) primaryAddressEditor.value = undefined },
+})
+const selectedPrimary = computed(() => {
+  if (detail.value && !detailError.value && currentDetailScope()) return activeSwitchPrimary(detail.value)
+})
+const editorPrimary = computed(() => primaryAddressEditor.value && activeSwitchPrimary(primaryAddressEditor.value))
+const canonicalReplacement = computed(() => canonicalPrimaryAddress(replacementPrimaryAddress.value))
+const replacementError = computed(() => {
+  if (!replacementPrimaryAddress.value.trim()) return ''
+  if (!canonicalReplacement.value) return '输入有效的 IPv4 或 IPv6 地址'
+  if (canonicalReplacement.value === editorPrimary.value?.address) return '新地址须与当前地址不同'
+  return ''
+})
 const organizationRenameOpen = ref(false)
 const organizationRenameId = ref('')
 const organizationRenameName = ref('')
@@ -398,6 +416,24 @@ function replaceDetail() {
   const row = actionRow.value
   if (currentDetailScope() && !detailLoading.value && row) void presentWrite(() => replaceRetired(row))
 }
+function openPrimaryAddressEditor() {
+  if (!primaryAddressChangeAllowed.value || !selectedPrimary.value || busy.value) return
+  replacementPrimaryAddress.value = ''
+  primaryAddressEditor.value = detail.value ?? undefined
+}
+async function submitPrimaryAddress() {
+  const previous = primaryAddressEditor.value
+  if (!previous || !canonicalReplacement.value || replacementError.value) return
+  const isCurrent = () => detail.value === previous && !detailError.value && currentDetailScope()
+  const result = await changePrimaryAddress(previous, canonicalReplacement.value, isCurrent, () => load(false, undefined, true))
+  if (!result || !isCurrent()) return
+  primaryAddressDialog.value = false
+  if (!result.detail) closeInventoryDetail()
+  else if (presentVerifiedDetail(result.detail, previous)) savedDetailId.value = identity(result.detail.device.device_id)
+}
+watch([() => props.expectedSiteId, () => props.expectedLaunchId, detail, detailLoading], () => {
+  primaryAddressEditor.value = undefined
+}, { flush: 'sync' })
 watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
 const detailTrail = ref<({ deviceId: string } & InventoryDetailPosition)[]>([])
 function openDetail(row: InventoryDevice) {
@@ -676,6 +712,9 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                     <el-button v-if="detailConsoleAvailable && (address.role === 'PRIMARY' || address.role === 'BACKUP')" link
                       :aria-label="'打开控制台 ' + address.address" @click="openDetailConsole(address)">控制台</el-button>
                     <el-button v-if="sshConfigAvailable && !detail.device.retired" link :disabled="sshConfigBusy || busy" @click="configureSsh(String(address.address_id))">SSH 配置</el-button>
+                    <el-button v-if="primaryAddressChangeAllowed && address === selectedPrimary" type="primary" link
+                      data-testid="inventory-change-primary-address" :disabled="busy || loading || sshConfigBusy"
+                      @click="openPrimaryAddressEditor">变更主管理地址</el-button>
                   </dd>
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
@@ -741,6 +780,22 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
       <el-alert v-if="organizationCreateError" :title="organizationCreateError" type="error" :closable="false" />
       <template #footer><el-button :disabled="organizationCreateBusy" @click="organizationCreateOpen=false">取消</el-button><el-button data-testid="organization-create-save" type="primary" :loading="organizationCreateBusy" :disabled="organizationCreateBusy||!organizationCreateName.trim()||!organizationCreateParent" @click="saveOrganizationCreate">保存</el-button></template>
     </el-dialog>
+    <el-dialog v-model="primaryAddressDialog" title="变更主管理地址" width="min(480px, 92vw)"
+      :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
+      <el-form label-width="100px" :disabled="busy" @submit.prevent="submitPrimaryAddress">
+        <el-form-item label="当前地址"><span class="primary-address-current">{{ editorPrimary?.address }}</span></el-form-item>
+        <el-form-item label="新地址" :error="replacementError">
+          <el-input v-model="replacementPrimaryAddress" data-testid="inventory-new-primary-address" maxlength="45"
+            aria-label="新主管理地址" autocomplete="off" placeholder="IPv4 / IPv6" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="busy" @click="primaryAddressDialog = false">取消</el-button>
+        <el-button data-testid="inventory-submit-primary-address" type="primary" :loading="busy"
+          :disabled="busy || !primaryAddressChangeAllowed || !canonicalReplacement || Boolean(replacementError)"
+          @click="submitPrimaryAddress">变更地址</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="visible" :title="mode === 'create' ? '新建设备' : '编辑设备'"
       width="min(1120px, 96vw)" top="4vh" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
       <el-alert v-if="state" :title="state" type="warning" show-icon :closable="false" />
@@ -792,4 +847,5 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
 .inventory-related-list { padding-inline-start: 20px; overflow-wrap: anywhere; }
 .inventory-editor-addresses { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; max-height: 260px; overflow: auto; }
 .inventory-editor-addresses dd { margin: 0; overflow-wrap: anywhere; }
+.primary-address-current { overflow-wrap: anywhere; }
 </style>

@@ -91,16 +91,16 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
     }
   }
 
-  async function load(reset = false, rollback?: InventoryPageState): Promise<boolean> {
+  async function load(reset = false, rollback?: InventoryPageState, preserveDetail = false): Promise<boolean> {
     const previousPage: InventoryPageState = {
       page: page.value, cursors: [...cursors.value], next: next.value, rows: rows.value,
     }
-    const previousDetail: InventoryDetailState | undefined = !reset && detail.value && selected.value
+    const previousDetail: InventoryDetailState | undefined = !reset && !preserveDetail && detail.value && selected.value
       ? { selected: selected.value, detail: detail.value, detailError: detailError.value,
           fitApSearchInput: fitApSearchInput.value, fitApSearch: fitApSearch.value }
       : undefined
     rowRequest?.abort()
-    closeDetail()
+    if (!preserveDetail) closeDetail()
     if (reset) { page.value = 1; cursors.value = [undefined]; next.value = null }
     const request = rowRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId
@@ -245,12 +245,18 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
     }
   }
 
-  function presentVerifiedDetail(result: InventoryDetail): boolean {
+  function presentVerifiedDetail(result: InventoryDetail, expected?: InventoryDetail): boolean {
     // The writer's GET has already validated persistence. Reuse that real
     // response for the normal detail view; scope must still match.
     if (!sameScope(result, scope.expectedSiteId, scope.expectedLaunchId)) return false
     const id = identity(result.device.device_id)
-    if (!id || result.device.retired || selected.value) return false
+    if (!id || result.device.retired) return false
+    if (expected) {
+      if (detail.value !== expected || selected.value !== id || detailLoading.value) return false
+      detail.value = result
+      return true
+    }
+    if (selected.value) return false
     closeDetail()
     selected.value = id
     detail.value = result

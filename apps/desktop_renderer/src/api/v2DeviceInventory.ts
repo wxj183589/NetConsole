@@ -112,6 +112,31 @@ export function registerDeviceReplacement(siteId: string, launchId: string, reti
   )
 }
 
+export interface DevicePrimaryAddressChange {
+  expected_primary_address_id: string
+  expected_primary_address: string
+  replacement_primary_address: string
+}
+
+export interface DevicePrimaryAddressReceipt {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  old_address_id: IntegerWireId
+  address_id: IntegerWireId
+  primary_address: string
+}
+
+export function changeDevicePrimaryAddress(siteId: string, launchId: string, deviceId: string, payload: DevicePrimaryAddressChange) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<DevicePrimaryAddressReceipt>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}/change-primary-address?${params}`,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
 export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:string|null }

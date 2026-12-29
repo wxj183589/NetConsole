@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { changeDevicePrimaryAddress } from './v2DeviceInventory'
 
 import {
   checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
@@ -75,6 +76,24 @@ describe('V2 integer catalog API', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v2/integer/catalog/site-profile?site_id=41',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+  })
+
+  it('posts the expected primary identity as a decimal string in the exact launch and site scope', async () => {
+    const launch = 'a'.repeat(32)
+    const site = '9007199254740993'
+    const device = '9007199254740994'
+    const request = { expected_primary_address_id: '14', expected_primary_address: '192.0.2.1',
+      replacement_primary_address: '2001:db8::8' }
+    const response = { model: 'netconsole-v2-integer', schema_version: 1, site_id: site, launch_id: launch,
+      device_id: device, old_address_id: 14, address_id: '9007199254740995', primary_address: request.replacement_primary_address }
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(response)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(changeDevicePrimaryAddress(site, launch, device, request)).resolves.toEqual(response)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/v2/integer/catalog/devices/' + device + '/change-primary-address?site_id=' + site + '&requested_launch_id=' + launch,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }),
     )
   })
 
