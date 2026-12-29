@@ -4,7 +4,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage } from '../../api/v2AcFitApConnectionHistory'
-import { getV2CollectionTaskStatus, type V2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import { apiRequest } from '../../api/client'
+import type { V2CollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { downloadBackendResource } from '../../platform/runtime'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
 
@@ -12,7 +13,7 @@ vi.mock('../../api/v2AcFitApConnectionHistory', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2AcFitApConnectionHistory')>(),
   getAcFitApConnectionHistoryPage: vi.fn(),
 }))
-vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionTaskStatus: vi.fn() }))
+vi.mock('../../api/client', () => ({ apiRequest: vi.fn() }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: vi.fn() }))
 
 const target = {
@@ -72,7 +73,7 @@ describe('FIT-AP connection history consumer', () => {
     }
   })
 
-  it('retains the verified page, then releases an old Raw check when the same cursor succeeds', async () => {
+  it('checks persisted Tasks without a live collection owner and cancels the stale Raw check on page changes', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(86_400_000)
     const first = observation('10', '1000', 'AP-01')
     const next = { ...observation('11', '2000', 'AP-01'), reason: 'CONNECTION_RECORD_NOT_CAPTURED',
@@ -81,19 +82,33 @@ describe('FIT-AP connection history consumer', () => {
     const firstStatus: V2CollectionTaskStatus = { site_id: target.siteId, launch_id: target.launchId,
       task_id: first.task_id, session_id: first.session_id, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED',
       outcome: 'OBSERVED', fact_count: first.fact_count, completed_at_ns: first.observed_at_ns }
-    let completeFirstCheck!: (status: V2CollectionTaskStatus) => void
+    const persistedTask = ({ site_id, launch_id, ...task }: V2CollectionTaskStatus) => ({
+      site_id: Number(site_id), launch_id, task: { ...task, task_id: Number(task.task_id),
+        session_id: Number(task.session_id), completed_at_ns: Number(task.completed_at_ns) },
+    })
+    let completeFirstCheck!: (reply: ReturnType<typeof persistedTask>) => void
     const load = vi.mocked(getAcFitApConnectionHistoryPage).mockReset().mockResolvedValueOnce(page([first], cursor))
       .mockRejectedValueOnce(new Error('temporary history failure')).mockResolvedValueOnce(page([next], null))
-    const readTask = vi.mocked(getV2CollectionTaskStatus).mockReset()
-      .mockImplementationOnce(() => new Promise(resolve => { completeFirstCheck = resolve }))
-      .mockResolvedValueOnce({ ...firstStatus, task_id: next.task_id, session_id: next.session_id,
-        completed_at_ns: next.observed_at_ns })
+    const readTask = vi.mocked(apiRequest).mockReset().mockImplementation(path => {
+      if (path.startsWith('/api/v2/integer/tasks/10?')) {
+        return new Promise(resolve => { completeFirstCheck = resolve })
+      }
+      if (path.startsWith('/api/v2/integer/tasks/11?')) {
+        return Promise.resolve(persistedTask({ ...firstStatus, task_id: next.task_id, session_id: next.session_id,
+          completed_at_ns: next.observed_at_ns }))
+      }
+      return Promise.reject(new Error('finite collection Tasks readback not approved'))
+    })
     const download = vi.mocked(downloadBackendResource).mockReset().mockResolvedValue({ status: 'saved' })
     const wrapper = mountHistory()
     try {
       await flushPromises()
       await wrapper.get('tbody button').trigger('click')
-      const firstCheck = readTask.mock.calls[0]?.[2]
+      expect(readTask).toHaveBeenCalledWith(
+        '/api/v2/integer/tasks/10?site_id=1&requested_launch_id=' + target.launchId,
+        { signal: expect.any(AbortSignal), coalesce: false },
+      )
+      const firstCheck = readTask.mock.calls[0]?.[1]?.signal
       await wrapper.get('.history-pagination button').trigger('click')
       await flushPromises()
       expect(wrapper.get('tbody tr').text()).toContain('10 / 110')
@@ -112,7 +127,7 @@ describe('FIT-AP connection history consumer', () => {
 
       await wrapper.get('tbody button').trigger('click')
       await flushPromises()
-      completeFirstCheck(firstStatus)
+      completeFirstCheck(persistedTask(firstStatus))
       await flushPromises()
       expect(download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         apiPath: '/api/v2/integer/tasks/history/11/raw',

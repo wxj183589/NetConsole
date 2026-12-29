@@ -4,7 +4,7 @@ import {
   getAcFitApConnectionHistoryPage, hasAcFitApConnectionRaw, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
   type AcFitApConnectionObservation,
 } from '../../api/v2AcFitApConnectionHistory'
-import { getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import { readPersistedCollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 
@@ -59,7 +59,7 @@ async function saveRaw(row: AcFitApConnectionObservation) {
   saveNotice.value = ''
   error.value = ''
   try {
-    const status = await getV2CollectionTaskStatus({ siteId, launchId }, row.task_id, active.signal)
+    const status = await readPersistedCollectionTaskStatus({ siteId, launchId }, row.task_id, active.signal)
     if (!isCurrent()) return
     if (status?.site_id !== siteId || status.launch_id !== launchId || status.operation !== 'AC_FIT_AP_RESOURCES'
       || status.task_id !== row.task_id || status.session_id !== row.session_id || status.state !== 'COMPLETED'

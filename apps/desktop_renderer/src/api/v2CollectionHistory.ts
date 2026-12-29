@@ -208,6 +208,27 @@ export async function getV2CollectionTaskStatus(
   }
 }
 
+export async function readPersistedCollectionTaskStatus(
+  scope: { siteId: string; launchId: string }, taskId: string, signal: AbortSignal,
+): Promise<V2CollectionTaskStatus> {
+  const params = new URLSearchParams({ site_id: scope.siteId, requested_launch_id: scope.launchId })
+  const { site_id, launch_id, task } = await apiRequest<{
+    site_id: IntegerWireId
+    launch_id: string
+    task: Omit<V2CollectionTaskStatusWire, 'site_id' | 'launch_id' | 'completed_at_ns'> & {
+      completed_at_ns: IntegerWireId | null
+    }
+  }>(`/api/v2/integer/tasks/${encodeURIComponent(taskId)}?${params}`, { signal, coalesce: false })
+  return {
+    ...task,
+    site_id: decodeWireId(site_id, 'Persisted task site_id'),
+    launch_id,
+    task_id: decodeWireId(task.task_id, 'Persisted task task_id'),
+    session_id: decodeWireId(task.session_id, 'Persisted task session_id'),
+    completed_at_ns: task.completed_at_ns === null ? null : decodeWireId(task.completed_at_ns, 'Persisted task completed_at_ns'),
+  }
+}
+
 export async function getV2CollectionHistoryRaw(
   scope: { siteId: string; launchId: string }, taskId: string, signal?: AbortSignal,
 ): Promise<Uint8Array> {

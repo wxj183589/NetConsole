@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   getNativeLldpPage: vi.fn(),
   getCollectionHistory: vi.fn(),
   getCollectionTaskStatus: vi.fn(),
+  readPersistedCollectionTaskStatus: vi.fn(),
   getCollectionHistoryRaw: vi.fn(),
   getCollectionHistoryRawEvidence: vi.fn(),
   getImportedMrMeshHistory: vi.fn(),
@@ -83,6 +84,7 @@ vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLld
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistory: mocks.getCollectionHistory,
   getV2CollectionTaskStatus: mocks.getCollectionTaskStatus,
+  readPersistedCollectionTaskStatus: mocks.readPersistedCollectionTaskStatus,
   getV2CollectionHistoryRaw: mocks.getCollectionHistoryRaw,
   getV2CollectionHistoryRawEvidence: mocks.getCollectionHistoryRawEvidence,
   getV2ImportedMrMeshHistory: mocks.getImportedMrMeshHistory,
@@ -1880,14 +1882,14 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       const terminal = { site_id: scope.siteId, launch_id: scope.launchId,
         operation: 'AC_FIT_AP_RESOURCES', task_id: '51', session_id: '61', state: 'COMPLETED', outcome: 'OBSERVED',
         fact_count: 1, completed_at_ns: '1000' }
-      mocks.getCollectionTaskStatus.mockReset().mockResolvedValue(terminal)
+      mocks.readPersistedCollectionTaskStatus.mockReset().mockResolvedValue(terminal)
       mocks.download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
       const save = history.findAll('button').find(button => button.text() === '另存当次 AC Raw')!
       expect(history.findAll('button').filter(button => button.text() === '另存当次 AC Raw')).toHaveLength(3)
       expect(history.findAll('tbody tr')[2]?.find('button').exists()).toBe(false)
       await save.trigger('click')
       await flushPromises()
-      expect(mocks.getCollectionTaskStatus).toHaveBeenCalledExactlyOnceWith(
+      expect(mocks.readPersistedCollectionTaskStatus).toHaveBeenCalledExactlyOnceWith(
         { siteId: scope.siteId, launchId: scope.launchId }, '51', expect.any(AbortSignal),
       )
       expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
@@ -1905,7 +1907,7 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       expect(mocks.download).toHaveBeenCalledTimes(2)
       expect(wrapper.text()).toContain('任务回读与该条 AC/FIT-AP 历史不一致')
 
-      mocks.getCollectionTaskStatus.mockResolvedValueOnce({
+      mocks.readPersistedCollectionTaskStatus.mockResolvedValueOnce({
         ...terminal, task_id: '54', session_id: '64', completed_at_ns: '4000',
       })
       mocks.download.mockResolvedValueOnce({ status: 'saved' })
@@ -1918,10 +1920,10 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       })
 
       let finishTaskCheck!: (value: typeof terminal) => void
-      mocks.getCollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishTaskCheck = resolve }))
+      mocks.readPersistedCollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishTaskCheck = resolve }))
       await save.trigger('click')
       await flushPromises()
-      const saveSignal = mocks.getCollectionTaskStatus.mock.calls.at(-1)?.[2] as AbortSignal
+      const saveSignal = mocks.readPersistedCollectionTaskStatus.mock.calls.at(-1)?.[2] as AbortSignal
       await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('125')
       await flushPromises()
       finishTaskCheck(terminal)
