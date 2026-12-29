@@ -1430,7 +1430,8 @@ def open_v2_persistent_catalog(
                 **binding, "fit_ap_id": encode_id(ap), "ac_id": encode_id(ac),
                 "assignment_period": str(value.assignment_period),
                 "updated_at_ns": None if value.updated_at_ns is None else str(value.updated_at_ns),
-                "mileage": value.mileage, "location_note": value.location_note, "editable": writable,
+                "mileage": value.mileage, "location_note": value.location_note,
+                "direction": value.direction, "editable": writable,
                 "station_override": point_station_view(value.station_override),
                 "effective_station": point_station_view(value.station_override or value.registered_station),
             }, value

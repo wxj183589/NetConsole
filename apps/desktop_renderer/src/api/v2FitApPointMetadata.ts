@@ -14,6 +14,8 @@ export interface FitApPointStation {
   name: string
 }
 
+export type FitApPointDirection = 'UP' | 'DOWN'
+
 export interface FitApPointMetadata {
   site_id: IntegerWireId
   launch_id: string
@@ -23,12 +25,13 @@ export interface FitApPointMetadata {
   updated_at_ns: string | null
   mileage: string | null
   location_note: string | null
+  direction: FitApPointDirection | null
   station_override: FitApPointStation | null
   effective_station: FitApPointStation | null
   editable: boolean
 }
 
-export type FitApPointPatch = Partial<Pick<FitApPointMetadata, 'mileage' | 'location_note'>> & { station_org_id?: string | null }
+export type FitApPointPatch = Partial<Pick<FitApPointMetadata, 'mileage' | 'location_note' | 'direction'>> & { station_org_id?: string | null }
 
 function path(target: FitApPointTarget): string {
   if (![target.siteId, target.deviceId, target.acId].every(validIntegerId) || !/^[a-f0-9]{32}$/.test(target.launchId)) {
@@ -50,6 +53,7 @@ function checked(target: FitApPointTarget, value: FitApPointMetadata): FitApPoin
       || (value.updated_at_ns !== null && (typeof value.updated_at_ns !== 'string' || !validIntegerId(value.updated_at_ns)))
       || (value.mileage !== null && typeof value.mileage !== 'string')
       || (value.location_note !== null && typeof value.location_note !== 'string')
+      || (value.direction !== null && value.direction !== 'UP' && value.direction !== 'DOWN')
       || !validStation(value.station_override) || !validStation(value.effective_station)
       || (value.station_override !== null && (value.effective_station === null
         || integerQuickPingIdText(value.effective_station.org_id) !== integerQuickPingIdText(value.station_override.org_id)
@@ -73,10 +77,12 @@ export async function patchFitApPointMetadata(
     method: 'PATCH', coalesce: false, signal,
     body: JSON.stringify({ expected_assignment_period: before.assignment_period, expected_updated_at_ns: before.updated_at_ns, fields }),
   }))
+  const expectedDirection = fields.direction === undefined ? before.direction : fields.direction
   const beforeStation = before.station_override ? integerQuickPingIdText(before.station_override.org_id) : null
   const expectedStation = fields.station_org_id === undefined ? beforeStation : fields.station_org_id
   const observedStation = value.station_override ? integerQuickPingIdText(value.station_override.org_id) : null
   if (value.assignment_period !== before.assignment_period || !value.editable || observedStation !== expectedStation
+      || value.direction !== expectedDirection
       || (fields.mileage === undefined && value.mileage !== before.mileage)
       || (fields.mileage === null && value.mileage !== null)
       || (fields.location_note === undefined && value.location_note !== before.location_note)

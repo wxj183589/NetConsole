@@ -6,6 +6,7 @@ from netconsole.utils.mileage import TRACK_MILEAGE_PREFIXES
 
 MAX_POINT_MILEAGE_LENGTH = 64
 MAX_POINT_LOCATION_NOTE_LENGTH = 2000
+FIT_AP_POINT_DIRECTIONS = ("UP", "DOWN")
 
 _POINT_MILEAGE = re.compile(
     r"(?:(?P<prefix>[A-Z]+)?(?P<km>[0-9]+)\+)?(?P<meters>[0-9]+)(?:\.(?P<fraction>[0-9]+))?",
@@ -32,12 +33,17 @@ def _normalize_point_mileage(value: str) -> str:
 
 def validate_fit_ap_point_fields(fields: object) -> dict[str, str | None]:
     """Normalize a patch. An explicit null clears only the supplied field."""
-    if type(fields) is not dict or not fields or set(fields) - {"mileage", "location_note"}:
-        raise ValueError("expected a FIT-AP mileage or point location note patch")
+    if type(fields) is not dict or not fields or set(fields) - {"mileage", "location_note", "direction"}:
+        raise ValueError("expected a FIT-AP mileage, location note, or direction patch")
     result = {}
     for key, value in fields.items():
         if value is None:
             result[key] = None
+            continue
+        if key == "direction":
+            if type(value) is not str or value not in FIT_AP_POINT_DIRECTIONS:
+                raise ValueError("invalid FIT-AP point direction")
+            result[key] = value
             continue
         limit = MAX_POINT_MILEAGE_LENGTH if key == "mileage" else MAX_POINT_LOCATION_NOTE_LENGTH
         if type(value) is not str or len(value) > limit or "\0" in value or not value.strip():
