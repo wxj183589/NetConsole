@@ -49,7 +49,11 @@ from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
 from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
-from netconsole.backend.v2_ground_switch_cycle import SWITCH_CYCLE_RESULT_OWNER, reserve_ground_switch_cycle
+from netconsole.backend.v2_ground_switch_cycle import (
+    SWITCH_CYCLE_RESULT_OWNER,
+    SWITCH_ROUND_UNCONFIRMED,
+    reserve_ground_switch_cycle,
+)
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
@@ -3259,7 +3263,8 @@ def open_v2_persistent_catalog(
                 return "pending"
             with quick_ping_scope_lock:
                 if switch_cycle is not None:
-                    unattended_cycles.retain_drained_result_items(SWITCH_CYCLE_RESULT_OWNER, switch_cycle.last_round_items())
+                    result, fault = switch_cycle.drained_round_result()
+                    unattended_cycles.retain_drained_result(result, pending_fault=SWITCH_ROUND_UNCONFIRMED, fault=fault)
                 aggregate_switch_cycle = None
                 unattended_cycles.confirm_local_stop()
             ground_syslog_terminal_recovery = retryable_ground_syslog
@@ -4811,7 +4816,8 @@ def open_v2_persistent_catalog(
                     if ac_cycle_owner is not None:
                         runtime_ac_resources.batch.release_cycle(ac_cycle_owner)
                     if switch_cycle is not None:
-                        unattended_cycles.retain_drained_result_items(SWITCH_CYCLE_RESULT_OWNER, switch_cycle.last_round_items())
+                        result, fault = switch_cycle.drained_round_result()
+                        unattended_cycles.retain_drained_result(result, pending_fault=SWITCH_ROUND_UNCONFIRMED, fault=fault)
                     if not unattended_cycles.confirm_local_stop():return False
                     resident_cycle_launch_id = None
                     cycle_syslog_scope=None

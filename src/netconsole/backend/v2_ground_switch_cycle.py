@@ -14,6 +14,7 @@ from netconsole.repositories.v2_switch_collection_admission import require_switc
 
 SWITCH_CYCLE_OWNERS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
 SWITCH_CYCLE_RESULT_OWNER = "switch_collection"
+SWITCH_ROUND_UNCONFIRMED = "SWITCH_ROUND_UNCONFIRMED"
 
 
 def parse_unattended_switch_targets(raw):
@@ -89,14 +90,21 @@ class GroundSwitchCycle:
         try:
             evidence = self._cycle.run_round()
         except (CatalogCollectionNotStarted, OSError, RuntimeError, ValueError, DatabaseError):
-            return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], "SWITCH_ROUND_UNCONFIRMED"
-        if len(evidence) == self._target_count and all(item.outcome == "OBSERVED" for item in evidence):
+            return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], SWITCH_ROUND_UNCONFIRMED
+        result, fault = self._confirmed_round_result(_wire_evidence(evidence))
+        return [result], fault
+
+    def drained_round_result(self):
+        return self._confirmed_round_result(self.last_round_items())
+
+    def _confirmed_round_result(self, items):
+        if len(items) == self._target_count and all(item["outcome"] == "OBSERVED" for item in items):
             status, fault = "COMPLETED", None
-        elif all(item.outcome == "CANCELLED" for item in evidence):
+        elif all(item["outcome"] == "CANCELLED" for item in items):
             status, fault = "CANCELLED", "SWITCH_ROUND_INCOMPLETE"
         else:
             status, fault = "PARTIAL", "SWITCH_ROUND_INCOMPLETE"
-        return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": status, "items": _wire_evidence(evidence)}], fault
+        return {"owner": SWITCH_CYCLE_RESULT_OWNER, "status": status, "items": items}, fault
 
     def stop(self):
         """Retry the same native handle until its exact work drains."""

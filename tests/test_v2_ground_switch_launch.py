@@ -167,6 +167,10 @@ def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switc
                            lambda status: status["cycle"]["state"] in {"WAITING", "FAILED"})
             assert (result["cycle"]["state"], guard.connections, task_snapshot()) == ("FAILED", [], before)
             assert attempted == ["ground_switch_dispatch_origins"]
+            stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": result["cycle"]["generation"]}),
+                            lambda response: response.status_code == 200)
+            assert stopped.json()["cycle"]["last_results"] == result["cycle"]["last_results"]
+            assert stopped.json()["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
         finally:
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
 
@@ -228,10 +232,17 @@ def test_stopped_diagnostic_upgrade_preserves_ground_switch_origin_and_raw(switc
 
 
 @pytest.mark.parametrize("global_stop", [False, True], ids=["generation_stop", "launch_shutdown"])
-def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_runtime, global_stop):
+@pytest.mark.parametrize("remaining_target", [False, True], ids=["all_dispatched", "one_undispatched"])
+def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_runtime, global_stop, remaining_target):
     f, guard, owners, payload, *_ = switch_runtime
     guard.hold_exit = True
     guard.exit_confirmed = False
+    first_plan = payload
+    if remaining_target:
+        device = f.site.register_device("Queued switch", kind="switch")
+        address = f.site.register_management_address(device, "PRIMARY", "192.0.2.72")
+        write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+        first_plan = {**payload, "switch_targets": [*payload["switch_targets"], _selection(_LLDP_OPERATION, device, address)]}
     with catalog.open_v2_persistent_catalog(
         f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
         live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
@@ -264,7 +275,7 @@ def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_ru
             assert guard.connections == []
 
             guard.credential_ready = True
-            started = request("POST", "/start", json=payload)
+            started = request("POST", "/start", json=first_plan)
             assert started.status_code == 202, started.text
             assert started.json()["start_results"] == [{"owner": "switch_collection", "status": "QUEUED"}]
             generation = started.json()["cycle"]["generation"]
@@ -272,31 +283,46 @@ def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_ru
             assert failed["aggregate_reserved_owners"] == ["switch_port_inventory", "switch_lldp"]
             assert failed["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
             partial, = failed["cycle"]["last_results"]
+            assert partial["status"] == "UNCONFIRMED"
             observed, = partial["items"]
             assert observed["operation"] == _PORT_OPERATION and observed["outcome"] == "OBSERVED"
             history = read_exact_switch_port_history(f.runtime, observed["task_id"], observed["session_id"],
                                                      observed["raw_receipt_sha256"])
             assert history["captured_address"] == "192.0.2.69" and len(history["items"]) == observed["fact_count"]
             assert request("POST", "/cycle/stop", json={"generation": generation + 1}).status_code == 409
+            assert status()["cycle"] == failed["cycle"]
             assert request("POST", "/start", json=payload).status_code == 409
             pending = stop(generation)
             assert pending.status_code == 202, pending.text
             assert pending.json()["cycle"]["last_results"] == [partial]
+            assert pending.json()["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
             guard.exit_confirmed = True
             terminal = stop(generation)
             assert terminal.status_code == 200, terminal.text
             assert terminal.json()["aggregate_reserved_owners"] == []
-            recovered = terminal.json()["cycle"]["last_results"][0]["items"]
+            result, = terminal.json()["cycle"]["last_results"]
+            assert terminal.json()["cycle"]["generation"] == generation
+            assert terminal.json()["cycle"]["rounds_completed"] == 0
+            assert terminal.json()["cycle"]["fault"] == "SWITCH_ROUND_INCOMPLETE"
+            assert result["status"] == "PARTIAL"
+            recovered = result["items"]
             assert recovered[0] == observed
             assert [(row["operation"], row["session_id"]) for row in recovered] == guard.connections
             assert recovered[1]["outcome"] == "FAILED"
             with f.runtime.hold_site() as (site, _, __):
                 indexed, raw, _ = read_collection_raw_evidence(site, recovered[1]["task_id"])
+            with closing(f.site._open("tasks")) as db:
+                assert db.execute("SELECT COUNT(*) FROM ground_switch_dispatch_origins").fetchone() == (2,)
             assert indexed.raw_receipt_sha256 == recovered[1]["raw_receipt_sha256"] and raw
             assert f.runtime.read_resident_plan_intent() is None
             if global_stop:
                 assert terminal.json()["state"] == "DRAINED"
+                repeated_stop = stop(generation)
+                assert repeated_stop.status_code == 200
+                assert repeated_stop.json()["cycle"] == terminal.json()["cycle"]
             else:
+                assert stop(generation).status_code == 409
+                assert status()["cycle"] == terminal.json()["cycle"]
                 guard.hold_exit = False
                 retry = request("POST", "/start", json={**payload, "period_seconds": 1})
                 assert retry.status_code == 202, retry.text
@@ -310,6 +336,9 @@ def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_ru
                 assert first["task_id"] != recovered[0]["task_id"] and final["task_id"] != recovered[1]["task_id"]
                 lldp_history = read_exact_switch_lldp_history(f.runtime, final["task_id"], final["session_id"], final["raw_receipt_sha256"])
                 assert lldp_history["captured_address"] == "192.0.2.69" and len(lldp_history["items"]) == final["fact_count"]
+                with f.runtime.hold_site() as (site, _, __):
+                    original_indexed, original_raw, _ = read_collection_raw_evidence(site, recovered[1]["task_id"])
+                assert original_indexed == indexed and original_raw == raw
                 repeated = _wait(status, lambda state: state["cycle"]["rounds_completed"] > completed["cycle"]["rounds_completed"])
                 next_first, next_final = repeated["cycle"]["last_results"][0]["items"]
                 assert next_first["task_id"] != first["task_id"] and next_final["task_id"] != final["task_id"]
@@ -319,7 +348,10 @@ def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_ru
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
 
 
-def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches(switch_runtime, monkeypatch, tmp_path):
+@pytest.mark.parametrize("delayed_switch_exit", [False, True], ids=["observed", "switch_stop_retry"])
+def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches(
+    switch_runtime, monkeypatch, tmp_path, delayed_switch_exit,
+):
     import json
 
     from netconsole.application.rail_transit import (
@@ -343,6 +375,8 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
     from test_v2_product_heartbeat_approval import _Child
 
     f, guard, owners, payload, credentials, budget, sample = switch_runtime
+    guard.hold_exit = delayed_switch_exit
+    guard.exit_confirmed = not delayed_switch_exit
     mr = f.site.register_device("Ground MR", kind="mr")
     mr_address = f.site.register_management_address(mr, "PRIMARY", "192.0.2.70")
     hb_device = f.site.register_device("Ground Heartbeat", kind="switch")
@@ -432,18 +466,35 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
             assert f.runtime.read_resident_plan_intent() is None
             release_mr.set()
             completed = _wait(status, lambda state: state["cycle"]["state"] in {"WAITING", "FAILED"})
-            assert completed["cycle"]["rounds_completed"] == 1, completed
-            assert completed["mr_mesh_cycle"]["rounds_completed"] == 1
-            assert completed["mr_mesh_cycle"]["last"]["outcome"] == "OBSERVED"
             hb_result, sw_result = completed["cycle"]["last_results"]
             assert hb_result == {"owner": "heartbeat", "status": "PARTIAL"}
-            assert sw_result["owner"] == "switch_collection" and sw_result["status"] == "COMPLETED"
             generation = started.json()["cycle"]["generation"]
-            stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": generation}),
-                            lambda response: response.status_code == 200)
+            stop = partial(request, "POST", "/cycle/stop", json={"generation": generation})
+            if delayed_switch_exit:
+                assert completed["cycle"]["rounds_completed"] == 0
+                assert completed["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
+                assert sw_result == {"owner": "switch_collection", "status": "UNCONFIRMED", "items": []}
+                assert stop().status_code == 202
+                guard.exit_confirmed = True
+            else:
+                assert completed["cycle"]["rounds_completed"] == 1, completed
+                assert completed["mr_mesh_cycle"]["rounds_completed"] == 1
+                assert completed["mr_mesh_cycle"]["last"]["outcome"] == "OBSERVED"
+                assert sw_result["owner"] == "switch_collection" and sw_result["status"] == "COMPLETED"
+            stopped = _wait(stop, lambda response: response.status_code == 200)
             assert stopped.json()["aggregate_reserved_owners"] == []
             assert stopped.json()["mr_mesh_cycle"]["active"] is False
+            final_hb, final_switch = stopped.json()["cycle"]["last_results"]
+            assert final_hb == hb_result
+            if delayed_switch_exit:
+                assert stopped.json()["cycle"]["fault"] == "SWITCH_ROUND_INCOMPLETE"
+                assert final_switch["status"] == "PARTIAL"
+                recovered, = final_switch["items"]
+                assert recovered["session_id"] == guard.connections[0][1] and recovered["outcome"] == "FAILED"
+            else:
+                assert final_switch == sw_result
             assert f.runtime.read_resident_plan_intent() is None and read_unattended_plan(f.site) == saved
         finally:
             release_mr.set()
+            guard.exit_confirmed = True
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)

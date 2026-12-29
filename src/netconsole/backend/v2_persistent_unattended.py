@@ -211,14 +211,20 @@ class UnattendedCycleOwner:
                 self._local_stop = None
             return False
 
-    def retain_drained_result_items(self, owner, items):
+    def retain_drained_result(self, result, *, pending_fault, fault):
+        """Replace a pending result only when the original round gains terminal evidence."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            for result in self._last:
-                if result["owner"] == owner:
-                    result["items"] = items
-                    break
+            for index, previous in enumerate(self._last):
+                if previous["owner"] != result["owner"] or previous["status"] != "UNCONFIRMED":
+                    continue
+                previous_items, items = previous["items"], result["items"]
+                if len(items) > len(previous_items) and items[:len(previous_items)] == previous_items:
+                    self._last[index] = result
+                    if self._fault == pending_fault:
+                        self._fault = fault
+                return
 
     @property
     def active(self) -> bool:
