@@ -519,7 +519,7 @@ it('refuses to display MR Mesh-Link Raw when authenticated payload digest does n
   } finally { wrapper.unmount() }
 })
 
-it('pages local MR Raw task history within the selected receive window without dropping equal-time Tasks', async () => {
+it('pages equal-time local MR tasks and preserves verified evidence when the next page fails', async () => {
   runtime.binding = binding; setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
   const token={site_id:41,launch_id:binding.launchId}
@@ -531,25 +531,49 @@ it('pages local MR Raw task history within the selected receive window without d
   const rows=Array.from({length:52},(_,i)=>({task_id:String(first+BigInt(i)),session_id:String(first+101n+BigInt(i)),site_id:41,operation:'MR_MESH_LINK',
     source_id:'2',generation_id:'1',device_id:21,address_id:23,role:'BACKUP',observed_at_ns:ns,outcome:i===50?'RAW_ONLY':'OBSERVED',
     fact_count:i===50?null:2,raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:`mr_mesh_link/session-${first+101n+BigInt(i)}/1.raw`}))
-  let pending=false,finish!:()=>void,oldSignal:AbortSignal|undefined
+  const rawText='exact first-page MR Raw response'
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rawText))
+  const payloadSha=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('')
+  const rawFetch=vi.fn(async (path: string) => {
+    const url=new URL(path,'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/history-index/mr-mesh/'+rows[0].task_id+'/result/raw')
+    expect(url.searchParams.get('session_id')).toBe(rows[0].session_id)
+    return new Response(rawText,{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':rows[0].raw_receipt_sha256,
+      'x-netconsole-raw-payload-sha256':payloadSha}})
+  })
+  vi.stubGlobal('fetch',rawFetch)
+  let pending=false,failNext=false,finish!:()=>void,oldSignal:AbortSignal|undefined
   api.mockImplementation(async (path,options) => {
     if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
     if(path.startsWith('/api/v2/integer/catalog/devices/21?'))return {...token,device,controller_id:null,addresses:{items:[address],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null}}
-    const q=new URL(path,'http://localhost').searchParams
+    const url=new URL(path,'http://localhost'),q=url.searchParams
+    if(url.pathname.endsWith('/'+rows[0].task_id+'/result')){
+      const row=rows[0]
+      return {...row,...token,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command:{
+        ...row,source_id:2,generation_id:1,historical_role:'BACKUP',observed_address:address.address,received_ns:ns,terminal_at_ns:ns,
+        origin:'NATIVE_CAPTURE',observation_semantics:'OBSERVATION_ONLY',raw_sha256:payloadSha,
+        original_receipt_sha256:row.raw_receipt_sha256,observations:[1,2].map(ordinal=>({ordinal,peer_name:'AP fixture',
+          peer_mac:'00:11:22:33:44:55',bssid:'00:11:22:33:44:56',interface:'WLAN-MeshLink24',reported_link_state:'Active',
+          rssi:-51,radio_mode:'ax',reported_online_time:'1s'})),
+      }}
+    }
     expect(q.get('before_ns')).toBe(before)
     expect(q.get('limit')).toBe('50')
     const after=q.get('after_task_id')
     expect(q.get('from_ns')).toBe(from)
     expect(q.get('after_ns')).toBe(after?ns:null)
+    if(after)expect(after).toBe(rows[49].task_id)
     const response={...token,operation:'MR_MESH_LINK',device_id:21,address_id:23,role:'BACKUP',from_ns:from,before_ns:before,evidence:'NATIVE_LOCAL_SOURCE_TASKS_INDEXED',
       items:rows.filter(row=>!after||BigInt(row.task_id)>BigInt(after)).slice(0,50),next_cursor:after?null:{task_id:rows[49].task_id,observed_at_ns:ns}}
     if(pending){
       oldSignal=options?.signal??undefined
       await new Promise<void>(resolve=>{finish=resolve})
     }
+    if(after&&failNext)throw Error('Fixture local MR page unavailable')
     return response
   })
-  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
+  const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',
+    startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z',historyOnly:true},global:{stubs:{GroundNativeMrRssi:false}}})
   try{
     await flushPromises()
     const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
@@ -559,7 +583,41 @@ it('pages local MR Raw task history within the selected receive window without d
     expect(wrapper.findAll(evidence)).toHaveLength(50)
     expect(wrapper.get('[data-testid="local-mr-mesh-page"]').text()).toContain('第 1 页')
     expect(wrapper.findAll(evidence).at(-1)?.text()).toContain(rows[49].task_id)
+    const raw='[data-testid="native-mr-mesh-raw"]',save='[data-testid="local-mr-mesh-raw-save"]'
+    const analyze='[data-testid="local-mr-task-rssi"]',points='[data-testid="native-mr-rssi-point"]'
+    const saveStatus='[data-testid="local-mr-raw-save-status"]'
+    await wrapper.findAll(raw)[0].trigger('click');await vi.waitFor(()=>expect(wrapper.get('pre.raw-output').text()).toBe(rawText))
+    await wrapper.findAll(analyze)[0].trigger('click');await flushPromises()
+    expect(wrapper.findAll(points)).toHaveLength(2)
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await wrapper.findAll(save)[0].trigger('click');await flushPromises()
+    expect(wrapper.get(saveStatus).text()).toContain('已保存')
+
+    pending=true;failNext=true
     await wrapper.get('[data-testid="local-mr-mesh-next"]').trigger('click');await flushPromises()
+    const requests=api.mock.calls.length
+    for(const action of [raw,save,analyze]){
+      const anotherRow=wrapper.findAll(action)[1]
+      expect(anotherRow.attributes('disabled')).toBeDefined()
+      await anotherRow.trigger('click')
+    }
+    expect(rawFetch).toHaveBeenCalledOnce()
+    expect(runtime.download).toHaveBeenCalledOnce()
+    expect(api.mock.calls).toHaveLength(requests)
+    pending=false;finish();await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Fixture local MR page unavailable')
+    expect(wrapper.get('[data-testid="local-mr-mesh-page"]').text()).toContain('第 1 页')
+    expect(wrapper.find('pre.raw-output').exists()).toBe(true)
+    expect(wrapper.get('pre.raw-output').text()).toBe(rawText)
+    expect(wrapper.findAll(points)).toHaveLength(2)
+    expect(wrapper.get(saveStatus).text()).toContain('已保存')
+    expect(wrapper.findAll(save)[1].attributes('disabled')).toBeUndefined()
+
+    failNext=false
+    await wrapper.get('[data-testid="local-mr-mesh-next"]').trigger('click');await flushPromises()
+    expect(wrapper.find('pre.raw-output').exists()).toBe(false)
+    expect(wrapper.findAll(points)).toHaveLength(0)
+    expect(wrapper.find(saveStatus).exists()).toBe(false)
     expect(wrapper.findAll(evidence)).toHaveLength(2)
     expect(wrapper.findAll(evidence)[0].text()).toContain(rows[50].task_id)
     expect(wrapper.findAll(evidence)[0].text()).toContain('未生成')
@@ -574,12 +632,15 @@ it('pages local MR Raw task history within the selected receive window without d
     expect(wrapper.get('[data-testid="local-mr-mesh-next"]').attributes('disabled')).toBeDefined()
     await wrapper.get('[data-testid="local-mr-mesh-previous"]').trigger('click');await flushPromises()
     expect(wrapper.findAll(evidence)).toHaveLength(50)
+    await wrapper.findAll(raw)[0].trigger('click');await vi.waitFor(()=>expect(wrapper.get('pre.raw-output').text()).toBe(rawText))
     pending=true
     await wrapper.get('[data-testid="local-mr-mesh-next"]').trigger('click');await flushPromises()
     await wrapper.setProps({endTime:'2026-12-22T00:02:00Z'});await flushPromises()
     expect(oldSignal?.aborted).toBe(true)
+    expect(wrapper.find('pre.raw-output').exists()).toBe(false)
     finish();await flushPromises()
     expect(wrapper.findAll(evidence)).toHaveLength(0)
+    expect(wrapper.findAll(save)).toHaveLength(0)
   }finally{wrapper.unmount()}
 })
 

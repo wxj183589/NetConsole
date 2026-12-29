@@ -126,11 +126,16 @@ function clearMrTaskAnalysis() {
   mrTaskAnalysisRequest = undefined
   mrTaskAnalysis.value = undefined
 }
-function clearMrMeshHistory() {
-  ++localMrHistoryEpoch;localMrRawSaveNotice.value=''
-  mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null; cancelMrMeshRaw()
+function clearMrMeshPageEvidence() {
+  cancelMrMeshRaw()
   clearMrTaskAnalysis()
-  nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshRaw.value=null; nativeMrMeshHistoryError.value=''
+  nativeMrMeshRaw.value=null
+  ++localMrHistoryEpoch;localMrRawSaveNotice.value=''
+}
+function clearMrMeshHistory() {
+  mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null
+  clearMrMeshPageEvidence()
+  nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshHistoryError.value=''
   importedMrMesh.value=false; importedMrMeshCursor.value=null
   localMrMeshCursor.value=null;localMrMeshPage.value=0;localMrMeshStarts=[undefined]
 }
@@ -324,12 +329,16 @@ async function readNativeMrMeshHistory(direction:'first'|'next'|'previous'='firs
   const start=direction==='next'?localMrMeshCursor.value!:direction==='previous'?localMrMeshStarts[pageNumber]:undefined
   meshMode.value=null
   if(direction==='first')clearMrMeshHistory()
-  else {cancelMrMeshRaw();clearMrTaskAnalysis();nativeMrMeshRaw.value=null;++localMrHistoryEpoch;localMrRawSaveNotice.value=''}
+  else {
+    cancelMrMeshRaw()
+    if(mrTaskAnalysisRequest)clearMrTaskAnalysis()
+  }
   nativeMrMeshHistoryLoading.value=true;nativeMrMeshHistoryError.value=''
   const signal = (mrMeshHistoryRequest = new AbortController()).signal
   try {
     const page = await getNativeMrArchive(target,{after:start,signal})
     if(signal.aborted||!currentBinding(key)||meshSelection.value!==selection||mrMeshHistoryRequest?.signal!==signal)return
+    if(direction!=='first')clearMrMeshPageEvidence()
     nativeMrMeshHistory.value=page.items;localMrMeshPage.value=pageNumber
     localMrMeshCursor.value=page.next_cursor
     localMrMeshStarts[pageNumber]=start;localMrMeshStarts.splice(pageNumber+1)
