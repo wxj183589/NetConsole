@@ -123,7 +123,8 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         super().__init__(
             admission._selection, admission._receipt, admission.launch_id,
             credential_provider=PendingFitApCredential(admission.launch_id, binding.slot.target),
-            budget=budget, sample=sample, relay_provider=ProductSiteSshRelayStore(admission).resolve,
+            budget=budget, sample=sample,
+            relay_provider=ProductSiteSshRelayStore(admission._selection, admission.static_receipt).resolve_for_credential,
         )
         self._last_task_id = binding.admission.task_id
 

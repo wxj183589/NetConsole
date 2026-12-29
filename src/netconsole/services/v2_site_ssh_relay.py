@@ -29,6 +29,11 @@ def _fingerprint_valid(value: str) -> bool:
     return b64encode(b64decode(encoded + "=", validate=True)).decode("ascii").rstrip("=") == encoded
 
 
+def _fingerprint(key) -> str:
+    digest = b64encode(sha256(key.asbytes()).digest()).decode("ascii").rstrip("=")
+    return f"SHA256:{digest}"
+
+
 @dataclass(frozen=True, slots=True)
 class SiteSshRelayConfiguration:
     host: str
@@ -47,6 +52,32 @@ class SiteSshRelayConfiguration:
             or any(character in self.username + self.password for character in "\0\r\n")
         ):
             raise ValueError("invalid V2 site SSH relay configuration")
+
+
+@dataclass(frozen=True, slots=True)
+class SiteSshTargetKey:
+    address: str
+    port: int
+    fingerprint: str
+
+    def __post_init__(self) -> None:
+        if (type(self.address) is not str or "%" in self.address or str(ip_address(self.address)) != self.address
+                or type(self.port) is not int or not 1 <= self.port <= 65535
+                or not _fingerprint_valid(self.fingerprint)):
+            raise ValueError("invalid V2 SSH target host key approval")
+
+    def missing_host_key(self, client, host: str, key) -> None:
+        from paramiko import SSHException
+
+        expected = self.address if self.port == 22 else f"[{self.address}]:{self.port}"
+        if host != expected or _fingerprint(key) != self.fingerprint:
+            raise SSHException("V2 SSH target differs from its approved host key")
+
+
+@dataclass(frozen=True, slots=True)
+class SiteSshRelayRoute:
+    jump: SiteSshRelayConfiguration
+    target: SiteSshTargetKey
 
 
 class SiteSshRelayUnavailable(ConnectionError):
@@ -75,9 +106,7 @@ class SiteSshRelayTransport:
         jump = self._jump = Transport(self.socket)
         jump.banner_timeout = jump.handshake_timeout = remaining()
         jump.start_client(timeout=remaining())
-        server_key = jump.get_remote_server_key()
-        fingerprint = b64encode(sha256(server_key.asbytes()).digest()).decode("ascii").rstrip("=")
-        if f"SHA256:{fingerprint}" != config.host_key_fingerprint:
+        if _fingerprint(jump.get_remote_server_key()) != config.host_key_fingerprint:
             raise PermissionError("V2 SSH relay host key differs from the approved key")
         jump.auth_timeout = remaining()
         jump.auth_password(config.username, config.password, fallback=False)

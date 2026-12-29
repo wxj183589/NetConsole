@@ -1,11 +1,12 @@
 """V2-only SSH relay Control records and localhost interoperability."""
 
 from base64 import b64encode
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import socket
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import paramiko
 import pytest
@@ -17,15 +18,18 @@ from netconsole.backend.v2_product_site_ssh_relay import (
     ProductSiteSshRelayStore, SiteSshRelayConfigurationUnreadable,
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration, SiteSshRelayUnavailable
-from test_v2_fit_ap_host_session import _USER, _PASSWORD, loopback_slot, simulator  # noqa: F401
+from netconsole.services.v2_site_ssh_relay import (
+    SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshRelayUnavailable, SiteSshTargetKey,
+)
+from test_v2_fit_ap_host_session import _USER, _PASSWORD, loopback_slot, simulator, simulator_identity  # noqa: F401
 from test_v2_persistent_fit_ap_optical import native_optics  # noqa: F401
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import optical_relay, ordinary  # noqa: F401
 
 
 def test_relay_control_record_is_encrypted_and_bound_to_the_current_site(ordinary, optical_relay):  # noqa: F811
-    store = ProductSiteSshRelayStore(ordinary.runtime)
+    store = ProductSiteSshRelayStore(ordinary.runtime._selection, ordinary.runtime.static_receipt)
+    optical_relay = optical_relay.jump
     site_id = ordinary.site.site_id
     direct_path = ordinary.profile_path.parent / f"site-ssh-relay-{site_id}.json"
     stored = direct_path.read_bytes()
@@ -44,6 +48,64 @@ def test_relay_control_record_is_encrypted_and_bound_to_the_current_site(ordinar
     assert direct_path.read_bytes() != stored
     store.save(site_id, replace(optical_relay, host="next.example"))
     assert store.resolve(site_id).host == "next.example"
+
+
+def test_target_key_approval_cannot_follow_another_address_or_port(ordinary, optical_relay):  # noqa: F811
+    store = ProductSiteSshRelayStore(ordinary.runtime._selection, ordinary.runtime.static_receipt)
+    request = SimpleNamespace(site_id=ordinary.site.site_id, fit_ap_id=ordinary.ap, address_id=ordinary.backup, role="BACKUP")
+    target = SimpleNamespace(request=request, approved_address=optical_relay.target.address)
+    credential = SimpleNamespace(target=target, port=optical_relay.target.port)
+    assert store.resolve_for_credential(credential) == optical_relay
+    credential.port += 1
+    with pytest.raises(SiteSshRelayConfigurationUnreadable):
+        store.resolve_for_credential(credential)
+    credential.port = optical_relay.target.port
+    target.approved_address = "192.0.2.252"
+    with pytest.raises(SiteSshRelayConfigurationUnreadable):
+        store.resolve_for_credential(credential)
+    target.approved_address = optical_relay.target.address
+    request.role = "PRIMARY"
+    with pytest.raises(SiteSshRelayConfigurationUnreadable):
+        store.resolve_for_credential(credential)
+
+
+def test_operator_entry_confirms_exact_v2_scope_and_controls_replacement(ordinary, optical_relay, monkeypatch, capsys):  # noqa: F811
+    from netconsole.backend import v2_product_site_ssh_relay_prepare as cli
+
+    site_id = ordinary.site.site_id
+    loaded = ordinary.runtime._selection, ordinary.runtime.static_receipt, ordinary.runtime.enrollment
+    operator = ordinary.profile_path.parent
+    monkeypatch.setattr(cli, "_local_console", lambda *, packaged: True)
+    monkeypatch.setattr(cli, "_windows_operator_directory", lambda: operator)
+    monkeypatch.setattr(cli, "_load_selection", lambda path, selected: loaded if (path, selected) == (operator, site_id) else None)
+
+    @contextmanager
+    def hold_fixture(enrollment):
+        assert enrollment == loaded[2]
+        with ordinary.runtime.hold_site() as (site, _, __):
+            yield site
+
+    monkeypatch.setattr(cli, "open_pinned_catalog_scope", hold_fixture)
+    monkeypatch.setattr(cli, "getpass", lambda _: "new-secret")
+    store = ProductSiteSshRelayStore(loaded[0], loaded[1])
+    fingerprint = "SHA256:" + "A" * 43
+
+    def run(mode, answers):
+        prompts = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda _: next(prompts))
+        return cli.main([mode, str(site_id)])
+
+    assert run("--enable", ["jump-next.example", "22", fingerprint, "jump-user", "ENABLE"]) == 1
+    assert store.resolve(site_id) == optical_relay.jump
+    assert run("--enable", ["jump-next.example", "22", fingerprint, "jump-user", "REPLACE"]) == 0
+    assert store.resolve(site_id).host == "jump-next.example"
+    assert run("--approve-target", [str(ordinary.ap), str(ordinary.backup), "222", fingerprint, "CANCEL"]) == 0
+    target_path = ordinary.profile_path.parent / f"site-ssh-target-{site_id}-{ordinary.ap}-{ordinary.backup}-222.json"
+    assert not target_path.exists()
+    assert run("--approve-target", [str(ordinary.ap), str(ordinary.backup), "222", fingerprint, "APPROVE"]) == 0
+    assert target_path.is_file()
+    assert run("--disable", ["DISABLE"]) == 0 and store.resolve(site_id) is None
+    assert "new-secret" not in capsys.readouterr().out
 
 
 class _JumpServer(paramiko.ServerInterface):
@@ -129,11 +191,18 @@ def jump_route(simulator, request):  # noqa: F811
             assert not worker.is_alive() and not failures
 
 
-@pytest.mark.parametrize("jump_route", ["success", "wrong_key", "channel_denied", "cancel_during_auth"], indirect=True)
-def test_fit_ap_real_netmiko_routes_only_via_approved_ssh_jump(loopback_slot, simulator, jump_route, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("jump_route", ["success", "wrong_key", "channel_denied", "cancel_during_auth", "wrong_target_key"], indirect=True)
+def test_fit_ap_real_netmiko_routes_only_via_approved_ssh_jump(
+    loopback_slot, simulator, simulator_identity, jump_route, monkeypatch,  # noqa: F811
+):
     _, slot, _ = loopback_slot
     target_port, commands, target_finished = simulator
     behavior, relay, server, jump_finished = jump_route
+    target_key, target_authentication = simulator_identity
+    fingerprint = b64encode(sha256(target_key.asbytes()).digest()).decode("ascii").rstrip("=")
+    if behavior == "wrong_target_key":
+        fingerprint = "A" * 43
+    route = SiteSshRelayRoute(relay, SiteSshTargetKey("127.0.0.1", target_port, "SHA256:" + fingerprint))
     original_connect = socket.create_connection
     attempts = []
     sockets = []
@@ -153,7 +222,8 @@ def test_fit_ap_real_netmiko_routes_only_via_approved_ssh_jump(loopback_slot, si
         return ResourceSample(budget.disk_soft_bytes + 1)
 
     session = host.open_native_fit_ap_ssh_session(
-        slot, credential_provider=lambda _: credential, budget=budget, sample=sample, stop=stop, relay=relay,
+        slot, credential_provider=lambda _: credential, budget=budget, sample=sample, stop=stop,
+        relay_provider=lambda _: route,
     )
     if behavior == "success":
         with session as connected:
@@ -185,4 +255,6 @@ def test_fit_ap_real_netmiko_routes_only_via_approved_ssh_jump(loopback_slot, si
     assert attempts == [(relay.host, relay.port)]
     assert all(tcp.fileno() == -1 for tcp in sockets)
     assert server.authentication == ([] if behavior == "wrong_key" else [("jump-user", "jump-password")])
-    assert server.requests == ([("127.0.0.1", target_port)] if behavior in {"success", "channel_denied"} else [])
+    requested = behavior in {"success", "channel_denied", "wrong_target_key"}
+    assert server.requests == ([("127.0.0.1", target_port)] if requested else [])
+    assert target_authentication == ([(_USER, _PASSWORD)] if behavior == "success" else [])

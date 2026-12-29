@@ -10,7 +10,7 @@ from sqlite3 import DatabaseError
 from time import time_ns
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
-    HostFitApCredentialProvider, HostFitApSshCloseUnconfirmed, open_native_fit_ap_ssh_session,
+    HostFitApCredentialProvider, HostFitApSshCloseUnconfirmed, HostFitApSshCredential, open_native_fit_ap_ssh_session,
 )
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -40,7 +40,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task, read_collection_history_task, read_collection_task,
     read_failed_optical_raw_binding, transition_collection_task,
 )
-from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration
+from netconsole.services.v2_site_ssh_relay import SiteSshRelayRoute
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
@@ -133,7 +133,7 @@ class ProductFitApOpticalOwner:
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
         *, session=None, credential_provider: HostFitApCredentialProvider | None = None,
         budget: ResourceBudget, sample: Callable[[], ResourceSample],
-        relay_provider: Callable[[int], SiteSshRelayConfiguration | None] | None = None,
+        relay_provider: Callable[[HostFitApSshCredential], SiteSshRelayRoute | None] | None = None,
     ) -> None:
         if (session is None) == (credential_provider is None) or (
             credential_provider is not None and not callable(credential_provider)
@@ -394,11 +394,10 @@ class ProductFitApOpticalOwner:
                         )
                     else:
                         try:
-                            relay = self._relay_provider(admission.site_id) if self._relay_provider is not None else None
-                            route = {"relay": relay} if relay is not None else {}
                             with open_native_fit_ap_ssh_session(
                                 grant.slot, credential_provider=self._credential_provider,
-                                budget=self._budget, sample=self._sample, stop=self._stop, **route,
+                                budget=self._budget, sample=self._sample, stop=self._stop,
+                                **({"relay_provider": self._relay_provider} if self._relay_provider is not None else {}),
                             ) as session:
                                 drain_witness = capture_native_fit_ap_optical(
                                     grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
