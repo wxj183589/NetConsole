@@ -61,6 +61,8 @@ class UnsupportedStaticMetadataTransfer(ValueError):
 
 def _resource_rows(snapshot: bytes, *, site_id: int) -> dict[tuple[str, int], dict[str, object]]:
     parsed = preflight_static_snapshot(snapshot, expected_site_id=site_id)
+    if "fit_ap_point_metadata" in parsed.records:
+        raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry FIT-AP point metadata; use full Static snapshot")
     if "management_address_periods" in parsed.records:
         raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry management address periods; use full Static snapshot")
     if "fit_ap_segment_assignment_periods" in parsed.records:

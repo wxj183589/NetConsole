@@ -4,7 +4,7 @@ export interface StaticCatalogImportPreview {
   readonly site_id: string
   readonly display_name: string
   readonly filename: string
-  readonly snapshot_schema: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 16
+  readonly snapshot_schema: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 16 | 17 | 18
   readonly snapshot_sha256: string
   readonly has_syslog_settings: boolean
   readonly organizations: number
@@ -16,6 +16,8 @@ export interface StaticCatalogImportPreview {
   readonly rail_segments: number
   readonly fit_ap_segments: number
   readonly fit_ap_segment_assignment_periods?: number
+  readonly management_address_periods?: number
+  readonly fit_ap_point_metadata?: number
   readonly vehicles: number
   readonly device_metadata?: number
   readonly organization_retirements?: number
