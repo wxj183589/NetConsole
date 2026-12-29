@@ -18,7 +18,7 @@ from netconsole.backend.v2_persistent_vehicle_history import (
 from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_millis, history_utc_millis
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexItem, _read_page
-from netconsole.services.export.common_exporters import CancelCallback, _check_cancel
+from netconsole.services.export.export_job import CancelCallback, check_export_cancelled
 
 
 _DAY_MS = 86_400_000
@@ -67,7 +67,7 @@ def _freeze_history(site, *, vehicle_id, assignment_id, kind, received_from, rec
 
 def _history_rows(site, root, snapshot, *, vehicle_id, should_cancel):
     for item in snapshot.observations:
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         with ExitStack() as held:
             fact = _read_fact(site, root, held, item, kind=snapshot.scope.kind)
         location = _assignment_status(
@@ -102,7 +102,7 @@ def prepare_vehicle_quality_snapshot(
     with runtime.hold_site() as (site, root, _):
         if site.site_id != site_id:
             raise PermissionError("Vehicle History site does not match report admission")
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         snapshot = _freeze_history(site, vehicle_id=vehicle_id, assignment_id=assignment_id, kind=kind,
                                    received_from=start, received_before=before, expected_assignment=expected_assignment)
         window = dict(received_from=snapshot.scope.received_from, received_before=snapshot.scope.received_before,
@@ -113,13 +113,13 @@ def prepare_vehicle_quality_snapshot(
                              ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(payload) > _REPORT_MAX_BYTES:
             raise ValueError("车辆质量证据超过 16 MiB，请缩小时间范围")
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         created = False
         try:
             with snapshot_path.open("xb") as output:
                 created = True
                 output.write(payload)
-            _check_cancel(should_cancel)
+            check_export_cancelled(should_cancel)
             if not site.active():
                 raise PermissionError("Vehicle History approval ended before staging completed")
         except BaseException:

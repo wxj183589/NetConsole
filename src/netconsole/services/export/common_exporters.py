@@ -11,13 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from netconsole.services.excel_autosize import apply_worksheet_column_widths
+from netconsole.services.export.export_job import CancelCallback as CancelCallback, ExportCancelled as ExportCancelled
+from netconsole.services.export.export_job import check_export_cancelled as _check_cancel
 
 ProgressCallback = Callable[[str, int, int, str], None]
-CancelCallback = Callable[[], bool]
-
-
-class ExportCancelled(RuntimeError):
-    pass
 
 
 def _path_resolver_from_payload(payload: Mapping[str, Any]):
@@ -1317,11 +1314,6 @@ def _effective_suffix(path: Path) -> str:
 def _emit(progress: ProgressCallback | None, stage: str, current: int, total: int, message: str) -> None:
     if progress:
         progress(stage, current, total, message)
-
-
-def _check_cancel(should_cancel: CancelCallback | None) -> None:
-    if should_cancel and should_cancel():
-        raise ExportCancelled("导出已取消")
 
 
 def replace_output(tmp_path: Path, output_path: Path) -> None:

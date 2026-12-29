@@ -13,7 +13,7 @@ from openpyxl import Workbook
 
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.services.excel_report_utils import apply_standard_sheet_style
-from netconsole.services.export.common_exporters import CancelCallback, _check_cancel
+from netconsole.services.export.export_job import CancelCallback, check_export_cancelled
 
 
 _REPORT_MAX_ROWS = 10_000
@@ -112,7 +112,7 @@ def render_vehicle_quality_report(
     """Generate a private workbook without opening the live Catalog or Raw stores."""
     if not (snapshot_path.is_absolute() and staging_path.is_absolute()) or snapshot_path.parent != staging_path.parent:
         raise ValueError("Vehicle History report files must share private staging")
-    _check_cancel(should_cancel)
+    check_export_cancelled(should_cancel)
     with snapshot_path.open("rb") as source:
         payload = source.read(_REPORT_MAX_BYTES + 1)
     if not payload or len(payload) > _REPORT_MAX_BYTES or sha256(payload).hexdigest() != snapshot_sha256:
@@ -124,7 +124,7 @@ def render_vehicle_quality_report(
 
     def observations():
         for item, location, fact in rows:
-            _check_cancel(should_cancel)
+            check_export_cancelled(should_cancel)
             yield item, location, fact
 
     book = Workbook()
@@ -133,7 +133,7 @@ def render_vehicle_quality_report(
     staging_reserved = False
     try:
         _fill_workbook(book, observations(), snapshot["window"], snapshot["selection"])
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         with temporary_path.open("x+b") as output:
             temporary_created = True
             book.save(output)
@@ -144,11 +144,11 @@ def render_vehicle_quality_report(
             os.fsync(output.fileno())
             output.seek(0)
             digest = file_digest(output, "sha256").hexdigest()
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         with staging_path.open("xb"):
             staging_reserved = True
         os.replace(temporary_path, staging_path)
-        _check_cancel(should_cancel)
+        check_export_cancelled(should_cancel)
         return VehicleQualityReport(len(rows), size, digest)
     except BaseException:
         if temporary_created:

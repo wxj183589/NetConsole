@@ -21,8 +21,7 @@ from fastapi import Body, HTTPException, Request, Response
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories import v2_product_export_tasks as tasks
-from netconsole.services.export.common_exporters import ExportCancelled
-from netconsole.services.export.export_job import ExportJob
+from netconsole.services.export.export_job import ExportCancelled, ExportJob
 from netconsole.services.job_center.local_process_adapter import _windows_process_tree_factory, default_process_budget
 
 _PATH = "/api/v2/integer/vehicle-quality/exports"
