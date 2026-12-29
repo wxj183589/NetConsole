@@ -454,6 +454,35 @@ it.each([false, true])('reads Channel Busy archive pages and replays exact Raw w
   wrapper.unmount()
 })
 
+it('keeps the verified MR archive page, cursor, and Raw after a failed continuation', async () => {
+  const archiveProps={...props,operation:'MR_CHANNEL_BUSY' as const,addressRole:'PRIMARY' as const}
+  const window = { from: '2026-12-20T00:00:00.000Z', before: '2026-12-21T00:00:00.000Z' }
+  const target = { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId,
+    addressId: props.addressId, role: 'PRIMARY', ...window }
+  const row={task_id:'32',session_id:'33',site_id:props.siteId,operation:'MR_CHANNEL_BUSY',device_id:props.deviceId,address_id:props.addressId,
+    role:'PRIMARY',observed_at_ns:'2026',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),raw_locator:'mr_channel_busy/session-33/1.raw'}
+  const cursor={observed_at_ns:'2026',task_id:'32'}
+  nativeMrMocks.getNativeMrArchive.mockResolvedValueOnce({items:[row],next_cursor:cursor})
+    .mockRejectedValueOnce(new Error('下一页归档暂不可用'))
+  nativeMrMocks.getNativeMrArchiveRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified channel busy raw'))
+  const wrapper=mount(Panel,{props:{...archiveProps,fixedWindow:window}})
+  try {
+    await wrapper.get('[data-testid="native-mr-archive-history"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified channel busy raw')
+
+    await wrapper.get('[data-testid="native-mr-archive-next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('下一页归档暂不可用')
+    expect(wrapper.text()).toContain('32')
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified channel busy raw')
+    expect(wrapper.find('[data-testid="native-mr-archive-next"]').exists()).toBe(true)
+    expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(target,expect.objectContaining({after:cursor}))
+  } finally { wrapper.unmount() }
+})
+
 it('invalidates a pending Channel Busy archive page and cursor when the archive window changes', async () => {
   let resolveNextPage!: (value: { items: unknown[]; next_cursor: object | null }) => void
   const pendingNextPage = new Promise<{ items: unknown[]; next_cursor: object | null }>(resolve => { resolveNextPage = resolve })
