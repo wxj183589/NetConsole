@@ -102,14 +102,25 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
           radio_mode: '11ac', reported_online_time: '1d' }] }] }
     }
     if (failTasks && path.startsWith('/api/v2/integer/collection-history?')) throw new Error('task read unavailable')
-    if (path.startsWith('/api/v2/integer/collection-history?')) return {
-      site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
-      evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '51', session_id: '52', site_id: '41', operation: 'MR_MESH_LINK',
-        source_id: '1', generation_id: '2', device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
-        outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' },
-      { task_id: '53', session_id: '54', site_id: '41', operation: 'MR_MESH_LINK', source_id: '1', generation_id: '1',
-        device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789', outcome: 'FAILED', fact_count: null,
-        raw_receipt_sha256: 'f'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-54/1.raw' }],
+    if (path.startsWith('/api/v2/integer/collection-history?')) {
+      const query = new URL(path, 'http://localhost').searchParams
+      if (query.has('after_task_id')) return {
+        site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
+        evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '55', session_id: '56', site_id: '41', operation: 'MR_MESH_LINK',
+          source_id: '1', generation_id: '3', device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
+          outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'e'.repeat(32), receipt_file_id: 'f'.repeat(32), raw_locator: 'mr_mesh_link/session-56/1.raw' }],
+        next_cursor: null,
+      }
+      return {
+        site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
+        evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '51', session_id: '52', site_id: '41', operation: 'MR_MESH_LINK',
+          source_id: '1', generation_id: '2', device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
+          outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' },
+        { task_id: '53', session_id: '54', site_id: '41', operation: 'MR_MESH_LINK', source_id: '1', generation_id: '1',
+          device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789', outcome: 'FAILED', fact_count: null,
+          raw_receipt_sha256: 'f'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-54/1.raw' }],
+        next_cursor: { observed_at_ns: '1797897600123456789', task_id: '53' },
+      }
     }
     if (path.startsWith('/api/v2/integer/unattended/tasks?')) {
       if (failTaskRead) throw new Error('task status unavailable')
@@ -139,7 +150,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }; busy:{value:boolean}; collecting:{value:boolean};feedback:{value:string};taskError:{value:string}
       currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }; historyError: { value: string }
       rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }; historyHasMore: { value: boolean }
-      observations: { value: Array<{ peer_name: string }> }; loadMoreHistory: () => Promise<void>
+      observations: { value: Array<{ peer_name: string }> }; loadMoreHistory: () => Promise<void>; loadMoreTaskHistory: () => Promise<void>
     } }
     await vm.native.selectDevice('31')
     await flushPromises()
@@ -153,6 +164,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(taskHistory.findAll('article')[1].text()).toContain('Task 53 · FAILED')
     expect(taskHistory.findAll('article')[1].text()).toContain('来源 ID 1 · 采集代 ID 1')
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mr-mesh-task-history-next"]').exists()).toBe(true)
     const readHistory = wrapper.findAll('button').find(button => button.text() === '读取 History')!
     const historyQueries = () => api.mock.calls.flatMap(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?')
       ? [new URL(path, 'http://localhost').searchParams] : [])
@@ -189,6 +201,13 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1', 'AP-2'])
     expect(vm.native.historyHasMore.value).toBe(false)
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
+    await vm.native.loadMoreTaskHistory()
+    await flushPromises()
+    expect(taskHistoryQueries().at(-1)?.get('after_observed_at_ns')).toBe('1797897600123456789')
+    expect(taskHistoryQueries().at(-1)?.get('after_task_id')).toBe('53')
+    expect(vm.native.historyItems.value).toHaveLength(3)
+    expect(vm.native.historyItems.value.at(-1)).toMatchObject({ task_id: '55', session_id: '56' })
+    expect(wrapper.find('[data-testid="mr-mesh-task-history-next"]').exists()).toBe(false)
     await expectFreshHistory()
     repeatBoundary = true
     await vm.native.loadMoreHistory()
