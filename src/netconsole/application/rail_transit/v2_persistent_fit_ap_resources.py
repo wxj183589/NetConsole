@@ -9,8 +9,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from threading import Event
 from time import time_ns
-from typing import Protocol
+from typing import Callable, Protocol
 
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
@@ -32,6 +33,7 @@ _MAX_RAW_BYTES = 4 * 1024 * 1024
 UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
 CONNECTION_RECORD_COMMAND = "display wlan ap all connection-record"
 SWITCH_OVER_RECORD_COMMAND = "display wlan ap statistics switch-over-record"
+FIT_AP_CAPTURE_IDENTITY = "_fit_ap_capture_identity"
 AC_RESOURCE_CAPTURE_COMMANDS = (
     *FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND, UNAUTHENTICATED_AP_COMMAND,
 )
@@ -92,7 +94,9 @@ class AcResourceCaptureProjection:
 def _raw_payload(outputs: dict[str, str]) -> bytes:
     try:
         encoded = json.dumps(
-            {command: outputs[command] for command in (*AC_RESOURCE_CAPTURE_COMMANDS, SWITCH_OVER_RECORD_COMMAND)
+            {command: outputs[command] for command in (
+                *AC_RESOURCE_CAPTURE_COMMANDS, SWITCH_OVER_RECORD_COMMAND, FIT_AP_CAPTURE_IDENTITY,
+            )
              if command in outputs},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode("utf-8")
@@ -105,9 +109,40 @@ def _raw_payload(outputs: dict[str, str]) -> bytes:
 
 def complete_ac_resource_envelope(outputs: object) -> bool:
     """Accept exact historical and current native AC resource envelopes."""
-    return (type(outputs) is dict
-        and frozenset(outputs) in _AC_RESOURCE_ENVELOPES
-        and all(type(value) is str for value in outputs.values()))
+    if type(outputs) is not dict or any(type(value) is not str for value in outputs.values()):
+        return False
+    if frozenset(outputs) - {FIT_AP_CAPTURE_IDENTITY} not in _AC_RESOURCE_ENVELOPES:
+        return False
+    if FIT_AP_CAPTURE_IDENTITY in outputs:
+        if CONNECTION_RECORD_COMMAND not in outputs:
+            return False
+        try:
+            read_capture_fit_ap_identities(outputs)
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def fit_ap_serial_fingerprint(serial: object) -> str:
+    key = fit_ap_serial_identity_key(serial)
+    return sha256(key.encode("utf-8")).hexdigest() if key else ""
+
+
+def read_capture_fit_ap_identities(outputs: dict[str, str]) -> dict[str, int]:
+    encoded = outputs.get(FIT_AP_CAPTURE_IDENTITY)
+    if encoded is None:
+        return {}
+    identities = json.loads(encoded)
+    if (type(identities) is not dict or not identities
+        or json.dumps(identities, sort_keys=True, separators=(",", ":")) != encoded):
+        raise ValueError("FIT-AP capture identity evidence is not canonical")
+    for fingerprint, identity in identities.items():
+        if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+            raise ValueError("FIT-AP capture identity fingerprint is not valid")
+        require_id(identity)
+    if len(set(identities.values())) != len(identities):
+        raise ValueError("FIT-AP capture identities are not unique")
+    return identities
 
 
 def derive_unauthenticated_ap_report(payload: bytes) -> dict:
@@ -188,6 +223,7 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
 def capture_native_ac_fit_ap_resources(
     capture: IntegerAcResourceCapture, *, session: H3cAcResourceSession,
     budget: ResourceBudget, sample, stop: Event, persist_raw=None, switch_over_supported: bool = False,
+    capture_fit_ap_identity: Callable[[], str | None] | None = None,
 ) -> AcResourceCaptureProjection:
     """Collect the full AC resource command set without opening or closing Host I/O."""
     if (
@@ -255,6 +291,17 @@ def capture_native_ac_fit_ap_resources(
         raise
     # Original bytes and exact receipt are committed before any parser or
     # post-capture cancellation decision, even for a rejected device command.
+    if capture_fit_ap_identity is not None and CONNECTION_RECORD_COMMAND in outputs:
+        identity = capture_fit_ap_identity()
+        if identity is not None:
+            candidate = {**outputs, FIT_AP_CAPTURE_IDENTITY: identity}
+            try:
+                bounded = _raw_payload(candidate)
+            except ValueError:
+                # Prioritize complete original command output over optional identity evidence.
+                pass
+            else:
+                outputs, payload = candidate, bounded
     if persist_raw is not None:
         persist_raw(payload, observed_at_ns)
     if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:

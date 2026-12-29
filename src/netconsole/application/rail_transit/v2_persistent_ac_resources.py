@@ -19,7 +19,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
     CONNECTION_RECORD_COMMAND, SWITCH_OVER_RECORD_COMMAND, H3cAcResourceSession, IntegerAcResourceCapture,
     capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, derive_unauthenticated_ap_report, _raw_payload, _resource_rows,
-    _COMMAND_REJECTION,
+    fit_ap_serial_fingerprint, read_capture_fit_ap_identities, _COMMAND_REJECTION,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
@@ -28,6 +28,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, CollectionHistoryItem
+from netconsole.repositories.v2_persistent_device_metadata import _table as has_device_archive_metadata
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     commit_terminal_fit_ap_resource_snapshot, read_fit_ap_resource_current, verify_fit_ap_resource_fact,
 )
@@ -36,6 +37,7 @@ from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_ro
 _RAW_LIMIT = 4 * 1024 * 1024
 _RECEIPT_LIMIT = 4096
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_MAX_FIT_AP_ARCHIVE_ROWS = _RAW_LIMIT // 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,34 @@ def _read_current_address(site, capture: IntegerAcResourceCapture) -> str:
     if row is None or type(row[0]) is not str:
         raise LookupError("AC resource target is not enrolled")
     return row[0]
+
+
+def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int]]:
+    """Take one site-wide archive read, counting retired and other-AC claimants."""
+    try:
+        with site.transaction_guard(), closing(site._open("static")) as static:
+            static.execute("PRAGMA query_only=ON")
+            static.execute("BEGIN")
+            if not has_device_archive_metadata(static):
+                return {}
+            rows = static.execute(
+                """SELECT d.device_id,d.retired,r.ac_id,m.serial,m.updated_at_ns
+                   FROM device_metadata m JOIN devices d USING(device_id)
+                   LEFT JOIN fit_ap_ac r ON r.fit_ap_id=d.device_id
+                   WHERE d.kind='fit_ap' AND m.source='USER_CONFIRMED' AND m.serial IS NOT NULL LIMIT ?""",
+                (_MAX_FIT_AP_ARCHIVE_ROWS + 1,),
+            ).fetchall()
+        if len(rows) > _MAX_FIT_AP_ARCHIVE_ROWS:
+            return {}
+        fingerprints = [fit_ap_serial_fingerprint(row[3]) for row in rows]
+        occurrences = Counter(fingerprints)
+        return {
+            fingerprint: (require_id(device), require_id(revision))
+            for (device, retired, controller, _, revision), fingerprint in zip(rows, fingerprints, strict=True)
+            if fingerprint and occurrences[fingerprint] == 1 and not retired and controller == ac_id
+        }
+    except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+        return {}
 
 
 def _receipt(capture: IntegerAcResourceCapture, session_id: int, payload: bytes, observed_at_ns: int) -> bytes:
@@ -227,10 +257,19 @@ def capture_approved_ac_resources(
             )
             witness = AcResourceRawWitness(stamp, sha256(receipt).hexdigest())
 
+        archive = _read_fit_ap_archive_scope(site, slot.capture.ac_id)
+
+        def capture_identity() -> str | None:
+            if not archive or _read_fit_ap_archive_scope(site, slot.capture.ac_id) != archive:
+                return None
+            return json.dumps({key: record[0] for key, record in archive.items()},
+                              sort_keys=True, separators=(",", ":"))
+
         try:
             projection = capture_native_ac_fit_ap_resources(
                 slot.capture, session=session, budget=budget, sample=sample, stop=stop, persist_raw=persist,
                 switch_over_supported=_supports_switch_over_report(site, slot.capture),
+                capture_fit_ap_identity=capture_identity if archive else None,
             )
         except BaseException as exc:
             if witness is not None:
@@ -472,6 +511,12 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
     if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     record = same_name[0]
+    fingerprint = fit_ap_serial_fingerprint(inventory_matches[0].get("serial_number"))
+    identity = read_capture_fit_ap_identities(outputs).get(fingerprint)
+    if identity is not None and sum(
+        fit_ap_serial_fingerprint(row.get("serial_number")) == fingerprint for row in inventory
+    ) == 1:
+        verified_capture["fit_ap_id"] = encode_id(identity)
     return {**verified_capture, "reason": None, "record": {
         "ap_name": name, "apid": str(apid), "state": record["connection_state"],
         "ip": record["connection_ip"], "device_time": record["connection_time"],
