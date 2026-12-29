@@ -134,18 +134,21 @@ def _page_associations(static, rows):
     distinct = tuple(sorted({key for key in keys if key is not None}))
     matches = {}
     if distinct:
-        for addr, count, device, address, role in static.execute(
-            f"""SELECT a.address,count(*),min(d.device_id),min(a.address_id),min(a.role)
+        for addr, total_count, active_count, device, address, role in static.execute(
+            f"""SELECT a.address,count(*),sum(CASE WHEN d.retired=0 THEN 1 ELSE 0 END),
+                       min(CASE WHEN d.retired=0 THEN d.device_id END),
+                       min(CASE WHEN d.retired=0 THEN a.address_id END),
+                       min(CASE WHEN d.retired=0 THEN a.role END)
                 FROM management_addresses a JOIN devices d USING(device_id)
-                WHERE d.retired=0 AND a.address IN ({','.join('?' for _ in distinct)})
+                WHERE a.address IN ({','.join('?' for _ in distinct)})
                 GROUP BY a.address""", distinct,
         ):
-            if count == 1:
+            if active_count == 1 and total_count == 1:
                 if role not in {"PRIMARY", "BACKUP"}:
                     raise ValueError("invalid current Static management address role")
                 matches[addr] = dict(state="MAPPED", device_id=encode_id(device),
                                      address_id=encode_id(address), role=role)
-            else:
+            elif active_count > 1 or active_count == 1 and total_count > 1:
                 matches[addr] = dict(state="AMBIGUOUS", device_id=None, address_id=None, role=None)
     return [
         matches.get(key, dict(state=state, device_id=None, address_id=None, role=None))
