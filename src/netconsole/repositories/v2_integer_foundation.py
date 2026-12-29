@@ -463,6 +463,19 @@ _CONFIG_READ_RUNTIME_ORIGINS_DDL = """CREATE TABLE config_read_runtime_origins (
     launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
     proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*')
 ) STRICT"""
+_AC_RESOURCE_BATCH_ORIGINS_DDL = """CREATE TABLE ac_resource_batch_origins (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    batch_id TEXT NOT NULL CHECK(length(batch_id) = 32 AND batch_id NOT GLOB '*[^0-9a-f]*'),
+    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND selected_count),
+    selected_count INTEGER NOT NULL CHECK(selected_count BETWEEN 1 AND 1000),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
+    proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*'),
+    UNIQUE(launch_id, batch_id, position),
+    UNIQUE(launch_id, batch_id, device_id)
+) STRICT"""
 # Stopped collector upgrades rebuild collection_admissions. The Ground reader
 # verifies the original admission against this origin and its stable Task and Session.
 _GROUND_SWITCH_DISPATCH_ORIGINS_DDL = """CREATE TABLE ground_switch_dispatch_origins (
@@ -641,6 +654,25 @@ def _ground_switch_dispatch_origin_schema_ready(db: sqlite3.Connection, *, creat
     if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN "
                   "('tasks', 'sessions', 'collection_admissions')").fetchone():
         raise ValueError("Ground switch dispatch requires unmodified admission writers")
+    return True
+
+
+def _ac_resource_batch_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    table = "ac_resource_batch_origins"
+    objects = db.execute(
+        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
+        (table, table),
+    ).fetchall()
+    if not objects:
+        if not create:
+            return False
+        db.execute(_AC_RESOURCE_BATCH_ORIGINS_DDL)
+    elif objects != [("table", table)]:
+        raise ValueError("ordinary AC batch origin schema has unexpected objects")
+    _verify_exact_table(db, table, _AC_RESOURCE_BATCH_ORIGINS_DDL, "ordinary AC batch origin")
+    if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN "
+                  "('tasks', 'sessions', 'collection_admissions')").fetchone():
+        raise ValueError("ordinary AC batch origin requires unmodified admission writers")
     return True
 
 
@@ -1288,6 +1320,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
         "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
+        "ac_resource_batch_origins": "SELECT 1 FROM ac_resource_batch_origins LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
