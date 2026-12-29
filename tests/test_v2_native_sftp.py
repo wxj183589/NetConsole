@@ -9,8 +9,6 @@ import paramiko
 import pytest
 
 from netconsole.application.rail_transit.v2_native_sftp import NativeSftpBrowser
-from netconsole.services.netmiko_connection import ConnectionTarget
-from netconsole.services.terminal_transports import NativeDirectSshInteractiveTransport
 from test_terminal_sftp import _LocalSftpInterface
 from test_terminal_transports import _SshServer
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401

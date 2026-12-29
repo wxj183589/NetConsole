@@ -47,13 +47,15 @@ def test_direct_paramiko_clients_are_limited_to_infrastructure_and_interactive_t
         "src/netconsole/services/file_transfer_service.py",
         "src/netconsole/services/site_ssh_relay.py",
         "src/netconsole/services/ssh_tunnel.py",
+        "src/netconsole/services/terminal_transport_io.py",
         "src/netconsole/services/terminal_transports.py",
     ]
 
-    terminal_source = (
-        ROOT / "src" / "netconsole" / "services" / "terminal_transports.py"
-    ).read_text(encoding="utf-8")
-    assert "paramiko.SSHClient()" in terminal_source
-    assert ".invoke_shell(" in terminal_source
-    assert "send_command" not in terminal_source
-    assert "RESTRICTED_READONLY" not in terminal_source
+    terminal_directory = ROOT / "src" / "netconsole" / "services"
+    terminal_io = (terminal_directory / "terminal_transport_io.py").read_text(encoding="utf-8")
+    terminal_source = (terminal_directory / "terminal_transports.py").read_text(encoding="utf-8")
+    assert ".invoke_shell(" in terminal_io
+    for source in (terminal_io, terminal_source):
+        assert "paramiko.SSHClient()" in source
+        assert "send_command" not in source
+        assert "RESTRICTED_READONLY" not in source
