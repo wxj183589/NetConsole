@@ -263,6 +263,7 @@ class RailTransitBaseDataRepository:
             "protocol",
             "port",
             "remark",
+            "work_scope_status",
             "created_at",
             "updated_at",
         )
@@ -296,7 +297,7 @@ class RailTransitBaseDataRepository:
                     if needs_ap_rows else []
                 )
                 device_rows = (
-                    self._select_existing_columns(connection, "devices", device_fields)
+                    self._select_device_engineering_rows(connection, device_fields)
                     if needs_device_rows else []
                 )
                 group_rows = (
@@ -376,6 +377,45 @@ class RailTransitBaseDataRepository:
         if where:
             sql = f"{sql} WHERE {where}"
         return [dict(row) for row in connection.execute(sql, parameters)]
+
+    @staticmethod
+    def _select_device_engineering_rows(
+        connection: sqlite3.Connection,
+        fields: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        """Read device identity and rail engineering fields from one authority.
+
+        The edit snapshot feeds station-source counts and device bindings.  A
+        direct read from ``devices`` misses values maintained in
+        ``rail_device_engineering`` (notably ``station`` and ``station_id``),
+        while also making the collection scope easy to default incorrectly.
+        Use the same compatibility projection as the operational rail queries
+        so the snapshot cannot disagree with the current device identity.
+        """
+
+        device_source = device_engineering_read_source(connection)
+        available = {
+            str(row[1]) for row in connection.execute('PRAGMA table_info("devices")')
+        }
+        # The engineering projection always supplies these aliases, even for
+        # legacy databases whose ``devices`` table no longer owns the fields.
+        engineering_aliases = {"station", "station_id", "project_phase"}
+        has_engineering_projection = device_source != "devices"
+        selected = [
+            field
+            for field in fields
+            if field in available
+            or (has_engineering_projection and field in engineering_aliases)
+        ]
+        if not selected:
+            return []
+        selected_sql = ", ".join(f'"{field}"' for field in selected)
+        return [
+            dict(row)
+            for row in connection.execute(
+                f"SELECT {selected_sql} FROM {device_source}"
+            )
+        ]
 
     def station_reference_summary(
         self,
