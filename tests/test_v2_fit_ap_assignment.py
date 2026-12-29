@@ -23,6 +23,9 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
 from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
 from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical, _READ
+from netconsole.repositories.v2_persistent_management_address import (
+    MANAGEMENT_ADDRESS_PERIODS_DDL, ManagementAddressPeriodSchemaRequired,
+)
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 from test_v2_integer_foundation import isolated  # noqa:F401
@@ -72,6 +75,83 @@ def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
             assert db.execute("SELECT * FROM fit_ap_ac").fetchall()==[(ap,second)]
     assert all(f.read_bytes()==raw for f,raw in other.items())
 
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["register", "replace"])
+def test_fit_ap_assignment_requires_current_controller_addresses(admitted, replace):
+    owner = admitted.owner
+    old = {"PRIMARY": "192.0.2.20", "BACKUP": "192.0.2.21"}
+    current = {"PRIMARY": "192.0.2.22", "BACKUP": "192.0.2.23"}
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        previous = writer.mutate(lambda site: site.save_device("Previous AC", kind="ac"))
+        target = writer.mutate(lambda site: site.save_device(
+            "Target AC", kind="ac", primary_address=old["PRIMARY"], backup_address=old["BACKUP"],
+        ))
+        ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap"))
+        if replace:
+            writer.mutate(lambda site: site.enroll_fit_ap(ap, previous))
+
+        def seed_imported_address_periods(site, *, allow_period_schema=False):
+            if not allow_period_schema:
+                raise ManagementAddressPeriodSchemaRequired()
+            with closing(site._open("static", writable=True)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+                changed_at = time_ns()
+                for role, address in current.items():
+                    old_id, = db.execute(
+                        "SELECT address_id FROM management_addresses WHERE device_id=? AND role=?", (target, role),
+                    ).fetchone()
+                    new_id = db.execute(
+                        "INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)", (target, role, address),
+                    ).lastrowid
+                    db.execute(
+                        "INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)",
+                        (old_id, changed_at, new_id),
+                    )
+                    db.execute(
+                        "INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (new_id, changed_at),
+                    )
+
+        writer.mutate(seed_imported_address_periods, management_address_periods=True)
+
+    base = "/api/v2/integer/catalog/devices"
+    detail_path = f"{base}/{ap}"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    method = "PUT" if replace else "POST"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id, runtime_admission=owner,
+        live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        choices = client.get(base, params={"site_id": "8", "inventory": "true", "kind": "ac"}, headers=headers)
+        assert choices.status_code == 200, choices.text
+        chosen = next(row for row in choices.json()["items"] if row["device_id"] == target)
+        assert (chosen["primary_address"], chosen["backup_address"]) == (current["PRIMARY"], current["BACKUP"])
+        payload = {
+            "ap_name": "AP", "ap_org_id": None, "ac_id": str(target), "ac_name": chosen["name"], "ac_org_id": None,
+            "ac_primary_address": chosen["primary_address"], "ac_backup_address": chosen["backup_address"],
+        }
+        if replace:
+            payload.update(expected_ac_id=str(previous), expected_assignment_period="0")
+        for stale in [
+            {"ac_primary_address": old["PRIMARY"]},
+            {"ac_backup_address": old["BACKUP"]},
+            {"ac_primary_address": old["PRIMARY"], "ac_backup_address": old["BACKUP"]},
+        ]:
+            result = client.request(method, f"{detail_path}/fit-ap-controller", params=scope, headers=headers, json=payload | stale)
+            assert result.status_code == 409, result.text
+        result = client.request(method, f"{detail_path}/fit-ap-controller", params=scope, headers=headers, json=payload)
+        assert result.status_code == 200, result.text
+        assert (result.json()["device_id"], result.json()["ac_id"]) == (ap, target)
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap,)).fetchone() == (target,)
+        assert db.execute(
+            "SELECT a.role,a.address FROM management_address_periods p JOIN management_addresses a USING(address_id) "
+            "WHERE a.device_id=? AND p.closed_at_ns IS NOT NULL ORDER BY a.role", (target,),
+        ).fetchall() == sorted(old.items())
 
 
 def test_reattaching_the_original_ac_refuses_an_old_confirmation(admitted):

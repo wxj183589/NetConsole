@@ -5,6 +5,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _fit_ap_assignment_schema_present, read_fit_ap_assignment_periods,
 )
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
 def register_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac_primary,ac_backup):
@@ -51,10 +52,13 @@ def _require_assignment_targets(db, ap_id, ap_name, ap_org, ac_id, ac_name, ac_o
         "SELECT name,kind,org_id,retired FROM devices WHERE device_id=?", (require_id(ap_id),),
     ).fetchone() != (ap_name, "fit_ap", ap_org, 0):
         raise BatchScopeChanged("selected FIT-AP identity changed or retired")
+    active_address = active_management_address_filter(db)
     controller = db.execute(
-        """SELECT name,kind,org_id,retired,
-           (SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1),
-           (SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1)
+        f"""SELECT name,kind,org_id,retired,
+           (SELECT address FROM management_addresses a WHERE a.device_id=d.device_id AND a.role='PRIMARY'{active_address}
+            ORDER BY a.address_id LIMIT 1),
+           (SELECT address FROM management_addresses a WHERE a.device_id=d.device_id AND a.role='BACKUP'{active_address}
+            ORDER BY a.address_id LIMIT 1)
            FROM devices d WHERE device_id=?""", (require_id(ac_id),),
     ).fetchone()
     if controller != (ac_name, "ac", ac_org, 0, ac_primary, ac_backup):
