@@ -1,9 +1,17 @@
 """Native selected user terminal lifecycle; no real network or legacy UUID."""
+from pathlib import Path
+from subprocess import run
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from netconsole.backend.v2_product_runtime_terminal import NativeTerminalCredential, ProductRuntimeTerminal
+from netconsole.backend.v2_product_runtime_terminal import (
+    NativeTerminalCredential,
+    NativeTerminalSelection,
+    ProductRuntimeTerminal,
+    _transport,
+)
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
@@ -84,20 +92,45 @@ def test_native_terminal_integer_live_scope_replay_and_confirmed_cleanup(ordinar
     assert terminal.list_sessions()==[]
 
 
+def test_native_terminal_factory_does_not_import_legacy_transport_dependencies():
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netconsole.services import terminal_transport_io
+legacy = {
+    'netconsole.core.database',
+    'netconsole.services.host_key_manager',
+    'netconsole.services.site_ssh_relay',
+    'netconsole.services.terminal_transports',
+    'netconsole.services.netmiko_connection',
+}
+assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+from netconsole.backend.v2_product_runtime_terminal import NativeTerminalCredential, NativeTerminalSelection, _transport
+already_loaded = legacy.intersection(sys.modules)
+for protocol, expected in (('SSH', terminal_transport_io.NativeDirectSshInteractiveTransport),
+                           ('TELNET', terminal_transport_io.NativeDirectTelnetInteractiveTransport)):
+    selected = NativeTerminalSelection(4, 8, 'BACKUP', '192.0.2.10', protocol)
+    transport = _transport(selected, NativeTerminalCredential(2200, 'fixture', 'synthetic'))
+    assert type(transport) is expected
+    assert (transport.target.host, transport.target.port, transport.encoding) == ('192.0.2.10', 2200, 'gb2312')
+assert legacy.intersection(sys.modules) == already_loaded, legacy.intersection(sys.modules) - already_loaded
+"""
+    source = Path(__file__).resolve().parents[1] / "src"
+    result = run([sys.executable, "-c", script, str(source)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("protocol",["SSH","TELNET"])
 def test_native_direct_transport_real_localhost_shell_and_release(protocol):
-    from netconsole.services.netmiko_connection import ConnectionTarget
-    from netconsole.services.terminal_transports import NativeDirectSshInteractiveTransport, NativeDirectTelnetInteractiveTransport
     from test_terminal_transports import _start_ssh_server, _start_telnet_server, _wait_for_output
     if protocol=="SSH":
         port, server, received, thread=_start_ssh_server()
-        transport_type=NativeDirectSshInteractiveTransport
         prompt="<LAB-SW>"
     else:
         port, received, thread=_start_telnet_server()
-        transport_type=NativeDirectTelnetInteractiveTransport
         prompt="<LAB-TELNET>"
-    transport=transport_type(ConnectionTarget(protocol,"hp_comware","127.0.0.1",port,"operator","secret"))
+    selected = NativeTerminalSelection(4, 8, "BACKUP", "127.0.0.1", protocol)
+    transport = _transport(selected, NativeTerminalCredential(port, "operator", "secret"))
     try:
         transport.connect(120,32)
         assert transport.target.password=="" and transport.target.username==""
@@ -113,6 +146,49 @@ def test_native_direct_transport_real_localhost_shell_and_release(protocol):
         thread.join(timeout=4)
     assert not thread.is_alive()
     assert b"system-view" in b"".join(received)
+
+
+def test_native_ssh_preserves_host_key_rejection_and_clears_credentials(monkeypatch):
+    import paramiko
+    from netconsole.services import terminal_transport_io as terminal_io
+
+    sock = SimpleNamespace(closed=False)
+    sock.shutdown = lambda _how: None
+    sock.close = lambda: setattr(sock, "closed", True)
+    sock.fileno = lambda: -1 if sock.closed else 42
+    received = SimpleNamespace(get_base64=lambda: "received-fixture-key")
+    expected = SimpleNamespace(get_base64=lambda: "expected-fixture-key")
+    rejected_key = paramiko.BadHostKeyException("192.0.2.10", received, expected)
+
+    class RefusingClient:
+        closed = False
+
+        def set_missing_host_key_policy(self, policy):
+            assert isinstance(policy, paramiko.AutoAddPolicy)
+
+        def connect(self, **kwargs):
+            assert (kwargs["hostname"], kwargs["port"], kwargs["sock"]) == ("192.0.2.10", 2200, sock)
+            assert (kwargs["username"], kwargs["password"]) == ("fixture", "synthetic")
+            assert kwargs["look_for_keys"] is kwargs["allow_agent"] is False
+            raise rejected_key
+
+        def get_transport(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    client = RefusingClient()
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: client)
+    monkeypatch.setattr(terminal_io.socket, "create_connection", lambda *_args, **_kwargs: sock)
+    monkeypatch.setattr(terminal_io, "_enable_tcp_keepalive", lambda _sock: None)
+    selected = NativeTerminalSelection(4, 8, "BACKUP", "192.0.2.10", "SSH")
+    transport = _transport(selected, NativeTerminalCredential(2200, "fixture", "synthetic"))
+    with pytest.raises(paramiko.BadHostKeyException) as rejected:
+        transport.connect(120, 32)
+    assert rejected.value is rejected_key
+    assert sock.closed and client.closed
+    assert transport.target.username == transport.target.password == ""
 
 
 def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary,monkeypatch):
