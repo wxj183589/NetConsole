@@ -410,6 +410,27 @@ def test_transceiver_parser_extracts_model_serial_and_power():
     assert merged[0]["tx_power"] == "-2.85 dBm"
 
 
+def test_transceiver_merge_preserves_explicit_zero_measurements():
+    [merged] = merge_transceiver_data(
+        [
+            {
+                "interface_name": "GigabitEthernet2/0/1",
+                "bias_current": 0.0,
+                "rx_power": 0,
+                "module_present": False,
+                "empty_field": "",
+                "missing_field": None,
+            }
+        ]
+    )
+
+    assert merged["bias_current"] == 0.0
+    assert merged["rx_power"] == 0
+    assert merged["module_present"] is False
+    assert "empty_field" not in merged
+    assert "missing_field" not in merged
+
+
 def test_transceiver_diagnosis_parser_extracts_h3c_table_values_and_thresholds():
     parsed = parse_transceiver_diagnosis(
         """

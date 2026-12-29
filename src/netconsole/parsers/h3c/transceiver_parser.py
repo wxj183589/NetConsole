@@ -130,7 +130,12 @@ def merge_transceiver_data(*sources: list[dict[str, object | None]]) -> list[dic
             name = normalize_interface(str(item.get("interface_name") or ""))
             if not name:
                 continue
-            merged.setdefault(name, {"interface_name": name}).update({key: value for key, value in item.items() if value})
+            # ``0`` is a valid optical measurement (for example a zero bias
+            # current or an explicit threshold).  Filter only missing/blank
+            # values so normalized numeric data is not silently discarded.
+            merged.setdefault(name, {"interface_name": name}).update(
+                {key: value for key, value in item.items() if value is not None and value != ""}
+            )
     return list(merged.values())
 
 
