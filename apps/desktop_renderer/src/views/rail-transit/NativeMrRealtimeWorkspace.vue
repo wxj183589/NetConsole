@@ -26,8 +26,11 @@ const onlineSessionId=ref(''),onlineSession=ref<OnlineMrSessionPage>(),sessionEv
 const onlineGroup=ref<OnlineMrGroup>()
 const sessionLoading=ref(false),sessionError=ref(''),failedRoundSaving=ref(false),failedRoundSaveNotice=ref('')
 const failedRoundPreviewLimit=64*1024
-const failedRoundPreview=ref<{round:OnlineMrSessionRound;state:'loading'|'error'}|
-  {round:OnlineMrSessionRound;state:'ready';text:string;truncated:boolean}>()
+const failedRoundPreview=ref<{
+  round:OnlineMrSessionRound
+  state:'loading'|'error'|'ready'
+  verified?:{text:string;truncated:boolean}
+}>()
 const sessionHistory=ref<OnlineMrSessionHistoryPage>(),sessionHistoryLoading=ref(false),sessionHistoryError=ref('')
 const sessionDate=(ns:string)=>new Date(Number(BigInt(ns)/1_000_000n)).toLocaleString()
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
@@ -157,6 +160,8 @@ async function readConfirmedFailedRound(round:OnlineMrSessionRound){
   const page=onlineSession.value,binding=scope()
   if(!page||!binding||!hasFailedRoundRaw(round)||!page.items.includes(round)||
     page.site_id!==binding.siteId||page.launch_id!==binding.launchId)return
+  const previous=failedRoundPreview.value
+  const verified=previous?.round===round?previous.verified:undefined
   clearFailedRoundPreview()
   sessionEvidence.value=undefined
   const pending=failedRoundPreviewRequest=new AbortController()
@@ -165,7 +170,7 @@ async function readConfirmedFailedRound(round:OnlineMrSessionRound){
     return failedRoundPreviewRequest===pending&&!pending.signal.aborted&&onlineSession.value===page&&
       active?.siteId===binding.siteId&&active.launchId===binding.launchId
   }
-  failedRoundPreview.value={round,state:'loading'}
+  failedRoundPreview.value={round,state:'loading',verified}
   try{
     const raw=await getV2PersistedTaskRawEvidence(binding,round.task_id,round.session_id,round.raw_receipt_sha256,pending.signal)
     if(!current())return
@@ -173,8 +178,8 @@ async function readConfirmedFailedRound(round:OnlineMrSessionRound){
     const prefix=raw.subarray(0,failedRoundPreviewLimit)
     const lastNewline=truncated?prefix.lastIndexOf(10):-1
     const text=decodeV2HistoryRawText(lastNewline>0?prefix.subarray(0,lastNewline+1):prefix)
-    failedRoundPreview.value={round,state:'ready',text,truncated}
-  }catch{if(current())failedRoundPreview.value={round,state:'error'}}
+    failedRoundPreview.value={round,state:'ready',verified:{text,truncated}}
+  }catch{if(current())failedRoundPreview.value={round,state:'error',verified}}
   finally{if(failedRoundPreviewRequest===pending)failedRoundPreviewRequest=undefined}
 }
 async function saveConfirmedFailedRound(round:OnlineMrSessionRound){
@@ -395,10 +400,12 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
           </template>
           <div v-if="failedRoundPreview?.round===round" class="failed-round-raw">
             <p v-if="failedRoundPreview.state==='loading'" role="status">正在核对原始回显</p>
-            <p v-else-if="failedRoundPreview.state==='error'" role="alert">原始回显核证失败，请重试。</p>
-            <template v-else-if="failedRoundPreview.state==='ready'">
-              <p v-if="failedRoundPreview.truncated">仅显示前 64 KiB 内的回显，可保存完整 Raw。</p>
-              <pre data-testid="online-mr-failed-raw-preview">{{failedRoundPreview.text}}</pre>
+            <p v-else-if="failedRoundPreview.state==='error'" role="alert">{{failedRoundPreview.verified
+              ? '本次读取失败，仍显示上次已核验的原始回显。请重试。'
+              : '原始回显核证失败，请重试。'}}</p>
+            <template v-if="failedRoundPreview.verified">
+              <p v-if="failedRoundPreview.verified.truncated">仅显示前 64 KiB 内的回显，可保存完整 Raw。</p>
+              <pre data-testid="online-mr-failed-raw-preview">{{failedRoundPreview.verified.text}}</pre>
             </template>
           </div>
         </div>

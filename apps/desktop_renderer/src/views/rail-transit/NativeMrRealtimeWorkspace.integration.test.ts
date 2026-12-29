@@ -224,6 +224,11 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
     expect(archive.get('[data-testid="online-mr-failed-raw-preview"]').text()).not.toContain('末尾原文')
     expect(archive.text()).toContain('仅显示前 64 KiB')
     expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
+    fetchRaw.mockRejectedValueOnce(new Error('temporary Raw read failure'))
+    await readRaw.trigger('click');await flushPromises()
+    await vi.waitFor(()=>expect(archive.text()).toContain('本次读取失败，仍显示上次已核验的原始回显'))
+    expect(archive.get('[data-testid="online-mr-failed-raw-preview"]').text()).toContain('原始响应')
+    expect(archive.text()).toContain('仅显示前 64 KiB')
     m.download.mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
     const save=archive.get('[data-testid="online-mr-session-round-raw"]')
     await save.trigger('click');await flushPromises()
@@ -238,7 +243,8 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
     let resolveLate!:(response:Response)=>void
     fetchRaw.mockImplementationOnce(()=>new Promise<Response>(resolve=>{resolveLate=resolve}))
     await readRaw.trigger('click');await flushPromises()
-    const lateSignal=fetchRaw.mock.calls[2]![1].signal
+    expect(archive.get('[data-testid="online-mr-failed-raw-preview"]').text()).toContain('原始响应')
+    const lateSignal=fetchRaw.mock.calls.at(-1)![1].signal
     await historyItems[1].get('[data-testid="online-mr-session-history-open"]').trigger('click');await flushPromises()
     expect(lateSignal?.aborted).toBe(true)
     expect(archive.text()).toContain('MR 会话 538')
