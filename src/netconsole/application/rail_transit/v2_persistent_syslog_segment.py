@@ -153,17 +153,22 @@ def _held_segment(slot: TrustedPersistentSyslogSegment):
 
 
 def _pin_segment_directory(site, root, held, slot):
+    return _pin_run_directory(
+        site, root, held, slot.scope, slot.raw_layer_id, slot.run_directory_id,
+        forbidden={slot.reservation.guard_file_id, slot.raw_file_id, slot.receipt_file_id},
+    )
+
+
+def _pin_run_directory(site, root, held, scope, raw_layer_id, run_directory_id, *, forbidden):
     raw = site.directory / "raw"
     stream = raw / "syslog"
-    scope = slot.scope
     run = stream / f"run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}"
     _, raw_id = _pin_raw_object(root, raw, held, directory=True)
     _, stream_id = _pin_raw_object(root, stream, held, directory=True)
     _, run_id = _pin_raw_object(root, run, held, directory=True)
     if (
-        (raw_id, run_id) != (slot.raw_layer_id, slot.run_directory_id)
-        or stream_id in {raw_id, run_id, root.file_id, slot.reservation.guard_file_id,
-                         slot.raw_file_id, slot.receipt_file_id}
+        (raw_id, run_id) != (raw_layer_id, run_directory_id)
+        or stream_id in {raw_id, run_id, root.file_id, *forbidden}
     ):
         raise ValueError("Syslog Raw path differs from independent directory pins")
     return run
