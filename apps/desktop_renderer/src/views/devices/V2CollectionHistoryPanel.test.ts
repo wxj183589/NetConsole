@@ -1233,7 +1233,7 @@ it('shows scoped native historical optical values and exact continuation without
   await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
   await flushPromises()
   expect(wrapper.text()).toContain('temporary optical read error')
-  expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('-7.55')
+  expect(wrapper.get('[aria-label="本机光衰历史"]').text()).toContain('-7.55')
   await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
   await flushPromises()
   expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
