@@ -24,6 +24,102 @@ from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
 
 
+@pytest.mark.parametrize(("during_claim", "busy", "shutdown"), [
+    pytest.param(False, False, False, id="before-claim"),
+    pytest.param(True, False, False, id="after-claim"),
+    pytest.param(False, True, False, id="before-claim-sqlite-busy"),
+    pytest.param(False, True, True, id="shutdown-before-claim-sqlite-busy"),
+])
+def test_direct_quick_ping_stop_settles_original_prelaunch_task(monkeypatch, tmp_path, enrolled, during_claim, busy, shutdown):
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    paused, stopped, resume = Event(), Event(), Event()
+    seam = "_claim_dispatch_under_held_pins" if during_claim else "_publish_pair"
+    prelaunch = getattr(runner, seam)
+    request_stop = runner._BoundedQuickPingOwner.request_stop
+
+    def pause_after_prelaunch(*args):
+        result = prelaunch(*args)
+        if not paused.is_set():
+            paused.set()
+            assert resume.wait(5)
+        return result
+
+    def observe_stop(owner):
+        result = request_stop(owner)
+        stopped.set()
+        return result
+
+    def spawn(*_args):
+        pytest.fail("Quick Ping must not spawn a child after a prelaunch stop")
+
+    monkeypatch.setattr(runner, seam, pause_after_prelaunch)
+    monkeypatch.setattr(runner._BoundedQuickPingOwner, "request_stop", observe_stop)
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    selection = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool, closing(
+        sqlite3.connect(leaf / "tasks.sqlite3"),
+    ) as db:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
+        start = pool.submit(client.post, base + "quick-ping/start", params=scope, headers=headers, json=selection)
+        try:
+            assert paused.wait(5), "Quick Ping prelaunch did not start"
+            running = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
+            identity = {key: running[key] for key in ("task_id", "session_id")}
+            task, session = int(identity["task_id"]), int(identity["session_id"])
+            if busy:
+                db.execute("BEGIN IMMEDIATE")
+            if shutdown:
+                assert app.state.probe_owned_shutdown() == "pending"
+            else:
+                stop = pool.submit(client.post, base + "quick-ping/stop", params=scope, headers=headers)
+            assert stopped.wait(5), "native owner did not receive the stop request"
+        finally:
+            resume.set()
+
+        result = start.result(timeout=5)
+        assert result.status_code == (503 if busy else 200), result.text
+        if not shutdown:
+            result = stop.result(timeout=5)
+            assert result.status_code == 200, result.text
+            assert result.json()["status"] == ("drain_unconfirmed" if busy else "cancelled")
+        if busy:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == ("ADMITTED",)
+            db.rollback()
+            if shutdown:
+                assert app.state.probe_owned_shutdown() == "closed"
+            else:
+                result = client.post(base + "quick-ping/stop", params=scope, headers=headers)
+                assert result.status_code == 200, result.text
+                assert result.json()["status"] == "cancelled"
+
+        outcome = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
+        assert outcome["status"] == "cancelled" and outcome["raw_records"] == 0
+        assert {key: outcome[key] for key in identity} == identity
+        persisted = "CANCELLED" if during_claim else "PREPARATION_ABANDONED"
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == (persisted,)
+        assert db.execute(
+            "SELECT task_id,session_id FROM quick_ping_admissions JOIN sessions USING (session_id)",
+        ).fetchall() == [(task, session)]
+        assert db.execute("SELECT session_id FROM sessions WHERE task_id=?", (task,)).fetchall() == [(session,)]
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as history:
+            assert history.execute("SELECT outcome FROM collection_history_index WHERE task_id=?", (task,)).fetchall() == (
+                [("CANCELLED",)] if during_claim else []
+            )
+        assert owned.collector_guard_drained
+
+
 @pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
     pytest.param(False, False, False, id="raw-preflight-exact-task-stop"),
     pytest.param(True, False, False, id="dispatch-claim-exact-task-stop"),

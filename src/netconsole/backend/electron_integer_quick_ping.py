@@ -14,8 +14,9 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
     IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    PublishedQuickPingCompletion, TrustedQuickPingFactsApproval,
-    _is_sqlite_busy, finish_stopped_quick_ping, publish_verified_quick_ping_completion,
+    PublishedQuickPingCompletion, TrustedQuickPingFactsApproval, TrustedQuickPingPreparationApproval,
+    _is_sqlite_busy, abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping,
+    publish_verified_quick_ping_completion,
     read_published_quick_ping_facts,
     require_ready_quick_ping_facts,
 )
@@ -46,13 +47,22 @@ class IntegerQuickPingDesktopApplication:
     def __init__(
         self, approval: TrustedQuickPingFactsApproval, *,
         completion_writer: Callable[[PublishedQuickPingCompletion], bool] | None = None,
+        preparation: TrustedQuickPingPreparationApproval | None = None,
     ):
         if runtime_mode() is not RuntimeMode.DESKTOP:
             raise ValueError("formal integer Quick Ping requires RuntimeMode.DESKTOP")
         if type(approval) is not TrustedQuickPingFactsApproval:
             raise ValueError("formal integer Quick Ping approval is required")
+        if preparation is not None and (
+            type(preparation) is not TrustedQuickPingPreparationApproval
+            or preparation.scope != approval.start.scope
+            or preparation.approved_address != approval.start.approved_address
+            or preparation.history_file_id != approval.history_file_id
+        ):
+            raise ValueError("Quick Ping preparation differs from its exact execution approval")
         self._approval = approval
         self._completion_writer = completion_writer
+        self._preparation = preparation
         self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
         self._run = None
         self._pending_stop: QuickPingStopped | None = None
@@ -73,7 +83,7 @@ class IntegerQuickPingDesktopApplication:
             except QuickPingStopped as stopped:
                 if finalize_stop:
                     try:
-                        finish_stopped_quick_ping(self._approval, stopped)
+                        self._finalize_stop(stopped)
                     except OperationalError as error:
                         if _is_sqlite_busy(error):
                             self._pending_stop = stopped
@@ -83,13 +93,20 @@ class IntegerQuickPingDesktopApplication:
             self._approval, self._run, current_launch_id=self._approval.launch_id,
         )
 
+    def _finalize_stop(self, stopped: QuickPingStopped, *, retry: bool = False) -> None:
+        start = self._approval.start
+        if self._preparation is not None and stopped.confirms_unclaimed_start(start):
+            abandon_persistent_quick_ping_preparation(self._preparation, start.approved_admission)
+        else:
+            finish_stopped_quick_ping(self._approval, stopped, retry=retry)
+
     def retry_stop_finalization(self) -> bool:
         """Finish only this application's retained owner-confirmed stop."""
         if self._pending_stop is None:
             self._pending_stop = self.take_recovered_stop()
         if self._pending_stop is None:
             return False
-        finish_stopped_quick_ping(self._approval, self._pending_stop, retry=True)
+        self._finalize_stop(self._pending_stop, retry=True)
         self._pending_stop = None
         return True
 

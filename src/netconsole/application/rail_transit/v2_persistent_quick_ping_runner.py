@@ -135,7 +135,9 @@ class _BoundedQuickPingOwner:
                 message = "Quick Ping stopped before native capture started"
                 if claim is not None:
                     raise _confirmed_stop(message, claim, ())
-                raise QuickPingStopped(message)
+                stopped = QuickPingStopped(message)
+                stopped._unclaimed_start = self._approval
+                raise stopped
 
     def release_after_confirmed_exit(self) -> bool:
         if self._held is None:
@@ -264,3 +266,7 @@ class QuickPingStopped(RuntimeError):
     def __init__(self, message: str):
         super().__init__(message)
         self._dispatch: _StoppedQuickPingDispatch | None = None
+        self._unclaimed_start: TrustedQuickPingDispatchApproval | None = None
+
+    def confirms_unclaimed_start(self, approval: TrustedQuickPingDispatchApproval) -> bool:
+        return self._unclaimed_start is approval

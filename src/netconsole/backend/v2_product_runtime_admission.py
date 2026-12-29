@@ -412,6 +412,7 @@ class ProductRuntimeAdmission:
             slots = provision_persistent_quick_ping_raw(dispatch, approved_raw_layer_id=p.raw_layer_id, slot_count=4)
             return IntegerQuickPingDesktopApplication(
                 TrustedQuickPingFactsApproval(dispatch, self.launch_id, p.history_file_id, slots),
+                preparation=preparation,
             )
         except BaseException:
             # Preserve partial Raw and consumed integer IDs, never silently retry.
