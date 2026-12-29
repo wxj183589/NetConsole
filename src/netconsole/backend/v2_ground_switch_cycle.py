@@ -95,10 +95,10 @@ class GroundSwitchCycle:
     def begin_ac_round(self, batch_id, *, activation_sha256):
         self._cycle.begin_ac_round(batch_id, activation_sha256=activation_sha256)
 
-    def run_round(self, *, ac_batch_id=None):
+    def run_round(self, *, ac_batch_id=None, confirm_listener=None):
         """Provide a round result for the existing Ground continuation."""
         try:
-            evidence = self._cycle.run_round(ac_batch_id=ac_batch_id)
+            evidence = self._cycle.run_round(ac_batch_id=ac_batch_id, confirm_listener=confirm_listener)
         except (CatalogCollectionNotStarted, OSError, RuntimeError, ValueError, DatabaseError):
             return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], SWITCH_ROUND_UNCONFIRMED
         result, fault = self._confirmed_round_result(_wire_evidence(evidence))

@@ -12,10 +12,12 @@ from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
-    TrustedPersistentSyslogHistory, read_held_closed_syslog_rows, read_held_closed_syslog_raw,
+    TrustedPersistentSyslogHistory, _verify_closed_marker, read_held_closed_syslog_rows, read_held_closed_syslog_raw,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
-from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _pin_segment_directory, _read_held_segment_evidence
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
+    _canonical, _pin_run_directory, _pin_segment_directory, _read_held_segment_evidence,
+)
 from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, _runtime_syslog_proof_prefix
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
@@ -116,6 +118,35 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     closed = _read_runtime_close(runtime, evidence, allocation)
     source = (allocation["source_id"], allocation["generation_id"])
     return (evidence, closed, source) if include_source else (evidence, closed)
+
+
+def _require_resident_syslog_owner(allocation, owner):
+    if (allocation["schema"] != 2 or (allocation["launch_id"], allocation["revision"],
+            allocation["source_id"], allocation["generation_id"]) != (
+                owner["launch_id"], owner["syslog_revision"], str(owner["source_id"]), str(owner["generation_id"]),
+            )):
+        raise PermissionError("Syslog allocation differs from the resident plan owner")
+
+
+def require_resident_syslog_allocation(runtime, site, control, held, owner):
+    allocation = _read_runtime_allocation(runtime, control, held, site, owner["switch_syslog_run_id"])
+    _require_resident_syslog_owner(allocation, owner)
+    receipt = runtime.static_receipt
+    if (allocation["ready_marker_sha256"], allocation["static_snapshot_sha256"]) != (
+            receipt.ready_marker_sha256, receipt.static_snapshot_sha256):
+        raise PermissionError("resident Syslog allocation differs from the current Static receipt")
+
+
+def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner):
+    run_id = owner["switch_syslog_run_id"]
+    evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
+    _require_resident_syslog_owner(allocation, owner)
+    closed = _read_runtime_close(runtime, evidence, allocation)
+    pins = runtime.pins
+    scope = IntegerSyslogRawAdmission(site.site_id, run_id, run_id, run_id)
+    run = _pin_run_directory(site, root, data_held, scope, pins.raw_layer_id, closed.run_directory_id,
+                             forbidden={pins.reservation.guard_file_id, closed.marker_file_id})
+    _verify_closed_marker(root, run, data_held, scope, owner["syslog_revision"], closed)
 
 
 _ABANDONED_SEGMENT_BUDGET=128

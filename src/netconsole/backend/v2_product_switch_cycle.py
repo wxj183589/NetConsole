@@ -83,6 +83,7 @@ class SwitchCollectionCycle:
         self._origin_runtime = None
         self._origin = None
         self._pending_ac_batch_id = None
+        self._listener_confirmed = True
 
     @property
     def devices(self):
@@ -141,7 +142,7 @@ class SwitchCollectionCycle:
             )
             self._round_number = self._origin.rounds_started
 
-    def run_round(self, *, ac_batch_id=None) -> tuple[ParentChildEvidence, ...]:
+    def run_round(self, *, ac_batch_id=None, confirm_listener=None) -> tuple[ParentChildEvidence, ...]:
         """Return terminal evidence in target order and keep the reservation between rounds."""
         with self._lock:
             self._require_available_round()
@@ -150,6 +151,7 @@ class SwitchCollectionCycle:
             self._pending_ac_batch_id = None
             self._running = True
             self._last_round_evidence = ()
+            self._listener_confirmed = confirm_listener is None
         try:
             if self._origin is None:
                 self._round_number += 1
@@ -174,7 +176,10 @@ class SwitchCollectionCycle:
                         if dispatch_error is not None:
                             raise dispatch_error from readback_error
                         raise
+            if confirm_listener is not None and not confirm_listener():
+                raise PermissionError("Ground switch round lacks its live Syslog listener")
             with self._lock:
+                self._listener_confirmed = True
                 self._confirm_origin_round()
             return self.last_round_evidence
         finally:
@@ -184,7 +189,7 @@ class SwitchCollectionCycle:
     def _confirm_origin_round(self):
         origin = self._origin
         evidence = self._last_round_evidence
-        if (origin is None or origin.rounds_started == origin.rounds_completed
+        if (not self._listener_confirmed or origin is None or origin.rounds_started == origin.rounds_completed
                 or len(evidence) != len(origin.targets) or any(item.outcome != "OBSERVED" for item in evidence)):
             return
         with self._origin_runtime.hold_site() as (site, _, __):

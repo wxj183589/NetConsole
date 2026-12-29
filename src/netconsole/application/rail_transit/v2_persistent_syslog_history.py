@@ -139,12 +139,12 @@ def _published(rows, events) -> tuple[PublishedSyslogFact, ...]:
     ) for row, event in zip(rows, events, strict=True))
 
 
-def _verify_closed_marker(root, run, held, slot, closed):
+def _verify_closed_marker(root, run, held, scope, revision, closed):
     marker, marker_id = _pin_raw_object(root, run / _CLOSE_FILE, held)
     marker_bytes = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _CLOSE_LIMIT))
     if (
         marker_id != closed.marker_file_id or sha256(marker_bytes).hexdigest() != closed.marker_sha256
-        or marker_bytes != _close_payload(slot.scope, slot.settings_revision, slot.run_directory_id,
+        or marker_bytes != _close_payload(scope, revision, closed.run_directory_id,
                                           closed.segments, closed.records, closed.chain_sha256)
     ):
         raise ValueError("Syslog run is not the independently approved closed run")
@@ -162,7 +162,7 @@ def _read_held_closed_syslog_segment(site,root,held,approval):
     ):
         raise PermissionError("Syslog held root differs from independent evidence")
     run = _pin_segment_directory(site, root, held, slot)
-    _verify_closed_marker(root, run, held, slot, closed)
+    _verify_closed_marker(root, run, held, slot.scope, slot.settings_revision, closed)
     verified, payload, receipt = _read_held_segment_evidence(root, run, held, slot, seal)
     if not site.active():
         raise PermissionError("Syslog History lease ended")
@@ -229,7 +229,7 @@ def _held_projection_group(approvals, *, writer: bool, include_raw: bool = False
         if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise ValueError("Syslog History root differs from operator receipt")
         run = _pin_segment_directory(site, root, held, slot)
-        _verify_closed_marker(root, run, held, slot, closed)
+        _verify_closed_marker(root, run, held, slot.scope, slot.settings_revision, closed)
 
         with site.transaction_guard():
             history = site.directory / "history.sqlite3"

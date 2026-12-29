@@ -66,7 +66,7 @@ from netconsole.backend.v2_persistent_history_index import (
 )
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, install_runtime_syslog_settings_route
-from netconsole.core.v2_unattended_plan_contract import is_unattended_switch_ac_plan
+from netconsole.core.v2_unattended_plan_contract import is_unattended_switch_ac_plan, is_unattended_switch_syslog_plan
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, VerifiedQuickPingPriorHistory, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
@@ -3579,8 +3579,12 @@ def open_v2_persistent_catalog(
                 if raw_scope is None or (raw_scope.run_id,raw_scope.session_id)!=(selected,session):
                     raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
                 resident_run = resident_syslog_only_scope == (application, raw_scope)
-                if resident_run and (aggregate_start_lock.locked() or not request_resident_stop_locked()
-                                     or resident_stop_pending is None):
+                owned_cycle_run = cycle_syslog_scope == (application, raw_scope)
+                # An explicit stop of the bound listener must also fence cold renewal of its plan.
+                if ((resident_run and (aggregate_start_lock.locked() or not request_resident_stop_locked()
+                                       or resident_stop_pending is None))
+                        or (owned_cycle_run and (aggregate_start_lock.locked()
+                            or not request_resident_stop_locked(switch_syslog_run_id=selected)))):
                     response.status_code = 202
                     return {"site_id": encode_id(site.site_id), "launch_id": launch_id, "run_id": encode_id(selected),
                             "session_id": encode_id(session), "drain": "DRAIN_PENDING", "archive_confirmed": False}
@@ -4106,6 +4110,8 @@ def open_v2_persistent_catalog(
                             if ground_syslog_scope == (retained_instance, retained_scope):
                                 cycle_syslog_scope = ground_syslog_scope
                             else:
+                                if resident_recovery is not None and is_unattended_switch_syslog_plan(resident_recovery.plan):
+                                    raise HTTPException(409, "resident Switch and Syslog requires its own listener", headers=_NO_STORE)
                                 cycle_syslog_external = True
 
                 with live_targets_lock:
@@ -4218,6 +4224,13 @@ def open_v2_persistent_catalog(
 
                 resident_active = None
 
+                def append_resident_active(*, switch_syslog_run_id=None):
+                    return runtime_admission.append_resident_plan_event(
+                        "ACTIVE", plan=resident_intent.plan, syslog_revision=resident_intent.syslog_revision,
+                        source_id=resident_intent.source_id, generation_id=resident_intent.generation_id,
+                        prior=resident_intent, switch_syslog_run_id=switch_syslog_run_id,
+                    )
+
                 def activate_resident_intent():
                     nonlocal resident_active
                     successful = any(result["status"] in {"QUEUED", "ACCEPTED", "RETAINED", "RETAINED_PARTIAL", "PARTIAL"}
@@ -4226,11 +4239,18 @@ def open_v2_persistent_catalog(
                     if not successful or uncertain:
                         return False
                     try:
-                        resident_active = runtime_admission.append_resident_plan_event(
-                            "ACTIVE", plan=resident_intent.plan, syslog_revision=resident_intent.syslog_revision,
-                            source_id=resident_intent.source_id, generation_id=resident_intent.generation_id,
-                            prior=resident_intent,
-                        )
+                        if is_unattended_switch_syslog_plan(resident_intent.plan) and not cycle_syslog_external:
+                            with syslog_lock:
+                                if cycle_syslog_scope is None or cycle_syslog_scope != ground_syslog_scope:
+                                    raise PermissionError("resident Switch and Syslog lacks its exact owned listener")
+                                application, scope = cycle_syslog_scope
+                                if (application is not syslog_application or application.current_scope != scope
+                                        or syslog_stopping.is_set() or verified_live_syslog(application) is None
+                                        or (scope.session_id, scope.raw_stream_id) != (scope.run_id, scope.run_id)):
+                                    raise PermissionError("resident Switch and Syslog listener changed before activation")
+                                resident_active = append_resident_active(switch_syslog_run_id=scope.run_id)
+                        else:
+                            resident_active = append_resident_active()
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         results.append({"owner": "resident_plan", "status": "UNCONFIRMED"})
                         return False
@@ -4482,7 +4502,12 @@ def open_v2_persistent_catalog(
                             if status != "COMPLETED" and not round_stopping():
                                 fault = "AC_RESOURCE_ROUND_INCOMPLETE"
                         if switch_cycle is not None and fault is None and not round_stopping():
-                            switch_results, fault = switch_cycle.run_round(ac_batch_id=switch_ac_batch_id)
+                            confirm_listener = (lambda: syslog_runtime_fault() is None) if (
+                                resident_active is not None and resident_active.switch_syslog_run_id is not None
+                            ) else None
+                            switch_results, fault = switch_cycle.run_round(
+                                ac_batch_id=switch_ac_batch_id, confirm_listener=confirm_listener,
+                            )
                             outcomes.extend(switch_results)
                         # Keep the finite siblings' evidence, but a selected
                         # listener that never started makes this round ineligible
@@ -4804,7 +4829,7 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal ground_syslog_archive_confirmed
-            nonlocal resident_cycle_launch_id
+            nonlocal resident_cycle_launch_id, resident_stop_pending
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
             try:
@@ -4888,6 +4913,8 @@ def open_v2_persistent_catalog(
                             source_id=resident_stop.source_id, generation_id=resident_stop.generation_id,
                             prior=resident_stop,
                         )
+                        if resident_stop_pending == resident_stop:
+                            resident_stop_pending = None
                     if ac_cycle_owner is not None:
                         runtime_ac_resources.batch.release_cycle(ac_cycle_owner)
                     if switch_cycle is not None:
@@ -5021,12 +5048,16 @@ def open_v2_persistent_catalog(
             resident_recovery_fault = None
             return True
 
-        def request_resident_stop_locked() -> bool:
+        def request_resident_stop_locked(*, switch_syslog_run_id=None) -> bool:
             nonlocal resident_cycle_launch_id, resident_stop_pending, resident_uncertain_prior
             if (resident_stop_pending is None and runtime_admission is not None
                     and resident_cycle_launch_id is not None):
                 try:
                     resident = runtime_admission.read_resident_plan_intent()
+                    if switch_syslog_run_id is not None and (
+                        resident is None or resident.switch_syslog_run_id != switch_syslog_run_id
+                    ):
+                        return True
                     if resident is not None and (resident.launch_id == resident_cycle_launch_id or resident == resident_uncertain_prior):
                         prior = resident_uncertain_prior
                         if (prior is not None and resident != prior

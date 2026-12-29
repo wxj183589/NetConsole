@@ -17,6 +17,11 @@ def is_unattended_switch_ac_plan(plan):
             and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", "syslog_enabled")))
 
 
+def is_unattended_switch_syslog_plan(plan):
+    return (plan.get("period_seconds") is not None and bool(plan.get(SWITCH_PLAN_FIELD) and plan.get("syslog_enabled"))
+            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD)))
+
+
 def validate_unattended_ac_target(target):
     if type(target) is not dict or set(target) != {"device_id", "address_id", "role", "address"}:
         raise ValueError("unattended AC requires an exact management endpoint")
