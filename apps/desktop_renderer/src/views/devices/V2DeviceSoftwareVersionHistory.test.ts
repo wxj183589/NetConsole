@@ -94,7 +94,7 @@ describe('device software version History', () => {
     expect(wrapper.text()).toContain('History temporarily unavailable')
   })
 
-  it('retains the same task Raw preview when a replay retry fails', async () => {
+  it.each([false, true])('retains same-task Raw on replay failure (History refresh failed: %s)', async historyFailed => {
     const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
     wrappers.push(wrapper)
     await flushPromises()
@@ -104,12 +104,66 @@ describe('device software version History', () => {
     const preview = wrapper.get('[data-testid="device-software-version-raw-preview"]').text()
     expect(preview).toContain('Comware 7.1.070')
 
+    if (historyFailed) {
+      vi.mocked(getDeviceSoftwareVersionHistory).mockReset()
+        .mockRejectedValueOnce(new Error('History temporarily unavailable'))
+      await wrapper.get('header button').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toBe('History temporarily unavailable')
+      expect(wrapper.get('[data-testid="device-software-version-raw-preview"]').text()).toBe(preview)
+    }
+
     vi.mocked(replayDeviceSoftwareVersionRaw).mockRejectedValueOnce(new Error('Raw temporarily unavailable'))
     await wrapper.get('[data-testid="software-version-raw-replay-' + first.task_id + '"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-testid="device-software-version-raw-preview"]').text()).toBe(preview)
     expect(wrapper.get('[role="alert"]').text()).toBe('Raw temporarily unavailable')
+
+    await wrapper.get('[data-testid="software-version-raw-replay-' + first.task_id + '"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="device-software-version-raw-preview"]').text()).toBe(preview)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('clears the previous task Raw when a different task replay fails', async () => {
+    const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
+    wrappers.push(wrapper)
+    await flushPromises()
+    await wrapper.get('[data-testid="device-software-version-history-next"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="software-version-raw-replay-' + first.task_id + '"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-software-version-raw-preview"]').exists()).toBe(true)
+
+    vi.mocked(replayDeviceSoftwareVersionRaw).mockRejectedValueOnce(new Error('Another task Raw unavailable'))
+    await wrapper.get('[data-testid="software-version-raw-replay-' + second.task_id + '"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-software-version-raw-preview"]').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toBe('Another task Raw unavailable')
+  })
+
+  it('clears the previous site Raw even when the new site has the same task ID', async () => {
+    const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
+    wrappers.push(wrapper)
+    await flushPromises()
+    const replayButton = '[data-testid="software-version-raw-replay-' + first.task_id + '"]'
+    await wrapper.get(replayButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-software-version-raw-preview"]').exists()).toBe(true)
+
+    vi.mocked(getDeviceSoftwareVersionHistory).mockReset().mockResolvedValueOnce({
+      ...responseScope, site_id: '8', items: [{ ...first, site_id: '8' }], next_cursor: null,
+    })
+    await wrapper.setProps({ siteId: '8' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-software-version-raw-preview"]').exists()).toBe(false)
+
+    vi.mocked(replayDeviceSoftwareVersionRaw).mockRejectedValueOnce(new Error('New site Raw unavailable'))
+    await wrapper.get(replayButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-software-version-raw-preview"]').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toBe('New site Raw unavailable')
   })
 
   it('does not retain facts from a previous device when the replacement read fails', async () => {
