@@ -230,11 +230,16 @@ class _BoundedQuickPingOwner:
                     self._received = len(receipts)
             records_drained = True
         finally:
-            status = self._child.finish()
+            status = None
+            try:
+                status = self._child.finish()
+            finally:
+                if type(status) is not int:
+                    # A cleanup error can leave the original child and its Raw awaiting the next stop.
+                    with self._lock:
+                        if records_drained and self._stop_requested and stop_error is None:
+                            self._late_stop = _StoppedQuickPingDispatch(claim, tuple(receipts))
             if type(status) is not int:
-                with self._lock:
-                    if records_drained and self._stop_requested and stop_error is None:
-                        self._late_stop = _StoppedQuickPingDispatch(claim, tuple(receipts))
                 error = RuntimeError("Quick Ping child exit unconfirmed; reservation held")
                 if stop_error is not None:
                     raise error from stop_error
