@@ -2060,7 +2060,7 @@ def test_unattended_stop_waits_for_preflight_request_to_exit(monkeypatch, tmp_pa
         assert owned.collector_guard_drained
 
 
-def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, raw_only=False, target=(11, 22)):
+def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, raw_only=False, target=(11, 22), one_slot=False):
     import os
 
     with pytest.MonkeyPatch.context() as patch:
@@ -2071,6 +2071,8 @@ def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, r
             data = (b"not a Heartbeat Fact" if raw_only else
                     json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode())
             kwargs["persist_timed_output"](data, _STAMP, kwargs["timeout_ms"])
+            if one_slot:
+                os._exit(73)
             return iter(())
 
         def hard_exit(_site, _admission, **kwargs):
@@ -2079,7 +2081,10 @@ def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, r
             raise RuntimeError("test capture did not reach the verified Fact boundary")
 
         patch.setattr(adapter, "run_fping_v5_json", fping)
-        patch.setattr(adapter, "finish_collection_task", hard_exit)
+        if one_slot:
+            patch.setattr(runtime_hb, "_SLOT_COUNT", 1)
+        else:
+            patch.setattr(adapter, "finish_collection_task", hard_exit)
         application = runtime_hb.prepare_runtime_heartbeat(owned, *target)()
         application.start()
         Event().wait(10)
@@ -2291,6 +2296,133 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     assert tuple(run.parent.glob("run-*")) == (run,)
     assert {path.name: path.read_bytes() for path in run.iterdir()} == preserved
     assert {path.name: path.read_bytes() for path in control.iterdir()} == proofs
+
+
+@pytest.mark.parametrize("one_slot", [False, True], ids=["unfilled-window", "exhausted-window"])
+def test_heartbeat_successor_blocks_duplicate_fping_for_the_unconfirmed_device(monkeypatch, tmp_path, enrolled, one_slot):  # noqa: F811
+    import multiprocessing
+    import sqlite3
+    from contextlib import closing
+    from time import monotonic, sleep
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    reservation, _, guard, _, _ = enrolled
+    child = multiprocessing.get_context("spawn").Process(
+        target=_heartbeat_exit_after_capture_boundary,
+        args=(tmp_path, replace(reservation, enrollment=owned.enrollment), leaf, guard, False, (11, 22), one_slot),
+    )
+    child.start()
+    try:
+        child.join(15)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state,count(*) FROM tasks GROUP BY state ORDER BY state").fetchall() == (
+            [("RUNNING", 1)] if one_slot else [("COMPLETED", 1), ("DRAIN_UNCONFIRMED", 15)]
+        )
+    assert (run / "1.raw").read_bytes()
+    if not one_slot:
+        assert (run / "2.raw").read_bytes() == b""
+    assert len(list(control.glob("heartbeat-runtime-*-consumed.proof"))) == 1
+    unchanged = {path: path.read_bytes() for path in (*leaf.glob("*.sqlite3"), *run.iterdir(), *control.glob("*.proof"))}
+    launched = []
+    invoked = Event()
+
+    def fping(**kwargs):
+        launched.append(kwargs["target"])
+        invoked.set()
+        kwargs["process_observer"](_Child())
+        return iter(())
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(restarted.enrollment.site_id), "launch_id": restarted.launch_id}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token=token, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        for address_id in ("22", "21"):
+            rejected = client.post(base + "heartbeat/start", params=params, headers=headers,
+                                   json={"device_id": "11", "address_id": address_id})
+            if rejected.status_code == 202:
+                invoked.wait(2)
+            assert rejected.status_code == 503, (rejected.json(), launched)
+        assert not invoked.is_set()
+        assert tuple(run.parent.glob("run-*")) == (run,)
+        assert {path: path.read_bytes() for path in unchanged} == unchanged
+
+        batch = client.post(base + "unattended/start", params=params, headers=headers, json={
+            "quick_ping_targets": [], "syslog": False, "syslog_revision": None,
+            "heartbeat_targets": [{"device_id": "11", "address_id": "22"}, {"device_id": "33", "address_id": "23"}],
+        })
+        assert batch.status_code in (200, 202), batch.text
+        assert invoked.wait(2)
+        deadline = monotonic() + 3
+        while True:
+            rows = client.get(base + "unattended/status", params=params, headers=headers).json()["heartbeat_batch"]["items"]
+            blocked, sibling = rows
+            if (blocked["state"] == "UNCONFIRMED" and sibling["run_id"] is not None) or monotonic() >= deadline:
+                break
+            sleep(0.02)
+        assert blocked["state"] == "UNCONFIRMED" and blocked["run_id"] is None, rows
+        assert sibling["run_id"] is not None and launched == ["192.0.2.3"], rows
+        assert {path: path.read_bytes() for path in unchanged if path.suffix != ".sqlite3"} == {
+            path: data for path, data in unchanged.items() if path.suffix != ".sqlite3"
+        }
+
+
+@pytest.mark.parametrize("failed_capture", [False, True])
+def test_heartbeat_native_admission_rechecks_prepared_window_until_confirmed_exit(monkeypatch, tmp_path, enrolled, failed_capture):  # noqa: F811
+    owned, _, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    monkeypatch.setattr(runtime_hb, "_SLOT_COUNT", 2 if failed_capture else 1)
+    original = runtime_hb.prepare_runtime_heartbeat(owned, 11, 22)
+    prepared = runtime_hb.prepare_runtime_heartbeat(owned, 11, 21)
+
+    def durable(factory):
+        return adapter.NativeHeartbeatDurable(adapter.TrustedHeartbeatNativeRun(
+            factory.slots, 1000, 1000, 1000, factory._retain, factory._hold, factory._claim,
+            retain_task_binding=factory._retain_task_binding,
+        ))
+
+    active = durable(original)
+    active.admit(owned.enrollment.site_id, original.run_id, "127.0.0.1")
+    try:
+        payload = b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":2.25}}'
+        if failed_capture:
+            def fail_capture(*_args):
+                raise ValueError("injected capture failure")
+
+            monkeypatch.setattr(heartbeat, "publish_native_heartbeat_fact", fail_capture)
+            with pytest.raises(ValueError, match="injected capture failure"):
+                active.persist_raw_fact(payload, _STAMP, 1000)
+        else:
+            active.persist_raw_fact(payload, _STAMP, 1000)
+        assert [task["state"] for task in active.collection_tasks()] == (
+            ["FAILED", "RUNNING"] if failed_capture else ["RUNNING"]
+        )
+        with pytest.raises(RuntimeError, match="drain unconfirmed"):
+            durable(prepared).admit(owned.enrollment.site_id, prepared.run_id, prepared.slots[0].target)
+        assert len(list(control.glob("heartbeat-runtime-*-consumed.proof"))) == 1
+    finally:
+        active.close_after_confirmed_exit()
+    assert [task["state"] for task in active.collection_tasks()] == (
+        ["FAILED", "CANCELLED"] if failed_capture else ["COMPLETED"]
+    )
+    restarted = runtime_hb.prepare_runtime_heartbeat(owned, 11, 21)
+    next_window = durable(restarted)
+    next_window.admit(owned.enrollment.site_id, restarted.run_id, restarted.slots[0].target)
+    next_window.close_after_confirmed_exit()
 
 
 @pytest.mark.parametrize("locked_domain", ["tasks", "history"])
