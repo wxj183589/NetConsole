@@ -1758,6 +1758,74 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert retained.with_suffix(".receipt").read_bytes() == mesh.canonical_mr_mesh_receipt(
                 slot, payload, saved.item.observed_at_ns,
             )
+            if expected == "FAILED" and (switch or channel_busy):
+                from netconsole.backend.v2_product_tasks_history import (
+                    install_closed_task_summaries, install_persisted_task_history,
+                )
+
+                cold_launch = "e" * 32
+                cold_runtime = runtime.ProductRuntimeAdmission(selection, receipt, cold_launch)
+                cold = FastAPI()
+                cold.middleware("http")(desktop)
+                install_persisted_task_history(cold, view, cold_launch, cold_runtime)
+                closed = FastAPI()
+                closed.middleware("http")(desktop)
+                install_closed_task_summaries(closed, view, cold_launch)
+                raw_url = f"/api/v2/integer/tasks/history/{task_id}/raw"
+                raw_query = {
+                    "site_id": str(site.site_id), "requested_launch_id": cold_launch,
+                    "session_id": str(slot.session_id), "receipt_sha256": saved.item.raw_receipt_sha256,
+                }
+                history_url = "/api/v2/integer/tasks/history"
+                failed_query = {
+                    "site_id": str(site.site_id), "requested_launch_id": cold_launch,
+                    "operation": slot.operation, "state": "FAILED",
+                    "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id),
+                    "role": "BACKUP",
+                }
+                with TestClient(cold) as client, TestClient(closed) as closed_client:
+                    page = client.get(history_url, params=failed_query)
+                    assert page.status_code == 200, page.text
+                    row, = page.json()["items"]
+                    assert (row["task_id"], row["session_id"], row["outcome"], row["fact_count"],
+                            row["raw_receipt_sha256"]) == (
+                        task_id, slot.session_id, "FAILED", None, saved.item.raw_receipt_sha256,
+                    )
+                    for wrong_target in ({"role": "PRIMARY"}, {"address_id": str(slot.target.address_id + 1)}):
+                        result = client.get(history_url, params=failed_query | wrong_target)
+                        assert result.status_code == 200 and result.json()["items"] == [], result.text
+                    exact = client.get(raw_url, params=raw_query)
+                    assert exact.status_code == 200 and exact.content == payload, exact.text
+                    assert exact.headers["X-NetConsole-Raw-Receipt-SHA256"] == saved.item.raw_receipt_sha256
+                    closed_exact = closed_client.get(raw_url, params=raw_query)
+                    assert closed_exact.status_code == 200 and closed_exact.content == payload, closed_exact.text
+                    assert client.get(raw_url, params=raw_query | {"session_id": str(old_slot.session_id)}).status_code == 409
+                    assert client.get(raw_url, params=raw_query | {"receipt_sha256": "0" * 64}).status_code == 409
+                    for evidence_path in (retained, retained.with_suffix(".receipt")):
+                        original = evidence_path.read_bytes()
+                        try:
+                            with evidence_path.open("ab") as stream:
+                                stream.write(b" ")
+                            assert client.get(raw_url, params=raw_query).status_code == 409
+                        finally:
+                            evidence_path.write_bytes(original)
+                    with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+                        (confirmed_error,) = db.execute(
+                            "SELECT error_code FROM collection_admissions WHERE task_id=?", (task_id,),
+                        ).fetchone()
+                        db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?",
+                                   ("HOST_CLOSE_UNCONFIRMED", task_id))
+                    try:
+                        page = client.get(history_url, params=failed_query)
+                        assert page.status_code == 200, page.text
+                        assert page.json()["items"][0]["raw_receipt_sha256"] is None
+                        assert client.get(raw_url, params=raw_query).status_code == 409
+                        assert closed_client.get(raw_url, params=raw_query).status_code == 409
+                    finally:
+                        with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+                            db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?",
+                                       (confirmed_error, task_id))
+                assert host.calls == 1
             return
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
         assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]

@@ -28,6 +28,7 @@ _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HOST_CLOSE_CONFIRMED_PREFIX = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
+_FINITE_MR_RAW_OPERATIONS = frozenset({"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"})
 _NATIVE_SWITCH_RAW_DOMAINS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
 _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
@@ -1433,22 +1434,43 @@ def _require_confirmed_failed_online_mr_raw(db, item, error_code, *, raw, receip
 
 def _require_failed_online_mr_evidence(item, error_code, address, *, raw, receipt):
     """Verify native drain and Raw proof for an independently bound Online MR round."""
-    from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND
+    if item.operation != "MR_MESH_LINK" or type(address) is not str:
+        raise PermissionError("failed Online MR Raw requires its original Mesh-Link round")
+    _require_failed_mr_evidence(item, error_code, raw=raw, receipt=receipt, address=address)
 
-    if ((item.operation, item.outcome, item.fact_count) != ("MR_MESH_LINK", "FAILED", None)
-            or item.raw_locator != f"mr_mesh_link/session-{item.session_id}/1.raw"
+
+def _require_failed_mr_evidence(item, error_code, *, raw, receipt, address=None):
+    from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
+
+    if ((item.outcome, item.fact_count) != ("FAILED", None) or item.role not in _ROLES
             or not _is_confirmed_native_close(item.observed_at_ns, error_code)
             or sha256(receipt).hexdigest() != item.raw_receipt_sha256):
-        raise PermissionError("failed Online MR Raw requires the original native close confirmation")
+        raise PermissionError("failed MR Raw requires the original native close confirmation")
     metadata = json.loads(receipt)
     if not isinstance(metadata, dict):
-        raise PermissionError("failed Online MR Raw requires the original command receipt")
+        raise PermissionError("failed MR Raw requires the original command receipt")
     target = metadata.get("target")
     source = target.get("source") if isinstance(target, dict) else None
     if not isinstance(source, dict):
-        raise PermissionError("failed Online MR Raw requires the original command receipt")
+        raise PermissionError("failed MR Raw requires the original command receipt")
+    radio = None
+    if item.operation == "MR_CHANNEL_BUSY":
+        match = re.fullmatch(r"display ar5drv ([123]) channelbusy", metadata.get("command", ""))
+        if match is None:
+            raise PermissionError("failed MR Raw requires its original radio command")
+        radio = int(match[1])
+    domain, kind, command, _ = mr_command_contract(item.operation, radio)
+    if item.raw_locator != f"{domain}/session-{item.session_id}/1.raw":
+        raise PermissionError("failed MR Raw requires its original native slot")
+    if address is None:
+        address = metadata.get("address")
+        if type(address) is not str or "%" in address:
+            raise PermissionError("failed MR Raw requires its original endpoint")
+        endpoint = ip_address(address)
+        if str(endpoint) != address or endpoint.is_unspecified or endpoint.is_multicast or address == "255.255.255.255":
+            raise PermissionError("failed MR Raw endpoint is invalid")
     expected = {
-        "schema": 1, "kind": "mr-mesh-link-command", "command": MR_MESH_COMMAND,
+        "schema": 1, "kind": kind, "command": command,
         "task_id": item.task_id, "session_id": item.session_id, "sequence": 1,
         "address": address, "received_ns": item.observed_at_ns,
         "size": len(raw), "raw_sha256": sha256(raw).hexdigest(),
@@ -1460,11 +1482,11 @@ def _require_failed_online_mr_evidence(item, error_code, address, *, raw, receip
         },
     }
     if receipt != json.dumps(expected, sort_keys=True, separators=(",", ":")).encode("ascii"):
-        raise PermissionError("failed Online MR Raw receipt differs from original round identity")
+        raise PermissionError("failed MR Raw receipt differs from original capture identity")
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False, failed_online_mr_raw=None, allow_failed_switch=False):
-    allow_failed_mr = failed_online_mr_raw is not None
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False, failed_mr_raw=None, allow_failed_switch=False):
+    allow_failed_mr = failed_mr_raw is not None
     allow_failed = allow_failed_optical or allow_failed_config or allow_failed_mr or allow_failed_switch
     if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed):
         raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
@@ -1472,8 +1494,9 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         raise ValueError("failed Raw binding is restricted to native optical without Facts")
     if allow_failed_config and (operation != "CONFIG_SNAPSHOT" or fact_count is not None or allow_raw_only):
         raise ValueError("failed configuration Raw binding requires native capture without Facts")
-    if allow_failed_mr and (operation != "MR_MESH_LINK" or fact_count is not None or allow_raw_only):
-        raise ValueError("failed Online MR Raw binding requires native capture without Facts")
+    if allow_failed_mr and (operation not in _FINITE_MR_RAW_OPERATIONS | {"MR_MESH_LINK"}
+                            or fact_count is not None or allow_raw_only):
+        raise ValueError("failed MR Raw binding requires native capture without Facts")
     if allow_failed_switch and (operation not in _NATIVE_SWITCH_RAW_DOMAINS or fact_count is not None or allow_raw_only):
         raise ValueError("failed switch Raw binding requires native capture without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
@@ -1551,8 +1574,11 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         ):
             raise PermissionError("failed configuration Raw requires the committed native close confirmation")
         if allow_failed_mr:
-            _require_confirmed_failed_online_mr_raw(db, item, task[0][-1],
-                raw=failed_online_mr_raw[0], receipt=failed_online_mr_raw[1])
+            raw, receipt = failed_mr_raw
+            if operation == "MR_MESH_LINK":
+                _require_confirmed_failed_online_mr_raw(db, item, task[0][-1], raw=raw, receipt=receipt)
+            else:
+                _require_failed_mr_evidence(item, task[0][-1], raw=raw, receipt=receipt)
         if allow_failed_switch and not _is_confirmed_native_close(item.observed_at_ns, task[0][-1]):
             raise PermissionError("failed switch Raw requires the committed native close confirmation")
     return item
@@ -1765,13 +1791,15 @@ def read_exact_persisted_task_raw_evidence(
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
         return item, payload, receipt
+    if item.outcome == "FAILED" and item.operation in _FINITE_MR_RAW_OPERATIONS | {"MR_MESH_LINK"}:
+        _require_failed_mr_raw_binding(site, item, payload, receipt)
+        return item, payload, receipt
     if item.outcome=="FAILED" and item.operation=="FIT_AP_OPTICAL":
         verified=read_failed_optical_raw_binding(site,
             admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
             locator=item.raw_locator,receipt_sha256=receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
     else:
         failed_config = (item.operation, item.outcome) == ("CONFIG_SNAPSHOT", "FAILED")
-        failed_online_mr = (item.operation, item.outcome) == ("MR_MESH_LINK", "FAILED")
         if failed_config and receipt != json.dumps({
             "kind": "config-snapshot", "raw_sha256": sha256(payload).hexdigest(),
             "observed_at_ns": item.observed_at_ns, "task_id": task_id, "session_id": session_id,
@@ -1780,12 +1808,22 @@ def read_exact_persisted_task_raw_evidence(
         verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
             source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
               role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,
-              allow_raw_only=item.outcome!="CANCELLED" and not (failed_config or failed_online_mr),
-              allow_cancelled=item.outcome=="CANCELLED",allow_failed_config=failed_config,
-              failed_online_mr_raw=(payload, receipt) if failed_online_mr else None)
+              allow_raw_only=item.outcome!="CANCELLED" and not failed_config,
+              allow_cancelled=item.outcome=="CANCELLED",allow_failed_config=failed_config)
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
     return item, payload, receipt
+
+
+def _require_failed_mr_raw_binding(site, item, payload, receipt):
+    verified = _read_completed_raw_binding(
+        site, operation=item.operation, locator=item.raw_locator, source_id=item.source_id,
+        generation_id=item.generation_id, device_id=item.device_id, address_id=item.address_id,
+        role=item.role, fact_count=item.fact_count, receipt_sha256=item.raw_receipt_sha256,
+        failed_mr_raw=(payload, receipt),
+    )
+    if verified != item:
+        raise PermissionError("persisted Raw original binding changed")
 
 
 def read_closed_collection_raw(
@@ -1796,6 +1834,8 @@ def read_closed_collection_raw(
         item, payload, receipt = read_collection_raw_evidence(site, task_id)
         if require_failed_switch_proof and item.outcome == "FAILED" and item.operation in _NATIVE_SWITCH_RAW_DOMAINS:
             _require_confirmed_failed_switch_raw(site, item, payload, receipt)
+        elif item.outcome == "FAILED" and item.operation in _FINITE_MR_RAW_OPERATIONS:
+            _require_failed_mr_raw_binding(site, item, payload, receipt)
         else:
             _require_raw_tasks_history_binding(site, item)
     return item, payload
@@ -1897,6 +1937,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             failed_raw = (persisted, outcome) == ("FAILED", "FAILED") and (
                 op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
                 and _is_confirmed_failed_config_raw(sid, locator, facts, completed, error_code)
+                or op in _FINITE_MR_RAW_OPERATIONS and facts is None and role in _ROLES
+                and raw_file != receipt_file and locator == f"{op.lower()}/session-{sid}/1.raw"
+                and _is_confirmed_native_close(completed, error_code)
             )
             unconfirmed_save = (op, persisted, outcome, facts) == (
                 "CONFIG_SAVE_FORCE", "UNCONFIRMED", "UNCONFIRMED", None,

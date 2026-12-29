@@ -1432,6 +1432,40 @@ it('labels persisted unsealed Syslog task evidence as confirmed Raw, never Facts
   }finally{wrapper.unmount()}
 })
 
+it.each(['MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)(
+  'saves the original verified Raw of a failed %s task', async operation => {
+    mocks.apiRequest.mockReset()
+    mocks.downloadBackendResource.mockReset()
+    const history = mount(PersistentTaskHistory, { props: scope, global: { stubs: { 'el-button': ButtonStub, RouterLink: true } } })
+    try {
+      const failed = {
+        task_id: 28, session_id: 29, operation, state: 'FAILED', outcome: 'FAILED',
+        device_id: 11, address_id: 22, role: 'BACKUP', device_name: 'MR-1', current_address: '192.0.2.9',
+        admitted_at_ns: 100, completed_at_ns: 101, fact_count: null, raw_receipt_sha256: 'b'.repeat(64),
+        quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+      }
+      mocks.apiRequest.mockResolvedValueOnce({
+        site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
+        items: [failed, { ...failed, task_id: 26, session_id: 27, raw_receipt_sha256: null }],
+      })
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      expect(history.find('[role="alert"]').exists(), history.text()).toBe(false)
+      expect(history.findAll('[data-testid="v2-persisted-task-raw"]')).toHaveLength(1)
+      mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+      await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({
+        apiPath: '/api/v2/integer/tasks/history/28/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '29', receipt_sha256: failed.raw_receipt_sha256 },
+        suggestedName: 'NetConsole-V2-' + operation + '-28.raw',
+      })
+    } finally {
+      history.unmount()
+    }
+  },
+)
+
 it('displays cancelled Raw evidence without changing the task outcome or offering data for a task with no retained Raw',async()=>{
   const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
   try{
