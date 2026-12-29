@@ -3824,7 +3824,10 @@ def open_v2_persistent_catalog(
                     raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
                 resident_run = resident_syslog_only_scope == (application, raw_scope)
                 owned_cycle_run = cycle_syslog_scope == (application, raw_scope)
-                if owned_cycle_run and aggregate_switch_cycle is not None and not aggregate_start_lock.locked():
+                start_pending = aggregate_start_lock.locked()
+                switch_cycle = aggregate_switch_cycle
+                if owned_cycle_run and switch_cycle is not None and not start_pending:
+                    switch_cycle.close_admission()
                     cycle = unattended_cycles.snapshot()
                     if cycle["local_stop_available"]:
                         try:
@@ -3833,9 +3836,9 @@ def open_v2_persistent_catalog(
                         except ValueError:
                             pass  # A concurrent drain is stopping or has released this generation.
                 # An explicit stop of the bound listener must also fence cold renewal of its plan.
-                if ((resident_run and (aggregate_start_lock.locked() or not request_resident_stop_locked()
+                if ((resident_run and (start_pending or not request_resident_stop_locked()
                                        or resident_stop_pending is None))
-                        or (owned_cycle_run and (aggregate_start_lock.locked()
+                        or (owned_cycle_run and (start_pending
                             or not request_resident_stop_locked(switch_syslog_run_id=selected)))):
                     response.status_code = 202
                     return {"site_id": encode_id(site.site_id), "launch_id": launch_id, "run_id": encode_id(selected),

@@ -92,6 +92,9 @@ class GroundSwitchCycle:
         """Return native evidence already confirmed, including results recovered at stop."""
         return _wire_evidence(self._cycle.last_round_evidence)
 
+    def close_admission(self):
+        self._cycle.close_admission()
+
     def begin_ac_round(self, batch_id, *, activation_sha256):
         self._cycle.begin_ac_round(batch_id, activation_sha256=activation_sha256)
 
