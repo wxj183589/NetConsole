@@ -12,7 +12,7 @@ from scripts.maintenance.profile_tasks_db import profile_tasks_database
 def _snapshot(task_id: str, result: dict[str, object]) -> TaskSnapshot:
     return TaskSnapshot(
         task_id=task_id,
-        task_type="device_list_page",
+        task_type="device_detail_collect",
         task_name="设备列表",
         status=TaskState.COMPLETED,
         created_time="2026-08-10T00:00:00Z",

@@ -7,9 +7,9 @@
 | 项目 | 当前事实 |
 | --- | --- |
 | Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1491 行、55 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 32 个仍保留的 `job.task_type` 分支 |
+| Legacy 分支 | `run_background_task` 中 30 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 29 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 27 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
 | 本表覆盖 | 40 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
@@ -55,6 +55,8 @@ W057 退役无消费者的 `device_detail_load_all`：全仓只有旧 `device_jo
 
 W057 继续退役无消费者的 `device_group_refresh`、`device_group_create`、`device_group_rename`、`device_group_count_devices`、`device_group_delete`：全仓只有旧 `device_jobs` Registry 引用；正式设备管理已由 `/api/device-management/groups*`、`DeviceManagementWebService`、`DeviceGroupRepository` 和 Renderer API 直接提供，旧任务没有正式生产调用方。5 个旧 Registry 项、legacy 分支/helper 已删除。
 
+W057 继续退役无消费者的 `device_list_page` 与 `device_object_history_page`：前者的正式设备目录已由整数 Catalog/`listIntegerInventory` 分页提供，后者已由 `/api/device-management/devices/{device_uuid}/history` 提供；全仓没有旧 task type 的 Renderer、IPC、API、动态生产者或正式测试消费者。两个旧 Registry 项与 dispatch 分支已删除；`_device_object_history_page` 仅作为仍在使用的 `trackside_interface_history_page` 内部查询 helper 保留。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -69,8 +71,6 @@ W057 继续退役无消费者的 `device_group_refresh`、`device_group_create`�
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
-| `device_list_page` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备列表查询 | LOW |
-| `device_object_history_page` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备历史查询 | LOW |
 | `trackside_interface_history_page` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 轨旁接口历史查询 | LOW |
 | `car_network_point_table_import` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 点表文件导入与本地持久化 | MEDIUM |
 | `car_network_point_table_load` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 点表和配置本地读取 | LOW |

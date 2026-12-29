@@ -19,10 +19,6 @@ class BackgroundTaskCancelled(JobCenterTaskCancelled):
 def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> dict[str, Any]:
     job.validate()
     params = dict(job.params or {})
-    if job.task_type == "device_list_page":
-        return _device_list_page(params, progress_callback, should_cancel)
-    if job.task_type == "device_object_history_page":
-        return _device_object_history_page(params, progress_callback, should_cancel)
     if job.task_type == "trackside_interface_history_page":
         return _trackside_interface_history_page(params, progress_callback, should_cancel)
     if job.task_type == "car_network_point_table_import":
@@ -101,38 +97,6 @@ def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCal
     site_name = str(params.get("site_name") or "")
     changed = OnlineMrSessionStore(_path_resolver_from_params(params)).mark_stale_sessions_aborted(site_name)
     return {"changed_count": len(changed)}
-
-
-def _device_list_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from math import ceil
-
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-
-    _emit(progress, "device_list_page", 0, 2, "正在后台查询设备列表")
-    _check_cancel(should_cancel)
-    database = Database(Path(str(params.get("db_path") or "")))
-    filters = dict(params.get("filters") or {})
-    allowed_filters = {key: filters.get(key) for key in ("search", "vendor", "device_type", "group_filter") if filters.get(key) is not None}
-    devices = DeviceRepository(database).list(**allowed_filters)
-    total = len(devices)
-    page_size = max(1, min(int(params.get("page_size") or 200), 1000))
-    total_pages = max(ceil(total / page_size), 1)
-    current_page = max(1, min(int(params.get("current_page") or 1), total_pages))
-    start = (current_page - 1) * page_size
-    page_devices = devices[start : start + page_size]
-    site_name = str(params.get("site_name") or "")
-    groups = DeviceGroupRepository(database, site_name).list() if site_name else []
-    _emit(progress, "device_list_page", 2, 2, "设备列表加载完成")
-    return {
-        "devices": [device.to_record() for device in page_devices],
-        "total_items": total,
-        "total_pages": total_pages,
-        "current_page": current_page,
-        "page_size": page_size,
-        "groups": [{"id": group.id, "name": group.name} for group in groups],
-    }
 
 
 def _device_object_history_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
