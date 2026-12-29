@@ -331,7 +331,8 @@ describe('Electron-only packaging', () => {
     expect(script).toContain("const workspaceRoot = basename(projectParent).toLowerCase() === 'worktrees'")
     expect(script).toContain("resolve(workspaceRoot, 'NetConsole', ...relative)")
     expect(script).toContain("'--release'")
-    expect(script).toContain('NETCONSOLE_PORTABLE_BUILD')
+    expect(script).toContain("['-m', 'scripts.build.build_metadata', '--package-version', version]")
+    expect(script).not.toContain('scripts.build.build_installer')
   })
 
   it('uses the independent V2 portable packaging entry', () => {
