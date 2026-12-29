@@ -999,13 +999,15 @@ def test_native_fit_ap_detail_reports_absent_current_as_unknown(enrolled_fit_ap)
     assert response.json()["resource"] is None
 
 
-@pytest.mark.parametrize("archive_state", ["legacy", "unique", "cross_ac_duplicate", "updated_during_capture"])
+@pytest.mark.parametrize("archive_state", [
+    "legacy", "unique", "cross_ac_duplicate", "updated_during_capture", "controller_round_trip",
+])
 def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch, archive_state):  # noqa: F811
     from dataclasses import replace
     from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 
-    site, approval, *_ = enrolled_fit_ap
+    site, approval, _, _, other_ac, *_ = enrolled_fit_ap
     fit_ap_id = approval.request.fit_ap_id
     metadata = None
     if archive_state != "legacy":
@@ -1016,6 +1018,8 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
             other_ap = static.execute("SELECT fit_ap_id FROM fit_ap_ac WHERE ac_id<>?", (approval.request.ac_id,)).fetchone()[0]
         write_device_metadata(site, other_ap, vendor=None, model=None, serial="SN-01", expected_updated_at_ns=None)
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    if archive_state in {"unique", "controller_round_trip"}:
+        site.register_management_address(other_ac, "PRIMARY", "192.0.2.14")
     enrollment = approval.reservation.enrollment
     request = capture.IntegerAcResourceCapture(
         site.site_id, approval.request.target.source_id, approval.request.target.generation_id,
@@ -1096,6 +1100,13 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
             if archive_state == "updated_during_capture" and command == capture.CONNECTION_RECORD_COMMAND:
                 write_device_metadata(site, fit_ap_id, vendor=None, model=None, serial="SN-02",
                                       expected_updated_at_ns=metadata.updated_at_ns)
+            if archive_state == "controller_round_trip" and command == capture.CONNECTION_RECORD_COMMAND:
+                replace_fit_ap_controller(site, fit_ap_id, "same name AP", None, other_ac,
+                                          "same name AC", None, "192.0.2.14", None,
+                                          expected_ac_id=request.ac_id, expected_assignment_period=0)
+                replace_fit_ap_controller(site, fit_ap_id, "same name AP", None, request.ac_id,
+                                          "same name AC", None, "192.0.2.13", None,
+                                          expected_ac_id=other_ac, expected_assignment_period=1)
             return outputs[command]
 
     projection = ac_resources.capture_approved_ac_resources(
@@ -1135,6 +1146,9 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
     if archive_state == "unique":
         write_device_metadata(site, fit_ap_id, vendor=None, model=None, serial="SN-02",
                               expected_updated_at_ns=metadata.updated_at_ns)
+        replace_fit_ap_controller(site, fit_ap_id, "same name AP", None, other_ac,
+                                  "same name AC", None, "192.0.2.14", None,
+                                  expected_ac_id=request.ac_id, expected_assignment_period=0)
 
     _, snapshots, _ = resource_repository.read_fit_ap_resource_snapshot_event_page(
         restarted, ac_id=request.ac_id, address_id=request.address_id, from_ns=0, before_ns=200, limit=1,

@@ -26,6 +26,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_integer_foundation import _fit_ap_assignment_schema_present
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, CollectionHistoryItem
 from netconsole.repositories.v2_persistent_device_metadata import _table as has_device_archive_metadata
@@ -126,7 +127,7 @@ def _read_current_address(site, capture: IntegerAcResourceCapture) -> str:
     return row[0]
 
 
-def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int]]:
+def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int, int]]:
     """Take one site-wide archive read, counting retired and other-AC claimants."""
     try:
         with site.transaction_guard(), closing(site._open("static")) as static:
@@ -134,10 +135,15 @@ def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int]]:
             static.execute("BEGIN")
             if not has_device_archive_metadata(static):
                 return {}
+            # Include the period so an AP moved away and back during capture still invalidates its binding.
+            has_periods = _fit_ap_assignment_schema_present(static)
+            period_column = "p.assignment_period" if has_periods else "NULL"
+            period_join = "LEFT JOIN fit_ap_assignment_periods p ON p.fit_ap_id=d.device_id" if has_periods else ""
             rows = static.execute(
-                """SELECT d.device_id,d.retired,r.ac_id,m.serial,m.updated_at_ns
+                f"""SELECT d.device_id,d.retired,r.ac_id,m.serial,m.updated_at_ns,{period_column}
                    FROM device_metadata m JOIN devices d USING(device_id)
                    LEFT JOIN fit_ap_ac r ON r.fit_ap_id=d.device_id
+                   {period_join}
                    WHERE d.kind='fit_ap' AND m.source='USER_CONFIRMED' AND m.serial IS NOT NULL LIMIT ?""",
                 (_MAX_FIT_AP_ARCHIVE_ROWS + 1,),
             ).fetchall()
@@ -146,8 +152,8 @@ def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int]]:
         fingerprints = [fit_ap_serial_fingerprint(row[3]) for row in rows]
         occurrences = Counter(fingerprints)
         return {
-            fingerprint: (require_id(device), require_id(revision))
-            for (device, retired, controller, _, revision), fingerprint in zip(rows, fingerprints, strict=True)
+            fingerprint: (require_id(device), require_id(revision), 0 if period is None else require_id(period))
+            for (device, retired, controller, _, revision, period), fingerprint in zip(rows, fingerprints, strict=True)
             if fingerprint and occurrences[fingerprint] == 1 and not retired and controller == ac_id
         }
     except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
