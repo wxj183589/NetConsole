@@ -209,6 +209,7 @@ _OUTPUTS={
     "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\nAP-01 2 Down 36 20 0 12 0\nAP-01 3 Up 52 80 11 18 4\n",
     "display wlan ap all connection-record":"AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n",
     "display wlan ap unauthenticated":"Total number of connected auto APs: 2\nAP information\nAP name APID State Model Serial ID Dev-type Work-mode\n0011-2233-4466 7 J WA6624X SN-07 Common Normal\n0011-2233-4477 8 I WA6624X SN-08 Common Normal\n",
+    capture.BBSSID_COMMAND: "AP name RID bbssid\nAP-01 1 0011-2233-4488\nAP-01 2 0011-2233-4499\nAP-01 2 0011-2233-44aa\n",
 }
 
 
@@ -566,6 +567,12 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                     db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
                         (proof.item.raw_receipt_sha256,int(task_id)))
             current=client.get(path,params=params,headers=headers).json()
+            assert current["items"][0]["bbssid_observations"] == [
+                {"radio_id": 1, "status": "observed", "reported_macs": ["001122334488"]},
+                {"radio_id": 2, "status": "ambiguous", "reported_macs": ["001122334499", "0011223344aa"]},
+            ]
+            assert "rid2_bbssid" not in current["items"][0]
+            assert json.loads(original_fact) == current["items"]
             assert current["reported_states"]=={"running":1,"offline":0,"other_known":0,"unknown":0}
             assert current["group_names"]==["default"] and current["filtered_total_count"]==current["total_count"]==1
             grouped=client.get(path,params=params|{"group_name":"default"},headers=headers)
@@ -808,6 +815,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n",
                 "display wlan ap all connection-record":"AP name IP address State Time\n",
                 "display wlan ap unauthenticated":"Total number of connected auto APs: 0\n",
+                capture.BBSSID_COMMAND: "AP name RID bbssid\n",
             }
             candidate=prepare("8"*32)
             assert candidate["status"]=="prepared"
