@@ -306,6 +306,9 @@ class _ProductMeshOwner:
     def _retain_unconfirmed_close(self, projection, index_error):
         """A runtime owner can retain failed close indexing with its exact exit probe."""
 
+    def _retain_closed_capture_failure(self, outcome, error_code, index_error):
+        """A runtime owner can retry indexing after an already-closed capture failed."""
+
     def _index_unconfirmed_close(self, site, admission, projection):
         raw_fields = {}
         if projection is not None:
@@ -386,6 +389,7 @@ class _ProductMeshOwner:
                     self._start_dispatch(site, admission)
                 projection = None
                 native_closed = False
+                capture_error = None
                 try:
                     session_context = nullcontext(self._session) if self._session is not None else (
                         self._open_session(
@@ -400,7 +404,11 @@ class _ProductMeshOwner:
                         self._dispatch = dispatch
                         if self._stop.is_set():
                             dispatch.request_shutdown()
-                        projection = dispatch.run(capture_only=True)
+                        try:
+                            projection = dispatch.run(capture_only=True)
+                        except Exception as exc:
+                            capture_error = exc
+                            raise
                     native_closed = self._session is None
                     outcome = dispatch.complete_captured(projection)
                 except HostFitApSshCloseUnconfirmed as exc:
@@ -439,11 +447,17 @@ class _ProductMeshOwner:
                         "raw_receipt_sha256": exc.projection.receipt_sha256,
                     }
                 except BaseException as exc:
-                    with self._reserve() as site:
-                        finish_collection_task(
-                            site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
-                            error_code=type(exc).__name__,
-                        )
+                    failure_outcome = "CANCELLED" if self._stop.is_set() else "FAILED"
+                    error_code = type(exc).__name__
+                    try:
+                        with self._reserve() as site:
+                            finish_collection_task(site, admission, outcome=failure_outcome, error_code=error_code)
+                    except DatabaseError as index_error:
+                        # The same capture exception passed through the native context's close.
+                        # A different close exception or an injected session proves no exit.
+                        if exc is capture_error and self._session is None:
+                            self._retain_closed_capture_failure(failure_outcome, error_code, index_error)
+                        raise
                     self._terminal_unconfirmed = False
                     raise
                 # Verify actual committed observations rather than a successful send-only acknowledgement.

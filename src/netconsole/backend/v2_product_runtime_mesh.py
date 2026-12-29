@@ -34,7 +34,10 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, enc
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
-from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    read_collection_history_task, read_collection_task,
+)
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
@@ -119,6 +122,7 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
     """MR-specific transport and Facts with ordinary Host-owned admission."""
 
     _pending_closed_index: tuple[ApprovedMrMeshProjection, str] | None = None
+    _pending_closed_failure: tuple[str, str] | None = None
 
     @classmethod
     def _read_task(cls, *args):
@@ -181,22 +185,59 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
 
         self._exit_probe = confirm_exit_and_index
 
+    def _retain_closed_capture_failure(self, outcome, error_code, index_error):
+        if _is_sqlite_contention(index_error):
+            self._pending_closed_failure = outcome, error_code
+
+    def _hold_empty_raw_pair(self, site, root, held, slot, *, states):
+        enrollment = slot.reservation.enrollment
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            return False
+        address, task = self._read_task(site, slot.target, slot.task_id, slot.session_id)
+        if address != slot.address or task.state not in states:
+            return False
+        raw, receipt = _pin_approved_mr_raw_pair(site, root, held, slot)
+        return root.api.snapshot_length(raw, 1) == root.api.snapshot_length(receipt, 1) == 0
+
     def _index_closed_without_raw(self, slot: ApprovedMrMeshRawSlot) -> bool:
         """Keep the original empty Raw pair pinned while retrying the close record."""
         enrollment = slot.reservation.enrollment
         with self._reserve() as site, self._pin_readback_root(enrollment.root) as root, ExitStack() as held:
-            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
-                return False
-            address, state = self._validate_scope(site, slot.target, slot.task_id, slot.session_id)
-            if (address, state) != (slot.address, "RUNNING"):
-                return False
-            raw, receipt = _pin_approved_mr_raw_pair(site, root, held, slot)
-            if root.api.snapshot_length(raw, 1) != 0 or root.api.snapshot_length(receipt, 1) != 0:
+            if not self._hold_empty_raw_pair(site, root, held, slot, states=("RUNNING",)):
                 return False
             self._index_unconfirmed_close(site, self._admission(), None)
         return True
 
+    def _recover_closed_failure(self, outcome, error_code):
+        runtime = self._runtime_admission
+        admission = self._admission()
+        with (self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant,
+              runtime.hold_site() as (site, root, held), runtime.hold_local_source(site)):
+            if grant != self._runtime_binding or not self._hold_empty_raw_pair(
+                site, root, held, grant.slot, states=("RUNNING", outcome),
+            ):
+                return False
+            with site.transaction_guard():
+                finish_collection_task(site, admission, outcome=outcome, error_code=error_code)
+                task = read_collection_task(site, admission.task_id)
+                history = read_collection_history_task(site, admission.task_id)
+            if history is None or task != CollectionTaskStatus(
+                admission.task_id, admission.session_id, admission.operation, outcome, outcome, None, history.observed_at_ns,
+            ) or history != CollectionHistoryItem(
+                admission.task_id, admission.session_id, admission.site_id, admission.operation, admission.source_id,
+                admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                history.observed_at_ns, outcome, None, None, None, None, None,
+            ):
+                return False
+        return True
+
     def _recover_closed_terminal(self):
+        failure = self._pending_closed_failure
+        if failure is not None:
+            if not self._recover_closed_failure(*failure):
+                return False
+            self._pending_closed_failure = None
+            return True
         pending = self._pending_closed_index
         if pending is None:
             return False

@@ -1,4 +1,4 @@
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from sqlite3 import OperationalError, connect
 from threading import Event
 from types import SimpleNamespace
@@ -25,19 +25,36 @@ from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # 
 
 
 @pytest.mark.parametrize("database", ["tasks.sqlite3", "history.sqlite3"])
-def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(stopped_mr_candidate, monkeypatch, database):
+@pytest.mark.parametrize(("close_pending", "outcome"), [
+    (True, "FAILED"), (False, "FAILED"), (False, "CANCELLED"),
+], ids=["pending-exit", "verified-exit", "verified-stop"])
+def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(
+    stopped_mr_candidate, monkeypatch, database, close_pending, outcome,
+):
     site, slot, raw, receipt, owner, hold_site = stopped_mr_candidate
     for module in (approvals, dispatch):
         monkeypatch.setattr(module, "_reserve_persistent_v2_collector", mesh._reserve_persistent_v2_collector)
         monkeypatch.setattr(module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+
+    @contextmanager
+    def hold_recovery_site():
+        with (hold_site() as (view, _, __), ExitStack() as held,
+              mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root):
+            yield view, root, held
+
+    monkeypatch.setattr(owner._runtime_admission, "hold_site", hold_recovery_site)
+    monkeypatch.setattr(owner._runtime_admission, "hold_local_source", lambda _site: nullcontext(), raising=False)
     positive_exit = Event()
     commands = []
+    closed_sessions = []
 
     class Host:
         host = slot.address
 
         def send_command_timing(self, command, **_options):
             commands.append(command)
+            if outcome == "CANCELLED":
+                owner.request_shutdown()
             raise TimeoutError("fixture has no complete response")
 
     dispatch_id = "d" * 32
@@ -53,8 +70,10 @@ def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(stopped
                 try:
                     yield Host()
                 finally:
+                    closed_sessions.append(approved.session_id)
                     writer.execute("BEGIN IMMEDIATE")
-                    raise HostFitApSshCloseUnconfirmed("fixture exit not yet proven", positive_exit.is_set)
+                    if close_pending:
+                        raise HostFitApSshCloseUnconfirmed("fixture exit not yet proven", positive_exit.is_set)
 
             monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
 
@@ -70,17 +89,18 @@ def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(stopped
                 run_catalog_collection(scheduler, operation=slot.operation, site_id=site.site_id,
                                        device_id=slot.target.device_id, lease_active=lambda: True,
                                        run=collect, runtime_shared_owner=True, owner_token=owner)
+            assert closed_sessions == [slot.session_id]
             assert scheduler.owns_parked_device(key, owner)
             with hold_site() as (view, _, __):
                 assert read_collection_task(view, slot.task_id).state == "RUNNING"
                 assert read_collection_history_task(view, slot.task_id) is None
             assert not owner.recover_drain()
-            if database == "tasks.sqlite3":
+            if close_pending and database == "tasks.sqlite3":
                 positive_exit.set()
                 assert not owner.recover_drain()
             writer.execute("ROLLBACK")
 
-        if not positive_exit.is_set():
+        if close_pending and not positive_exit.is_set():
             assert not owner.recover_drain()
             positive_exit.set()
         for candidate in (raw, receipt):
@@ -103,16 +123,19 @@ def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(stopped
             task = read_collection_task(view, slot.task_id)
             history = read_collection_history_task(view, slot.task_id)
         assert (task.task_id, task.session_id, task.state, task.outcome) == (
-            slot.task_id, slot.session_id, "FAILED", "FAILED",
+            slot.task_id, slot.session_id, outcome, outcome,
         )
-        assert (history.task_id, history.session_id, history.outcome) == (slot.task_id, slot.session_id, "FAILED")
+        assert (history.task_id, history.session_id, history.outcome) == (slot.task_id, slot.session_id, outcome)
         assert (history.fact_count, history.raw_receipt_sha256, history.raw_file_id,
                 history.receipt_file_id, history.raw_locator) == (None, None, None, None, None)
         with closing(site._open("tasks")) as db:
             error_code, = db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",
                                      (slot.task_id,)).fetchone()
-        confirmed_at = error_code.removeprefix("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
-        assert confirmed_at.isascii() and confirmed_at.isdecimal() and int(confirmed_at) >= history.observed_at_ns
+        if close_pending:
+            confirmed_at = error_code.removeprefix("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
+            assert confirmed_at.isascii() and confirmed_at.isdecimal() and int(confirmed_at) >= history.observed_at_ns
+        else:
+            assert error_code == "TimeoutError"
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
         with pytest.raises(PermissionError, match="exact current owner result"):
@@ -121,7 +144,8 @@ def test_mr_close_before_raw_waits_for_exit_and_index_without_redispatch(stopped
         scheduler.shutdown()
 
 
-def test_ground_stop_waits_for_exact_no_raw_mr_close_and_sqlite_recovery(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("close_pending", [True, False])
+def test_ground_stop_waits_for_exact_no_raw_mr_close_and_sqlite_recovery(monkeypatch, tmp_path, enrolled, close_pending):
     runtime, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     with closing(connect(leaf / "static.sqlite3")) as static, static:
         static.execute("UPDATE devices SET kind='mr' WHERE device_id=11")
@@ -162,7 +186,8 @@ def test_ground_stop_waits_for_exact_no_raw_mr_close_and_sqlite_recovery(monkeyp
                 yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
             finally:
                 writer.execute("BEGIN IMMEDIATE")
-                raise HostFitApSshCloseUnconfirmed("fixture exit not yet proven", positive_exit.is_set)
+                if close_pending:
+                    raise HostFitApSshCloseUnconfirmed("fixture exit not yet proven", positive_exit.is_set)
 
         monkeypatch.setattr(cycles, "ProductSshCredentialStore", CredentialStore)
         monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
