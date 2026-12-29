@@ -239,6 +239,81 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
     assert all(p.read_bytes()==old for p,old in untouched.items())
 
 
+def test_history_location_preserves_and_marks_closed_addresses_after_device_move(admitted):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        original_station = session.mutate(lambda site: site.register_organization(
+            "Original", "station", admitted.line))
+        destination = session.mutate(lambda site: site.register_organization(
+            "Destination", "station", admitted.line))
+        session.mutate(lambda site: site.save_device(
+            "before", kind="switch", org_id=original_station, device_id=admitted.device))
+
+    device_id = admitted.device
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    address_path = "/api/v2/integer/history-index/location-addresses"
+    station_scope = scope | {"kind": "STATION", "location_id": str(original_station)}
+    device_path = f"/api/v2/integer/catalog/devices/{device_id}"
+    nonstatic = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")
+                 if path.name != "static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=token, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        before = client.get(address_path, params=station_scope, headers=headers)
+        assert before.status_code == 200, before.text
+        old_address, = before.json()["items"]
+        assert old_address["device_id"] == device_id
+        changed = client.post(device_path + "/change-primary-address", params=scope, headers=headers, json={
+            "expected_primary_address_id": str(old_address["address_id"]),
+            "expected_primary_address": "192.0.2.1",
+            "replacement_primary_address": "192.0.2.22",
+        })
+        assert changed.status_code == 200, changed.text
+        new_id = changed.json()["address_id"]
+        moved = client.post("/api/v2/integer/catalog/devices/batch-organization", params=scope, headers=headers, json={
+            "targets": [{"device_id": str(device_id), "name": "before", "kind": "switch",
+                         "org_id": str(original_station), "primary_address": "192.0.2.22", "backup_address": None}],
+            "destination": {"org_id": str(destination), "name": "Destination", "kind": "station",
+                            "parent_org_id": str(admitted.line)},
+        })
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["changed_ids"] == [device_id]
+
+    restarted = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token=token, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        station_scope["requested_launch_id"] = restarted.launch_id
+        original = client.get(address_path, params=station_scope, headers=headers)
+        assert original.status_code == 200 and original.json()["items"] == []
+        current_scope = station_scope | {"location_id": str(destination), "role": "PRIMARY", "limit": 1}
+        first = client.get(address_path, params=current_scope, headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["items"] == [old_address | {"address_closed": True}]
+        assert first.json()["next_cursor"] == old_address["address_id"]
+        second = client.get(address_path, params=current_scope | {"after_id": str(old_address["address_id"])},
+                            headers=headers)
+        assert second.status_code == 200, second.text
+        assert second.json()["items"] == [old_address | {
+            "address_id": new_id, "address": "192.0.2.22", "address_closed": False,
+        }]
+        assert second.json()["next_cursor"] is None
+        history_scope = scope | {"requested_launch_id": restarted.launch_id}
+        history = client.get(device_path + "/management-address-history", params=history_scope, headers=headers)
+        assert history.status_code == 200, history.text
+        closed, = history.json()["items"]
+        assert (closed["address_id"], closed["role"], closed["address"]) == (
+            old_address["address_id"], "PRIMARY", "192.0.2.1",
+        )
+        assert int(closed["closed_at_ns"]) > 0
+    assert old_address["address_closed"] is False
+    assert all(path.read_bytes() == data for path, data in nonstatic.items())
+
+
 def test_retired_stations_do_not_consume_active_location_capacity(admitted, monkeypatch):
     monkeypatch.setattr(v2_history_location_devices, "_MAX_CHOICES", 2)
     monkeypatch.setattr(v2_persistent_rail_placement, "_MAX", 2)
@@ -485,8 +560,9 @@ def test_stale_rail_placement_edit_preserves_retired_ap_history_scope(admitted, 
         previous_devices = client.get(devices, params=location, headers=headers).json()["items"]
         previous_addresses = client.get(addresses, params=location, headers=headers).json()["items"]
         assert [(row["device_id"], row["retired"]) for row in previous_devices] == [(ap, True)]
-        assert [(row["device_id"], row["role"], row["address"], row["retired"]) for row in previous_addresses] == [
-            (ap, "PRIMARY", "192.0.2.31", True), (ap, "BACKUP", "192.0.2.32", True),
+        assert [(row["device_id"], row["role"], row["address"], row["retired"], row["address_closed"])
+                for row in previous_addresses] == [
+            (ap, "PRIMARY", "192.0.2.31", True, False), (ap, "BACKUP", "192.0.2.32", True, False),
         ]
         if operation == "replace":
             changed = client.patch(placement, params=scope, headers=headers, json={

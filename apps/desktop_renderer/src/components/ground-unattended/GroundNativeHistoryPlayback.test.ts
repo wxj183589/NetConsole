@@ -1925,8 +1925,8 @@ it('selects explicitly checked management addresses from the actual station cand
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.locations.mockResolvedValue([station])
   mocks.locationDevices.mockResolvedValue({...wire,kind:'STATION',location_id:5,evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY',items:[device],has_more:false,next_cursor:null})
-  const primary={address_id:13,device_id:17,name:'设备甲',kind:'switch',retired:false,role:'PRIMARY',address:'192.0.2.21'}
-  const backup={address_id:14,device_id:18,name:'设备乙',kind:'mr',retired:false,role:'BACKUP',address:'192.0.2.22'}
+  const primary={address_id:13,device_id:17,name:'设备甲',kind:'switch',retired:false,role:'PRIMARY',address:'192.0.2.21',address_closed:true}
+  const backup={address_id:14,device_id:18,name:'设备乙',kind:'mr',retired:false,role:'BACKUP',address:'192.0.2.22',address_closed:false}
   mocks.locationAddresses.mockImplementation(async (_binding,_location,options)=>({...wire,kind:'STATION',location_id:5,evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY',role:options.role??null,
     items:options.role==='BACKUP'?[backup]:[primary],has_more:false,next_cursor:null}))
   const wrapper=open();await flushPromises()
@@ -1937,10 +1937,13 @@ it('selects explicitly checked management addresses from the actual station cand
   await button('按工程范围选择管理地址').trigger('click');await flushPromises()
   const picker=wrapper.get('[aria-label="工程范围管理地址"]')
   expect(wrapper.text()).toContain('已选 0 / 16')
-  expect(picker.text()).toContain('192.0.2.21')
+  expect(picker.text()).toContain('192.0.2.21（已关闭）')
   await picker.get('input[type="checkbox"]').setValue(true);await flushPromises()
   await picker.get('select').setValue('BACKUP');await flushPromises()
   expect(mocks.locationAddresses).toHaveBeenLastCalledWith(binding,station,expect.objectContaining({role:'BACKUP'}))
+  expect(picker.text()).toContain('192.0.2.22')
+  expect(picker.text()).not.toContain('已关闭')
+  expect(wrapper.text()).toContain('192.0.2.21（已关闭）')
   await picker.get('input[type="checkbox"]').setValue(true);await flushPromises()
   expect(wrapper.text()).toContain('已选 2 / 16')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()

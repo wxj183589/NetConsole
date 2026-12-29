@@ -23,14 +23,14 @@ it('rejects a device of another kind in an explicit segment and a changed site',
 })
 
 it('checks exact registered address scope, role, monotonic cursor and segment device kind',async()=>{
-  const item={address_id:11,device_id:12,name:'AP-A',kind:'fit_ap',retired:false,role:'BACKUP',address:'192.0.2.32'}
+  const item={address_id:11,device_id:12,name:'AP-A',kind:'fit_ap',retired:false,role:'BACKUP',address:'192.0.2.32',address_closed:false}
   const page={...binding,kind:'SEGMENT',location_id:5,role:'BACKUP',items:[item],has_more:false,next_cursor:null}
   const fetchMock=vi.fn().mockResolvedValueOnce(response(page));vi.stubGlobal('fetch',fetchMock)
   const request={role:'BACKUP' as const,afterId:10,signal:new AbortController().signal}
   expect((await readHistoryLocationAddresses(scope,location,request)).items).toEqual([item])
   const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
   expect(Object.fromEntries(url.searchParams)).toMatchObject({kind:'SEGMENT',location_id:'5',limit:'32',role:'BACKUP',after_id:'10'})
-  for(const wrong of [{...item,role:'PRIMARY'},{...item,kind:'mr'},{...item,address_id:10}]){
+  for(const wrong of [{...item,role:'PRIMARY'},{...item,kind:'mr'},{...item,address_id:10},{...item,address_closed:undefined}]){
     vi.stubGlobal('fetch',vi.fn(async()=>response({...page,items:[wrong]})))
     await expect(readHistoryLocationAddresses(scope,location,request)).rejects.toThrow('身份')
   }

@@ -93,7 +93,7 @@ const exportNotice = ref('')
 const exporting = ref(false)
 const syslogSiteExportConfirmed = ref(false)
 let exportGeneration = 0
-type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string}
+type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string;addressClosed?:boolean}
 const multiTargets = ref<MultiTarget[]>([])
 const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.value && kind.value !== 'SYSLOG')
 const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
@@ -136,7 +136,7 @@ function toggleLocationAddress(row:HistoryLocationAddress){
   const index=multiTargets.value.findIndex(t=>t.addressId===String(row.address_id)&&t.deviceId===String(row.device_id))
   if(index>=0){removeMultiTarget(index);return}
   if(multiTargets.value.length>=16)return
-  multiTargets.value=[...multiTargets.value,{deviceId:String(row.device_id),addressId:String(row.address_id),name:row.name,address:row.address,role:row.role,deviceKind:row.kind}]
+  multiTargets.value=[...multiTargets.value,{deviceId:String(row.device_id),addressId:String(row.address_id),name:row.name,address:row.address,role:row.role,deviceKind:row.kind,addressClosed:row.address_closed}]
 }
 
 const multiExportSelection = computed(() => {
@@ -1043,7 +1043,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
       <el-button v-if="location" :disabled="locationAddressLoading" @click="loadLocationAddresses()">按工程范围选择管理地址</el-button>
       <section v-if="locationAddressOpen && location" aria-label="工程范围管理地址">
-        <p>{{location.label}} · 仅当前登记范围。逐项勾选，不会自动选中整站、区间或邻站；最多保留16个明确管理地址。</p>
+        <p>{{location.label}} · 按当前工程归属列出设备地址，最多勾选 16 个。</p>
         <label>地址角色
           <select v-model="locationAddressRole" @change="loadLocationAddresses()" :disabled="locationAddressLoading">
             <option value="">主备均列出</option><option value="PRIMARY">仅主管理地址</option><option value="BACKUP">仅备用管理地址</option>
@@ -1051,11 +1051,11 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
         </label>
         <el-button @click="clearLocationAddresses()">关闭地址候选</el-button>
         <p v-if="locationAddressError" role="alert">{{locationAddressError}}</p>
-        <p v-if="locationAddressLoading">读取当前登记地址…</p>
+        <p v-if="locationAddressLoading">读取设备地址…</p>
         <p v-if="!locationAddresses.length && !locationAddressLoading && !locationAddressError">当前筛选没有已登记管理地址。</p>
         <div v-for="row in locationAddresses" :key="String(row.address_id)">
           <label><input type="checkbox" :checked="hasLocationAddress(row)" :disabled="locationAddressLoading || exporting || (!hasLocationAddress(row) && multiTargets.length>=16)"
-            @change="toggleLocationAddress(row)"/> {{row.name}}{{row.retired?'（已退役）':''}} · {{addressLabel(row.role)}} · {{row.address}}</label>
+            @change="toggleLocationAddress(row)"/> {{row.name}}{{row.retired?'（已退役）':''}} · {{addressLabel(row.role)}} · {{row.address}}{{row.address_closed?'（已关闭）':''}}</label>
         </div>
         <el-button :disabled="locationAddressLoading || locationAddressPage===0" @click="loadLocationAddresses(locationAddressCursors[locationAddressPage-1],locationAddressPage-1)">上一批工程地址</el-button>
         <span>第 {{locationAddressPage+1}} 页</span>
@@ -1064,7 +1064,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <span> 已选 {{multiTargets.length}} / 16 个明确管理地址；按上方来源、共同接收时间窗导出，不包含其他地址。</span>
       <ul v-if="multiTargets.length">
         <li v-for="(target,index) in multiTargets" :key="target.deviceId+':'+target.addressId">
-          {{target.name}} · {{addressLabel(target.role)}} · {{target.address}}
+          {{target.name}} · {{addressLabel(target.role)}} · {{target.address}}{{target.addressClosed?'（已关闭）':''}}
           <el-button :disabled="exporting" @click="removeMultiTarget(index)">移除</el-button>
         </li>
       </ul>

@@ -6,6 +6,7 @@ vehicles, MR observations, controller children or adjacent segments by inference
 from contextlib import closing
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import _device, _page
+from netconsole.repositories.v2_persistent_management_address import management_address_period_schema_present
 from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids, read_active_rail_stations
 
 _MAX_CHOICES=5000
@@ -83,7 +84,7 @@ def read_history_location_devices(site,*,kind,location_id,after=None,search=None
 
 
 def read_history_location_addresses(site,*,kind,location_id,role=None,after=None,search=None,limit=32):
-    """One current registered management-address page, not historical positioning."""
+    """List exact address identities for devices in the current engineering scope."""
     require_id(location_id)
     if (kind not in {"STATION","SEGMENT"} or type(limit) is not int or not 1<=limit<=32
             or role not in {None,"PRIMARY","BACKUP"} or search is not None and (
@@ -96,6 +97,10 @@ def read_history_location_addresses(site,*,kind,location_id,role=None,after=None
         db.execute("BEGIN")
         prefix,base,args=_location_scope(db,kind,location_id)
         base=base.replace(" FROM devices d"," FROM devices d JOIN management_addresses m ON m.device_id=d.device_id",1)
+        address_closed = "0"
+        if management_address_period_schema_present(db):
+            address_closed = ("EXISTS (SELECT 1 FROM management_address_periods p "
+                              "WHERE p.address_id=m.address_id AND p.closed_at_ns IS NOT NULL)")
         if search is not None:
             base+=" AND instr(lower(d.name),lower(?))>0"
             args+=(search,)
@@ -113,18 +118,19 @@ def read_history_location_addresses(site,*,kind,location_id,role=None,after=None
                 raise ValueError("address cursor outside current registered engineering selection")
             base+=" AND m.address_id>?"
             args+=(after,)
-        rows=db.execute(prefix+"SELECT m.address_id,d.device_id,d.name,d.kind,d.retired,m.role,m.address"+base+
+        rows=db.execute(prefix+f"SELECT m.address_id,d.device_id,d.name,d.kind,d.retired,m.role,m.address,{address_closed}"+base+
                         " ORDER BY m.address_id LIMIT ?",(*args,limit+1)).fetchall()
     if not site.active():
         raise PermissionError("history engineering address scope ended")
     items=[]
     from ipaddress import ip_address
-    for aid,did,name,device_kind,retired,selected_role,address in rows[:limit]:
+    for aid,did,name,device_kind,retired,selected_role,address,closed in rows[:limit]:
         require_id(aid);require_id(did)
         if (selected_role not in {"PRIMARY","BACKUP"} or device_kind not in {"switch","ac","fit_ap","mr","other"}
                 or str(ip_address(address))!=address or retired not in {0,1}):
             raise ValueError("registered management address shape invalid")
         items.append({"address_id":encode_id(aid),"device_id":encode_id(did),"name":name,"kind":device_kind,
-                      "retired":bool(retired),"role":selected_role,"address":address})
+                      "retired":bool(retired),"role":selected_role,"address":address,
+                      "address_closed":bool(closed)})
     more=len(rows)>limit
     return {"items":items,"has_more":more,"next_cursor":items[-1]["address_id"] if more else None}

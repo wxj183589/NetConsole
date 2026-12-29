@@ -61,7 +61,7 @@ export const historyLocationKey=(location:HistoryLocation)=>location.kind+'/'+lo
 export type HistoryLocationAddressRole='PRIMARY'|'BACKUP'
 export interface HistoryLocationAddress {
   address_id:IntegerWireId;device_id:IntegerWireId;name:string;kind:'switch'|'ac'|'fit_ap'|'mr'|'other';
-  retired:boolean;role:HistoryLocationAddressRole;address:string
+  retired:boolean;role:HistoryLocationAddressRole;address:string;address_closed:boolean
 }
 interface AddressPage {
   site_id:IntegerWireId;launch_id:string;evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY';kind:HistoryLocationKind;location_id:IntegerWireId;
@@ -84,7 +84,8 @@ export async function readHistoryLocationAddresses(scope:Scope,location:HistoryL
   for(const row of result.items){
     const id=integerQuickPingIdText(row.address_id)
     if(!id||BigInt(id)<=previous||!integerQuickPingIdText(row.device_id)||typeof row.name!=='string'||!row.name
-      ||typeof row.retired!=='boolean'||!['switch','ac','fit_ap','mr','other'].includes(row.kind)||location.kind==='SEGMENT'&&row.kind!=='fit_ap'
+      ||typeof row.retired!=='boolean'||typeof row.address_closed!=='boolean'
+      ||!['switch','ac','fit_ap','mr','other'].includes(row.kind)||location.kind==='SEGMENT'&&row.kind!=='fit_ap'
       ||!['PRIMARY','BACKUP'].includes(row.role)||options.role!==undefined&&row.role!==options.role
       ||typeof row.address!=='string'||!row.address||row.address.length>45||/\s|[\x00-\x1f]/.test(row.address))throw Error('工程地址身份无效')
     previous=BigInt(id)
