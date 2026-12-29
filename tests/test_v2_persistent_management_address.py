@@ -17,6 +17,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
 from netconsole.repositories import v2_persistent_management_address as addresses
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog, ManagementAddressCatalogEntry
 from netconsole.repositories.v2_integer_foundation import (
     _SYSLOG_ADDRESS_LOOKUP_DDL, DeviceEditConflict, PersistentIntegerSite, StaticSnapshotCapacityError,
     initialize_integer_site_from_snapshot,
@@ -24,6 +25,9 @@ from netconsole.repositories.v2_integer_foundation import (
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, read_collection_history, read_exact_persisted_task_raw_evidence,
     transition_collection_task,
+)
+from netconsole.repositories.v2_persistent_collector_source import (
+    ensure_local_collector_binding, initialize_local_collector_binding, review_peer_device,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, read_switch_lldp_current
@@ -318,3 +322,41 @@ def test_closed_switch_ip_is_removed_from_active_candidates_and_cannot_rebind_la
         mapped, roles = _map_approved_static((old_syslog,), db, reporter_sequences={1})
         assert mapped == ((*old_syslog, None, None, "AMBIGUOUS"),)
         assert roles == []
+
+
+def test_device_catalog_archive_and_collector_binding_use_the_replacement_address(admitted):
+    owner = admitted.owner
+    device = admitted.device
+    backup_ip = "192.0.2.30"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        backup = session.mutate(lambda site: site.register_management_address(device, "BACKUP", backup_ip))
+    new_id = _change(admitted)
+
+    with admitted.admission().hold_site() as (site, _, __):
+        catalog = IntegerCatalog(site)
+        entry, = catalog.list_inventory_devices(search="192.0.2.2").items
+        assert (entry.device_id, entry.primary_address, entry.backup_address) == (device, "192.0.2.2", backup_ip)
+        assert catalog.list_inventory_devices(search="192.0.2.1").items == []
+        detail = catalog.get_device(device, limit=1, inventory=True)
+        assert detail.addresses.items == [ManagementAddressCatalogEntry(backup, "BACKUP", backup_ip)]
+        assert detail.addresses.next_cursor == backup
+        assert catalog.get_device(device, after_address_id=backup, limit=1).addresses.items == [
+            ManagementAddressCatalogEntry(new_id, "PRIMARY", "192.0.2.2"),
+        ]
+        workbook_row, = catalog.export_archive_inventory(selected=(device,))
+        assert workbook_row[5:7] == ("192.0.2.2", backup_ip)
+        assert catalog.export_archive_inventory(search="192.0.2.1") == []
+        assert review_peer_device(site, device)["addresses"] == {"PRIMARY": "192.0.2.2", "BACKUP": backup_ip}
+
+    with closing(admitted.site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        fresh = {"trusted_source_name": "synthetic collector", "device_id": device}
+        with pytest.raises(LookupError, match="not a current registered pair"):
+            initialize_local_collector_binding(db, 8, address_id=1, **fresh)
+        assert db.execute("SELECT source_id FROM sources").fetchall() == []
+        binding = initialize_local_collector_binding(db, 8, address_id=new_id, **fresh)
+        assert (binding.address_id, binding.role, binding.address) == (new_id, "PRIMARY", "192.0.2.2")
+        scope = {"source_id": binding.source_id, "generation_id": binding.generation_id, "device_id": device}
+        with pytest.raises(LookupError, match="not a current registered pair"):
+            ensure_local_collector_binding(db, 8, address_id=1, **scope)
+        assert ensure_local_collector_binding(db, 8, address_id=new_id, **scope) == binding

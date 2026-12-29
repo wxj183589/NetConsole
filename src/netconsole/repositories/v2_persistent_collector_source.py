@@ -23,6 +23,9 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
+from netconsole.repositories.v2_persistent_management_address import (
+    active_management_address_filter, management_address_is_closed, management_address_period_schema_present,
+)
 
 _SOURCE_TABLES = ("sources", "source_generations", "source_device_bindings", "light_pack_receipts", "light_pack_devices")
 
@@ -132,6 +135,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     if domain == "static":
         if fit_ap_segment_period_schema_present(db):
             expected.add("fit_ap_segment_assignment_periods")
+        if management_address_period_schema_present(db):
+            expected.add("management_address_periods")
         # Schema 7 operator plan is a paired, exact and independently
         # validated Static extension. It must not prevent fresh native
         # source registration or authorize targets in its own right.
@@ -203,8 +208,10 @@ def register_first_collector_source(
             ).fetchone()
             if row is None:
                 raise ValueError("collector binding device is absent or retired")
+            active = active_management_address_filter(db)
             addresses = db.execute(
-                "SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id LIMIT 65",
+                f"""SELECT address_id,role,address FROM management_addresses a WHERE device_id=?{active}
+                    ORDER BY address_id LIMIT 65""",
                 (request.device_id,),
             ).fetchall()
             if len(addresses) > 64:
@@ -283,7 +290,7 @@ def ensure_local_collector_binding(
            WHERE d.device_id=? AND d.retired=0 AND a.address_id=?""",
         (device_id, address_id),
     ).fetchone()
-    if target is None or target[1] not in ("PRIMARY", "BACKUP"):
+    if target is None or target[1] not in ("PRIMARY", "BACKUP") or management_address_is_closed(db, address_id):
         raise LookupError("local collector target/address is not a current registered pair")
     existing = db.execute(
         """SELECT local_device_id FROM source_device_bindings
@@ -338,7 +345,7 @@ def initialize_local_collector_binding(
         """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
            WHERE d.device_id=? AND d.retired=0 AND a.address_id=? AND a.role IN ('PRIMARY','BACKUP')""",
         (device_id, address_id),
-    ).fetchone() is None:
+    ).fetchone() is None or management_address_is_closed(db, address_id):
         raise LookupError("local collector target/address is not a current registered pair")
     source_id = require_id(db.execute("INSERT INTO sources(name) VALUES (?)", (trusted_source_name,)).lastrowid)
     db.execute("INSERT INTO source_generations VALUES (?,1)", (source_id,))
@@ -489,8 +496,13 @@ def issue_peer_source(site, name, *, own_source_id=None):
 def review_peer_device(site,device_id):
     """Exact human-readable identity review; no ID/address inference."""
     with site.transaction_guard(),closing(site._open("static")) as db:
+        db.execute("BEGIN")
         device=db.execute("SELECT name,kind FROM devices WHERE device_id=? AND retired=0",(require_id(device_id),)).fetchone()
-        addresses=db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY role,address",(device_id,)).fetchall()
+        active = active_management_address_filter(db)
+        addresses = db.execute(
+            f"SELECT role,address FROM management_addresses a WHERE device_id=?{active} ORDER BY role,address",
+            (device_id,),
+        ).fetchall()
     if device is None or not addresses or len(addresses)>2 or len(dict(addresses))!=len(addresses):
         raise PermissionError("peer mapping requires a current single-slot device identity")
     return {"name":device[0],"kind":device[1],"addresses":dict(addresses)}
@@ -508,7 +520,10 @@ def bind_reviewed_peer_device(site,*,source_id,generation_id,source_name,remote_
             enrolled=db.execute("SELECT name,max(generation_id) FROM sources JOIN source_generations USING(source_id) WHERE source_id=? GROUP BY source_id",(source_id,)).fetchone()
             if enrolled!=(source_name,generation_id):raise PermissionError("peer source name or current generation differs")
             device=db.execute("SELECT name,kind FROM devices WHERE device_id=? AND retired=0",(host_device_id,)).fetchone()
-            rows=db.execute("SELECT role,address FROM management_addresses WHERE device_id=?",(host_device_id,)).fetchall()
+            active = active_management_address_filter(db)
+            rows = db.execute(
+                f"SELECT role,address FROM management_addresses a WHERE device_id=?{active}", (host_device_id,),
+            ).fetchall()
             addresses=dict(rows)
             # Explicit user-selected review, exact semantic name/type and at
             # least one exact role/address. Never match automatically by IP.

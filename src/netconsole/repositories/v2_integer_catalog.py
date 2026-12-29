@@ -11,6 +11,7 @@ from typing import Generic, Protocol, TypeVar
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_device_replacement import read_device_replacement_ids
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 class CatalogReadScope(Protocol):
     def _open(self, store: str) -> Connection: ...
@@ -192,11 +193,13 @@ def _engineering_inventory_device(row: tuple[object, ...]) -> EngineeringInvento
     )
 
 
-_INVENTORY_DEVICE_COLUMNS = (
-    "d.device_id, d.name, d.kind, d.org_id, d.retired, "
-    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1), "
-    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1)"
-)
+def _inventory_device_columns(active: str = "") -> str:
+    addresses = ", ".join(
+        "(SELECT a.address FROM management_addresses a WHERE a.device_id=d.device_id "
+        f"AND a.role='{role}'{active} ORDER BY a.address_id LIMIT 1)"
+        for role in ("PRIMARY", "BACKUP")
+    )
+    return "d.device_id, d.name, d.kind, d.org_id, d.retired, " + addresses
 
 
 def _organization(row: tuple[object, ...]) -> OrganizationCatalogEntry:
@@ -252,7 +255,7 @@ def _relation_page(
 
 
 def _inventory_filter(*, search: str | None, organization_id: int | None,
-                      unassigned: bool, kind: str | None, after_id: int | None) -> tuple[str, str, list]:
+                      unassigned: bool, kind: str | None, after_id: int | None, active: str) -> tuple[str, str, list]:
     if type(unassigned) is not bool or (organization_id is not None and unassigned):
         raise ValueError("invalid organization filter")
     if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
@@ -278,8 +281,8 @@ def _inventory_filter(*, search: str | None, organization_id: int | None,
         params.append(kind)
     if search is not None:
         criteria.append(
-            "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
-            "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
+            "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses a "
+            f"WHERE a.device_id=d.device_id AND instr(lower(a.address), lower(?)) > 0{active}))"
         )
         params.extend((search, search))
     return cte, " AND ".join(criteria), params
@@ -377,13 +380,13 @@ class IntegerCatalog:
     ) -> IntegerCatalogPage[EngineeringInventoryEntry]:
         """Mature inventory page: filter before paging, never fetch all device details."""
         after_id, limit = _cursor(after_id), _limit(limit)
-        cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
-            unassigned=unassigned, kind=kind, after_id=after_id)
-        params.append(limit + 1)
-
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
+            active = active_management_address_filter(connection)
+            cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
+                unassigned=unassigned, kind=kind, after_id=after_id, active=active)
+            params.append(limit + 1)
             from netconsole.repositories.v2_persistent_device_engineering import _table
             from netconsole.repositories.v2_persistent_device_engineering import _table_reason
             engineering_present = _table(connection)
@@ -402,7 +405,7 @@ class IntegerCatalog:
             elif engineering_present:
                 engineering_join += " LEFT JOIN (SELECT NULL AS device_id,NULL AS work_scope_reason,NULL AS updated_at_ns) r ON 0 "
             with closing(connection.execute(
-                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + "," + engineering_columns + " FROM devices d" + engineering_join + " WHERE "
+                cte + "SELECT " + _inventory_device_columns(active) + "," + engineering_columns + " FROM devices d" + engineering_join + " WHERE "
                 + where + " ORDER BY d.device_id LIMIT ?",
                 params,
             )) as cursor:
@@ -418,19 +421,6 @@ class IntegerCatalog:
             require_id(device_id)
         if selected and (search is not None or organization_id is not None or unassigned or kind is not None):
             raise ValueError("selected archive cannot mix filters")
-        # Inventory rows summarize the first address per role. The exported archive
-        # must retain every registered address, including later matching addresses.
-        address_columns = ", ".join(
-            "(SELECT group_concat(address, char(10)) FROM (SELECT address FROM management_addresses "
-            f"WHERE device_id=d.device_id AND role='{role}' ORDER BY address_id))"
-            for role in ("PRIMARY", "BACKUP")
-        )
-        export_columns = "d.device_id, d.name, d.kind, d.org_id, d.retired, " + address_columns
-        cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
-            unassigned=unassigned, kind=kind, after_id=None)
-        if selected:
-            where += " AND d.device_id IN (" + ",".join("?" for _ in selected) + ")"
-            params = (*params, *selected)
         from netconsole.repositories.v2_persistent_device_engineering import (
             _table as engineering_table,
             _table_reason as engineering_reason_table,
@@ -442,6 +432,19 @@ class IntegerCatalog:
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
+            active = active_management_address_filter(connection)
+            # The workbook describes the current archive. The full Static snapshot retains former address identities.
+            address_columns = ", ".join(
+                "(SELECT group_concat(address, char(10)) FROM (SELECT a.address FROM management_addresses a "
+                f"WHERE a.device_id=d.device_id AND a.role='{role}'{active} ORDER BY a.address_id))"
+                for role in ("PRIMARY", "BACKUP")
+            )
+            export_columns = "d.device_id, d.name, d.kind, d.org_id, d.retired, " + address_columns
+            cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
+                unassigned=unassigned, kind=kind, after_id=None, active=active)
+            if selected:
+                where += " AND d.device_id IN (" + ",".join("?" for _ in selected) + ")"
+                params.extend(selected)
             metadata = metadata_table(connection)
             fields = ", m.vendor, m.model, m.serial, m.source, m.updated_at_ns" if metadata else ", NULL,NULL,NULL,NULL,NULL"
             join = " LEFT JOIN device_metadata m ON m.device_id=d.device_id " if metadata else " "
@@ -494,7 +497,7 @@ class IntegerCatalog:
             has_metadata=_table(connection)
             fields=",m.model,m.source" if has_metadata else ",NULL,NULL"
             join=" LEFT JOIN device_metadata m ON m.device_id=d.device_id " if has_metadata else " "
-            rows=connection.execute("SELECT "+_INVENTORY_DEVICE_COLUMNS+", o.name"+fields+" FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id "
+            rows=connection.execute("SELECT "+_inventory_device_columns()+", o.name"+fields+" FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id "
                 "LEFT JOIN organizations o ON o.org_id=d.org_id"+join+"WHERE "+" AND ".join(criteria)+" ORDER BY d.device_id LIMIT 5001",params).fetchall()
             if any((row[9] not in {None,"USER_CONFIRMED"}) or (row[9] is None and row[8] is not None) for row in rows):
                 raise ValueError("unverified AP model metadata")
@@ -547,10 +550,12 @@ class IntegerCatalog:
                 row = cursor.fetchone()
             if row is None:
                 return None
-            addresses = _child_rows(
-                connection, table="management_addresses", key="address_id", columns="address_id, role, address",
-                device_id=device_id, after_id=after_address_id, limit=limit,
-            )
+            active = active_management_address_filter(connection)
+            addresses = connection.execute(
+                f"""SELECT a.address_id,a.role,a.address FROM management_addresses a
+                    WHERE a.device_id=? AND a.address_id>?{active} ORDER BY a.address_id LIMIT ?""",
+                (device_id, after_address_id or 0, limit + 1),
+            ).fetchall()
             ports = _child_rows(
                 connection, table="ports", key="port_id", columns="port_id, name",
                 device_id=device_id, after_id=after_port_id, limit=limit,
@@ -570,7 +575,7 @@ class IntegerCatalog:
                 criteria,params=_fit_ap_scope(device_id,fit_ap_org_id,fit_ap_unassigned,fit_ap_search)
                 clause = " FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id WHERE " + " AND ".join(criteria)
                 with closing(connection.execute(
-                    "SELECT " + _INVENTORY_DEVICE_COLUMNS + clause
+                    "SELECT " + _inventory_device_columns() + clause
                     + " AND d.device_id>? ORDER BY d.device_id LIMIT ?",
                     (*params, after_fit_ap_id or 0, limit + 1),
                 )) as cursor:
