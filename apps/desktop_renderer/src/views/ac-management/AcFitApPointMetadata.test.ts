@@ -13,7 +13,7 @@ const target = { siteId: '8', launchId: 'a'.repeat(32), deviceId: '41', acId: '3
 const stored: FitApPointMetadata = {
   site_id: 8, launch_id: target.launchId, fit_ap_id: 41, ac_id: 3,
   assignment_period: '2', updated_at_ns: '972015221577464211', mileage: 'ZDK1+234.567', location_note: '检修门侧', editable: true,
-  station_override: null, effective_station: { org_id: 6, name: '登记车站' },
+  direction: null, station_override: null, effective_station: { org_id: 6, name: '登记车站' },
 }
 
 function render() {
@@ -69,10 +69,10 @@ describe('AcFitApPointMetadata', () => {
     const wrapper = render()
     await wrapper.get('button').trigger('click')
     await flushPromises()
-    const select = wrapper.get('select')
+    const select = wrapper.get('select[id$="-station"]')
     await select.trigger('focus')
     await flushPromises()
-    expect(wrapper.findAll('option').map(option => option.text())).toEqual(['车站 · 同名车站（97）', '车站 · 同名车站（98）'])
+    expect(select.findAll('option').map(option => option.text())).toEqual(['车站 · 同名车站（97）', '车站 · 同名车站（98）'])
     await select.setValue('98')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -83,6 +83,30 @@ describe('AcFitApPointMetadata', () => {
     await flushPromises()
     expect(patchFitApPointMetadata).toHaveBeenLastCalledWith(target, selected, { station_org_id: null }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain('有效车站登记车站')
+    wrapper.unmount()
+  })
+
+  it('writes the selected direction and clears only that field', async () => {
+    vi.mocked(getFitApPointMetadata).mockResolvedValue(stored)
+    const down: FitApPointMetadata = { ...stored, direction: 'DOWN', updated_at_ns: '972015221577464212' }
+    vi.mocked(patchFitApPointMetadata).mockResolvedValueOnce(down)
+      .mockResolvedValueOnce({ ...stored, updated_at_ns: '972015221577464213' })
+    const wrapper = render()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    const select = wrapper.get<HTMLSelectElement>('select[id$="-direction"]')
+    expect(select.findAll('option').map(option => option.text())).toEqual(['未设置', '上行', '下行'])
+    await select.setValue('DOWN')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patchFitApPointMetadata).toHaveBeenLastCalledWith(target, stored, { direction: 'DOWN' }, expect.any(AbortSignal))
+    expect(select.element.value).toBe('DOWN')
+    await select.setValue('')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patchFitApPointMetadata).toHaveBeenLastCalledWith(target, down, { direction: null }, expect.any(AbortSignal))
+    expect(select.element.value).toBe('')
+    expect(wrapper.findAll('input')[0]!.element.value).toBe('ZDK1+234.567')
     wrapper.unmount()
   })
 

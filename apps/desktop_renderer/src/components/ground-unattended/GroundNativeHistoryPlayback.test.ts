@@ -7,11 +7,13 @@ import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import type { ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
 const readQuickPingRaw = vi.hoisted(() => vi.fn())
 const readSyslogRaw = vi.hoisted(() => vi.fn())
+const readApRaw = vi.hoisted(() => vi.fn())
 vi.mock('../../api/v2CollectionHistory', async original => ({
   ...await original<typeof import('../../api/v2CollectionHistory')>(), getV2QuickPingHistoryRawEvidence: readQuickPingRaw,
 }))
@@ -22,7 +24,7 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typ
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat, getEnrolledHeartbeatFact: mocks.enrolledHeartbeat, getEnrolledHeartbeatRawEvidence: mocks.heartbeatRaw }))
 vi.mock('../../api/v2HistoryLocationScope', async original=>({...await original<typeof import('../../api/v2HistoryLocationScope')>(),readHistoryLocations:mocks.locations,readHistoryLocationDevices:mocks.locationDevices,readHistoryLocationAddresses:mocks.locationAddresses}))
 vi.mock('../../api/v2NativeMrHistory', async original => ({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mocks.mr}))
-vi.mock('../../api/v2ApConnectionEvidence', async original => ({...await original<typeof import('../../api/v2ApConnectionEvidence')>(),readApConnectionEvents:mocks.ap}))
+vi.mock('../../api/v2ApConnectionEvidence', async original => ({...await original<typeof import('../../api/v2ApConnectionEvidence')>(),readApConnectionEvents:mocks.ap,readApConnectionRaw:readApRaw}))
 vi.mock('../../api/v2IntegerHeartbeat', async original => ({ ...await original<typeof import('../../api/v2IntegerHeartbeat')>(), getIntegerHeartbeatFacts: mocks.nativeHeartbeatFacts }))
 vi.mock('./QuickPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
@@ -69,15 +71,19 @@ beforeEach(() => {
 })
 
 it('includes verified AP connection events in the native combined timeline and keeps AP paging independent', async () => {
-  const event={site_id:19,source_id:4,generation_id:5,device_id:17,address_id:13,current_catalog_role:'BACKUP',historical_role:null,
+  const event: ApConnectionEvent = {site_id:19,source_id:4,generation_id:5,device_id:17,address_id:13,current_catalog_role:'BACKUP',historical_role:null,
     task_id:6,task_session_id:8,raw_session_id:8,raw_stream_id:2,run_id:9,segment_id:10,sequence:11,
     received_ns:'1797811200123456789',reported_time_text:null,device_time_with_offset:null,raw_locator:'fixture.raw',raw_sha256:'a'.repeat(64),segment_receipt_sha256:'b'.repeat(64),
     raw_bytes:42,origin:'NATIVE_CAPTURE',reported_event_type:'MESH_LINKUP',event_kind:'LINK_UP',evidence_state:'PARSED',ap_name:null,ap_reported_state:null,
     peer_mac:'02:00:00:00:00:01',previous_peer_mac:null,peer_radio_mac:null,previous_peer_radio_mac:null,old_active_link_missing:null,ap_device_id:null,previous_ap_device_id:null,
     ap_identity_state:'UNKNOWN',previous_ap_identity_state:'UNKNOWN',transport:'UDP',source_ip:'10.0.0.3',source_port:514,reported_rssi:32,previous_reported_rssi:null,
     interface_name:null,reason_code:null,reason_raw:null,switch_reason_code:null,source_catalog_name:null,source_catalog_name_state:'UNAVAILABLE'}
-  const apCursor={received_ns:event.received_ns,session_id:event.raw_session_id,raw_stream_id:event.raw_stream_id,sequence:event.sequence}
-  mocks.ap.mockImplementation(async (_target,options) => options.after ? {items:[],has_more:false,next_cursor:null} : {items:[event],has_more:true,next_cursor:apCursor})
+  const matched: ApConnectionEvent = { ...event, task_id: 21, task_session_id: 22, sequence: 12, reporter_role_evidence: 'BACKUP',
+    reporter_vehicle_location: { status: 'MATCHED', vehicle_id: '9007199254740993', fleet_code: 'Train-71' } }
+  const unlocated: ApConnectionEvent = { ...event, sequence: 13, reporter_role_evidence: 'BACKUP',
+    reporter_vehicle_location: { status: 'UNLOCATED', vehicle_id: null, fleet_code: null } }
+  const apCursor = { received_ns: unlocated.received_ns, session_id: unlocated.raw_session_id, raw_stream_id: unlocated.raw_stream_id, sequence: unlocated.sequence }
+  mocks.ap.mockImplementation(async (_target,options) => options.after ? {items:[],has_more:false,next_cursor:null} : {items:[event, matched, unlocated],has_more:true,next_cursor:apCursor})
   const target={...binding,deviceId:'17',addressId:'13',role:'BACKUP' as const,from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
   mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
   mocks.enrolledSyslog.mockResolvedValue({items:[],has_more:false,next_cursor:null})
@@ -88,6 +94,15 @@ it('includes verified AP connection events in the native combined timeline and k
     expect(mocks.ap).toHaveBeenCalledWith(target,expect.objectContaining({signal:expect.anything()}))
     const apLane=wrapper.find('[aria-label="AP 接入事件"]')
     expect(apLane.text()).toContain('LINK_UP')
+    const [withoutEvidence, matchedRow, unlocatedRow] = apLane.findAll('li')
+    expect(withoutEvidence!.text()).not.toContain('接收时车辆归属')
+    expect(matchedRow!.text()).toContain('接收时车辆归属：Train-71')
+    expect(unlocatedRow!.text()).toContain('接收时车辆归属：未确认')
+    readApRaw.mockResolvedValueOnce(new TextEncoder().encode('original WMESH'))
+    await matchedRow!.get('[data-testid="combined-ap-raw-read"]').trigger('click')
+    await flushPromises()
+    expect(readApRaw).toHaveBeenCalledWith(target, matched, expect.objectContaining({ after: undefined, signal: expect.anything() }))
+    expect(matchedRow!.get('[data-testid="combined-ap-raw-preview"]').text()).toBe('original WMESH')
     expect(wrapper.findComponent(HistoryV2TimeNavigator).props('events')?.map(item=>item.event_id)).toContain('AP_CONNECTION:8:2:11')
     await apLane.get('[data-testid="ap-events-next"]').trigger('click');await flushPromises()
     expect(mocks.ap.mock.calls[1]?.[1]).toMatchObject({after:apCursor})

@@ -8,6 +8,58 @@ from netconsole.backend import v2_persistent_catalog as catalog
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
 
+def test_batch_move_requires_the_confirmed_destination_path(admitted):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        region = writer.mutate(lambda site: site.register_organization("Old region", "other", admitted.line))
+        station = writer.mutate(lambda site: site.register_organization("Destination", "station", region))
+        unrelated = writer.mutate(lambda site: site.register_organization("Other region", "other", admitted.line))
+    target = {"device_id": str(admitted.device), "name": "before", "kind": "switch",
+              "org_id": str(admitted.line), "primary_address": "192.0.2.1", "backup_address": None}
+    destination = {"org_id": str(station), "name": "Destination", "kind": "station",
+                   "parent_org_id": str(region),
+                   "ancestors": [[str(region), "Old region"], [str(admitted.line), "line"]]}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    base = "/api/v2/integer/catalog"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        renamed = client.put(f"{base}/organizations/{region}/rename", params=scope, headers=headers, json={
+            "name": "New region", "expected_name": "Old region", "expected_kind": "other",
+            "expected_parent_id": admitted.line,
+        })
+        assert renamed.status_code == 200, renamed.text
+        before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+        response = client.post(f"{base}/devices/batch-organization", params=scope, headers=headers,
+                               json={"targets": [target], "destination": destination})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "destination organization path changed"
+        assert all(path.read_bytes() == raw for path, raw in before.items())
+
+        destination["ancestors"][0][1] = "New region"
+        renamed_unrelated = client.put(f"{base}/organizations/{unrelated}/rename", params=scope, headers=headers, json={
+            "name": "Unrelated renamed", "expected_name": "Other region", "expected_kind": "other",
+            "expected_parent_id": admitted.line,
+        })
+        assert renamed_unrelated.status_code == 200, renamed_unrelated.text
+        accepted = client.post(f"{base}/devices/batch-organization", params=scope, headers=headers,
+                               json={"targets": [target], "destination": destination})
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["changed_ids"] == [admitted.device]
+        listing = client.get(f"{base}/devices", params={
+            "site_id": "8", "inventory": True, "org_id": str(station),
+        }, headers=headers)
+        detail = client.get(f"{base}/devices/{admitted.device}", params={
+            "site_id": "8", "inventory": True,
+        }, headers=headers)
+        assert listing.status_code == detail.status_code == 200
+        assert [(row["device_id"], row["org_id"]) for row in listing.json()["items"]] == [(admitted.device, station)]
+        assert (detail.json()["device"]["device_id"], detail.json()["device"]["org_id"]) == (admitted.device, station)
+        assert all(path.read_bytes() == raw for path, raw in before.items() if path.name != "static.sqlite3")
+
+
 @pytest.mark.parametrize("change", ["changed", "retired", "readback"])
 def test_target_rejection_is_distinct_from_post_write_readback_failure(admitted, monkeypatch, change):
     from netconsole.repositories import v2_persistent_device_batch as batch

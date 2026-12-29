@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { qualityWindow } from './vehicleQualityWindow'
 import { nativeVehicleHistoryTimelineResult } from '../../adapters/historyV2NativeVehicle'
-import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
+import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryItem, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
+import { getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { vehicleHeartbeatRawReplay } from './vehicleHeartbeatRawReplay'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import {
   cancelNativeVehicleQualityExport, listNativeVehicleQualityExports, submitNativeVehicleQualityExport,
@@ -28,6 +30,9 @@ const loadingPage = ref(false)
 const error = ref('')
 let catalogRequest: AbortController | undefined
 let pageRequest: AbortController | undefined
+let rawRequest: AbortController | undefined
+const rawPreview = shallowRef<{ item: NativeVehicleHistoryItem; state: 'loading' | 'ready' | 'failed'; text?: string }>()
+const rawPanel = ref<HTMLElement>()
 const action = 'rail.native_vehicle_quality_xlsx'
 const reportName = '车辆通信质量报告.xlsx'
 const exportSaving = ref(false)
@@ -77,7 +82,12 @@ const observationColumns = [
   { key: 'rtt', label: 'RTT', width: 105 },
   { key: 'taskId', label: '任务 ID', minWidth: 120 },
   { key: 'sequence', label: '序号', minWidth: 100 },
+  { key: 'raw', label: '原始证据', width: 125 },
 ]
+function observationKey(item: NativeVehicleHistoryItem): string {
+  const raw = item.raw_ref
+  return [item.received_utc, raw.kind, raw.task_id, raw.collection_id, raw.sequence, raw.receipt_sha256].join(':')
+}
 const observations = computed(() => (page.value?.items ?? []).flatMap(item => {
   const { fact, raw_ref: raw, vehicle_location: location } = item
   if (!('rtt_ms' in fact)) return []
@@ -86,15 +96,57 @@ const observations = computed(() => (page.value?.items ?? []).flatMap(item => {
   const vehicle = location.status === 'AMBIGUOUS' ? '归属冲突'
     : location.status === 'UNASSIGNED' ? '未归属' : location.fleet_code || String(location.vehicle_id)
   return [{
-    id: [item.received_utc, raw.collection_id, raw.sequence].join(':'),
+    id: observationKey(item),
     received: item.received_utc, source: `${source} · Source ${item.source_id} · Generation ${item.generation_id}`,
     vehicle, outcome: replied ? '回复' : '未回复',
     rtt: replied && fact.rtt_ms !== null && fact.rtt_ms >= 0 ? `${fact.rtt_ms} ms` : '—',
-    taskId: String(raw.task_id), sequence: String(raw.sequence),
+    taskId: String(raw.task_id), sequence: String(raw.sequence), canReplay: fact.origin === 'NATIVE_CAPTURE',
   }]
 }))
 
+function closeRaw(): void {
+  rawRequest?.abort()
+  rawRequest = undefined
+  rawPreview.value = undefined
+}
+
+async function readRaw(id: string): Promise<void> {
+  const visiblePage = page.value
+  if (loadingPage.value || !visiblePage) return
+  const item = visiblePage.items.find(row => observationKey(row) === id)
+  if (!item || item.fact.origin !== 'NATIVE_CAPTURE') return
+  closeRaw()
+  const request = new AbortController()
+  rawRequest = request
+  rawPreview.value = { item, state: 'loading' }
+  const scope = currentScope()
+  const { raw_ref: raw, fact } = item
+  const readHeartbeatRaw = vehicleHeartbeatRawReplay(scope, visiblePage, item)
+  try {
+    let bytes: Uint8Array
+    if (fact.kind === 'QUICK_PING') {
+      bytes = await getV2QuickPingHistoryRawEvidence(scope, {
+        task_id: String(raw.task_id), collection_id: String(raw.collection_id), sequence: raw.sequence,
+        capture_launch_id: raw.capture_launch_id, receipt_sha256: raw.receipt_sha256,
+      }, request.signal)
+    } else if (readHeartbeatRaw) {
+      bytes = await readHeartbeatRaw(request.signal)
+    } else {
+      throw new Error('该探测缺少可回放的原始证据。')
+    }
+    if (request.signal.aborted) return
+    rawPreview.value = { item, state: 'ready', text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
+  } catch (cause) {
+    if (!request.signal.aborted) {
+      rawPreview.value = { item, state: 'failed', text: cause instanceof Error ? cause.message : 'Raw 证据读取失败。' }
+    }
+  } finally {
+    if (rawRequest === request) rawRequest = undefined
+  }
+}
+
 function resetPage(): void {
+  closeRaw()
   pageRequest?.abort()
   pageRequest = undefined
   page.value = null
@@ -167,6 +219,7 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
   const { from, before } = selection
   const scan = !cursor && !first
   if (scan) resetPage()
+  else closeRaw()
   const query = { siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
     assignmentId: String(target.assignment_id), kind: kind.value, receivedFrom: from.toISOString(),
     receivedBefore: before.toISOString(), cursor, limit: 32 }
@@ -297,13 +350,14 @@ async function saveHistoryExport(task: NativeVehicleQualityExport): Promise<void
 }
 
 watch([assignmentId, kind, range], resetPage, { flush: 'sync' })
+watch(() => rawPreview.value?.item, item => { if (item) rawPanel.value?.focus() }, { flush: 'post' })
 watch(() => [props.siteId, props.launchId], () => {
   exportTasks.value = undefined
   exportCursor.value = undefined
   exportError.value = ''
   void loadCatalog()
 }, { immediate: true, flush: 'sync' })
-onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
+onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw() })
 </script>
 
 <template>
@@ -370,7 +424,23 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
       <p v-else>所选窗口没有归属明确的探测样本。</p>
       <p role="status">第 {{ pageNumber }} 页 · 本页核验证据 {{ page.items.length }} 条 · 归属冲突 {{ ambiguous }} 条 · 未归属 {{ unassigned }} 条</p>
       <NcDataTable v-if="observations.length" table-id="vehicle-probe-quality-observations" route-key="vehicle-history"
-        aria-label="本页探测明细" :data="observations" :columns="observationColumns" row-key="id" compact />
+        aria-label="本页探测明细" :data="observations" :columns="observationColumns" row-key="id" compact>
+        <template #cell-raw="{ row }">
+          <el-button v-if="row.canReplay" link type="primary" :disabled="loadingPage"
+            :aria-label="'回放任务 ' + row.taskId + ' 序号 ' + row.sequence + ' 的 Raw'"
+            :aria-expanded="rawPreview ? observationKey(rawPreview.item) === row.id : false" @click="readRaw(row.id)">回放 Raw</el-button>
+          <span v-else>—</span>
+        </template>
+      </NcDataTable>
+      <section v-if="rawPreview" ref="rawPanel" aria-label="车辆探测 Raw" tabindex="-1">
+        <p>{{ rawPreview.item.fact.kind === 'QUICK_PING' ? 'Quick Ping' : 'Heartbeat' }} ·
+          {{ rawPreview.item.received_utc }} · 任务 {{ rawPreview.item.raw_ref.task_id }} · 序号 {{ rawPreview.item.raw_ref.sequence }}
+          <el-button link @click="closeRaw">关闭</el-button>
+        </p>
+        <p v-if="rawPreview.state === 'loading'" role="status">正在读取并核验 Raw…</p>
+        <el-alert v-else-if="rawPreview.state === 'failed'" :title="rawPreview.text" type="error" :closable="false" />
+        <pre v-else class="raw-payload" tabindex="0">{{ rawPreview.text }}</pre>
+      </section>
       <nav class="pages" aria-label="车辆质量历史分页">
         <el-button v-if="pageNumber > 1" :disabled="loadingPage" @click="loadPage(undefined, true)">返回第一页</el-button>
         <el-button v-if="page.next_cursor" :loading="loadingPage" @click="loadPage(page.next_cursor)">下一页</el-button>
@@ -386,5 +456,6 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
 .query .el-select{width:140px}
 .query .el-date-editor{min-width:330px}
 .scope{color:var(--el-text-color-secondary)}
+.raw-payload{max-height:18rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .vehicle-quality p{margin:0}
 </style>

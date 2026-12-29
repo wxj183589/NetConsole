@@ -51,6 +51,38 @@ describe('AC FIT-AP history event API', () => {
       .rejects.toThrow('历史事件游标无效')
   })
 
+  it('keeps distinct AP events and both Raw bindings from one snapshot on a continuation page', async () => {
+    const snapshotEvent = {
+      event_kind: 'AP_OFFLINE', ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
+      apid: '9007199254740993', ap_mac: '001122334455', ap_name: 'AP-01', previous_state: 'online', state: 'offline',
+      observed_at_ns: '1400000000', previous_task_id: 30, task_id: 31, previous_session_id: 40, session_id: 41,
+      role: 'PRIMARY', address: '192.0.2.23', previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+      previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+    }
+    const otherAp = { ...snapshotEvent, apid: 8, ap_mac: '001122334466', ap_name: 'AP-02',
+      event_kind: 'AP_ONLINE', previous_state: 'offline', state: 'online' }
+    const nextTask = { ...snapshotEvent, previous_task_id: 31, task_id: 32, previous_session_id: 41, session_id: 42,
+      event_kind: 'AP_ONLINE', previous_state: 'offline', state: 'online',
+      previous_raw_sha256: snapshotEvent.raw_sha256, previous_raw_receipt_sha256: snapshotEvent.raw_receipt_sha256,
+      raw_sha256: 'e'.repeat(64), raw_receipt_sha256: 'f'.repeat(64) }
+    const after = { observed_at_ns: '1200000000', task_id: 30 }
+    const options = { fromNs: basePage.from_ns, beforeNs: basePage.before_ns, after }
+    const next_cursor = { observed_at_ns: nextTask.observed_at_ns, task_id: nextTask.task_id }
+    const page = { ...basePage, events: [snapshotEvent, otherAp, nextTask], next_cursor }
+    mocks.apiRequest.mockResolvedValueOnce(page)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(page)
+
+    for (const events of [
+      [snapshotEvent, otherAp, { ...snapshotEvent }],
+      [nextTask, snapshotEvent],
+      [snapshotEvent, { ...otherAp, session_id: 42 }],
+      [{ ...snapshotEvent, ...after }],
+    ]) {
+      mocks.apiRequest.mockResolvedValueOnce({ ...page, events })
+      await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件页顺序无效')
+    }
+  })
+
   it('accepts prior event pages and requires any new Raw session binding to be complete', async () => {
     const event = {
       event_kind: 'AP_OFFLINE', ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
@@ -102,11 +134,15 @@ describe('AC FIT-AP history event API', () => {
     const page = { ...basePage, capwap_establishment_updates: [update] }
     mocks.apiRequest.mockResolvedValueOnce(page)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(page)
+    const identifiedPage = { ...page, capwap_establishment_updates: [{ ...update, fit_ap_id: '9007199254740993' }] }
+    mocks.apiRequest.mockResolvedValueOnce(identifiedPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(identifiedPage)
     for (const invalid of [
       { device_time: '12-28 15:00:00' }, { device_time: '12-29 15:00:02' },
       { previous_observed_at_ns: update.observed_at_ns }, { previous_session_id: undefined },
       { raw_receipt_sha256: 'missing' }, { address_id: 4 },
       { ap_mac: '01005e000001' }, { ap_mac: 'ffffffffffff' }, { ap_mac: '000000000000' },
+      { fit_ap_id: null }, { fit_ap_id: 0 }, { fit_ap_id: 9007199254740992 }, { fit_ap_id: '9223372036854775808' },
     ]) {
       mocks.apiRequest.mockResolvedValueOnce({ ...page, capwap_establishment_updates: [{ ...update, ...invalid }] })
       await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('最近接入时刻证据无效')

@@ -423,6 +423,36 @@ def test_initial_preview_preserves_a_complete_block_before_the_cut(app, monkeypa
     assert found["next_preview_offset"] is None
 
 
+@pytest.mark.parametrize("compressed", (False, True))
+def test_preview_events_keep_original_source_lines_across_large_log_continuation(app, compressed):
+    first_block = _CLOCK + _STANDBY
+    skipped_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    resumed_clock = _CLOCK.replace(b"33.579 (3)", b"35.579 (5)")
+    text = first_block + skipped_clock + b"non-observation line\r\n" * 12000 + resumed_clock + _STANDBY
+    raw = gzip.compress(text, mtime=1) if compressed else text
+    params = {"format": "gzip" if compressed else "text"}
+
+    first_response = _post(app, raw, **params)
+    assert first_response.status_code == 200
+    first = first_response.json()
+    assert first["preview_search"] == "INITIAL"
+    assert first["next_preview_offset"] == len(first_block)
+    assert first["observations"][0]["line"] == first["preview_events"][0]["source_line_number"] == 2
+
+    resumed_response = _post(app, raw, **params, search_from=first["next_preview_offset"],
+                             expected_sha256=first["raw_sha256"])
+    assert resumed_response.status_code == 200
+    resumed = resumed_response.json()
+    assert resumed["preview_search"] == "FOUND" and resumed["next_preview_offset"] is None
+    assert resumed["raw_sha256"] == first["raw_sha256"] == sha256(raw).hexdigest()
+    assert resumed["content_sha256"] == first["content_sha256"] == sha256(text).hexdigest()
+    event, = resumed["preview_events"]
+    observation, = resumed["observations"]
+    assert event["event_type"] == "NO_ACTIVE"
+    assert event["source_line_number"] == observation["line"] == 12005
+    assert text.splitlines()[event["source_line_number"] - 1] == _STANDBY.rstrip()
+
+
 def test_initial_preview_separates_invalid_active_snapshots_and_other_zero_slots(app):
     zero_active = _ACTIVE.replace(b"03s 1 ", b"03s 0 ")
     zero_standby = _STANDBY.replace(b"03s 1 ", b"03s 0 ")
@@ -562,6 +592,71 @@ def test_disconnected_upload_does_not_leave_an_active_inspection(app, suffix):
     assert asyncio.run(disconnect())[0]["status"] == 408
     with TestClient(app) as client:
         assert client.post(path, params=params, headers=_HEADERS, content=_CLOCK + _ACTIVE).status_code == 200
+
+
+@pytest.mark.parametrize("phase", ("feed", "result"))
+def test_preview_timeout_keeps_slot_until_the_interrupted_worker_exits(app, monkeypatch, phase):
+    monkeypatch.setattr(mesh, "MESH_PREVIEW_BYTES", 1024)
+    raw = gzip.compress(
+        _CLOCK + _ACTIVE + _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+        + b"unused output\r\n" * 12000 + _CLOCK.replace(b"33.579 (3)", b"35.579 (5)") + _STANDBY,
+        mtime=1,
+    )
+    initial = _post(app, raw, format="gzip")
+    assert initial.status_code == 200 and initial.json()["next_preview_offset"] is not None
+    before = initial.json()
+    scope = {**_SCOPE, "format": "gzip", "search_from": before["next_preview_offset"],
+             "expected_sha256": before["raw_sha256"]}
+    entered = Event()
+    release = Event()
+    original = getattr(mesh.LocalMeshLogInspection, phase)
+
+    def wait_on_first_call(scanner, *args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(scanner, *args, **kwargs)
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, phase, wait_on_first_call)
+    monkeypatch.setattr(backend_mesh, "_INSPECTION_TIMEOUT_SECONDS", 1)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async def resume():
+                return await client.post(LOCAL_MESH_INSPECT_PATH, params=scope, headers=_HEADERS, content=raw)
+
+            interrupted = asyncio.create_task(resume())
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert (await asyncio.wait_for(interrupted, 2)).status_code == 408
+                assert (await resume()).status_code == 409
+                assert (await client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+                    **_SCOPE, "format": "gzip", "source_name": "mr.log.gz",
+                }, headers=_HEADERS, content=raw)).status_code == 409
+            finally:
+                release.set()
+
+            async with asyncio.timeout(2):
+                while (retry := await resume()).status_code == 409:
+                    await asyncio.sleep(0.01)
+            assert retry.status_code == 200
+            result = retry.json()
+            assert (result["site_id"], result["launch_id"]) == (_SCOPE["site_id"], _SCOPE["requested_launch_id"])
+            assert result["raw_sha256"] == before["raw_sha256"] == sha256(raw).hexdigest()
+            assert result["content_sha256"] == before["content_sha256"]
+            assert result["preview_search"] == "FOUND"
+            assert result["next_preview_offset"] is None
+            observation, = result["observations"]
+            assert observation["line"] == 12005
+
+            different = gzip.compress(_CLOCK + _ACTIVE, mtime=1)
+            changed = await client.post(LOCAL_MESH_INSPECT_PATH, params=scope, headers=_HEADERS, content=different)
+            assert changed.status_code == 422
+            fresh = await client.post(LOCAL_MESH_INSPECT_PATH, params={**_SCOPE, "format": "gzip"},
+                                      headers=_HEADERS, content=different)
+            assert fresh.status_code == 200 and fresh.json()["raw_sha256"] == sha256(different).hexdigest()
+
+    asyncio.run(run())
 
 
 def test_analysis_disconnect_discards_staged_report_and_keeps_slot_until_worker_exits(app, monkeypatch):

@@ -72,8 +72,10 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
     if plan.get(SWITCH_PLAN_FIELD):
         if action != "ACTIVE":
             return False
-        if plan.get("syslog_enabled"):
-            return switch_syslog_run_id is not None and is_unattended_switch_syslog_plan(plan)
+        if plan.get("syslog_enabled") and (
+            switch_syslog_run_id is None or not is_unattended_switch_syslog_plan(plan)
+        ):
+            return False
         if plan.get("mr_mesh_link"):
             operations = {row["operation"] for row in plan[SWITCH_PLAN_FIELD]}
             return (mr_cycle is not None

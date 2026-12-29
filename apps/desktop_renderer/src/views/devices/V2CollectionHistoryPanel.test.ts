@@ -215,6 +215,36 @@ it('uses device-wide persisted switch history without depending on a current Sta
   wrapper.unmount()
 })
 
+it('retains verified switch Raw and cursor when the next persisted page fails', async () => {
+  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true, addressRole: 'PRIMARY' as const }
+  const first = {
+    task_id: '49', session_id: '50', operation: target.operation, state: 'COMPLETED' as const,
+    device_id: target.deviceId, address_id: target.addressId, role: 'PRIMARY' as const,
+    completed_at_ns: '200', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64),
+  }
+  const second = { ...first, task_id: '47', session_id: '48', completed_at_ns: '100' }
+  persistedTaskHistoryMock.mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
+    items: [first], next_cursor: '45', unknown_time_count: 0 })
+    .mockRejectedValueOnce(new Error('temporary page failure'))
+    .mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
+      items: [second], next_cursor: null, unknown_time_count: 0 })
+  mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified switch raw'))
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await wrapper.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+    await wrapper.find('tbody tr').findAll('button')[0]!.trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified switch raw')
+    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified switch raw')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="switch-port-history-next"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '45', target: { deviceId: target.deviceId, addressId: target.addressId } })
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.text()).toContain('47')
+  } finally { wrapper.unmount() }
+})
+
 it('drops late persisted Facts, Raw and page responses when the selected task, page or launch changes', async () => {
   const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true }
   const first = { task_id: '49', session_id: '50', operation: target.operation, state: 'COMPLETED',

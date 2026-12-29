@@ -44,6 +44,7 @@ export interface AcFitApCapwapEstablishmentUpdate extends Required<AcFitApHistor
   role: 'PRIMARY' | 'BACKUP'
   address: string
   apid: IntegerWireId
+  fit_ap_id?: IntegerWireId
   ap_mac: string
   ap_name: string
   device_time_source: 'AC_CONNECTION_RECORD'
@@ -127,6 +128,7 @@ function validCapwapUpdate(
     && integerQuickPingIdText(update.address_id) === String(target.addressId)
     && [update.source_id, update.generation_id, update.apid, update.previous_task_id, update.task_id,
       update.previous_session_id, update.session_id].every(id)
+    && (update.fit_ap_id === undefined || id(update.fit_ap_id))
     && String(update.previous_task_id) !== String(update.task_id)
     && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
     && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')
@@ -150,6 +152,16 @@ function compareEventCursor(
   const leftTask = BigInt(String(left.task_id))
   const rightTask = BigInt(String(right.task_id))
   return leftTask === rightTask ? 0 : leftTask < rightTask ? -1 : 1
+}
+
+function sameSnapshotEvidence(left: AcFitApHistoryEvent, right: AcFitApHistoryEvent): boolean {
+  return left.source_id === right.source_id && left.generation_id === right.generation_id
+    && left.role === right.role && left.address === right.address
+    && left.previous_task_id === right.previous_task_id
+    && left.previous_session_id === right.previous_session_id && left.session_id === right.session_id
+    && left.previous_raw_sha256 === right.previous_raw_sha256 && left.raw_sha256 === right.raw_sha256
+    && left.previous_raw_receipt_sha256 === right.previous_raw_receipt_sha256
+    && left.raw_receipt_sha256 === right.raw_receipt_sha256
 }
 
 export async function getAcFitApHistoryEventPage(
@@ -192,19 +204,24 @@ export async function getAcFitApHistoryEventPage(
     || item.apid !== undefined && !id(item.apid) || item.row_number !== undefined && (!Number.isSafeInteger(item.row_number) || item.row_number < 0))) {
     throw new Error('AC FIT-AP 历史未确认记录无效')
   }
-  let previousEventCursor = options.after ?? null
+  let previousEvent: AcFitApHistoryEvent | undefined
+  const snapshotApids = new Set<IntegerWireId>()
   for (const event of page.events) {
-    const currentEventCursor = { observed_at_ns: event.observed_at_ns, task_id: event.task_id }
-    if (previousEventCursor && compareEventCursor(currentEventCursor, previousEventCursor) <= 0) {
+    const previousCursor = previousEvent ?? options.after
+    const order = previousCursor ? compareEventCursor(event, previousCursor) : 1
+    if (order < 0 || (order === 0 && (!previousEvent || snapshotApids.has(event.apid) || !sameSnapshotEvidence(event, previousEvent)))) {
       throw new Error('AC FIT-AP 历史事件页顺序无效')
     }
-    previousEventCursor = currentEventCursor
+    // One snapshot can report independent transitions for several APIDs.
+    if (order > 0) snapshotApids.clear()
+    snapshotApids.add(event.apid)
+    previousEvent = event
   }
   if (page.has_more) {
     if (!page.next_cursor || !id(page.next_cursor.task_id) || BigInt(ns(page.next_cursor.observed_at_ns)) < from
       || BigInt(ns(page.next_cursor.observed_at_ns)) >= before || options.after && (BigInt(page.next_cursor.observed_at_ns) < BigInt(options.after.observed_at_ns)
         || BigInt(page.next_cursor.observed_at_ns) === BigInt(options.after.observed_at_ns) && BigInt(page.next_cursor.task_id) <= BigInt(options.after.task_id))
-      || previousEventCursor && compareEventCursor(page.next_cursor, previousEventCursor) < 0) {
+      || previousEvent && compareEventCursor(page.next_cursor, previousEvent) < 0) {
       throw new Error('AC FIT-AP 历史事件游标无效')
     }
   } else if (page.next_cursor !== null) throw new Error('AC FIT-AP 历史事件游标无效')

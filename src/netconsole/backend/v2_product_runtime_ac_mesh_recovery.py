@@ -1,6 +1,6 @@
 """Cold recovery of proven ordinary AC Mesh-Link tasks from retired launches."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from itertools import islice
 from json import dumps, loads
@@ -65,20 +65,41 @@ def _pin_raw_slots(site, root, held, session_id, pins, *, allow_unprovisioned=Fa
     return raw, raw_id, receipt, receipt_id, directory_id
 
 
-def _resolve_origin_target(runtime, site, origin):
+def _resolve_origin_target(runtime, site, origin, *, allow_retired=False):
     admitted = origin.admission
-    target = resolve_runtime_target(
-        site, admitted.device_id, admitted.address_id, source_id=admitted.source_id, generation_id=admitted.generation_id,
-    )
-    if target.kind != "ac" or target.role != admitted.role:
-        raise PermissionError("ordinary AC Mesh-Link target changed since admission")
+    try:
+        target = resolve_runtime_target(
+            site, admitted.device_id, admitted.address_id,
+            source_id=admitted.source_id, generation_id=admitted.generation_id,
+        )
+    except PermissionError:
+        if not allow_retired:
+            raise
+        with site.transaction_guard(), closing(site._open("static")) as db:
+            rows = db.execute(
+                """SELECT b.local_device_id,a.address
+                   FROM devices d JOIN management_addresses a USING(device_id)
+                   JOIN source_device_bindings b USING(device_id)
+                   WHERE d.device_id=? AND d.kind='ac' AND d.retired=1 AND a.address_id=? AND a.role=?
+                     AND b.source_id=? AND b.generation_id=?
+                     AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
+                   LIMIT 2""",
+                (admitted.device_id, admitted.address_id, admitted.role, admitted.source_id, admitted.generation_id),
+            ).fetchall()
+        if len(rows) != 1:
+            raise PermissionError("ordinary AC Mesh-Link dispatch has no exact retired target")
+        local_device_id, address = rows[0]
+    else:
+        if target.kind != "ac" or target.role != admitted.role:
+            raise PermissionError("ordinary AC Mesh-Link target changed since admission")
+        local_device_id, address = target.local_device_id, target.address
     exact = IntegerAcMeshTarget(
-        site.site_id, SourceDeviceKey(target.source_id, target.generation_id, target.local_device_id),
-        target.device_id, target.address_id, target.role,
+        site.site_id, SourceDeviceKey(admitted.source_id, admitted.generation_id, local_device_id),
+        admitted.device_id, admitted.address_id, admitted.role,
     )
-    if not origin.matches_scope(ac_mesh_runtime_scope_digest(runtime, exact, target.address)):
+    if not origin.matches_scope(ac_mesh_runtime_scope_digest(runtime, exact, address)):
         raise PermissionError("ordinary AC Mesh-Link origin differs from exact scope")
-    return exact, target.address
+    return exact, address
 
 
 @contextmanager
@@ -104,16 +125,17 @@ def _recover_origin(runtime, site, root, origin):
 
 
 def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha256):
-    target, address = _resolve_origin_target(runtime, site, origin)
     admitted = origin.admission
     pins = runtime.pins
     with _hold_retired_launch(runtime, origin.launch_id) as held:
         raw, raw_id, receipt, receipt_id, directory_id = _pin_raw_slots(site, root, held, admitted.session_id, pins)
+        raw_length = root.api.snapshot_length(raw, _MAX_RAW)
+        receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
+        # An old endpoint is only eligible for recovery with its sealed capture.
+        target, address = _resolve_origin_target(runtime, site, origin, allow_retired=bool(raw_length and receipt_length))
         slot = AcMeshSlot(pins.reservation, target, address, admitted.task_id, admitted.session_id, 1,
                           pins.static_file_id, pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id)
         require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
-        raw_length = root.api.snapshot_length(raw, _MAX_RAW)
-        receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
         projection = None
         if raw_length or receipt_length:
             if not (raw_length and receipt_length):

@@ -63,7 +63,7 @@ def route_runtime(tmp_path, monkeypatch):
     return site, Runtime()
 
 
-def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None):
+def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None, launch_id="a" * 32):
     app = FastAPI()
 
     @app.middleware("http")
@@ -80,7 +80,7 @@ def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None):
     if catalog is None:
         catalog = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
     install_persistent_trackside_optical_parent_route(
-        app, catalog, "a" * 32, runtime=runtime, launch_stopping=lambda: False, adapters=adapters or {},
+        app, catalog, launch_id, runtime=runtime, launch_stopping=lambda: False, adapters=adapters or {},
     )
     return TestClient(app)
 
@@ -110,28 +110,33 @@ def catalog_parent(ordinary, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
     token = "f" * 32
-    budget = ResourceBudget()
-
     def sample():
         return ResourceSample(0)
 
-    owners = {"FIT_AP_OPTICAL": ordinary.coordinator}
-    for operation, coordinator in (
-        ("AC_FIT_AP_RESOURCES", ProductRuntimeAcResourceCoordinator),
-        ("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),
-        ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator),
-    ):
-        owners[operation] = coordinator(ordinary.runtime, operation, budget=budget, sample=sample)
-    with catalog.open_v2_persistent_catalog(
-        ordinary.runtime.enrollment, session_token=token, launch_id=ordinary.launch,
-        live_static_enrollment=ordinary.runtime.live_static_enrollment,
-        runtime_admission=ordinary.runtime, runtime_finite_owners=owners,
-    ) as app:
-        yield SimpleNamespace(
-            app=app, site=site, ac_owner=owners["AC_FIT_AP_RESOURCES"], headers={DESKTOP_SESSION_HEADER: token},
-            stop_scope={"site_id": str(site.site_id), "launch_id": ordinary.launch},
-            parent_scope={"site_id": str(site.site_id), "requested_launch_id": ordinary.launch},
-        )
+    @contextmanager
+    def open_product(runtime, optical):
+        budget = ResourceBudget()
+        owners = {"FIT_AP_OPTICAL": optical}
+        for operation, coordinator in (
+            ("AC_FIT_AP_RESOURCES", ProductRuntimeAcResourceCoordinator),
+            ("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),
+            ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator),
+        ):
+            owners[operation] = coordinator(runtime, operation, budget=budget, sample=sample)
+        with catalog.open_v2_persistent_catalog(
+            runtime.enrollment, session_token=token, launch_id=runtime.launch_id,
+            live_static_enrollment=runtime.live_static_enrollment,
+            runtime_admission=runtime, runtime_finite_owners=owners,
+        ) as app:
+            yield SimpleNamespace(
+                app=app, site=site, ac_owner=owners["AC_FIT_AP_RESOURCES"], headers={DESKTOP_SESSION_HEADER: token},
+                stop_scope={"site_id": str(site.site_id), "launch_id": runtime.launch_id},
+                parent_scope={"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id},
+                open_product=open_product,
+            )
+
+    with open_product(ordinary.runtime, ordinary.coordinator) as product:
+        yield product
 
 
 def test_catalog_parent_rejects_start_after_unified_stop(catalog_parent):
@@ -343,6 +348,78 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
 
 
+def test_archive_pages_terminal_parents_in_the_same_site_and_operation_across_launches(route_runtime, monkeypatch):
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+    from netconsole.repositories.v2_parent_child_journal import (
+        create_parent_journal, finish_pending_child, read_parent_children, read_parent_journal,
+    )
+
+    site, runtime = route_runtime
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    monkeypatch.setattr(route, "_ARCHIVE_PAGE_SIZE", 2)
+    first = _client(site, runtime, monkeypatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    with closing(site._open("tasks")) as db:
+        schema = db.execute("SELECT name FROM sqlite_schema ORDER BY name").fetchall()
+    empty = first.get(base + "/archive", params=scope)
+    assert empty.status_code == 200
+    assert empty.json() == {"site_id": scope["site_id"], "launch_id": "a" * 32, "items": [], "next_cursor": None}
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT name FROM sqlite_schema ORDER BY name").fetchall() == schema
+
+    def start(client, selector, key, *, request_scope=scope):
+        response = client.post(base + "/start", params=request_scope, json={"role": selector},
+                               headers={"Idempotency-Key": key * 32})
+        assert response.status_code == 202, response.text
+        return str(response.json()["parent_task_id"])
+
+    older = start(first, "PRIMARY", "1")
+    assert first.post(base + "/stop", params=scope | {"parent_task_id": older}).json()["status"] == "cancelled"
+    partial_id = start(first, "BACKUP", "2")
+    partial = read_parent_journal(view, int(partial_id))
+    children = read_parent_children(view, int(partial_id))
+    partial = finish_pending_child(view, partial.parent_task_id, children[0].child_ref,
+                                   expected_revision=partial.revision, outcome="FAILED")
+    assert first.post(base + "/stop", params=scope | {"parent_task_id": partial_id}).json()["status"] == "partial"
+    latest = start(first, "PRIMARY", "3")
+    assert first.post(base + "/stop", params=scope | {"parent_task_id": latest}).json()["status"] == "cancelled"
+    other = create_parent_journal(
+        view, operation="OTHER_PARENT", idempotency_key="4" * 32, scope=partial.restore_scope(),
+        children=tuple(child.identity for child in children),
+    )
+    for child in read_parent_children(view, other.parent_task_id):
+        other = finish_pending_child(view, other.parent_task_id, child.child_ref,
+                                     expected_revision=other.revision, outcome="FAILED")
+
+    cold_scope = scope | {"requested_launch_id": "b" * 32}
+    with _client(site, runtime, monkeypatch, launch_id="b" * 32) as cold:
+        active = start(cold, "BACKUP", "5", request_scope=cold_scope)
+        page = cold.get(base + "/archive", params=cold_scope)
+        assert page.status_code == 200 and page.headers["Cache-Control"] == "no-store"
+        assert page.json()["site_id"] == cold_scope["site_id"] and page.json()["launch_id"] == "b" * 32
+        assert [(row["parent_task_id"], row["status"], row["role"]) for row in page.json()["items"]] == [
+            (latest, "cancelled", "PRIMARY"), (partial_id, "partial", "BACKUP"),
+        ]
+        assert all(int(row["created_at_ns"]) > 0 for row in page.json()["items"])
+        assert page.json()["next_cursor"] == partial_id
+        tail = cold.get(base + "/archive", params=cold_scope | {"before_parent_task_id": partial_id})
+        assert [row["parent_task_id"] for row in tail.json()["items"]] == [older]
+        assert tail.json()["next_cursor"] is None
+        assert str(cold.get(base + "/current", params=cold_scope).json()["parent_task_id"]) == active
+        detail = cold.get(base + "/status", params=cold_scope | {"parent_task_id": partial_id}).json()
+        assert detail["status"] == "partial"
+        assert {(item["state"], item["address"], item["role"]) for item in detail["items"]} == {
+            ("failed", "192.0.2.34", "BACKUP"), ("cancelled", "192.0.2.34", "BACKUP"),
+        }
+        assert cold.get(base + "/status", params=cold_scope | {"parent_task_id": str(other.parent_task_id)}).status_code == 404
+        assert cold.get(base + "/archive", params=cold_scope | {"site_id": "734"}).status_code == 409
+        assert cold.get(base + "/archive", params=scope).status_code == 409
+        assert cold.get(base + "/archive", params=cold_scope | {"before_parent_task_id": "01"}).status_code == 400
+        duplicate_cursor = [*cold_scope.items(), ("before_parent_task_id", "1"), ("before_parent_task_id", "2")]
+        assert cold.get(base + "/archive", params=duplicate_cursor).status_code == 400
+
+
 @pytest.mark.parametrize(
     ("with_raw", "first_read", "reconcile"),
     [(False, "stop", "stop"), (False, "stop", "startup"),
@@ -454,6 +531,12 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     assert read_parent_journal(view, parent_id) == persisted
     assert read_collection_task(view, parallel_owner.task_id).state == "RUNNING"
     assert client.get(f"{base}/current", params=scope).json()["status"] == "idle"
+    with _client(site, runtime, monkeypatch, adapters=adapters, launch_id="b" * 32) as cold:
+        cold_scope = scope | {"requested_launch_id": "b" * 32}
+        entry, = cold.get(base + "/archive", params=cold_scope).json()["items"]
+        assert (entry["parent_task_id"], entry["status"]) == (str(parent_id), final["status"])
+        cold_detail = cold.get(base + "/status", params=cold_scope | {"parent_task_id": entry["parent_task_id"]}).json()
+        assert cold_detail["items"] == final["items"]
 
 
 @pytest.mark.parametrize("startup_recovery", [False, True], ids=["stop", "startup"])

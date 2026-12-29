@@ -19,7 +19,9 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment, _ADDITIVE_MARKER, _ready_marker, _no_live_journals, _rollback_header,
 )
 from netconsole.repositories.v2_persistent_device_replacement import replacement_schema_present
-from netconsole.core.v2_static_snapshot_validation import FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
+from netconsole.core.v2_static_snapshot_validation import (
+    FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
+)
 from netconsole.repositories.v2_integer_foundation import fit_ap_point_metadata_schema, fit_ap_segment_period_schema_present
 from netconsole.repositories.v2_persistent_fit_ap_point_metadata import FitApPointSchemaRequired
 from netconsole.repositories.v2_persistent_management_address import (
@@ -431,8 +433,11 @@ class PersistentCatalogWriteSession:
                     except FitApPointSchemaRequired as exc:
                         if not fit_ap_point_metadata or exc.schema <= point_metadata_before:
                             raise
-                        extension = ("fit-ap-station-override" if exc.schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
-                                     else "fit-ap-point-metadata")
+                        extension = {
+                            FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA: "fit-ap-point-metadata",
+                            FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA: "fit-ap-station-override",
+                            FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA: "fit-ap-point-direction",
+                        }[exc.schema]
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension=extension)
                         point_schema_approved = exc.schema
                         result = operation(self.site, allow_point_schema=True)

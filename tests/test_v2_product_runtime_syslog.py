@@ -3239,6 +3239,18 @@ def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monke
             blocked=client.post(url+"/retry-missing",params=scope,headers=headers).json()
             assert blocked["recovered"] is False and blocked["state"]=="PARTIAL" and set(blocked["bind_errors"])=={missing}
             obstacle.close()
+            from netconsole.backend import v2_persistent_collection_admission as resources
+            for action in ("STOP_CAPTURE", "HOLD_NEW_CAPTURE"):
+                with monkeypatch.context() as resource_hold:
+                    resource_hold.setattr(resources, "catalog_disk_resource_status", lambda _, policy=action: {"action": policy})
+                    rejected = client.post(url+"/retry-missing", params=scope, headers=headers)
+                    assert rejected.status_code == 409, rejected.text
+                    current = status()
+                    assert current["state"] == "PARTIAL"
+                    assert current[missing.lower()+"_address"] is None
+                    assert current[healthy_protocol.lower()+"_address"] == {"host": address[0], "port": port}
+                    assert current["storage"]["sealed_records"] == 1
+                    assert set(parent.glob("run-*")) == directories
             retried=client.post(url+"/retry-missing",params=scope,headers=headers)
             assert retried.status_code==200,retried.text
             state=retried.json()

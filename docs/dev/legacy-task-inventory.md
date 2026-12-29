@@ -1,17 +1,17 @@
 # Legacy Task Inventory
 
-复核日期：2026-09-04；W033/W038/W040/W041 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
+复核日期：2026-09-04；W033/W038/W040/W041/W086 更新：2026-12-30。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
 
 ## 规模与当前入口
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1196 行、40 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 27 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1131 行、37 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 24 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 24 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 21 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 27 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 24 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -74,12 +74,12 @@ G012 退役无独立调用方的 `trackside_interface_history_page`。正式轨�
 按退役前 29 个分支的任务名及 helper 在 src、apps、scripts、tests 中的引用分类，排除注册和实现本身。静态引用不能证明运行频率，也不能排除外部动态调用。
 
 - 13 项有生产引用。铁路业务 Web Service 涉及 `car_network_generate_point_table`、`car_network_save_point_table`、`trackside_ap_plan_save`、`vehicle_mr_online_refresh_all`、`vehicle_mr_ap_mapping_refresh`、`vehicle_mr_mapping_save`、`online_mr_parse`、`mesh_log_import`。AC Web Service 涉及 `ac_overview_refresh`、`ac_trackside_business_refresh`、`omnipeek_name_table_preview` 和允许的刷新类型 `trackside_ap_plan_refresh`。MESH 路由引用 `mesh_derived_rebuild`。
-- 7 项仅见测试或契约证据，保留 `car_network_refresh_all`、`vehicle_mr_mapping_load`、`ac_overview_history_snapshot`（实际写入快照）、`online_mr_mark_stale_sessions`、`mesh_mr_profiles_refresh`、`device_mutation`、`network_profile_store`。
-- 9 项未找到独立调用方。已退役只读的 `car_network_point_table_load` 和 `trackside_interface_history_page`。铁路业务 Web Service 的 `get_car_network_point_table` 已直接读取配置和点表，保存前也调用该方法。其余 `car_network_point_table_import`、`trackside_ap_plan_import`、`vehicle_mr_mapping_import`、`vehicle_mr_event_page`、`vehicle_mr_history_query`、`online_mr_report_export`、`online_mr_collection_devices_refresh` 保留待领域核验。
+- 6 项仅见测试或契约证据，保留 `car_network_refresh_all`、`ac_overview_history_snapshot`（实际写入快照）、`online_mr_mark_stale_sessions`、`mesh_mr_profiles_refresh`、`device_mutation`、`network_profile_store`。
+- 7 项未找到独立调用方。已退役只读的 `car_network_point_table_load`、`trackside_interface_history_page`、`vehicle_mr_mapping_load`、`vehicle_mr_event_page` 和 `vehicle_mr_history_query`。铁路业务 Web Service 的 `get_car_network_point_table` 已直接读取配置和点表，保存前也调用该方法；列车在线页面直接使用 `/rail-transit/train-online/mappings` 与 `/trains/{train_id}/events` 原生查询。其余 `car_network_point_table_import`、`trackside_ap_plan_import`、`vehicle_mr_mapping_import`、`online_mr_report_export`、`online_mr_collection_devices_refresh` 保留待领域核验。
 
-注册路径另计。两个 AC 刷新任务由 JobContext handler 调用旧 helper，`online_mr_mark_stale_sessions` 由独立 JobContext handler 处理。其余 24 项使用 legacy_handler。
+注册路径另计。两个 AC 刷新任务由 JobContext handler 调用旧 helper，`online_mr_mark_stale_sessions` 由独立 JobContext handler 处理。其余 21 项使用 legacy_handler。
 
-## 27 个 Legacy task type
+## 24 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -91,12 +91,9 @@ G012 退役无独立调用方的 `trackside_interface_history_page`。正式轨�
 | `trackside_ap_plan_refresh` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 轨旁规划本地读取/刷新 | LOW |
 | `trackside_ap_plan_save` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 轨旁规划写入和排序契约 | MEDIUM |
 | `vehicle_mr_mapping_import` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 车载 MR 映射文件导入 | MEDIUM |
-| `vehicle_mr_mapping_load` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 车载 MR 映射读取 | LOW |
 | `vehicle_mr_mapping_save` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 车载 MR 映射写入 | MEDIUM |
 | `vehicle_mr_online_refresh_all` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线状态、当前态和历史清理 | HIGH |
 | `vehicle_mr_ap_mapping_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件与轨旁 AP 映射回填 | HIGH |
-| `vehicle_mr_event_page` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件历史查询 | LOW |
-| `vehicle_mr_history_query` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线历史筛选查询 | LOW |
 | `ac_overview_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览领域刷新 | MEDIUM |
 | `omnipeek_name_table_preview` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | 本地名称表预览 | LOW |
 | `ac_overview_history_snapshot` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览历史快照写入 | MEDIUM |
@@ -118,3 +115,4 @@ G012 退役无独立调用方的 `trackside_interface_history_page`。正式轨�
 3. LOW 项适合先做契约冻结和最小迁移，但仍需保留旧 task type 的兼容读取/历史数据边界，直到调用方完成切换。
 
 W069 仅移除点表加载旧入口，保留点表导入、生成和保存任务，未修改数据文件或数据库。
+W086 退役 `vehicle_mr_mapping_load`、`vehicle_mr_event_page`、`vehicle_mr_history_query`：全仓没有正式 Renderer、IPC、API 任务生产者或动态 Registry 入口引用；列车在线页面已直接使用 V2 Query Service 的映射和事件查询接口，保留相同的局点、列车、时间范围和事件筛选能力。旧 Job Registry 项、兼容分支/helper 和专属任务入口已删除，未修改 MR 原始数据、会话或历史存储。

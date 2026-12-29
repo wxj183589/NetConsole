@@ -19,6 +19,7 @@ export interface StaticCatalogImportPreview {
   readonly management_address_periods?: number
   readonly fit_ap_point_metadata?: number
   readonly fit_ap_station_overrides?: number
+  readonly fit_ap_point_directions?: number
   readonly vehicles: number
   readonly device_metadata?: number
   readonly organization_retirements?: number

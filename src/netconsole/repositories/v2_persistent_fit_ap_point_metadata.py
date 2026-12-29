@@ -7,10 +7,10 @@ from time import time_ns
 from netconsole.core.v2_fit_ap_point_metadata import validate_fit_ap_point_fields
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_static_snapshot_validation import (
-    FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
+    FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
 )
 from netconsole.repositories.v2_integer_foundation import (
-    FIT_AP_POINT_METADATA_DDL, FIT_AP_STATION_OVERRIDE_COLUMN, FIT_AP_STATION_OVERRIDE_DDL,
+    FIT_AP_POINT_DIRECTION_COLUMN, FIT_AP_POINT_METADATA_SCHEMAS, FIT_AP_STATION_OVERRIDE_COLUMN,
     fit_ap_point_metadata_schema, read_fit_ap_assignment_periods,
 )
 from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids
@@ -36,6 +36,7 @@ class FitApPointMetadata:
     updated_at_ns: int | None = None
     station_override: tuple[int, str] | None = None
     registered_station: tuple[int, str] | None = None
+    direction: str | None = None
 
 
 def _active_station(db, station_id: int | None) -> tuple[int, str] | None:
@@ -57,19 +58,21 @@ def _read_point(db, fit_ap_id: int, ac_id: int, schema: int) -> FitApPointMetada
     period = read_fit_ap_assignment_periods(db, (fit_ap_id,)).get(fit_ap_id, 0)
     registered = _active_station(db, matched[0])
     if schema:
-        station_column = "station_org_id" if schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA else "NULL"
+        station_column = "station_org_id" if schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA else "NULL"
+        direction_column = "direction" if schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA else "NULL"
         row = db.execute(
-            f"SELECT mileage,location_note,updated_at_ns,{station_column} FROM fit_ap_point_metadata WHERE fit_ap_id=?", (fit_ap_id,),
+            f"SELECT mileage,location_note,updated_at_ns,{station_column},{direction_column} "
+            "FROM fit_ap_point_metadata WHERE fit_ap_id=?", (fit_ap_id,),
         ).fetchone()
         if row is not None:
-            mileage, note, stamp, station_id = row
-            fields = {"mileage": mileage, "location_note": note}
+            mileage, note, stamp, station_id, direction = row
+            fields = {"mileage": mileage, "location_note": note, "direction": direction}
             if validate_fit_ap_point_fields(fields) != fields:
                 raise ValueError("persisted FIT-AP point metadata is not canonical")
             override = _active_station(db, station_id)
             if station_id is not None and override is None:
                 raise ValueError("persisted FIT-AP station override is unavailable")
-            return FitApPointMetadata(period, mileage, note, require_id(stamp), override, registered)
+            return FitApPointMetadata(period, mileage, note, require_id(stamp), override, registered, direction)
     return FitApPointMetadata(period, registered_station=registered)
 
 
@@ -111,29 +114,38 @@ def write_fit_ap_point_metadata(
         note = patch.get("location_note", before.location_note)
         previous_station = before.station_override[0] if before.station_override else None
         station_id = fields.get("station_org_id", previous_station)
-        if (mileage, note, station_id) == (before.mileage, before.location_note, previous_station):
+        direction = patch.get("direction", before.direction)
+        if (mileage, note, station_id, direction) == (before.mileage, before.location_note, previous_station, before.direction):
             return before
         override = _active_station(db, station_id)
         if station_id is not None and override is None:
             raise FitApPointConflict("FIT-AP station override requires an active registered station")
-        target_schema = (FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA if station_id is not None
-                         else schema or FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA)
+        target_schema = schema or FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA
+        if station_id is not None:
+            target_schema = max(target_schema, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA)
+        if direction is not None:
+            target_schema = FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA
         if schema != target_schema:
             if not allow_point_schema:
                 raise FitApPointSchemaRequired(target_schema)
-            if schema:
-                db.execute(f"ALTER TABLE fit_ap_point_metadata ADD COLUMN {FIT_AP_STATION_OVERRIDE_COLUMN}")
+            if not schema:
+                db.execute(FIT_AP_POINT_METADATA_SCHEMAS[target_schema])
             else:
-                db.execute(FIT_AP_STATION_OVERRIDE_DDL if target_schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
-                           else FIT_AP_POINT_METADATA_DDL)
+                if schema < FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA <= target_schema:
+                    db.execute(f"ALTER TABLE fit_ap_point_metadata ADD COLUMN {FIT_AP_STATION_OVERRIDE_COLUMN}")
+                if target_schema == FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA:
+                    db.execute(f"ALTER TABLE fit_ap_point_metadata ADD COLUMN {FIT_AP_POINT_DIRECTION_COLUMN}")
             if fit_ap_point_metadata_schema(db) != target_schema:
                 raise ValueError("FIT-AP point metadata schema changed unexpectedly")
         stamp = require_id(max(time_ns(), (before.updated_at_ns or 0) + 1))
         columns = ("mileage", "location_note", "updated_at_ns")
         values = (mileage, note, stamp)
-        if target_schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
+        if target_schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
             columns += ("station_org_id",)
             values += (station_id,)
+        if target_schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA:
+            columns += ("direction",)
+            values += (direction,)
         names = ",".join(columns)
         placeholders = ",".join("?" for _ in columns)
         updates = ",".join(f"{column}=excluded.{column}" for column in columns)
@@ -141,7 +153,7 @@ def write_fit_ap_point_metadata(
             f"INSERT INTO fit_ap_point_metadata(fit_ap_id,{names}) VALUES (?,{placeholders}) "
             f"ON CONFLICT(fit_ap_id) DO UPDATE SET {updates}", (fit_ap_id, *values),
         )
-        result = FitApPointMetadata(before.assignment_period, mileage, note, stamp, override, before.registered_station)
+        result = FitApPointMetadata(before.assignment_period, mileage, note, stamp, override, before.registered_station, direction)
         if _read_point(db, fit_ap_id, ac_id, target_schema) != result:
             raise ValueError("FIT-AP point metadata failed transactional readback")
         site._export_complete_static_snapshot(connection=db)

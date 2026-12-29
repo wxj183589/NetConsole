@@ -227,7 +227,7 @@ test('schema-16 Static import confirms closed FIT-AP segment periods and optiona
   }), 'imported')
 })
 
-test('schemas 17 through 19 require exact bounded Static extension counts', async () => {
+test('schemas 17 through 20 require exact bounded Static extension counts', async () => {
   const address = { ...summary, snapshot_schema: 17, management_address_periods: 2, fit_ap_segment_assignment_periods: 3 }
   const point = { ...summary, snapshot_schema: 18, fit_ap_point_metadata: 2 }
   const combined = { ...address, ...point, fit_ap_segment_assignment_periods: 3, management_address_periods: 2 }
@@ -236,6 +236,11 @@ test('schemas 17 through 19 require exact bounded Static extension counts', asyn
   assert.deepEqual(validateStaticImportPreview(combined, summary.site_id), combined)
   const override = { ...combined, snapshot_schema: 19, fit_ap_station_overrides: 1 }
   const { fit_ap_station_overrides, ...missingOverride } = override
+  const direction = { ...override, snapshot_schema: 20, fit_ap_point_directions: 1 }
+  const { fit_ap_point_directions, ...missingDirection } = direction
+  assert.deepEqual(validateStaticImportPreview(direction, summary.site_id), direction)
+  assert.deepEqual(validateStaticImportPreview({ ...direction, fit_ap_point_directions: 0 }, summary.site_id),
+    { ...direction, fit_ap_point_directions: 0 })
   assert.deepEqual(validateStaticImportPreview(override, summary.site_id), override)
   assert.deepEqual(validateStaticImportPreview({ ...override, fit_ap_station_overrides: 0 }, summary.site_id),
     { ...override, fit_ap_station_overrides: 0 })
@@ -247,11 +252,13 @@ test('schemas 17 through 19 require exact bounded Static extension counts', asyn
     { ...combined, fit_ap_point_metadata: summary.devices + 1 },
     { ...point, fit_ap_segment_assignment_periods: 0 }, { ...combined, snapshot_schema: 16 },
     missingOverride, { ...override, fit_ap_station_overrides: -1 }, { ...override, fit_ap_station_overrides: 3 },
-    { ...override, fit_ap_station_overrides: 0.5 }, { ...override, snapshot_schema: 18 }]) {
+    { ...override, fit_ap_station_overrides: 0.5 }, { ...override, snapshot_schema: 18 },
+    missingDirection, { ...direction, fit_ap_point_directions: -1 }, { ...direction, fit_ap_point_directions: 3 },
+    { ...direction, fit_ap_point_directions: 0.5 }, { ...direction, snapshot_schema: 19 }]) {
     assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid/)
   }
   const previewId = 'c'.repeat(32)
-  for (const preview of [address, combined, override]) {
+  for (const preview of [address, combined, override, direction]) {
     assert.equal(await runSelectedStaticImport({
       owned: { siteChoices: ['1'], previewSelectedStatic: async () => ({ previewId, preview }),
         importSelectedStatic: async token => { assert.equal(token, previewId); return 'imported' } },
