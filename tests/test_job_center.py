@@ -118,6 +118,16 @@ def test_legacy_run_background_task_dispatches_registry(tmp_path: Path) -> None:
     assert result == {"changed_count": 0}
 
 
+def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import device_jobs, legacy_tasks
+
+    assert device_jobs.HANDLERS["device_csv_import"].__name__ == "run_device_csv_import"
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="device_csv_import", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

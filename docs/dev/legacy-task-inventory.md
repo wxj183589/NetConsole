@@ -1,21 +1,23 @@
 # Legacy Task Inventory
 
-复核日期：2026-09-04；W033/W038 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
+复核日期：2026-09-04；W033/W038/W040 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
 
 ## 规模与当前入口
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1911 行、73 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 58 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1887 行、72 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 57 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 58 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 57 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
 W038 已退役 7 个配置快照/比较旧分支：`config_jobs.py` 的 `JobContext` Handler 已接管正式查询、比较、读取、复制和删除入口；源码、Web Service、Renderer 和配置测试均不再引用 `legacy_tasks` 实现，旧兼容分支及其仅供旧实现使用的数据库/文本辅助函数已删除。
+
+W040 已退役 `device_csv_import` 的旧兼容分支和 `_device_csv_import` 实现：正式设备 CSV 导入由 `handlers/device_jobs.HANDLERS["device_csv_import"]` 的 `run_device_csv_import` 接管；V2 Renderer/API 使用原生整数身份导入链，源码中不再引用旧实现。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -27,11 +29,10 @@ W038 已退役 7 个配置快照/比较旧分支：`config_jobs.py` 的 `JobCont
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 58 个 Legacy task type
+## 57 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
-| `device_csv_import` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 本地文件导入并写入设备资料 | MEDIUM |
 | `device_list_page` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备列表查询 | LOW |
 | `device_object_history_page` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备历史查询 | LOW |
 | `trackside_interface_history_page` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 轨旁接口历史查询 | LOW |
