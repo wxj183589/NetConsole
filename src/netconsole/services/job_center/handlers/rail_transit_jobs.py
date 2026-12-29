@@ -21,7 +21,6 @@ car_network_save_point_table = legacy_handler(legacy_tasks._car_network_save_poi
 trackside_ap_plan_import = legacy_handler(legacy_tasks._trackside_ap_plan_import)
 trackside_ap_plan_refresh = legacy_handler(legacy_tasks._trackside_ap_plan_refresh)
 trackside_ap_plan_save = legacy_handler(legacy_tasks._trackside_ap_plan_save)
-trackside_device_detail_resolve = legacy_handler(legacy_tasks._trackside_device_detail_resolve)
 
 HANDLERS = {
     name: globals()[name]
@@ -35,7 +34,6 @@ HANDLERS = {
         "trackside_ap_plan_import",
         "trackside_ap_plan_refresh",
         "trackside_ap_plan_save",
-        "trackside_device_detail_resolve",
     )
 }
 HANDLERS.update(
