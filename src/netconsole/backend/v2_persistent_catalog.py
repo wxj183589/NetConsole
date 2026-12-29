@@ -1326,6 +1326,8 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
+        from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
+
         def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement or fit_ap_segment_periods) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
@@ -1340,6 +1342,11 @@ def open_v2_persistent_catalog(
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
+            except StaticSnapshotCapacityError as exc:
+                raise HTTPException(409, detail={
+                    "code": "STATIC_SNAPSHOT_CAPACITY_EXCEEDED",
+                    "message": "基础资料超过快照容量上限，变更未写入",
+                }, headers=_NO_STORE) from exc
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
                     409, "persistent V2 Catalog write stopped; approval or generation requires recovery",

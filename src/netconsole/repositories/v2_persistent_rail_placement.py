@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 from netconsole.core.v2_history_index_scope import _format_history_utc, history_utc_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _FIT_AP_SEGMENT_PERIOD_DDL, _verify_org_retirement_schema, encode_id,
+    PersistentIntegerSite, _FIT_AP_SEGMENT_PERIOD_DDL, _verify_org_retirement_schema, encode_id,
     fit_ap_segment_period_schema_present, require_id,
 )
 
@@ -17,6 +17,11 @@ class FitApSegmentPeriodSchemaRequired(ValueError):
 
 def _assignment_timestamp() -> str:
     return _format_history_utc(datetime.now(UTC))
+
+
+def _check_rail_placement_snapshot_capacity(site, db) -> None:
+    if isinstance(site, PersistentIntegerSite):
+        site._export_complete_static_snapshot(connection=db)
 
 
 def open_fit_ap_segment_periods(
@@ -157,6 +162,7 @@ def add_rail_placement(site, device_id: int, segment_id: int, *, allow_period_sc
         open_fit_ap_segment_periods(db, ((device_id, segment_id),), _assignment_timestamp(),
                                     allow_period_schema=allow_period_schema)
         db.execute("INSERT INTO fit_ap_segments VALUES (?,?)", (device_id, segment_id))
+        _check_rail_placement_snapshot_capacity(site, db)
         return True
 
 
@@ -206,6 +212,7 @@ def replace_rail_placement(
                                         allow_period_schema=allow_period_schema)
             db.execute("DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?", (device_id, expected_segment_id))
             db.execute("INSERT INTO fit_ap_segments(fit_ap_id,segment_id) VALUES (?,?)", (replacement_device_id, replacement_segment_id))
+            _check_rail_placement_snapshot_capacity(site, db)
         return True
 
 
@@ -226,6 +233,7 @@ def remove_rail_placement(site, device_id: int, segment_id: int) -> bool:
             "DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
             (device_id, segment_id),
         )
+        _check_rail_placement_snapshot_capacity(site, db)
         return cursor.rowcount == 1
 
 

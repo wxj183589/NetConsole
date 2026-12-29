@@ -569,21 +569,7 @@ class PersistentCatalogWriteSession:
         directory = self.site.directory
         static = directory / "static.sqlite3"
         _no_live_journals(static)
-        with closing(self.site._open("static")) as db:
-            names = {row[0] for row in db.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table'",
-            )}
-        snapshot = self.site.export_static_snapshot(
-            include_rail={"rail_segments", "fit_ap_segments"} <= names,
-            include_site_profile={"site_profile", "vehicles"} <= names,
-            include_collection_config="syslog_settings" in names,
-            include_device_metadata="device_metadata" in names,
-            include_organization_retirement="organization_retirements" in names,
-            include_unattended_plan="unattended_plan_options" in names,
-            include_unattended_mesh_plan="unattended_plan_mesh_targets" in names,
-            include_device_engineering="device_engineering_attributes" in names,
-            include_vehicle_assignments="vehicle_device_address_assignments" in names,
-        )
+        snapshot = _static_snapshot(self.site)
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:
             # A semantic no-op is not a new primary revision and must not

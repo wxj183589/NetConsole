@@ -1,6 +1,6 @@
 """Fresh four-store V2 foundation; isolated TEST creation only, no old schema."""
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from io import BytesIO
 from ipaddress import ip_address
@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
+    MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
@@ -1523,8 +1523,14 @@ def _require_empty_address_evidence_layers(directory: Path) -> None:
             raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
 
 
-_STATIC_EXPORT_LIMIT = 50_000
-_STATIC_EXPORT_BYTES = 16 * 1024 * 1024
+_STATIC_EXPORT_LIMIT = MAX_SNAPSHOT_ROWS
+_STATIC_EXPORT_BYTES = MAX_SNAPSHOT_BYTES
+
+
+class StaticSnapshotCapacityError(ValueError):
+    """The complete Static snapshot cannot fit within its wire limits."""
+
+
 _STATIC_EXPORT_PROJECTIONS = (
     ("organizations", ("org_id", "parent_org_id", "kind", "name"), (0, 1)),
     ("devices", ("device_id", "name", "kind", "org_id", "retired"), (0, 3)),
@@ -1697,6 +1703,27 @@ class IntegerSite:
         for domain in _STORES:
             self._open(domain).close()
 
+    def _export_complete_static_snapshot(self, *, connection: sqlite3.Connection | None = None) -> bytes:
+        """Read the exact Catalog snapshot, also from a caller's pending Static transaction."""
+        with (closing(self._open("static")) if connection is None else nullcontext(connection)) as db:
+            if connection is None:
+                db.execute("BEGIN")
+            elif not db.in_transaction:
+                raise ValueError("complete Static snapshot requires an active transaction")
+            names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            return self.export_static_snapshot(
+                include_rail={"rail_segments", "fit_ap_segments"} <= names,
+                include_site_profile={"site_profile", "vehicles"} <= names,
+                include_collection_config="syslog_settings" in names,
+                include_device_metadata="device_metadata" in names,
+                include_organization_retirement="organization_retirements" in names,
+                include_unattended_plan="unattended_plan_options" in names,
+                include_unattended_mesh_plan="unattended_plan_mesh_targets" in names,
+                include_device_engineering="device_engineering_attributes" in names,
+                include_vehicle_assignments="vehicle_device_address_assignments" in names,
+                _connection=db,
+            )
+
     def export_static_snapshot(
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
         include_device_metadata: bool = False, include_organization_retirement: bool = False,
@@ -1705,6 +1732,7 @@ class IntegerSite:
         include_device_engineering: bool | None = None,
         include_device_engineering_reason: bool | None = None,
         include_vehicle_assignments: bool | None = None,
+        _connection: sqlite3.Connection | None = None,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -1720,45 +1748,6 @@ class IntegerSite:
                 or include_unattended_mesh_plan is not None and type(include_unattended_mesh_plan) is not bool
                 or include_device_engineering_reason is not None and type(include_device_engineering_reason) is not bool):
             raise ValueError("snapshot extension flags must be booleans or omitted")
-        if (include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None
-                or include_unattended_mesh_plan is None or include_device_engineering_reason is None):
-            with closing(self._open("static")) as db:
-                if include_device_engineering is None:
-                    include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
-                if include_device_engineering_reason is None:
-                    include_device_engineering_reason = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone() is not None
-                if include_vehicle_assignments is None:
-                    include_vehicle_assignments = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
-                if include_unattended_plan is None:
-                    include_unattended_plan = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_options'").fetchone() is not None
-                if include_unattended_mesh_plan is None:
-                    include_unattended_mesh_plan=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is not None
-        include_device_metadata = include_device_metadata or include_organization_retirement
-        include_collection_config = include_collection_config or include_device_metadata or include_unattended_plan
-        include_site_profile = include_site_profile or include_collection_config
-        include_rail = include_rail or include_site_profile
-        mesh_plan_present=include_unattended_mesh_plan
-        if include_unattended_plan:
-            if mesh_plan_present and not include_unattended_plan:raise ValueError("MR Mesh plan requires the unattended plan extension")
-        schema = 11 if include_device_engineering_reason else 10 if mesh_plan_present else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
-        projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
-        if include_site_profile:
-            projections += _STATIC_SITE_PROJECTIONS
-        if include_collection_config:
-            projections += _STATIC_COLLECTION_PROJECTIONS
-        if include_device_metadata:
-            projections += _STATIC_METADATA_PROJECTIONS
-        if include_organization_retirement:
-            projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
-        if include_unattended_plan:
-            projections += _STATIC_UNATTENDED_PLAN_PROJECTIONS
-        if mesh_plan_present:projections += _STATIC_UNATTENDED_MESH_PROJECTION
-        if include_device_engineering:
-            projections += _STATIC_ENGINEERING_PROJECTIONS
-        if include_device_engineering_reason:
-            projections += _STATIC_ENGINEERING_REASON_PROJECTIONS
-        if include_vehicle_assignments:
-            projections += _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -1769,15 +1758,52 @@ class IntegerSite:
 
         def append(data: bytes) -> None:
             if output.tell() + len(data) > _STATIC_EXPORT_BYTES:
-                raise ValueError("Static snapshot exceeds its byte limit")
+                raise StaticSnapshotCapacityError("Static snapshot exceeds its byte limit")
             output.write(data)
 
         def canonical(value: object) -> bytes:
             return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
         append(b'{"kind":"netconsole-v2-static-snapshot","records":{')
-        with closing(self._open("static")) as db, db:
-            db.execute("BEGIN")
+        with (closing(self._open("static")) if _connection is None else nullcontext(_connection)) as db:
+            if _connection is None:
+                db.execute("BEGIN")
+            if include_device_engineering is None:
+                include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+            if include_device_engineering_reason is None:
+                include_device_engineering_reason = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone() is not None
+            if include_vehicle_assignments is None:
+                include_vehicle_assignments = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
+            if include_unattended_plan is None:
+                include_unattended_plan = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_options'").fetchone() is not None
+            if include_unattended_mesh_plan is None:
+                include_unattended_mesh_plan=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is not None
+            include_device_metadata = include_device_metadata or include_organization_retirement
+            include_collection_config = include_collection_config or include_device_metadata or include_unattended_plan
+            include_site_profile = include_site_profile or include_collection_config
+            include_rail = include_rail or include_site_profile
+            mesh_plan_present=include_unattended_mesh_plan
+            if include_unattended_plan:
+                if mesh_plan_present and not include_unattended_plan:raise ValueError("MR Mesh plan requires the unattended plan extension")
+            schema = 11 if include_device_engineering_reason else 10 if mesh_plan_present else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+            projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
+            if include_site_profile:
+                projections += _STATIC_SITE_PROJECTIONS
+            if include_collection_config:
+                projections += _STATIC_COLLECTION_PROJECTIONS
+            if include_device_metadata:
+                projections += _STATIC_METADATA_PROJECTIONS
+            if include_organization_retirement:
+                projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
+            if include_unattended_plan:
+                projections += _STATIC_UNATTENDED_PLAN_PROJECTIONS
+            if mesh_plan_present:projections += _STATIC_UNATTENDED_MESH_PROJECTION
+            if include_device_engineering:
+                projections += _STATIC_ENGINEERING_PROJECTIONS
+            if include_device_engineering_reason:
+                projections += _STATIC_ENGINEERING_REASON_PROJECTIONS
+            if include_vehicle_assignments:
+                projections += _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
             if db.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
                 (self.site_id, "static", _SCHEMA_VERSION)
             ]:
@@ -1838,9 +1864,7 @@ class IntegerSite:
             if _switch_plan_schema_present(db):
                 schema = SWITCH_UNATTENDED_SNAPSHOT_SCHEMA
                 projections += _STATIC_UNATTENDED_SWITCH_PROJECTION
-            if fit_ap_segment_period_schema_present(db):
-                if not include_rail:
-                    raise ValueError("Static FIT-AP segment periods require the rail snapshot scope")
+            if include_rail and fit_ap_segment_period_schema_present(db):
                 schema = FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA
                 projections += _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
@@ -1855,7 +1879,7 @@ class IntegerSite:
                     emitted = False
                     while rows := cursor.fetchmany(256):
                         if len(rows) > remaining:
-                            raise ValueError("Static snapshot exceeds its total record limit")
+                            raise StaticSnapshotCapacityError("Static snapshot exceeds its total record limit")
                         remaining -= len(rows)
                         items = []
                         for row in rows:

@@ -227,6 +227,9 @@ test('selected Static import accepts an uncertain receipt and reports child exit
   child.stdin = new EventEmitter()
   child.stdout = new PassThrough()
   const commands = []
+  const preview = { site_id: '2', display_name: 'Synthetic site', filename: 'Static.json', snapshot_schema: 16,
+    snapshot_sha256: 'a'.repeat(64), has_syslog_settings: true, organizations: 3, devices: 1, management_addresses: 0,
+    ports: 0, fit_ap_ac: 0, rail_segments: 1, fit_ap_segments: 0, vehicles: 0, fit_ap_segment_assignment_periods: 2 }
   const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
   const server = createServer((req, res) => {
     const first = commands[0]
@@ -241,7 +244,7 @@ test('selected Static import accepts an uncertain receipt and reports child exit
     commands.push(command)
     if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
       site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
-      selected_static_export: true, selected_static_import: true })
+      selected_static_export: true, selected_static_import: true, import_site_id: preview.site_id, import_preview: preview })
   }
   child.stdin.end = () => child.emit('close', 1, null)
 
@@ -250,6 +253,24 @@ test('selected Static import accepts an uncertain receipt and reports child exit
   try {
     const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
       pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    assert.deepEqual(owned.importPreview, preview)
+    const approved = owned.importStaticSnapshot()
+    const approvalCommand = commands.at(-1)
+    assert.equal(approvalCommand.command, 'import-static')
+    emit({ event: 'static-import', request_id: approvalCommand.request_id, status: 'imported' })
+    assert.equal(await approved, 'imported')
+    const selected = owned.previewSelectedStatic('D:\\Downloads\\Static.json')
+    const previewCommand = commands.at(-1)
+    assert.equal(previewCommand.command, 'preview-selected-static')
+    emit({ event: 'static-selected-preview', request_id: previewCommand.request_id, status: 'preview',
+      preview_id: previewCommand.request_id, preview })
+    const review = await selected
+    assert.deepEqual(review, { previewId: previewCommand.request_id, preview })
+    const imported = owned.importSelectedStatic(review.previewId)
+    const importCommand = commands.at(-1)
+    assert.equal(importCommand.preview_id, review.previewId)
+    emit({ event: 'static-selected-import', request_id: importCommand.request_id, status: 'imported' })
+    assert.equal(await imported, 'imported')
     for (const status of ['imported', 'exists', 'failed', 'unconfirmed']) {
       const receipt = owned.importSelectedStatic('b'.repeat(32))
       const command = commands.at(-1)

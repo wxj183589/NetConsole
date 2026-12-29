@@ -340,11 +340,12 @@ def test_windows_native_static_export_and_additive_import(control_temp, tmp_path
     assert _tree_bytes(root / str(primary_id)) == before
 
 
-def _full_schema4_http_export(tmp_path, monkeypatch):
+def _complete_static_http_export(tmp_path, monkeypatch, schema):
     """Use normal authenticated export route over an isolated source fixture."""
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_persistent_catalog as service
     from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+    from netconsole.repositories import v2_persistent_rail_placement as placement
 
     source_root = tmp_path / "complete-source"
     source_root.mkdir()
@@ -362,7 +363,16 @@ def _full_schema4_http_export(tmp_path, monkeypatch):
     source.register_management_address(ac, "PRIMARY", "192.0.2.10")
     source.register_management_address(ac, "BACKUP", "192.0.2.11")
     source.register_port(ac, "synthetic-uplink")
-    source.assign_fit_ap_segment(ap, source.register_rail_segment(station, station2, "UP"))
+    segment = source.register_rail_segment(station, station2, "UP")
+    if schema == 16:
+        with monkeypatch.context() as clock:
+            clock.setattr(placement, "_assignment_timestamp", lambda: "2026-12-29T05:00:00.000Z")
+            assert placement.add_rail_placement(source, ap, segment, allow_period_schema=True)
+            clock.setattr(placement, "_assignment_timestamp", lambda: "2026-12-29T05:00:00.001Z")
+            assert placement.remove_rail_placement(source, ap, segment)
+            assert placement.add_rail_placement(source, ap, segment)
+    else:
+        source.assign_fit_ap_segment(ap, segment)
     source.register_vehicle("V-001", home_org_id=yard)
     source.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
     before = _tree_bytes(source.directory)
@@ -381,8 +391,12 @@ def _full_schema4_http_export(tmp_path, monkeypatch):
             response = client.get("/api/v2/integer/static-snapshot", params={"site_id": str(site_id)},
                                   headers={"x-netconsole-session": "q"*32})
             assert response.status_code == 200
-            assert response.json()["schema"] == 4
-            assert response.json()["records"]["fit_ap_segments"] == [{"fit_ap_id": ap, "segment_id": 1}]
+            exported = response.json()
+            assert exported["schema"] == schema
+            assert exported["records"]["fit_ap_segments"] == [{"fit_ap_id": ap, "segment_id": segment}]
+            if schema == 16:
+                periods = exported["records"]["fit_ap_segment_assignment_periods"]
+                assert [row["effective_until"] for row in periods] == ["2026-12-29T05:00:00.001Z", None]
     assert _tree_bytes(source.directory) == before
     return source, before, response.content, ac, ap
 
@@ -399,8 +413,7 @@ def _assert_first_import_readback(root, result, snapshot, ac, ap):
     headers = {"x-netconsole-session": "q"*32}
     query = {"site_id": str(result.site_id)}
     before = _tree_bytes(root)
-    # Exact same integer IDs and schema4 bytes are read from the new DATA, not
-    # from the source or inbox. New operational stores remain independent/empty.
+    # Check that new DATA returns the original canonical bytes under fresh launches.
     for launch in ("b"*32, "c"*32):
         with open_v2_persistent_catalog(pin, session_token="q"*32, launch_id=launch) as app, TestClient(app) as client:
             response = client.get("/api/v2/integer/static-snapshot", params=query, headers=headers)
@@ -424,11 +437,12 @@ def _first_import_receipt(root, pin, kw):
             "candidate_site_id": pin.site_id, "static_snapshot_sha256": pin.static_snapshot_sha256,
             **kw, "inbox": str(kw["inbox"])}
 
-def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("schema", [4, 16])
+def test_first_site_import_complete_static_with_synthetic_native_seam(tmp_path, monkeypatch, capsys, schema):
     """Actual bootstrap/SQLite/HTTP; only NTFS primitives are synthetic."""
     from netconsole.repositories import v2_persistent_catalog as catalog
 
-    source, before_source, snapshot, ac, ap = _full_schema4_http_export(tmp_path, monkeypatch)
+    source, before_source, snapshot, ac, ap = _complete_static_http_export(tmp_path, monkeypatch, schema)
     root, inbox, operator = tmp_path / "fresh-data", tmp_path / "inbox", tmp_path / "NetConsole-V2-Operator"
     root.mkdir()
     inbox.mkdir()
@@ -537,6 +551,11 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
             )
         assert list(root.iterdir()) == []
     write_receipt(record)
+    preview = static_import.preview_approved_static_snapshot(root, approval, **kw)
+    assert preview.snapshot_schema == schema
+    assert preview.fit_ap_segment_assignment_periods == (2 if schema == 16 else None)
+    assert preview.snapshot_sha256 == approval.static_snapshot_sha256
+    assert list(root.iterdir()) == []
     reviewed = []
     with pytest.raises(PermissionError, match="confirmation"):
         import_prepare.import_first_approved_static_catalog(
@@ -597,11 +616,12 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires actual private NTFS first-site admission")
-def test_windows_native_first_site_import_complete_schema4(control_temp, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("schema", [4, 16])
+def test_windows_native_first_site_import_complete_static(control_temp, tmp_path, monkeypatch, schema):  # noqa: F811
     from netconsole.core import runtime_environment
     from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile, pin_persistent_windows_root
 
-    source, before_source, snapshot, ac, ap = _full_schema4_http_export(tmp_path, monkeypatch)
+    source, before_source, snapshot, ac, ap = _complete_static_http_export(tmp_path, monkeypatch, schema)
     root, inbox, operator = control_temp / "fresh-data", control_temp / "first-import-inbox", control_temp / "NetConsole-V2-Operator"
     for path in (root, inbox, operator):
         path.mkdir()
@@ -620,6 +640,9 @@ def test_windows_native_first_site_import_complete_schema4(control_temp, tmp_pat
     (operator / "catalog-static-import.json").write_bytes(json.dumps(
         _first_import_receipt(root, pin, kw), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode())
+    preview = static_import.preview_approved_static_snapshot(root, pin, **kw)
+    assert preview.snapshot_schema == schema
+    assert preview.fit_ap_segment_assignment_periods == (2 if schema == 16 else None)
     control_before = _tree_bytes(operator)
     result = import_prepare.import_first_approved_static_catalog(
         operator, review=lambda name, site: (name == filename and site == "Independent site"), confirm=lambda: True,

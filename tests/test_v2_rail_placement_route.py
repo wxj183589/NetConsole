@@ -10,12 +10,90 @@ from netconsole.application.rail_transit.v2_static_catalog_import import _snapsh
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade, create_static_upgrade
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-from netconsole.repositories import v2_history_location_devices, v2_persistent_rail_placement
+from netconsole.repositories import v2_history_location_devices, v2_integer_foundation, v2_persistent_rail_placement
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
 from netconsole.repositories.v2_persistent_collector_source import _validate
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer, _resource_rows
 from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
+
+
+@pytest.mark.parametrize("operation", ("manual", "tsv"))
+@pytest.mark.parametrize("budget", ("rows", "bytes"))
+def test_rail_placement_capacity_rejects_before_static_commit(admitted, monkeypatch, operation, budget):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        end = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        ap = session.mutate(lambda site: site.save_device("AP1", kind="fit_ap", org_id=start))
+        session.mutate(lambda site: site.save_device("AP2", kind="fit_ap", org_id=start))
+        segment = session.mutate(lambda site: site.register_rail_segment(start, end, "UP"))
+    timestamp = "2026-12-29T05:00:00.123Z"
+    monkeypatch.setattr(v2_persistent_rail_placement, "_assignment_timestamp", lambda: timestamp)
+    before_receipt = owner.static_receipt
+    before_snapshot = admitted.site._export_complete_static_snapshot()
+    before = {file: file.read_bytes() for file in (
+        admitted.site.directory / "static.sqlite3", admitted.marker, admitted.receipt_path,
+    )}
+    one_placement = json.loads(before_snapshot)
+    one_placement["schema"] = 16
+    one_placement["records"]["fit_ap_segments"] = [{"fit_ap_id": ap, "segment_id": segment}]
+    one_placement["records"]["fit_ap_segment_assignment_periods"] = [{
+        "period_id": 1, "fit_ap_id": ap, "segment_id": segment,
+        "effective_from": timestamp, "effective_until": None,
+    }]
+    if budget == "rows":
+        limit_name = "_STATIC_EXPORT_LIMIT"
+        one_placement_size = sum(map(len, one_placement["records"].values()))
+    else:
+        limit_name = "_STATIC_EXPORT_BYTES"
+        one_placement_size = len(json.dumps(
+            one_placement, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode())
+
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = "/api/v2/integer/catalog/rail-placement"
+    pair = {"device_id": str(ap), "segment_id": str(segment)}
+    tsv = "AP名称\tAP组织\tAC名称\t起点站\t终点站\t方向\nAP1\tA\t\tA\tB\tUP"
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def import_placements(text):
+            preview = client.post(f"{path}/import/preview", params=scope, headers=headers, json={"text": text})
+            assert preview.status_code == 200, preview.text
+            digest = preview.json()["preview_digest"]
+            assert digest is not None, preview.text
+            return client.post(f"{path}/import", params=scope, headers=headers,
+                               json={"text": text, "preview_digest": digest})
+
+        with monkeypatch.context() as limits:
+            limits.setattr(v2_integer_foundation, limit_name, one_placement_size - (operation == "manual"))
+            failure = (client.put(path, params=scope, headers=headers, json=pair) if operation == "manual"
+                       else import_placements(tsv + "\nAP2\tA\t\tA\tB\tUP"))
+            assert failure.status_code == 409, failure.text
+            assert failure.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED"
+            assert failure.headers["cache-control"] == "no-store"
+            assert all(file.read_bytes() == raw for file, raw in before.items())
+            assert owner.static_receipt == before_receipt
+            with owner.hold_site() as (site, _, _), closing(site._open("static")) as db:
+                assert db.execute("SELECT * FROM fit_ap_segments").fetchall() == []
+                assert not v2_integer_foundation.fit_ap_segment_period_schema_present(db)
+            assert client.get(path, params=scope, headers=headers).json()["placements"] == []
+            assert admitted.admission().static_receipt == before_receipt
+            limits.setattr(v2_integer_foundation, limit_name, one_placement_size)
+            saved = (client.put(path, params=scope, headers=headers, json=pair) if operation == "manual"
+                     else import_placements(tsv))
+            assert saved.status_code == 200, saved.text
+
+    restarted = admitted.admission()
+    assert restarted.static_receipt.static_snapshot_sha256 != before_receipt.static_snapshot_sha256
+    with restarted.hold_site() as (site, _, _), closing(site._open("static")) as db:
+        assert db.execute("SELECT * FROM fit_ap_segments").fetchall() == [(ap, segment)]
+        assert db.execute("""SELECT fit_ap_id, segment_id, effective_from, effective_until
+                             FROM fit_ap_segment_assignment_periods""").fetchall() == [(ap, segment, timestamp, None)]
 
 
 def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):

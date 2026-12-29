@@ -409,6 +409,7 @@ async function presentPersistentCatalog(
                 + (preview.unattended_plan_options !== undefined ? `无人值守方案：${preview.unattended_plan_options?'已包含，目标 '+preview.unattended_plan_targets+' 项':'未设置'}（仅保存，不自动启动采集）\n` : '')
                 + (preview.unattended_plan_ac_targets !== undefined ? `AC/FIT-AP 资源目标 ${preview.unattended_plan_ac_targets} 项\n` : '')
                 + (preview.fit_ap_assignment_periods !== undefined ? `FIT-AP 关联周期 ${preview.fit_ap_assignment_periods} 条\n` : '')
+                + (preview.fit_ap_segment_assignment_periods !== undefined ? `FIT-AP 区间关联有效期 ${preview.fit_ap_segment_assignment_periods} 条\n` : '')
                 + (preview.unattended_plan_switch_targets !== undefined ? `交换机采集目标 ${preview.unattended_plan_switch_targets} 项\n` : '')
                 + (preview.device_engineering_attributes !== undefined ? `设备工程属性 ${preview.device_engineering_attributes} 条\n` : '')
                 + (preview.device_replacements !== undefined ? `设备替换关系 ${preview.device_replacements} 条\n` : '')

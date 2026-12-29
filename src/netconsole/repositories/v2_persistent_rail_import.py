@@ -6,7 +6,8 @@ from hashlib import sha256
 from io import StringIO
 from netconsole.repositories import v2_persistent_rail_placement
 from netconsole.repositories.v2_persistent_rail_placement import (
-    _MAX, _read_rail_placements_db, normalize_rail_direction, open_fit_ap_segment_periods,
+    _MAX, _check_rail_placement_snapshot_capacity, _read_rail_placements_db,
+    normalize_rail_direction, open_fit_ap_segment_periods,
 )
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 _HEADER=["AP名称","AP组织","AC名称","起点站","终点站","方向"]
@@ -66,6 +67,7 @@ def create_rail_import(site,text,digest,*,allow_period_schema=False):
         open_fit_ap_segment_periods(db, pairs, v2_persistent_rail_placement._assignment_timestamp(),
                                     allow_period_schema=allow_period_schema)
         db.executemany("INSERT INTO fit_ap_segments VALUES (?,?)", pairs)
+        _check_rail_placement_snapshot_capacity(site, db)
         return rows
 def readback_rail_import(site,rows):
     with closing(site._open("static")) as db:
