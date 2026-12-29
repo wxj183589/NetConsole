@@ -161,7 +161,7 @@ class _HeartbeatProductOwner:
                 try:
                     if stop.is_set() or self._stopping.is_set():
                         raise RuntimeError("Heartbeat stopped before dispatch")
-                    result=self._start_native(selection)
+                    result=self._start_native(selection, scheduled_stop=stop)
                     application=self._application
                     started.set_result(result)
                     deadline=monotonic()+45
@@ -215,11 +215,11 @@ class _HeartbeatProductOwner:
         except (CancelledError,CollectionPrelaunchResourceBlocked,*_ERRORS):
             raise HTTPException(503,"Heartbeat start unavailable",headers=_NO_STORE) from None
 
-    def _start_native(self, selection=None) -> dict:
+    def _start_native(self, selection=None, *, scheduled_stop: Event | None = None) -> dict:
         if not self._lock.acquire(blocking=self._runtime is None or self._scheduler is not None):
             raise HTTPException(409, "Heartbeat command already in progress", headers=_NO_STORE)
         try:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or (scheduled_stop is not None and scheduled_stop.is_set()):
                 raise HTTPException(503, "Heartbeat owner is stopping", headers=_NO_STORE)
             if self._runtime is None and self._used:
                 raise HTTPException(409, "Heartbeat approval already used", headers=_NO_STORE)
@@ -232,6 +232,8 @@ class _HeartbeatProductOwner:
                     if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                         raise RuntimeError("new Heartbeat capture paused by disk safety budget")
                     fresh = prepare_runtime_heartbeat(self._runtime, *selection)
+                    if scheduled_stop is not None and scheduled_stop.is_set():
+                        raise RuntimeError("Heartbeat stopped during window preparation")
                     self._factory = fresh
                     self._application = None
                 application = self._factory()
@@ -239,7 +241,7 @@ class _HeartbeatProductOwner:
                     raise ValueError("invalid trusted Heartbeat host application")
                 self._application = application
                 self._used = True
-                if self._stopping.is_set():
+                if self._stopping.is_set() or (scheduled_stop is not None and scheduled_stop.is_set()):
                     application.request_shutdown()
                     raise RuntimeError("Heartbeat owner is stopping")
                 application.start()
