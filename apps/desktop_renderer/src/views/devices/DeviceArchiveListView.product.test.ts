@@ -27,7 +27,10 @@ vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
 }))
 vi.mock('../../api/v2DeviceArchiveMetadata',()=>({getArchiveMetadata:m.archiveRead,putArchiveMetadata:m.archiveWrite}))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.inventory, getIntegerInventoryDetail: m.detail }))
+vi.mock('../../api/v2DeviceInventory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2DeviceInventory')>(),
+  listIntegerInventory: m.inventory, getIntegerInventoryDetail: m.detail,
+}))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw,
   getV2PersistedTaskRawEvidence: m.persistedRaw,
@@ -153,6 +156,61 @@ it('links to the exact previous device archive and uses its own address when rea
     const url = new URL(m.taskRequest.mock.lastCall?.[0], 'http://localhost')
     expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
       device_id: predecessorId, address_id: predecessorAddress, role: 'PRIMARY', operation: 'SWITCH_LLDP' })
+    assertNoLegacy()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('replays the closed address from the retired switch product archive', async () => {
+  const closedId = '9007199254740994'
+  const replacementId = '9007199254741001'
+  const closedAddress = { address_id: closedId, role: 'PRIMARY', address: '192.0.2.10',
+    opened_at_ns: null, closed_at_ns: '1797990123456789014' }
+  const newAddresses = [{ ...addresses[0], address_id: '9007199254741002' }, { ...addresses[1], address_id: '9007199254741003' }]
+  const original = await m.detail(site, device)
+  m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1,
+    profile: 'persistent-readonly', status: 'ready', enrolled_history_read: true })
+  m.detail.mockImplementation(async (_site, id) => id === device ? {
+    ...original, device: { ...row, retired: true }, replacements: { predecessor_id: null, successor_id: replacementId },
+  } : {
+    ...original, device: { ...row, device_id: replacementId }, addresses: { ...original.addresses, items: newAddresses },
+    replacements: { predecessor_id: device, successor_id: null },
+  })
+  const addressPage = { ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device,
+    items: [closedAddress], next_cursor: null }
+  m.taskRequest.mockResolvedValueOnce(addressPage).mockResolvedValueOnce({ ...scope,
+    items: [{ ...persistedLldp, address_id: closedId, role: 'PRIMARY' }], next_cursor: null, unknown_time_count: 0,
+  }).mockResolvedValueOnce({ ...addressPage, device_id: replacementId, items: [] })
+  m.persistedRaw.mockResolvedValueOnce(new TextEncoder().encode('旧管理地址原始回显'))
+
+  const wrapper = await render(site)
+  try {
+    const toggle = '[data-testid="switch-address-history-toggle"]'
+    const closed = '[data-testid="switch-closed-address-' + closedId + '"]'
+    await wrapper.get(toggle).trigger('click'); await flushPromises()
+    const [addressPath] = m.taskRequest.mock.lastCall!
+    const addressUrl = new URL(addressPath, 'http://localhost')
+    expect(addressUrl.pathname).toBe('/api/v2/integer/catalog/devices/' + device + '/management-address-history')
+    expect(Object.fromEntries(addressUrl.searchParams)).toEqual({ site_id: site, requested_launch_id: launch })
+    expect(wrapper.get('select[aria-label="档案管理地址"]').find('option[value="' + closedId + '"]').exists()).toBe(false)
+    await wrapper.get(closed).trigger('click')
+    await button(wrapper, '读取 Tasks / History').trigger('click'); await flushPromises()
+    const [taskPath] = m.taskRequest.mock.lastCall!
+    const taskUrl = new URL(taskPath, 'http://localhost')
+    expect(taskUrl.pathname).toBe('/api/v2/integer/tasks/history')
+    expect(Object.fromEntries(taskUrl.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
+      device_id: device, address_id: closedId, role: 'PRIMARY', operation: 'SWITCH_LLDP' })
+    await button(wrapper, '回放 Raw').trigger('click'); await flushPromises()
+    expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: site, launchId: launch }, task, '9', digest, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('旧管理地址原始回显')
+
+    await wrapper.get('a[href="/devices/' + replacementId + '?site_id=' + site + '"]').trigger('click'); await flushPromises()
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    await wrapper.get(toggle).trigger('click'); await flushPromises()
+    expect(m.taskRequest.mock.lastCall?.[0]).toContain('/devices/' + replacementId + '/management-address-history?')
+    expect(wrapper.find(closed).exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无已关闭的管理地址。')
     assertNoLegacy()
   } finally {
     wrapper.unmount()
