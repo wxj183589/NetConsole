@@ -17,21 +17,27 @@ def register_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac
         return ac_id
 
 
-def replace_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac_primary,ac_backup,*,expected_ac_id):
+def replace_fit_ap_controller(
+    site, ap_id, ap_name, ap_org, ac_id, ac_name, ac_org, ac_primary, ac_backup, *,
+    expected_ac_id, expected_assignment_period,
+):
     expected_ac_id = require_id(expected_ac_id)
+    if type(expected_assignment_period) is not int or expected_assignment_period != 0:
+        require_id(expected_assignment_period)
     if expected_ac_id == require_id(ac_id):
         raise ValueError("replacement AC must differ from the registered AC")
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         _require_assignment_targets(db, ap_id, ap_name, ap_org, ac_id, ac_name, ac_org, ac_primary, ac_backup)
-        if db.execute(
+        current_period = read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0)
+        if current_period != expected_assignment_period or db.execute(
             "UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=? AND ac_id=?",
             (ac_id, ap_id, expected_ac_id),
         ).rowcount != 1:
             raise BatchScopeChanged("registered FIT-AP controller changed or is missing")
         if not _fit_ap_assignment_schema_present(db):
             db.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
-        period = require_id(read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) + 1)
+        period = require_id(current_period + 1)
         db.execute(
             """INSERT INTO fit_ap_assignment_periods(fit_ap_id,assignment_period) VALUES (?,?)
                ON CONFLICT(fit_ap_id) DO UPDATE SET assignment_period=excluded.assignment_period""",

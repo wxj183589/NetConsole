@@ -4,7 +4,7 @@ import { afterEach,beforeEach,it,expect,vi } from 'vitest'
 import { clearSiteContext,markSiteContextRollback,markSiteContextSwitching,setActiveSiteContext } from '../../stores/siteContext'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
 const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../api/client',()=>({apiRequest:m.request,apiErrorDetail:()=>({status:409,originalMessage:'already has a registered controller'})}))
+vi.mock('../../api/client',()=>({apiRequest:m.request,apiErrorDetail:(cause:Error)=>({status:409,originalMessage:cause.message})}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:m.scope})}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessage:{success:vi.fn()}}))
@@ -62,9 +62,9 @@ it('keeps identically labeled ACs selectable by their exact integer identities',
   w.unmount()
 })
 
-it('replaces an existing exact controller only after confirming old and new identities',async()=>{
+async function mountReplacement(period?: string) {
   const w=mountRegistration()
-  await w.setProps({detail:{...w.props().detail,controller_id:10,controller_name:'Old AC'}})
+  await w.setProps({detail:{...w.props().detail,controller_id:10,controller_name:'Old AC',controller_assignment_period:period}})
   m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')
     ?{site_id:8,launch_id:m.scope.launchId,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_replace_enabled:true}
     :opts?.method==='PUT'?{site_id:8,launch_id:m.scope.launchId,device_id:9,ac_id:11,controller_name:'New AC'}
@@ -72,6 +72,11 @@ it('replaces an existing exact controller only after confirming old and new iden
       {device_id:10,name:'Old AC',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
       {device_id:11,name:'New AC',kind:'ac',org_id:2,primary_address:'192.0.2.11',backup_address:null,retired:false},
     ],has_more:false,next_cursor:null})
+  return w
+}
+
+it('submits the exact displayed controller and assignment period after confirming the change',async()=>{
+  const w=await mountReplacement('9007199254740993')
   await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
   const options=w.findAll('[data-testid="fit-ap-controller-select"] option')
   expect(options.map(option=>option.text())).toEqual(['New AC · Station · 192.0.2.11 · ID 11'])
@@ -79,9 +84,67 @@ it('replaces an existing exact controller only after confirming old and new iden
   await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click');await flushPromises()
   expect(m.confirm).toHaveBeenCalledWith(expect.objectContaining({title:'更换所属 AC',message:expect.stringContaining('Old AC · ID 10')}))
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({
-    method:'PUT',body:'{"ap_name":"AP","ap_org_id":"2","ac_id":"11","ac_name":"New AC","ac_org_id":"2","ac_primary_address":"192.0.2.11","ac_backup_address":null,"expected_ac_id":"10"}',
+    method:'PUT',body:'{"ap_name":"AP","ap_org_id":"2","ac_id":"11","ac_name":"New AC","ac_org_id":"2","ac_primary_address":"192.0.2.11","ac_backup_address":null,"expected_ac_id":"10","expected_assignment_period":"9007199254740993"}',
   }))
   expect(w.text()).toContain('已更换并独立读回 AC New AC')
+  expect(w.emitted('saved')).toEqual([['New AC']])
+  w.unmount()
+})
+
+it.each([undefined, '00', '-1', '9223372036854775808', '0\n'])('disables replacement for period %s', async period => {
+  const w = await mountReplacement(period)
+  expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')).toBeDefined()
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+  expect(m.request).not.toHaveBeenCalled()
+  w.unmount()
+})
+
+it('invalidates an open confirmation when the same controller returns under a new assignment period', async () => {
+  const w = await mountReplacement('0')
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+  await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('11')
+  let finishConfirmation!: (confirmed: boolean) => void
+  m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { finishConfirmation = resolve }))
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+  expect(m.confirm).toHaveBeenCalledOnce()
+
+  await w.setProps({ detail: { ...w.props().detail, controller_assignment_period: '2' } })
+  finishConfirmation(true)
+  await flushPromises()
+
+  expect(m.request).toHaveBeenCalledTimes(1)
+  expect(w.emitted('saved')).toBeUndefined()
+  expect(w.find('[data-testid="fit-ap-controller-select"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it('requires updated detail and confirmation after a replacement conflict', async () => {
+  const w = await mountReplacement('0')
+  async function confirmReplacement() {
+    await w.get('[data-testid="fit-ap-controller-open"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="fit-ap-controller-select"]').setValue('11')
+    await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+    await flushPromises()
+  }
+
+  const response = m.request.getMockImplementation()!
+  m.request.mockImplementation((path: string, opts?: { method?: string }) => opts?.method === 'PUT'
+    ? Promise.reject(new Error('registered FIT-AP controller changed or is missing')) : response(path, opts))
+  await confirmReplacement()
+  expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')).toBeDefined()
+  expect(w.emitted('saved')).toBeUndefined()
+  await w.get('[data-testid="fit-ap-controller-refresh"]').trigger('click')
+  expect(w.emitted('refresh')).toHaveLength(1)
+
+  m.request.mockImplementation(response)
+  await w.setProps({ detail: { ...w.props().detail, controller_assignment_period: '2' } })
+  await confirmReplacement()
+  expect(m.confirm).toHaveBeenCalledTimes(2)
+  expect(m.request).toHaveBeenLastCalledWith(expect.stringContaining('/fit-ap-controller?'), expect.objectContaining({
+    method: 'PUT', body: expect.stringContaining('"expected_assignment_period":"2"'),
+  }))
   expect(w.emitted('saved')).toEqual([['New AC']])
   w.unmount()
 })

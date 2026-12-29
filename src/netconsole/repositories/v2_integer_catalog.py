@@ -9,6 +9,7 @@ from sqlite3 import Connection
 from typing import Generic, Protocol, TypeVar
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_device_replacement import read_device_replacement_ids
 
 class CatalogReadScope(Protocol):
@@ -96,6 +97,7 @@ class DeviceInventoryDetail(DeviceCatalogDetail):
     fit_aps: IntegerCatalogPage[DeviceInventoryEntry]
     fit_ap_summary: dict[str, int]
     replacement_ids: tuple[int | None, int | None] | None = None
+    controller_assignment_period: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,6 +561,10 @@ class IntegerCatalog:
                     "SELECT name FROM devices WHERE device_id=?", (row[5],),
                 )) as cursor:
                     controller = cursor.fetchone()
+                controller_assignment_period = (
+                    read_fit_ap_assignment_periods(connection, (device_id,)).get(device_id, 0)
+                    if row[2] == "fit_ap" and row[5] is not None else None
+                )
                 # Exact organization identity, not a name or inferred AC group.
                 # Compute counts before paging from the same Static snapshot.
                 criteria,params=_fit_ap_scope(device_id,fit_ap_org_id,fit_ap_unassigned,fit_ap_search)
@@ -593,7 +599,7 @@ class IntegerCatalog:
             return DeviceInventoryDetail(
                 detail.device, detail.controller_id, detail.addresses, detail.ports,
                 None if controller is None else str(controller[0]), _page(fit_aps, limit, _inventory_device), fit_ap_summary,
-                replacement_ids,
+                replacement_ids=replacement_ids, controller_assignment_period=controller_assignment_period,
             )
         return detail
 

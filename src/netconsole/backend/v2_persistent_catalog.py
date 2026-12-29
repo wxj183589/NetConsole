@@ -414,6 +414,8 @@ def _install_catalog_device_reads(app, scope, binding):
             **({"controller_name": record.controller_name, "fit_aps": _wire_page(record.fit_aps),
                 "fit_ap_summary": record.fit_ap_summary} if inventory else {}),
         }
+        if inventory and record.controller_assignment_period is not None:
+            detail["controller_assignment_period"] = str(record.controller_assignment_period)
         if include_replacements:
             predecessor, successor = record.replacement_ids
             detail["replacements"] = {
@@ -2680,8 +2682,8 @@ def open_v2_persistent_catalog(
             keys = {"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"}
             strings = {"ap_name", "ac_name", "ac_id"}
             if replacing:
-                keys.add("expected_ac_id")
-                strings.add("expected_ac_id")
+                keys.update(("expected_ac_id", "expected_assignment_period"))
+                strings.update(("expected_ac_id", "expected_assignment_period"))
             if type(payload) is not dict or set(payload) != keys or any(type(payload[k]) is not str for k in strings):
                 raise HTTPException(422,"explicit registered AP and AC required",headers=_NO_STORE)
             from netconsole.repositories.v2_persistent_fit_ap_assignment import (
@@ -2696,9 +2698,14 @@ def open_v2_persistent_catalog(
                         payload["ac_primary_address"], payload["ac_backup_address"])
                 if replacing:
                     expected_ac_id = _id(payload["expected_ac_id"])
+                    period = payload["expected_assignment_period"]
+                    expected_assignment_period = 0 if period == "0" else _id(period)
                     pending_optical = runtime_optical.hold_fit_ap_reassignment() if runtime_optical is not None else nullcontext()
                     with pending_optical:
-                        mutate(writer, lambda current: replace_fit_ap_controller(current, *args, expected_ac_id=expected_ac_id))
+                        mutate(writer, lambda current: replace_fit_ap_controller(
+                            current, *args, expected_ac_id=expected_ac_id,
+                            expected_assignment_period=expected_assignment_period,
+                        ))
                 else:
                     mutate(writer, lambda current: register_fit_ap_controller(current, *args))
                 with runtime_metadata.hold_site() as (current, _, __):

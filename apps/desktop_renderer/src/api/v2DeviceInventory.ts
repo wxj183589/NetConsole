@@ -62,6 +62,7 @@ export function listIntegerInventory(siteId: string, filters: InventoryFilters, 
 import type { IntegerCatalogDeviceDetail } from './v2IntegerCatalog'
 export interface InventoryDetail extends IntegerCatalogDeviceDetail {
   controller_name: string | null
+  controller_assignment_period?: string
   fit_aps: { items: InventoryDevice[]; next_cursor: IntegerWireId | null; has_more: boolean }
   fit_ap_summary?: { total: number; retired: number; unassigned: number; segment_unrecorded: number }
   replacements?: { predecessor_id: IntegerWireId | null; successor_id: IntegerWireId | null }
@@ -155,12 +156,17 @@ interface FitApControllerSelection {
   ac_backup_address: string | null
 }
 
-export function saveFitApController(siteId: string, launchId: string, apId: string, selection: FitApControllerSelection, expectedAcId: string | null) {
+export function saveFitApController(
+  siteId: string, launchId: string, apId: string, selection: FitApControllerSelection,
+  expected: { id: string; assignmentPeriod: string } | null,
+) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_id:IntegerWireId;ac_id:IntegerWireId;controller_name:string}>(
     `/api/v2/integer/catalog/devices/${encodeURIComponent(apId)}/fit-ap-controller?${params}`, {
-      method: expectedAcId === null ? 'POST' : 'PUT',
-      body: JSON.stringify(expectedAcId === null ? selection : { ...selection, expected_ac_id: expectedAcId }),
+      method: expected === null ? 'POST' : 'PUT',
+      body: JSON.stringify(expected === null ? selection : {
+        ...selection, expected_ac_id: expected.id, expected_assignment_period: expected.assignmentPeriod,
+      }),
       coalesce: false,
     },
   )

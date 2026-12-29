@@ -179,7 +179,7 @@ def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted,
             mr = session.mutate(lambda current: current.save_device("MR", kind="mr", primary_address="192.0.2.30"))
             session.mutate(lambda current: current.enroll_fit_ap(ap, old_ac))
             session.mutate(lambda current: replace_fit_ap_controller(
-                current, ap, "AP", None, ac, "Current AC", None, "192.0.2.20", None, expected_ac_id=old_ac,
+                current, ap, "AP", None, ac, "Current AC", None, "192.0.2.20", None, expected_ac_id=old_ac, expected_assignment_period=0,
             ))
             with closing(site._open("static")) as db:
                 ac_address = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ac,)).fetchone()[0]

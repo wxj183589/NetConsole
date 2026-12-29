@@ -140,7 +140,7 @@ def test_single_exact_retirement_rechecks_addresses_and_fit_ap_and_preserves_rep
 
         with owner.metadata_writer().open(runtime=owner) as session:
             session.mutate(lambda site: replace_fit_ap_controller(
-                site, ap, "AP", admitted.line, spare, "Spare", admitted.line, "192.0.2.11", None, expected_ac_id=ac))
+                site, ap, "AP", admitted.line, spare, "Spare", admitted.line, "192.0.2.11", None, expected_ac_id=ac, expected_assignment_period=0))
         with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
             preserved = {table: db.execute(f"SELECT * FROM {table}").fetchall()
                          for table in ("management_addresses", "ports", "fit_ap_ac", "device_replacements")}

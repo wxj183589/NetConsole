@@ -83,9 +83,9 @@ def _native_optical_result(site, source, generation, ac, ap, local_ac, local_ap,
 def _cycle_assignment(site, ap, controller):
     alternative = site.save_device("Alternative AC", kind="ac", primary_address="192.0.2.36")
     replace_fit_ap_controller(site, ap, "FIT-AP from slave", None, alternative, "Alternative AC", None,
-                              "192.0.2.36", None, expected_ac_id=controller)
+                              "192.0.2.36", None, expected_ac_id=controller, expected_assignment_period=0)
     replace_fit_ap_controller(site, ap, "FIT-AP from slave", None, controller, "AC from slave", None,
-                              "192.0.2.33", None, expected_ac_id=alternative)
+                              "192.0.2.33", None, expected_ac_id=alternative, expected_assignment_period=1)
 
 
 @pytest.mark.parametrize("sender_reassigned", [False, True], ids=["legacy-peer", "versioned-peer"])
