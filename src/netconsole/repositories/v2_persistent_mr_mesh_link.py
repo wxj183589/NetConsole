@@ -206,7 +206,7 @@ def commit_terminal_mr_mesh_observations(
     raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
     recovering_raw_only: bool = False, include_dynamic: bool = False,
 ) -> int:
-    """Commit exact verified Facts, History index and Tasks in one transaction."""
+    """Commit exact verified Facts, History index, Tasks and eligible Current together."""
     _validate_observations(site, rows)
     operation = admission.operation
     _observation_contract(operation)
@@ -234,12 +234,14 @@ def commit_terminal_mr_mesh_observations(
             raise PermissionError("MR Mesh-Link recovery History index changed before promotion")
         _write_observations(db, site, rows, operation=operation, schema="history_db")
         if include_dynamic and operation == "MR_MESH_LINK":
-            _publish_mr_mesh_current(db, site, admission, rows, raw_receipt_sha256)
+            _publish_mr_mesh_current(
+                db, site, admission, rows, raw_receipt_sha256, recovering_raw_only=recovering_raw_only,
+            )
         _commit_collection_finish(db, site, admission, **prepared)
     return len(rows)
 
 
-def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256):
+def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256, *, recovering_raw_only=False):
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_exact_table
 
     # A task can pass its initial source check and then finish after the source
@@ -271,6 +273,11 @@ def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256):
     ).fetchone()
     same_generation = previous is not None and previous[3:5] == current[3:5]
     if same_generation and previous != current and previous[7] >= current[7]:
+        # An independently verified older Raw-only task belongs in History. Each
+        # terminal task and session owns a single receipt for this operation.
+        if (recovering_raw_only and previous[7] > current[7]
+                and previous[5] != current[5] and previous[6] != current[6]):
+            return
         raise ValueError("MR Mesh-Link Current is stale or conflicts at the same receipt time")
     if previous != current:
         db.execute(
