@@ -423,6 +423,36 @@ def test_initial_preview_preserves_a_complete_block_before_the_cut(app, monkeypa
     assert found["next_preview_offset"] is None
 
 
+@pytest.mark.parametrize("compressed", (False, True))
+def test_preview_events_keep_original_source_lines_across_large_log_continuation(app, compressed):
+    first_block = _CLOCK + _STANDBY
+    skipped_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    resumed_clock = _CLOCK.replace(b"33.579 (3)", b"35.579 (5)")
+    text = first_block + skipped_clock + b"non-observation line\r\n" * 12000 + resumed_clock + _STANDBY
+    raw = gzip.compress(text, mtime=1) if compressed else text
+    params = {"format": "gzip" if compressed else "text"}
+
+    first_response = _post(app, raw, **params)
+    assert first_response.status_code == 200
+    first = first_response.json()
+    assert first["preview_search"] == "INITIAL"
+    assert first["next_preview_offset"] == len(first_block)
+    assert first["observations"][0]["line"] == first["preview_events"][0]["source_line_number"] == 2
+
+    resumed_response = _post(app, raw, **params, search_from=first["next_preview_offset"],
+                             expected_sha256=first["raw_sha256"])
+    assert resumed_response.status_code == 200
+    resumed = resumed_response.json()
+    assert resumed["preview_search"] == "FOUND" and resumed["next_preview_offset"] is None
+    assert resumed["raw_sha256"] == first["raw_sha256"] == sha256(raw).hexdigest()
+    assert resumed["content_sha256"] == first["content_sha256"] == sha256(text).hexdigest()
+    event, = resumed["preview_events"]
+    observation, = resumed["observations"]
+    assert event["event_type"] == "NO_ACTIVE"
+    assert event["source_line_number"] == observation["line"] == 12005
+    assert text.splitlines()[event["source_line_number"] - 1] == _STANDBY.rstrip()
+
+
 def test_initial_preview_separates_invalid_active_snapshots_and_other_zero_slots(app):
     zero_active = _ACTIVE.replace(b"03s 1 ", b"03s 0 ")
     zero_standby = _STANDBY.replace(b"03s 1 ", b"03s 0 ")
