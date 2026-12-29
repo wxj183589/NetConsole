@@ -891,6 +891,31 @@ def read_unfinished_parent_journals_page(site: _ReadOnlySite, *, after_parent_ta
     return tuple(_row(row) for row in rows)
 
 
+def read_terminal_parent_journal_summaries(
+    site: _ReadOnlySite, *, operation: str, before_parent_task_id: int | None, limit: int,
+) -> tuple[tuple[int, str, str, int], ...]:
+    if before_parent_task_id is not None:
+        require_id(before_parent_task_id)
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("invalid terminal parent journal page")
+    before_sql = "AND p.parent_task_id < ?" if before_parent_task_id is not None else ""
+    parameters = (site.site_id, operation)
+    if before_parent_task_id is not None:
+        parameters += (before_parent_task_id,)
+    with _read_transaction(site) as db:
+        if not _journal_schema(db):
+            return ()
+        return tuple(db.execute(
+            f"""SELECT p.parent_task_id,p.aggregate_state,p.address_role,p.created_at_ns
+                FROM parent_task_journals p JOIN tasks t ON t.task_id=p.parent_task_id
+                WHERE p.site_id=? AND p.operation=? {before_sql}
+                  AND ((p.aggregate_state='SUCCEEDED' AND t.state='COMPLETED')
+                    OR (p.aggregate_state IN ('PARTIAL','FAILED') AND t.state='FAILED')
+                    OR (p.aggregate_state='CANCELLED' AND t.state='CANCELLED'))
+                ORDER BY p.parent_task_id DESC LIMIT ?""", (*parameters, limit),
+        ))
+
+
 def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[ChildJournal, ...]:
     """Restore exact expected children and latest owner receipts for one parent."""
     parent_task_id = require_id(parent_task_id)

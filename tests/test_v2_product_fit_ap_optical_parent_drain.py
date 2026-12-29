@@ -4,7 +4,7 @@ import json
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from threading import Event
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +89,104 @@ def optical_parent(request, ordinary, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ac_approval, "open_native_ac_resource_ssh_session", ac_transport)
     monkeypatch.setattr(ProductRuntimeAcResourceCoordinator, "__init__", with_disk_space)
     return request.getfixturevalue("catalog_parent"), ac_id, ap_address
+
+
+def test_product_archive_replays_original_optical_history_and_raw_after_restart(ordinary, optical_parent):  # noqa: F811
+    product, ac_id, address_id = optical_parent
+    f = ordinary
+    base = "/api/v2/integer/catalog/fit-ap-optical"
+    parent = base + "/parent"
+    safe_max = 2**53 - 1
+    with closing(f.site._open("tasks", writable=True)) as tasks, tasks:
+        tasks.execute("INSERT INTO tasks(task_id,state) VALUES (?, 'CANCELLED')", (safe_max,))
+        tasks.execute("INSERT INTO sqlite_sequence(name,seq) SELECT 'sessions',? WHERE NOT EXISTS "
+                      "(SELECT 1 FROM sqlite_sequence WHERE name='sessions')", (safe_max,))
+        tasks.execute("UPDATE sqlite_sequence SET seq=? WHERE name='sessions'", (safe_max,))
+    started_at = time_ns()
+    with TestClient(product.app) as client:
+        started = client.post(parent + "/start", params=product.parent_scope,
+                              headers=product.headers | {"Idempotency-Key": "e" * 32},
+                              json={"role": "PRIMARY", "ap_name": "same name AP"})
+        assert started.status_code == 202, started.text
+        parent_id = started.json()["parent_task_id"]
+        assert parent_id == str(safe_max + 1)
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            status = client.get(parent + "/status", params=product.parent_scope | {"parent_task_id": parent_id},
+                                headers=product.headers)
+            assert status.status_code == 200, status.text
+            detail = status.json()
+            if detail["status"] in {"completed", "partial", "failed", "cancelled"}:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail(f"original optical parent did not finish: {status.text}")
+        assert detail["status"] == "completed", detail
+
+    # Static metadata may change while the original journal and History retain their own identities.
+    with closing(f.site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (address_id,))
+    with closing(f.site._open("tasks")) as db:
+        original_tasks = db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()
+        assert (int(parent_id), "COMPLETED") in original_tasks
+    cold_runtime = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "b" * 32)
+    cold_owner = ProductRuntimeOpticalCoordinator(
+        cold_runtime, "FIT_AP_OPTICAL", budget=f.coordinator._budget, sample=f.coordinator._sample,
+    )
+    with product.open_product(cold_runtime, cold_owner) as cold, TestClient(cold.app) as client:
+        scope, headers = cold.parent_scope, cold.headers
+        assert client.get(parent + "/archive", params=scope).status_code == 401
+        assert client.get(parent + "/archive", params=product.parent_scope, headers=headers).status_code == 409
+        archive = client.get(parent + "/archive", params=scope, headers=headers)
+        assert archive.status_code == 200 and archive.headers["Cache-Control"] == "no-store", archive.text
+        entry, = archive.json()["items"]
+        assert (entry["parent_task_id"], entry["status"], entry["role"]) == (parent_id, "completed", "PRIMARY")
+        restored = client.get(parent + "/status", params=scope | {"parent_task_id": parent_id}, headers=headers)
+        assert restored.status_code == 200, restored.text
+        restored = restored.json()
+        assert restored["parent_task_id"] == parent_id and restored["launch_id"] == cold_runtime.launch_id
+        by_kind = {item["kind"]: item for item in restored["items"]}
+        assert set(by_kind) == {"FIT_AP_OPTICAL", "AC_RESOURCES"}
+        item = by_kind["FIT_AP_OPTICAL"]
+        original = next(row for row in detail["items"] if row["kind"] == "FIT_AP_OPTICAL")
+        assert item == original
+        assert (item["target_id"], item["ac_id"], item["address_id"], item["address"], item["role"]) == (
+            str(f.ap), str(ac_id), str(address_id), "192.0.2.12", "PRIMARY",
+        )
+        history = client.get(base + "/local-history", params=scope | {
+            "fit_ap_id": item["target_id"], "address_id": item["address_id"],
+            "from_ns": str(started_at), "before_ns": str(time_ns() + 1),
+        }, headers=headers)
+        assert history.status_code == 200, history.text
+        optical, = history.json()["items"]
+        assert (optical["task_id"], optical["session_id"], optical["raw_receipt_sha256"]) == (
+            item["task_id"], item["session_id"], item["raw_receipt_sha256"],
+        )
+        assert optical["observations"][0]["rx_dbm"] == -7.55
+        for kind, child in by_kind.items():
+            task_id, session_id = child["task_id"], child["session_id"]
+            assert all(isinstance(value, str) and int(value) > safe_max for value in (task_id, session_id))
+            summary = client.get(f"/api/v2/integer/tasks/{task_id}", params=scope, headers=headers)
+            assert summary.status_code == 200, summary.text
+            row = summary.json()["task"]
+            operation = "AC_FIT_AP_RESOURCES" if kind == "AC_RESOURCES" else kind
+            assert (row["task_id"], row["session_id"], row["operation"], row["outcome"], row["fact_count"]) == (
+                task_id, session_id, operation, "OBSERVED", child["fact_count"],
+            )
+            path = f"/api/v2/integer/tasks/history/{task_id}/raw"
+            raw_scope = scope | {"session_id": session_id, "receipt_sha256": child["raw_receipt_sha256"]}
+            replay = client.get(path, params=raw_scope, headers=headers)
+            assert replay.status_code == 200 and replay.headers["Cache-Control"] == "no-store", replay.text
+            assert replay.headers["X-NetConsole-Raw-Receipt-SHA256"] == child["raw_receipt_sha256"]
+            with cold_runtime.hold_site() as (native, _, __):
+                _, payload, _ = read_collection_raw_evidence(native, int(task_id))
+            assert replay.content == payload
+            assert replay.headers["X-NetConsole-Raw-Payload-SHA256"] == sha256(payload).hexdigest()
+            assert client.get(path, params=raw_scope | {"session_id": str(int(session_id) + 1)}, headers=headers).status_code == 409
+        assert client.get(parent + "/current", params=scope, headers=headers).json()["status"] == "idle"
+    with closing(f.site._open("tasks")) as db:
+        assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall() == original_tasks
+    assert f.calls == ["display transceiver diagnosis interface", "closed"]
 
 
 @pytest.mark.parametrize("view", ["live", "cold", "no-raw"])

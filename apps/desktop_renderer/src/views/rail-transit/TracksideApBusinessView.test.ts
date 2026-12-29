@@ -47,10 +47,11 @@ const api = vi.hoisted(() => ({
 }))
 const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const opticalRaw = vi.hoisted(() => vi.fn())
-const parentApi = vi.hoisted(() => ({ current: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), key: vi.fn() }))
+const parentApi = vi.hoisted(() => ({ current: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), key: vi.fn(), archive: vi.fn() }))
 vi.mock('../../api/v2OpticalParent', () => ({
   getOpticalParentCurrent: parentApi.current, getOpticalParentStatus: parentApi.status,
   startOpticalParent: parentApi.start, stopOpticalParent: parentApi.stop, newOpticalParentIdempotencyKey: parentApi.key,
+  listOpticalParentArchive: parentApi.archive,
 }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2CollectionHistory')>(),
@@ -654,6 +655,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     parentApi.current.mockReset()
     parentApi.current.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({ site_id: scope.siteId, launch_id: scope.launchId, parent_task_id: null, status: 'idle', items: [] }))
     parentApi.status.mockReset()
+    parentApi.archive.mockReset()
     parentApi.start.mockReset()
     parentApi.stop.mockReset()
     parentApi.key.mockReset()
@@ -704,6 +706,67 @@ describe('TracksideApBusinessView mounted behavior', () => {
     setAppLocale('zh_CN')
     vi.mocked(ElMessageBox.confirm).mockRestore()
     vi.useRealTimers()
+  })
+
+  it('reopens the original archived parent and child Raw from the Trackside AP workspace', async () => {
+    const scope = { siteId: '9', launchId: 'b'.repeat(32) }
+    const parentId = '9007199254740993'
+    const taskId = '9007199254740994'
+    const sessionId = '9007199254740995'
+    const digest = 'c'.repeat(64)
+    const item = {
+      kind: 'FIT_AP_OPTICAL', scope_target_id: '31', target_id: '31', address_id: '41', ac_id: '51',
+      role: 'BACKUP', address: '192.0.2.12', state: 'observed', task_id: taskId, session_id: sessionId,
+      fact_count: 1, raw_receipt_sha256: digest,
+    }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.v2OpticalBatch = true
+    platformMocks.v2RuntimeCollectionOperations = ['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory']
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], next_cursor: null })
+    parentApi.archive.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null,
+      items: [{ parent_task_id: parentId, status: 'partial', role: 'BACKUP', created_at_ns: '1798583123000000000' }] })
+    parentApi.status.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      parent_task_id: parentId, status: 'partial', items: [item, { ...item, kind: 'AC_RESOURCES', target_id: '51',
+        state: 'failed', task_id: null, session_id: null, raw_receipt_sha256: null, fact_count: null }] })
+    opticalRaw.mockReset().mockRejectedValueOnce(new Error('History proof no longer matches'))
+      .mockResolvedValueOnce(new TextEncoder().encode('archived transceiver response'))
+    const wrapper = await mountView()
+    try {
+      const archive = wrapper.get('[aria-label="轨旁光衰批次归档"]')
+      expect(parentApi.archive).not.toHaveBeenCalled()
+      await button(archive, '查看批次归档').trigger('click')
+      await flushPromises()
+      expect(parentApi.archive).toHaveBeenCalledExactlyOnceWith(scope, null, expect.any(AbortSignal))
+      await button(archive, parentId).trigger('click')
+      await flushPromises()
+      expect(parentApi.status).toHaveBeenCalledExactlyOnceWith(scope, parentId, expect.any(AbortSignal))
+      expect(archive.text()).toContain(taskId + ' / ' + sessionId)
+      expect(archive.text()).toContain('192.0.2.12 / 41')
+      expect(buttons(archive, '回放 Raw')).toHaveLength(1)
+      await button(archive, '回放 Raw').trigger('click')
+      await flushPromises()
+      expect(archive.get('[role="alert"]').text()).toContain('原始回显无法核对')
+      expect(archive.find('pre').exists()).toBe(false)
+      await button(archive, '回放 Raw').trigger('click')
+      await flushPromises()
+      expect(opticalRaw).toHaveBeenNthCalledWith(2, scope, taskId, sessionId, digest, expect.any(AbortSignal))
+      expect(archive.get('pre').text()).toBe('archived transceiver response')
+      let finishRaw!: (payload: Uint8Array) => void
+      opticalRaw.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finishRaw = resolve }))
+      await button(archive, '回放 Raw').trigger('click')
+      const signal = opticalRaw.mock.lastCall?.[4] as AbortSignal
+      await button(archive, '收起批次归档').trigger('click')
+      finishRaw(new TextEncoder().encode('stale transceiver response'))
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(archive.find('pre').exists()).toBe(false)
+      expect(parentApi.start).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('opens precise organization navigation, filters registered descendants and displays actual Static rail assignments', async () => {
@@ -5155,12 +5218,12 @@ async function mountCachedView(): Promise<VueWrapper> {
   return wrapper
 }
 
-function button(wrapper: VueWrapper, label: string) {
+function button(wrapper: Pick<VueWrapper, 'findAll'>, label: string) {
   const match = buttons(wrapper, label)[0]
   if (!match) throw new Error(`按钮不存在：${label}`)
   return match
 }
 
-function buttons(wrapper: VueWrapper, label: string) {
+function buttons(wrapper: Pick<VueWrapper, 'findAll'>, label: string) {
   return wrapper.findAll('button').filter((item) => item.text().includes(label))
 }

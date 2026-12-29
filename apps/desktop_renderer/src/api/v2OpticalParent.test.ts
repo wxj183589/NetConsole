@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const request = vi.hoisted(() => vi.fn())
 vi.mock('./client', () => ({ apiRequest: request }))
 
-import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentStatus } from './v2OpticalParent'
+import { getOpticalParentCurrent, getOpticalParentStatus, listOpticalParentArchive, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentStatus } from './v2OpticalParent'
 
 const scope = { siteId: '9', launchId: 'c'.repeat(32) }
 const emptyCounts = { total: 0, completed: 0, failed: 0, cancelled: 0, active: 0 }
@@ -42,12 +42,29 @@ it('starts from a selector and carries an idempotency key without target IDs', a
 })
 
 it('pins status and stop calls to the parent integer ID', async () => {
-  request.mockResolvedValueOnce(active).mockResolvedValueOnce({ ...active, status: 'cancel_requested' })
-  await getOpticalParentStatus(scope, 71)
+  request.mockResolvedValueOnce({ ...active, site_id: 9 }).mockResolvedValueOnce({ ...active, status: 'cancel_requested' })
+  await expect(getOpticalParentStatus(scope, 71)).resolves.toEqual(active)
   expect(request.mock.calls[0][0]).toContain('&parent_task_id=71')
   await stopOpticalParent(scope, 71)
   expect(request.mock.calls[1][0]).toContain('&parent_task_id=71')
   expect(request.mock.calls[1][1]).toMatchObject({ method: 'POST', coalesce: false })
+})
+
+it('reads archive pages with exact numeric cursors and rejects a repeated record or stale launch', async () => {
+  const before = '9007199254740995'
+  const signal = new AbortController().signal
+  const entry = { parent_task_id: '9007199254740994', status: 'partial', role: 'BACKUP', created_at_ns: '1798583123000000000' }
+  const page = { site_id: scope.siteId, launch_id: scope.launchId, items: [entry], next_cursor: null }
+  request.mockResolvedValueOnce(page)
+  await expect(listOpticalParentArchive(scope, before, signal)).resolves.toEqual(page)
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    `/api/v2/integer/catalog/fit-ap-optical/parent/archive?site_id=9&requested_launch_id=${scope.launchId}&before_parent_task_id=${before}`,
+    { signal, coalesce: false },
+  )
+  request.mockResolvedValueOnce({ ...page, items: [entry, entry] })
+  await expect(listOpticalParentArchive(scope, before)).rejects.toThrow('批次归档顺序无效')
+  request.mockResolvedValueOnce({ ...page, launch_id: 'd'.repeat(32) })
+  await expect(listOpticalParentArchive(scope, before)).rejects.toThrow('批次归档范围无效')
 })
 
 it('preserves canonical decimal strings for IDs above the JavaScript safe integer range', async () => {
