@@ -1,24 +1,27 @@
 """Ordinary AC/FIT-AP resource task using the existing finite native owner."""
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
-    ApprovedAcResourceSlot, _current_ac_history_item, _read_current_address,
+    ApprovedAcResourceSlot, _current_ac_history_item, _pin_ac_resource_folder, _read_current_address,
+    _receipt, _RAW_LIMIT, _RECEIPT_LIMIT,
     read_current_ac_unauthenticated, verify_ac_resource_readback, verify_native_ac_current,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
-from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator, _is_sqlite_contention
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_closed_collection_task,
-    read_collection_history_task, read_collection_task,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task,
+    finish_collection_task, read_closed_collection_task, read_collection_history_task, read_collection_task,
+    validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     _qualify, _ac_transaction_guard, read_fit_ap_resource_current, _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL,
@@ -167,6 +170,81 @@ class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner)
         scheduler.park_device(device_key, self)
         if self._parked_guard is not None:
             self.bind_parked_scheduler(scheduler, device_key)
+
+    def _record_close_failure(self, grant, admission, index_ids, witness, *, observed_at_ns):
+        try:
+            super()._record_close_failure(grant, admission, index_ids, witness, observed_at_ns=observed_at_ns)
+        except DatabaseError as exc:
+            probe = self._exit_probe
+            if probe is not None and _is_sqlite_contention(exc):
+                # The shared drain invokes this under the original parked device reservation.
+                def confirm_exit_and_index():
+                    return probe() and self._recover_close_index(grant, admission, index_ids, witness, observed_at_ns)
+
+                self._exit_probe = confirm_exit_and_index
+            raise
+
+    def _recover_close_index(self, original_grant, admission, index_ids, witness, observed_at_ns):
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            runtime.hold_local_source(site),
+            site.transaction_guard(),
+        ):
+            if grant != original_grant or (admission, index_ids) != (grant.admission, self._expected_index_ids()):
+                return False
+            self._assert_target(resolve_runtime_target(site, admission.device_id, admission.address_id,
+                source_id=admission.source_id, generation_id=admission.generation_id))
+            slot = grant.slot
+            folder = _pin_ac_resource_folder(root, site, slot, held)
+            raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+            receipt, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
+            if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
+                return False
+            if witness is None:
+                if root.api.snapshot_length(raw, 1) or root.api.snapshot_length(receipt, 1):
+                    return False
+                raw_binding = (None, None, None, None)
+            else:
+                payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT))
+                body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _RECEIPT_LIMIT))
+                if not payload or sha256(body).hexdigest() != witness.receipt_sha256 or body != _receipt(
+                    slot.capture, admission.session_id, payload, observed_at_ns,
+                ):
+                    return False
+                raw_binding = (witness.receipt_sha256, raw_id, receipt_id,
+                    f"ac_fit_ap_resources/session-{admission.session_id}/1.raw")
+
+            with closing(site._open("history")) as db:
+                _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
+                if db.execute("SELECT 1 FROM fit_ap_resource_facts WHERE task_id=? OR session_id=?",
+                              (admission.task_id, admission.session_id)).fetchone() is not None:
+                    return False
+            expected = CollectionHistoryItem(
+                admission.task_id, admission.session_id, admission.site_id, admission.operation,
+                admission.source_id, admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                observed_at_ns, "DRAIN_UNCONFIRMED", None, *raw_binding,
+            )
+            history = read_collection_history_task(site, admission.task_id)
+            if history is None:
+                if read_collection_task(site, admission.task_id) != CollectionTaskStatus(
+                    admission.task_id, admission.session_id, admission.operation, "RUNNING", None, None, None,
+                ):
+                    return False
+                finish_collection_task(
+                    site, admission, outcome=expected.outcome, error_code="HOST_CLOSE_UNCONFIRMED",
+                    observed_at_ns=observed_at_ns, raw_receipt_sha256=expected.raw_receipt_sha256,
+                    raw_file_id=expected.raw_file_id, receipt_file_id=expected.receipt_file_id,
+                    raw_locator=expected.raw_locator,
+                )
+                history = read_collection_history_task(site, admission.task_id)
+            if history not in (expected, replace(expected, outcome="FAILED")):
+                return False
+            validate_collection_history_tasks_binding(site, (history,))
+        if witness is not None:
+            self._collection_result(grant, admission, index_ids, expected.outcome, witness.receipt_sha256, None)
+        return True
 
     def recover_dispatch(self) -> bool:
         """Recover an exact dispatch and verify its durable terminal state."""

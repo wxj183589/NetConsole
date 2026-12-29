@@ -782,6 +782,151 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
     assert owner.shutdown_drained
 
 
+@pytest.mark.parametrize("durable_raw", [False, True])
+def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypatch, durable_raw):
+    from hashlib import sha256
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+
+    site, runtime = ordinary.site, ordinary.runtime
+    device = site.register_device("AC close index fixture", kind="ac")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    for module in (raw, capture):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *a, **kw: publish(
+        *a, **kw, write_and_flush=lambda path, payload: path.write_bytes(payload),
+    ))
+
+    @contextmanager
+    def live_scope(*_args, **_kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    owner = ProductRuntimeAcResourceCoordinator(runtime, "AC_FIT_AP_RESOURCES", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    request = "b" * 32
+    scope = owner.prepare(device, address, request)
+    owner.provide(request, scope, 22, "fixture", "synthetic")
+    parked = owner.exact_dispatch_owner(device, address, request)
+    admitted = parked._drain_admission()
+    directory = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{admitted.session_id}"
+    dynamic = (site.directory / "dynamic.sqlite3").read_bytes()
+    commands, exits = [], []
+    confirmed = Event()
+    empty_observed_at_ns = 1_700_000_000_000_000_000
+    monkeypatch.setattr(fixed, "time_ns", lambda: empty_observed_at_ns)
+
+    def send(command, **_):
+        commands.append(command)
+        return _OUTPUTS[command]
+
+    def probe():
+        exits.append(confirmed.is_set())
+        return exits[-1]
+
+    with closing(sqlite3.connect(site.directory / "tasks.sqlite3", check_same_thread=False)) as blocker:
+        @contextmanager
+        def delayed_close(slot, *, credential_provider, **_kwargs):
+            assert credential_provider(slot).slot == slot
+            if durable_raw:
+                yield SimpleNamespace(host="192.0.2.81", send_command_timing=send)
+            blocker.execute("BEGIN IMMEDIATE")
+            raise HostFitApSshCloseUnconfirmed("synthetic close pending", probe)
+
+        monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", delayed_close)
+        with product.open_v2_persistent_catalog(
+            runtime.enrollment, session_token="d" * 32, launch_id=ordinary.launch,
+            live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+            runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner},
+        ) as app, TestClient(app) as client:
+            base = "/api/v2/integer/catalog/ac-fit-ap-resources/collect"
+            query = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch,
+                     "ac_id": str(device), "address_id": str(address)}
+            headers = {DESKTOP_SESSION_HEADER: "d" * 32, "x-netconsole-ac-resource-request": request}
+            try:
+                response = client.post(base, params=query, headers=headers)
+                assert blocker.in_transaction
+                assert response.status_code == 503, response.text
+            finally:
+                blocker.rollback()
+            assert commands == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if durable_raw else [])
+            raw_before = {path.name: path.read_bytes() for path in directory.iterdir()}
+            assert bool(raw_before["1.receipt"]) is durable_raw
+            scheduler = owner.batch.scheduler
+            key = f"{site.site_id}:{device}"
+            assert scheduler.owns_parked_device(key, parked)
+            with runtime.hold_site() as (view, _, __):
+                assert collection_tasks.read_collection_task(view, admitted.task_id).state == "RUNNING"
+                assert collection_tasks.read_collection_history_task(view, admitted.task_id) is None
+            waiting = client.post(base + "/recover", params=query, headers=headers)
+            assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+            assert exits == [False]
+            confirmed.set()
+
+            blocker.execute("BEGIN IMMEDIATE")
+            try:
+                waiting = client.post(base + "/recover", params=query, headers=headers)
+                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+            finally:
+                blocker.rollback()
+
+            raw_path = directory / "1.raw"
+            raw_path.write_bytes(raw_before["1.raw"] + b"changed")
+            try:
+                waiting = client.post(base + "/recover", params=query, headers=headers)
+                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+                assert scheduler.owns_parked_device(key, parked)
+                with runtime.hold_site() as (view, _, __):
+                    assert collection_tasks.read_collection_task(view, admitted.task_id).state == "RUNNING"
+                    assert collection_tasks.read_collection_history_task(view, admitted.task_id) is None
+            finally:
+                raw_path.write_bytes(raw_before["1.raw"])
+
+            finish = ac_resources_module.finish_collection_task
+
+            def lose_close_index_ack(view, exact_admission, **kwargs):
+                assert exact_admission == admitted and kwargs["outcome"] == "DRAIN_UNCONFIRMED"
+                finish(view, exact_admission, **kwargs)
+                raise OSError("synthetic lost close index acknowledgment")
+
+            with monkeypatch.context() as retry:
+                retry.setattr(ac_resources_module, "finish_collection_task", lose_close_index_ack)
+                waiting = client.post(base + "/recover", params=query, headers=headers)
+                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+            assert scheduler.owns_parked_device(key, parked)
+            with runtime.hold_site() as (view, _, __):
+                assert collection_tasks.read_collection_task(view, admitted.task_id).state == "DRAIN_UNCONFIRMED"
+                assert collection_tasks.read_collection_history_task(view, admitted.task_id).outcome == "DRAIN_UNCONFIRMED"
+
+            recovered = client.post(base + "/recover", params=query, headers=headers)
+            assert recovered.status_code == 200 and recovered.json()["status"] == "drained", recovered.text
+            assert client.post(base + "/recover", params=query, headers=headers).json() == recovered.json()
+            assert exits == [False, True]
+            assert commands == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if durable_raw else [])
+            assert not scheduler.owns_parked_device(key, parked) and runtime.collector_guard_drained
+            with runtime.hold_site() as (view, _, __):
+                task = collection_tasks.read_closed_collection_task(view, admitted.task_id)
+                history = collection_tasks.read_collection_history_task(view, admitted.task_id)
+            assert (task.task_id, task.session_id, task.state) == (admitted.task_id, admitted.session_id, "FAILED")
+            assert (history.task_id, history.session_id, history.outcome) == (admitted.task_id, admitted.session_id, "FAILED")
+            digest = sha256(raw_before["1.receipt"]).hexdigest() if durable_raw else None
+            assert task.raw_receipt_sha256 == history.raw_receipt_sha256 == digest
+            observed_at_ns = json.loads(raw_before["1.receipt"])["observed_at_ns"] if durable_raw else empty_observed_at_ns
+            assert history.observed_at_ns == task.completed_at_ns == observed_at_ns
+            assert task.fact_count is None and history.fact_count is None
+            assert (site.directory / "dynamic.sqlite3").read_bytes() == dynamic
+            assert {path.name: path.read_bytes() for path in directory.iterdir()} == raw_before
+            assert commands == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if durable_raw else [])
+
+
 @pytest.mark.parametrize("domain,table",[("dynamic","fit_ap_resource_current"),("history","fit_ap_resource_facts")])
 def test_runtime_ac_resource_capability_requires_both_actual_schemas(ordinary,domain,table):
     site=ordinary.site
