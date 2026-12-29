@@ -2,6 +2,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
+import DeviceArchiveNativeWorkspace from './DeviceArchiveNativeWorkspace.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { organizationTree } from './useDeviceInventory'
@@ -11,7 +12,7 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
-  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(),
+  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), registerPort: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -23,7 +24,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory, readExactSwitchHistory: m.switchFacts,
 }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, addRegisteredDevicePort: m.registerPort }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -32,6 +33,7 @@ vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
 vi.mock('../../stores/workspace', () => ({ useWorkspaceStore: () => ({
   activeTabId: 'device-inventory', openOrActivateRoute: m.openConsoleWorkspace, setTabReturnTarget: m.setReturnTarget,
 }) }))
+vi.mock('../../api/v2DeviceArchiveMetadata', () => ({ getArchiveMetadata: async () => null, putArchiveMetadata: vi.fn() }))
 vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization, createIntegerCatalogOrganization: m.createOrganization }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, resolveApiUrl: (path: string) => path, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
@@ -51,6 +53,9 @@ const page = (items = [device], cursor: string | null = highId) => ({
 const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
   items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
 
+const inventoryButton = { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' }
+const inventoryInput = { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' }
+
 function open(copyMenu = false, organizationRenameEnabled = false, organizationCreateEnabled = false) {
   return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled, organizationCreateEnabled }, global: {
     provide: { [routerKey]: { push: m.routePush } },
@@ -60,8 +65,7 @@ function open(copyMenu = false, organizationRenameEnabled = false, organizationC
       DevicePaneDivider: true,
       ContextPanel: { template: '<section><slot/></section>' },
       NcDataTable: { props: ['data', 'columns'], emits: ['selection-change'], template: '<div><button data-testid="select-current-page" @click="$emit(\'selection-change\',data)">选择当前页</button><div v-for="row in data" :key="row.device_id"><span>{{row.name}}</span><span>{{row.primary_address}}</span><span>{{row.backup_address}}</span><slot name="cell-actions" :row="row"/></div></div>' },
-      'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
-      'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
+      'el-button': inventoryButton, 'el-input': inventoryInput,
       'el-select': true, 'el-option': true,
       'el-dropdown': copyMenu ? {template:'<div><slot/><slot name="dropdown"/></div>'} : true,
       'el-dropdown-menu': copyMenu ? {template:'<div><slot/></div>'} : true,
@@ -73,7 +77,7 @@ function open(copyMenu = false, organizationRenameEnabled = false, organizationC
     },
   } })
 }
-function clickText(wrapper: ReturnType<typeof open>, text: string) {
+function clickText(wrapper: VueWrapper, text: string) {
   const button = wrapper.findAll('button').find(item => item.text() === text)
   if (!button) throw new Error('button not found: ' + text)
   return button.trigger('click')
@@ -146,6 +150,130 @@ describe('mature persistent inventory', () => {
     await clickText(wrapper, '查看所属组织')
     expect(m.routePush).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+
+  function useRegisteredPortFixture(portCount: number) {
+    const ports = Array.from({ length: portCount }, (_, index) => ({ port_id: index + 1, name: 'GE1/0/' + (index + 1) }))
+    const newPort = { port_id: portCount + 1, name: 'GE1/0/' + (portCount + 1) }
+    const original = m.detail.getMockImplementation()!
+    m.detail.mockImplementation(async (site: string, id: string, options: { afterPortId?: number }) => {
+      const fixture = await original(site, id, options)
+      const start = Number(options.afterPortId ?? 0)
+      const items = ports.slice(start, start + 100)
+      const hasMore = start + items.length < ports.length
+      return { ...fixture, ports: { items, has_more: hasMore, next_cursor: hasMore ? items.at(-1)!.port_id : null } }
+    })
+    const ready = m.ready.getMockImplementation()!
+    m.ready.mockImplementation(async () => ({ ...await ready(), device_port_create_enabled: true }))
+    m.registerPort.mockReset().mockImplementation(async () => {
+      ports.push(newPort)
+      return { site_id: 8, launch_id: launch, device_id: highId, ...newPort }
+    })
+    return { ports, newPort }
+  }
+
+  async function registerPort(wrapper: VueWrapper, name: string) {
+    await wrapper.get('[data-testid="device-port-open"]').trigger('click')
+    await wrapper.get('[data-testid="device-port-name"]').setValue(name)
+    await wrapper.get('[data-testid="device-port-register"]').trigger('click')
+    await flushPromises()
+    expect(m.registerPort).toHaveBeenCalledTimes(1)
+  }
+
+  function displayedPorts(wrapper: VueWrapper) {
+    const registration = wrapper.get('[data-testid="device-port-open"]')
+    return Array.from(registration.element.parentElement!.parentElement!.querySelectorAll('ul > li'), item => item.textContent)
+  }
+
+  it.each([0, 5, 101, 220])('refreshes registered ports in the current switch detail with %i existing ports', async portCount => {
+    const { ports, newPort } = useRegisteredPortFixture(portCount)
+    const wrapper = open()
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      if (portCount === 101) {
+        await clickText(wrapper, '加载更多端口'); await flushPromises()
+      }
+      const visibleBeforeRegistration = portCount === 220 ? 100 : portCount
+      expect(displayedPorts(wrapper)).toEqual(ports.slice(0, visibleBeforeRegistration).map(port => port.name))
+      const readsBeforeRegistration = m.detail.mock.calls.length
+      await registerPort(wrapper, newPort.name)
+      expect(m.detail).toHaveBeenCalledTimes(readsBeforeRegistration + 1)
+      expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(visibleBeforeRegistration || undefined)
+      expect(displayedPorts(wrapper)).toEqual(ports.slice(0, visibleBeforeRegistration + 100).map(port => port.name))
+      if (portCount === 220) {
+        await clickText(wrapper, '加载更多端口'); await flushPromises()
+        expect(displayedPorts(wrapper)).toEqual(ports.map(port => port.name))
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps loaded pages and the registration confirmation when the port follow-up request fails', async () => {
+    const { ports, newPort } = useRegisteredPortFixture(101)
+    const wrapper = open()
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, '加载更多端口'); await flushPromises()
+      m.detail.mockRejectedValueOnce(new Error('读取后续端口失败'))
+      await registerPort(wrapper, newPort.name)
+      expect(displayedPorts(wrapper)).toEqual(ports.slice(0, -1).map(port => port.name))
+      expect(wrapper.text()).toContain('读取后续端口失败')
+      expect(wrapper.text()).toContain('已登记并独立读回端口 ' + newPort.name)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('drops a pending registration refresh when the selected switch changes', async () => {
+    const { newPort } = useRegisteredPortFixture(1)
+    const tail = m.detail.getMockImplementation()!
+    const previous = await tail('8', highId, {})
+    const second = { ...device, device_id: '9007199254740994', name: 'Second switch' }
+    m.list.mockResolvedValue(page([device, second], null))
+    m.detail.mockClear().mockImplementation((site, id, options) => id === highId ? tail(site, id, options) : Promise.resolve({
+      ...previous, device: second, ports: { items: [{ port_id: 99, name: 'Second switch port' }], has_more: false, next_cursor: null },
+    }))
+    const wrapper = open()
+    let finish!: (value: typeof previous) => void
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      m.detail.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      await registerPort(wrapper, newPort.name)
+      const signal = m.detail.mock.lastCall?.[2].signal
+      await wrapper.findAll('button').filter(button => button.text() === '详情')[1]!.trigger('click')
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      finish({ ...previous, ports: { items: [newPort], has_more: false, next_cursor: null } })
+      await flushPromises()
+      expect(displayedPorts(wrapper)).toEqual(['Second switch port'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('refreshes only the registered port page in the device archive detail', async () => {
+    const { ports, newPort } = useRegisteredPortFixture(101)
+    const wrapper = mount(DeviceArchiveNativeWorkspace, {
+      props: { ...params, siteName: 'Station', focusedDeviceId: highId, portCreateEnabled: true },
+      global: {
+        provide: { [routerKey]: { push: m.routePush } },
+        stubs: { RouterLink: true, DeviceGroupPanel: true, 'el-tag': true, 'el-button': inventoryButton, 'el-input': inventoryInput },
+      },
+    })
+    try {
+      await flushPromises()
+      await clickText(wrapper, '读取更多端口'); await flushPromises()
+      expect(displayedPorts(wrapper)).toEqual(ports.map(port => port.name))
+      await registerPort(wrapper, newPort.name)
+      expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(101)
+      expect(displayedPorts(wrapper)).toEqual(ports.map(port => port.name))
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('opens the native terminal for the exact detail address and refuses a stale site or launch', async () => {
