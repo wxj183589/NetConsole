@@ -839,12 +839,12 @@ def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_histor
         capture_start = time_ns()
         if syslog_mode == "replaced":
             read_scope = ProductRuntimeSyslog.current_scope.fget
-            read_traffic = ProductRuntimeSyslog.traffic_snapshot.fget
+            read_loss = ProductRuntimeSyslog.loss_snapshot.fget
             sampled_listener = Event()
             replaced_listener = Event()
 
             def capture_listener(application):
-                result = read_traffic(application)
+                result = read_loss(application)
                 sampled_listener.set()
                 return result
 
@@ -858,7 +858,7 @@ def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_histor
                 return scope
 
             with monkeypatch.context() as replacement:
-                replacement.setattr(ProductRuntimeSyslog, "traffic_snapshot", property(capture_listener))
+                replacement.setattr(ProductRuntimeSyslog, "loss_snapshot", property(capture_listener))
                 replacement.setattr(ProductRuntimeSyslog, "current_scope", property(replace_after_scope_read))
                 refused = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
             release_lagging_member.set()
