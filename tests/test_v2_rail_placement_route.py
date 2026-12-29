@@ -96,6 +96,60 @@ def test_rail_placement_capacity_rejects_before_static_commit(admitted, monkeypa
                              FROM fit_ap_segment_assignment_periods""").fetchall() == [(ap, segment, timestamp, None)]
 
 
+@pytest.mark.parametrize("operation", ("register", "change_direction"))
+def test_rail_segment_snapshot_capacity_rejects_before_commit(admitted, monkeypatch, operation):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        end = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        segment = (session.mutate(lambda site: site.register_rail_segment(start, end, "UP"))
+                   if operation == "change_direction" else None)
+    before_snapshot = admitted.site._export_complete_static_snapshot()
+    before_receipt = owner.static_receipt
+    before = {path: path.read_bytes() for path in (
+        admitted.site.directory / "static.sqlite3", admitted.marker, admitted.receipt_path,
+    )}
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    placement_path = "/api/v2/integer/catalog/rail-placement"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def save_segment():
+            if segment is None:
+                return client.post(f"{placement_path}/segments", params=scope, headers=headers, json={
+                    "from_org_id": str(start), "to_org_id": str(end), "direction": "DOWN",
+                })
+            return client.put(f"{placement_path}/segments/{segment}", params=scope, headers=headers,
+                              json={"expected_direction": "UP", "direction": "DOWN"})
+
+        with monkeypatch.context() as limits:
+            limits.setattr(v2_integer_foundation, "_STATIC_EXPORT_BYTES", len(before_snapshot))
+            rejected = save_segment()
+            assert rejected.status_code == 409, rejected.text
+            assert json.loads(admitted.marker.read_bytes())["state"] == "READY", rejected.text
+            assert rejected.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED"
+            assert rejected.headers["cache-control"] == "no-store"
+            assert all(path.read_bytes() == raw for path, raw in before.items())
+            assert owner.static_receipt == before_receipt
+            assert admitted.admission().static_receipt == before_receipt
+
+        saved = save_segment()
+        assert saved.status_code == 200, saved.text
+        saved_id = saved.json()["segment_id"]
+        if segment is not None:
+            assert saved_id == segment
+
+    reopened = admitted.admission()
+    assert reopened.static_receipt.static_snapshot_sha256 != before_receipt.static_snapshot_sha256
+    with reopened.hold_site() as (site, _, __):
+        snapshot = json.loads(export_static_catalog(site, site_id=site.site_id))
+    assert snapshot["records"]["rail_segments"] == [
+        {"segment_id": saved_id, "from_org_id": start, "to_org_id": end, "direction": "DOWN"},
+    ]
+
+
 def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
     owner=admitted.owner
     with owner.metadata_writer().open(runtime=owner) as session:

@@ -278,6 +278,7 @@ def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, dire
         if db.execute("SELECT count(*) FROM fit_ap_segments f JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0").fetchone()[0]>_MAX*4:
             raise ValueError("rail placement workspace limit exceeded")
         cursor=db.execute("INSERT INTO rail_segments(from_org_id,to_org_id,direction) VALUES (?,?,?)",(start,end,direction))
+        _check_rail_placement_snapshot_capacity(site, db)
         return require_id(cursor.lastrowid)
 
 
@@ -306,4 +307,5 @@ def update_rail_placement_segment(site, segment_id: int, expected_direction: str
         if any(normalize_rail_direction(existing)==normalize_rail_direction(direction) for _,existing in prior):
             raise ValueError("equivalent directed station segment already registered")
         db.execute("UPDATE rail_segments SET direction=? WHERE segment_id=?",(direction,segment_id))
+        _check_rail_placement_snapshot_capacity(site, db)
         return segment_id
