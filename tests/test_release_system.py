@@ -458,6 +458,28 @@ def test_v2_product_freeze_graph_does_not_import_ground_history_preview(monkeypa
     assert "netconsole.services.ground_unattended.history_query" not in imports
 
 
+def test_v2_export_cold_import_leaves_old_site_import_authority_unloaded():
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netconsole.backend import v2_product_export_worker, v2_vehicle_quality_exports
+assert {
+    "netconsole.services.job_center.job_events",
+    "netconsole.services.job_center.process_budget",
+    "netconsole.services.job_center.windows_process_tree",
+} <= sys.modules.keys()
+assert {
+    "netconsole.services.job_center.job_context",
+    "netconsole.services.site_import_scope",
+    "netconsole.services.storage_production_authority",
+}.isdisjoint(sys.modules)
+""", str(clean_build_spec.SRC_ROOT)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     imports = set(clean_build_spec.build_direct_runtime_hidden_imports())
 
@@ -503,22 +525,29 @@ def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     )
 
 
-def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retired_module", [
+    "netconsole.backend.api.main",
+    "netconsole.backend.electron_runtime",
+    "netconsole.services.job_center.job_context",
+    "netconsole.services.site_import_scope",
+    "netconsole.services.storage_production_authority",
+])
+def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, monkeypatch, retired_module):
     pyz = set(clean_build_spec.V2_REQUIRED_BACKEND_MODULES)
     monkeypatch.setattr(
         clean_build_spec, "read_final_archive_names", lambda _path: ({"v2_product_entrypoint"}, pyz)
     )
     clean_build_spec.validate_v2_backend_archive(tmp_path)
 
-    pyz.add("netconsole.backend.electron_runtime")
-    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.electron_runtime"):
+    pyz.add(retired_module)
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
         clean_build_spec.validate_v2_backend_archive(tmp_path)
-    pyz.remove("netconsole.backend.electron_runtime")
+    pyz.remove(retired_module)
 
-    source = tmp_path / "_internal/netconsole/backend/api/main.py"
+    source = tmp_path / "_internal" / Path(*retired_module.split(".")).with_suffix(".py")
     source.parent.mkdir(parents=True)
     source.touch()
-    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.api.main"):
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
         clean_build_spec.validate_v2_backend_archive(tmp_path)
 
 
