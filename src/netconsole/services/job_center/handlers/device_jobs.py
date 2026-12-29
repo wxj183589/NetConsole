@@ -17,11 +17,6 @@ device_list_page = legacy_handler(legacy_tasks._device_list_page)
 device_object_history_page = legacy_handler(legacy_tasks._device_object_history_page)
 device_mutation = legacy_handler(legacy_tasks._device_mutation)
 device_lookup = legacy_handler(legacy_tasks._device_lookup)
-device_group_refresh = legacy_handler(legacy_tasks._device_group_refresh)
-device_group_create = legacy_handler(legacy_tasks._device_group_create)
-device_group_rename = legacy_handler(legacy_tasks._device_group_rename)
-device_group_count_devices = legacy_handler(legacy_tasks._device_group_count_devices)
-device_group_delete = legacy_handler(legacy_tasks._device_group_delete)
 
 HANDLERS = {
     "device_csv_import": device_csv_import,
@@ -29,11 +24,6 @@ HANDLERS = {
     "device_object_history_page": device_object_history_page,
     "device_mutation": device_mutation,
     "device_lookup": device_lookup,
-    "device_group_refresh": device_group_refresh,
-    "device_group_create": device_group_create,
-    "device_group_rename": device_group_rename,
-    "device_group_count_devices": device_group_count_devices,
-    "device_group_delete": device_group_delete,
     "device_connection_test": run_device_connection_test,
     "device_detail_collect": run_device_inventory_refresh,
     "device_sftp_enable": run_device_sftp_enable,

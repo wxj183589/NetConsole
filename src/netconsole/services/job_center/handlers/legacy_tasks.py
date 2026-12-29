@@ -81,16 +81,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _device_mutation(params, progress_callback, should_cancel)
     if job.task_type == "device_lookup":
         return _device_lookup(params, progress_callback, should_cancel)
-    if job.task_type == "device_group_refresh":
-        return _device_group_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "device_group_create":
-        return _device_group_create(params, progress_callback, should_cancel)
-    if job.task_type == "device_group_rename":
-        return _device_group_rename(params, progress_callback, should_cancel)
-    if job.task_type == "device_group_count_devices":
-        return _device_group_count_devices(params, progress_callback, should_cancel)
-    if job.task_type == "device_group_delete":
-        return _device_group_delete(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
         return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
@@ -1267,51 +1257,6 @@ def _device_lookup(params: dict[str, Any], progress: ProgressCallback | None, sh
         None,
     )
     return {"device": device.to_record() if device is not None else None}
-
-
-def _device_group_repository(params: dict[str, Any]):
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-
-    return DeviceGroupRepository(Database(Path(str(params.get("db_path") or ""))), str(params.get("site_name") or ""))
-
-
-def _device_group_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    repository = _device_group_repository(params)
-    groups = repository.list()
-    counts = repository.counts()
-    return {"groups": [asdict(group) for group in groups], "counts": {str(key): int(value) for key, value in counts.items()}}
-
-
-def _device_group_create(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.device_group_repository import DuplicateGroupName
-
-    try:
-        group = _device_group_repository(params).create(str(params.get("name") or ""))
-    except DuplicateGroupName as exc:
-        raise ValueError("DuplicateGroupName") from exc
-    return {"group": asdict(group)}
-
-
-def _device_group_rename(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.device_group_repository import DuplicateGroupName
-
-    try:
-        group = _device_group_repository(params).rename(int(params.get("group_id") or 0), str(params.get("name") or ""))
-    except DuplicateGroupName as exc:
-        raise ValueError("DuplicateGroupName") from exc
-    return {"group": asdict(group)}
-
-
-def _device_group_count_devices(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    group_id = int(params.get("group_id") or 0)
-    return {"group_id": group_id, "count": _device_group_repository(params).count_devices(group_id)}
-
-
-def _device_group_delete(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    group_id = int(params.get("group_id") or 0)
-    _device_group_repository(params).delete(group_id)
-    return {"group_id": group_id}
 
 
 def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
