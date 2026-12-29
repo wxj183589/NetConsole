@@ -14,12 +14,12 @@ SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
 def is_unattended_switch_ac_plan(plan):
     return (plan.get("period_seconds") is not None and bool(plan.get(SWITCH_PLAN_FIELD) and plan.get(AC_PLAN_FIELD))
-            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", "syslog_enabled")))
+            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link")))
 
 
 def is_unattended_switch_syslog_plan(plan):
     return (plan.get("period_seconds") is not None and bool(plan.get(SWITCH_PLAN_FIELD) and plan.get("syslog_enabled"))
-            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD)))
+            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link")))
 
 
 def validate_unattended_ac_target(target):

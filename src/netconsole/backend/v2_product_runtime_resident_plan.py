@@ -68,12 +68,12 @@ class ResidentPlanIntent:
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_run_id=None) -> bool:
     if plan.get(SWITCH_PLAN_FIELD):
-        return action == "ACTIVE" and (
-            is_unattended_switch_ac_plan(plan)
-            or (switch_syslog_run_id is not None and is_unattended_switch_syslog_plan(plan))
-            or not any(plan.get(field) for field in (
-                "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, "syslog_enabled",
-            ))
+        if action != "ACTIVE":
+            return False
+        if plan.get("syslog_enabled"):
+            return switch_syslog_run_id is not None and is_unattended_switch_syslog_plan(plan)
+        return is_unattended_switch_ac_plan(plan) or not any(
+            plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD)
         )
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
@@ -276,7 +276,7 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
     _require_retired_close(runtime, control, held, owner["launch_id"])
     require_resident_switch_completed(runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
-    if _SWITCH_SYSLOG_RUN_ID in owner:
+    if owner["plan"]["syslog_enabled"]:
         from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
         require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner)

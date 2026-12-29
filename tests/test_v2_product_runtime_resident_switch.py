@@ -221,7 +221,7 @@ def test_cold_launch_keeps_zero_round_switch_intent_without_creating_a_successor
     assert cold.read_resident_plan_intent() is None
 
 
-def test_switch_claim_shape_accepts_only_ac_siblings_and_active_predecessors(saved_switch_runtime):
+def test_switch_claim_shape_requires_supported_siblings_and_active_predecessors(saved_switch_runtime):
     f, _, _, _, plan = saved_switch_runtime
     active = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, 1, 1, f.launch, "a" * 64,
                                 switch_cycle_id="b" * 32)
@@ -233,11 +233,14 @@ def test_switch_claim_shape_accepts_only_ac_siblings_and_active_predecessors(sav
     target = {"device_id": 2, "address_id": 3}
     ac_plan = plan | {AC_PLAN_FIELD: [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
     assert replace(active, plan=ac_plan).can_recover_in(other_launch)
-    mixed = {field: [target] for field in ("quick_ping", "heartbeat", "mr_mesh_link")}
-    mixed["syslog_enabled"] = True
-    for field, value in mixed.items():
-        assert not replace(active, plan=plan | {field: value}).can_recover_in(other_launch)
-        assert not replace(active, plan=ac_plan | {field: value}).can_recover_in(other_launch)
+    for switch_plan in (plan, ac_plan):
+        syslog_plan = switch_plan | {"syslog_enabled": True}
+        assert not replace(active, plan=syslog_plan).can_recover_in(other_launch)
+        with_listener = replace(active, plan=syslog_plan, switch_syslog_run_id=1)
+        assert with_listener.can_recover_in(other_launch)
+        for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
+            assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
+            assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
 
 
 @pytest.fixture
@@ -289,8 +292,12 @@ def _switch_ac_origins(site):
 
 
 @pytest.fixture
-def saved_switch_syslog_runtime(saved_switch_runtime, monkeypatch):
-    f, guard, owners, payload, plan = saved_switch_runtime
+def saved_switch_syslog_runtime(request, saved_switch_runtime, monkeypatch):
+    ac_owner, ac_connections = None, []
+    if request.param:
+        f, guard, owners, payload, plan, ac_owner, ac_connections = request.getfixturevalue("saved_switch_ac_runtime")
+    else:
+        f, guard, owners, payload, plan = saved_switch_runtime
     for domain, tables in _FORMAL_SYSLOG_SCHEMA.items():
         with closing(f.site._open(domain, writable=True)) as db, db:
             for _, _, _, ddl in tables:
@@ -324,14 +331,32 @@ def saved_switch_syslog_runtime(saved_switch_runtime, monkeypatch):
     monkeypatch.setattr(syslog_segment, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
         *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
     ))
-    return f, guard, owners, payload | {"syslog": True, "syslog_revision": revision}, config
+    return f, guard, owners, payload | {"syslog": True, "syslog_revision": revision}, config, ac_owner, ac_connections
 
 
-@pytest.mark.parametrize("gap", [None, "empty", "allocation", "close", "raw-marker", "listener-fault"])
+@pytest.mark.parametrize(
+    ("saved_switch_syslog_runtime", "gap"),
+    [pytest.param(False, gap, id=f"switch-syslog-{gap}") for gap in (
+        None, "empty", "allocation", "close", "raw-marker", "listener-fault",
+    )] + [pytest.param(True, gap, id=f"switch-ac-syslog-{gap}") for gap in (
+        None, "allocation", "close", "wrong-run-close", "raw-marker", "listener-fault", "ac-link", "ac-raw",
+        "legacy-listener",
+    )],
+    indirect=["saved_switch_syslog_runtime"],
+)
 def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
     saved_switch_syslog_runtime, cold_switch_launch, monkeypatch, gap,
 ):
-    f, guard, owners, payload, config = saved_switch_syslog_runtime
+    f, guard, owners, payload, config, ac_owner, ac_connections = saved_switch_syslog_runtime
+    if gap == "legacy-listener":
+        append = ProductRuntimeAdmission.append_resident_plan_event
+
+        def publish_without_listener(runtime, action, **kwargs):
+            if runtime is f.runtime and action == "ACTIVE":
+                kwargs.pop("switch_syslog_run_id", None)
+            return append(runtime, action, **kwargs)
+
+        monkeypatch.setattr(ProductRuntimeAdmission, "append_resident_plan_event", publish_without_listener)
     if gap == "listener-fault":
         dispatch = switch_cycle.SwitchCollectionCycle._dispatch
         failed = Event()
@@ -360,6 +385,11 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
     first = b"<34>Dec 22 12:00:00 switch-syslog-before-restart"
     second = b"<34>Dec 22 12:00:01 switch-syslog-after-restart"
     with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        if gap == "wrong-run-close":
+            assert request("POST", "/api/v2/integer/syslog/reopen").status_code == 200
+            independent_run = run_id(request)
+            stopped = request("POST", "/api/v2/integer/syslog/stop")
+            assert stopped.status_code == 200, stopped.text
         started = request("POST", "/start", json=payload)
         assert started.status_code == 202, started.text
         prior_run = run_id(request)
@@ -374,9 +404,14 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
 
     active = f.runtime.read_resident_plan_intent()
-    assert (active.action, active.switch_syslog_run_id) == ("ACTIVE", prior_run)
+    assert (active.action, active.switch_syslog_run_id) == ("ACTIVE", None if gap == "legacy-listener" else prior_run)
     original_origin, = _origin_progress(f.site)
     assert original_origin[2:4] == (1, 0 if gap == "listener-fault" else 1)
+    if ac_owner is not None:
+        (old_link,), old_members = _switch_ac_origins(f.site)
+        assert old_link[:4] == (active.launch_id, active.switch_cycle_id, 1, active.record_sha256)
+        assert len(old_members) == 2 and {row[6] for row in old_members} == {old_link[4]}
+        assert len(ac_connections) == 2
     control = f.runtime._selection.location.directory
     raw_run = f.site.directory / "raw" / "syslog" / f"run-{prior_run}-session-{prior_run}-stream-{prior_run}"
     if gap == "allocation":
@@ -386,26 +421,50 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
                                          separators=(",", ":")), encoding="utf-8")
     elif gap == "close":
         (control / f"syslog-runtime-site-{f.site.site_id}-run-{prior_run}-{f.launch}-closed.proof").unlink()
+    elif gap == "wrong-run-close":
+        assert independent_run < prior_run
+        independent_close = control / f"syslog-runtime-site-{f.site.site_id}-run-{independent_run}-{f.launch}-closed.proof"
+        owned_close = control / f"syslog-runtime-site-{f.site.site_id}-run-{prior_run}-{f.launch}-closed.proof"
+        owned_close.write_bytes(independent_close.read_bytes())
     elif gap == "raw-marker":
         (raw_run / "run.closed").write_bytes(b"fixture-different-close-marker")
+    elif gap == "ac-link":
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("DELETE FROM ground_switch_ac_round_batches WHERE batch_id=?", (old_link[4],))
+    elif gap == "ac-raw":
+        raw = next((f.site.directory / "raw" / "ac_fit_ap_resources" / f"session-{old_members[0][1]}").glob("*.raw"))
+        raw.unlink()
 
     original_runs = set((f.site.directory / "raw" / "syslog").glob("run-*"))
     old_events = _events(f.runtime)
     cold, cold_owners = cold_switch_launch()
+    if ac_owner is not None:
+        cold_owners.update(ac_owner(cold))
+        original_ac = _switch_ac_origins(f.site)
     with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
         if gap not in {None, "empty"}:
             assert request("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
             assert cold.read_resident_plan_intent() == active and _events(cold) == old_events
             assert _origin_progress(f.site) == [original_origin] and len(guard.connections) == 2
             assert set((f.site.directory / "raw" / "syslog").glob("run-*")) == original_runs
+            if ac_owner is not None:
+                assert _switch_ac_origins(f.site) == original_ac and len(ac_connections) == 2
             return
 
         status = _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
         current = cold.read_resident_plan_intent()
         assert (current.action, current.launch_id, current.plan) == ("ACTIVE", cold.launch_id, active.plan)
+        assert (current.source_id, current.generation_id) == (active.source_id, active.generation_id)
         assert current.switch_cycle_id != active.switch_cycle_id
         assert current.switch_syslog_run_id == run_id(request) > prior_run
         assert len(guard.connections) == 4
+        if ac_owner is not None:
+            (old_again, new_link), members = _switch_ac_origins(f.site)
+            assert old_again == old_link and members[:2] == old_members
+            assert new_link[:4] == (current.launch_id, current.switch_cycle_id, 1, current.record_sha256)
+            assert new_link[4] != old_link[4] and {row[6] for row in members[2:]} == {new_link[4]}
+            assert {row[7:] for row in members[2:]} == {row[7:] for row in old_members}
+            assert len(ac_connections) == 4
         if gap is None:
             (task_id, locator), = synthetic_syslog_task_rows(f.site.directory)
             task, original_raw = syslog_history.read_enrolled_syslog_task_raw(cold, task_id)
@@ -423,8 +482,9 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
     assert_synthetic_syslog_raw_hashes(f.site.directory, (second,) if gap == "empty" else (first, second))
 
 
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [False, True], indirect=True, ids=["without-ac", "with-ac"])
 def test_switch_syslog_plan_keeps_the_independent_listener_unbound(saved_switch_syslog_runtime):
-    f, guard, owners, payload, _ = saved_switch_syslog_runtime
+    f, guard, owners, payload, _, _, _ = saved_switch_syslog_runtime
     with _ground_requests(f.runtime, guard, owners=owners) as (_, request):
         assert request("POST", "/api/v2/integer/syslog/reopen").status_code == 200
         started = request("POST", "/start", json=payload)
@@ -441,10 +501,11 @@ def test_switch_syslog_plan_keeps_the_independent_listener_unbound(saved_switch_
 
 
 @pytest.mark.parametrize("finish_plan_stop", [False, True])
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [False, True], indirect=True, ids=["without-ac", "with-ac"])
 def test_stopping_the_exact_owned_syslog_run_fences_cold_switch_syslog_resume(
     saved_switch_syslog_runtime, cold_switch_launch, finish_plan_stop,
 ):
-    f, guard, owners, payload, _ = saved_switch_syslog_runtime
+    f, guard, owners, payload, _, ac_owner, ac_connections = saved_switch_syslog_runtime
     with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
         started = request("POST", "/start", json=payload)
         assert started.status_code == 202, started.text
@@ -461,10 +522,14 @@ def test_stopping_the_exact_owned_syslog_run_fences_cold_switch_syslog_resume(
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
 
     cold, cold_owners = cold_switch_launch()
+    if ac_owner is not None:
+        cold_owners.update(ac_owner(cold))
     with _ground_requests(cold, guard, owners=cold_owners) as (_, request):
         assert cold.read_resident_plan_intent() == (None if finish_plan_stop else stop)
         assert request("GET", "/status").json()["owners"]["syslog"]["state"] == "NOT_STARTED"
         assert len(_origin_progress(f.site)) == 1 and len(guard.connections) == 2
+        if ac_owner is not None:
+            assert len(ac_connections) == 2
         if not finish_plan_stop:
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
     assert cold.read_resident_plan_intent() is None
