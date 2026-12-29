@@ -95,8 +95,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _device_group_delete(params, progress_callback, should_cancel)
     if job.task_type == "trackside_device_detail_resolve":
         return _trackside_device_detail_resolve(params, progress_callback, should_cancel)
-    if job.task_type == "trackside_fit_ap_detail_resolve":
-        return _trackside_fit_ap_detail_resolve(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
         return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
@@ -1391,36 +1389,6 @@ def _trackside_device_detail_resolve(params: dict[str, Any], progress: ProgressC
             row = conn.execute("SELECT * FROM devices WHERE name = ? OR system_name = ? LIMIT 1", (device_name, device_name)).fetchone()
     device = Device.from_mapping(dict(row)) if row is not None else None
     return {"device": device.to_record() if device is not None else None}
-
-
-def _trackside_fit_ap_detail_resolve(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.services.ap_identity.normalizers import normalize_mac
-
-    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
-    ac_uuid = str(params.get("ac_device_uuid") or "").strip()
-    ap_uuid = str(params.get("ap_uuid") or "").strip()
-    ap_mac = normalize_mac(params.get("ap_mac"))
-    ap_name = str(params.get("ap_name") or "").strip()
-    resources: list[dict[str, object | None]] | None = None
-    if ac_uuid and ap_uuid:
-        matches: list[dict[str, object | None]] = [{"ac_device_uuid": ac_uuid, "ap_uuid": ap_uuid, "ap_name": ap_name}]
-    else:
-        resources = repository.list_all_fit_ap_resources_with_metadata()
-        matches = []
-        if ap_mac:
-            matches = [item for item in resources if normalize_mac(item.get("ap_mac")) == ap_mac]
-    try:
-        from netconsole.services.rail_transit.trackside_ap_identity_shadow import TracksideApIdentityShadowService
-
-        candidates = resources if resources is not None else repository.list_all_fit_ap_resources_with_metadata()
-        detail_identity_shadow = TracksideApIdentityShadowService().shadow_detail_matches(matches, candidates, params).to_payload()
-    except Exception as exc:
-        from netconsole.services.rail_transit.trackside_ap_identity_shadow import unavailable_trackside_identity_shadow
-
-        detail_identity_shadow = unavailable_trackside_identity_shadow(1, exc)
-    return {"matches": matches, "detail_identity_shadow": detail_identity_shadow}
 
 
 def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
