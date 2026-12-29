@@ -280,6 +280,8 @@ const cycleFaultLabel = computed(() => ({
   AC_RESOURCE_ROUND_INCOMPLETE:'AC 资源批次未完整观测，已暂停自动续轮',
   SWITCH_ROUND_INCOMPLETE:'交换机采集批次未完整观测',
   SWITCH_ROUND_UNCONFIRMED:'交换机采集轮次未确认',
+  RESIDENT_SWITCH_ADMISSION_UNCONFIRMED:'交换机常驻计划启动记录未确认，请先确认停止和排空',
+  RESIDENT_SWITCH_RECOVERY_BLOCKED:'上次常驻交换机计划未自动续跑，请先确认停止和排空',
   RESIDENT_MR_RECOVERY_UNCONFIRMED:'上次常驻计划的 MR 采集终态未确认',
   RESIDENT_MR_OWNER_UNBOUND:'上次常驻计划未记录可核对的 MR 周期身份',
   SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
@@ -452,7 +454,7 @@ async function changeTab(tab: string | number) {
         {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>
       </span>
     </div>
-    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active" class="v2-unattended-boundary">
+    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active && !unattendedStatus?.cycle?.fault" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
     <p v-if="unattendedTasks?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-unattended-syslog-task-preview">
