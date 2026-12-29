@@ -64,7 +64,7 @@ def _seed_running_mr(directory: Path) -> None:
     }, sort_keys=True, separators=(",", ":")), encoding="ascii")
 
 
-def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False):
+def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False, prepare=None):
     assert "test-data" in folder.parts and os.environ["NETCONSOLE_RUNTIME_MODE"] == "test"
     with pytest.MonkeyPatch.context() as mp:
         f = _product_fixture(mp, folder, native=False)
@@ -136,7 +136,9 @@ def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False)
             finally:
                 closed.set()
         mp.setattr(catalog, "open_pinned_catalog_scope", lease)
-        mp.setattr(catalog, "open_pinned_live_static_catalog_scope", lambda value: lease(value.catalog))
+        mp.setattr(catalog, "open_pinned_live_static_catalog_scope", lambda value, **_options: lease(value.catalog))
+        if prepare is not None:
+            prepare(mp, f)
         return product.serve_product_from_parent(sys.stdin, sys.stdout)
 
 
@@ -247,21 +249,28 @@ def _serve_reopened_fixture(folder: Path, active=False):
 
 
 @contextmanager
-def _process(folder, source, first, *, pending=False, active=False, expired=False, running_mr=False):
+def _process(folder, source, first, *, pending=False, active=False, expired=False, running_mr=False, prepare=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join((str(source / "src"), str(source / "tests"), env.get("PYTHONPATH", "")))
     helper = "_serve_fixture" if first else "_serve_reopened_fixture"
     arguments = f"{pending!r}, {expired!r}, {running_mr!r}" if first else f"{active!r}"
+    setup = ""
+    if prepare is not None:
+        assert first
+        setup = f"from {prepare.__module__} import {prepare.__name__}; "
+        arguments += f", {prepare.__name__}"
     command = [sys.executable, "-c", f"from pathlib import Path; from test_v2_native_launch_lifecycle_child import {helper}; "
-               f"import sys; raise SystemExit({helper}(Path(sys.argv[1]), {arguments}))", str(folder)]
+               f"{setup}import sys; raise SystemExit({helper}(Path(sys.argv[1]), {arguments}))", str(folder)]
     events = Queue()
-    with (folder / ("first-stderr.log" if first else "second-stderr.log")).open("w", encoding="utf-8") as log:
+    stderr = folder / ("first-stderr.log" if first else "second-stderr.log")
+    with stderr.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(command, cwd=source, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=log, text=True, encoding="utf-8")
         assert process.stdin is not None and process.stdout is not None
         def pump():
             for line in process.stdout:
                 events.put(line)
+            events.put(None)
         reader = Thread(target=pump, daemon=True)
         reader.start()
         try:
@@ -269,7 +278,9 @@ def _process(folder, source, first, *, pending=False, active=False, expired=Fals
                     "operator_directory": str(folder), "launch_id": "b"*32}
             process.stdin.write(json.dumps(wire) + "\n")
             process.stdin.flush()
-            event = json.loads(events.get(timeout=25))
+            line = events.get(timeout=25)
+            assert line is not None, stderr.read_text(encoding="utf-8", errors="replace")
+            event = json.loads(line)
             assert event["event"] == "listening", event
             deadline = monotonic() + 15
             while True:
