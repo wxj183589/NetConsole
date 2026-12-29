@@ -22,7 +22,8 @@ CRITICAL_PATHS = {
     "src/netconsole/repositories/ap_identity_repository.py": ("ap-identity", "L3"),
     "src/netconsole/core/feature_registry.py": ("feature-registry", "L4"),
     "src/netconsole/core/paths.py": ("data-root-and-migration", "L4"),
-    "apps/desktop_electron/src/main/index.ts": ("electron-runtime", "L4"),
+    "apps/desktop_electron/src/main/entry.ts": ("electron-runtime", "L4"),
+    "apps/desktop_electron/src/main/v2-product-entry.ts": ("electron-runtime", "L4"),
 }
 
 

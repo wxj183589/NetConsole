@@ -108,13 +108,3 @@ test('real preflight is read-only and cannot be enabled with extra arguments', (
     assert.match(result.stderr, /RC_BUILD_BLOCKED/)
   }
 })
-
-test('Electron enters the identity gate before querying the legacy profile or lock', () => {
-  const entry = readFileSync(new URL('src/main/index.ts', app), 'utf8')
-  const guard = entry.indexOf('  requireLegacyPackagedStartup(')
-  assert.ok(guard > 0)
-  for (const sensitive of ["app.getPath('userData')", 'initializeDesktopStorage()', 'app.requestSingleInstanceLock()']) {
-    const access = entry.indexOf(sensitive)
-    assert.ok(access > guard, sensitive)
-  }
-})

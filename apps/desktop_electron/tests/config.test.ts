@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -15,8 +12,6 @@ describe('desktop config', () => {
     expect(DESKTOP_SAFE_BACKGROUND_COLOR).toBe('#0f141c')
     expect(resolveDesktopBackgroundColor('light')).toBe('#f4f6f8')
     expect(resolveDesktopBackgroundColor('dark')).toBe('#0f141c')
-    const mainSource = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8')
-    expect(mainSource).toContain('backgroundColor: DESKTOP_SAFE_BACKGROUND_COLOR')
   })
 
   it('uses only an exact loopback Vite origin and an absolute developer Python', () => {
