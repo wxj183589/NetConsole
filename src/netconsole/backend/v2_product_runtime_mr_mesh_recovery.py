@@ -8,7 +8,7 @@ from logging import getLogger
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
-    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, canonical_mr_mesh_receipt,
+    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, canonical_mr_mesh_receipt, mr_command_contract,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
@@ -62,8 +62,8 @@ def _read_retired_mr_source(site, candidate):
     return SourceDeviceKey(admitted.source_id, admitted.generation_id, rows[0][0])
 
 
-def _hold_online_mr_raw_pair(runtime, site, root, held, session_id):
-    base = site.directory / "raw" / "mr_mesh_link"
+def _hold_mr_raw_pair(runtime, site, root, held, session_id, *, domain_name="mr_mesh_link"):
+    base = site.directory / "raw" / domain_name
     directory = base / f"session-{session_id}"
     pins = runtime.pins
     ids = {root.file_id, pins.reservation.guard_file_id, pins.static_file_id, pins.dynamic_file_id,
@@ -71,15 +71,15 @@ def _hold_online_mr_raw_pair(runtime, site, root, held, session_id):
     _, base_id = _pin_raw_object(root, base, held, directory=True)
     _, directory_id = _pin_raw_object(root, directory, held, directory=True)
     if base_id == directory_id or ids & {base_id, directory_id}:
-        raise PermissionError("dispatched Online MR Raw directory aliases protected evidence")
+        raise PermissionError("dispatched MR Raw directory aliases protected evidence")
     ids.update((base_id, directory_id))
     expected = {"1.raw", "1.receipt"}
     if {path.name for path in islice(directory.iterdir(), len(expected) + 1)} != expected:
-        raise PermissionError("dispatched Online MR Raw slots differ from the original pair")
+        raise PermissionError("dispatched MR Raw slots differ from the original pair")
     raw, raw_id = _pin_raw_object(root, directory / "1.raw", held)
     receipt, receipt_id = _pin_raw_object(root, directory / "1.receipt", held)
     if raw_id == receipt_id or ids & {raw_id, receipt_id}:
-        raise PermissionError("dispatched Online MR Raw files alias protected evidence")
+        raise PermissionError("dispatched MR Raw files alias protected evidence")
     return raw, raw_id, receipt, receipt_id, directory_id
 
 
@@ -99,7 +99,7 @@ def _hold_retired_mr_launch(runtime, launch_id):
 def _read_dispatched_mr_raw(runtime, site, root, held, candidate, source, current_address):
     admitted = candidate.admission
     pins = runtime.pins
-    raw, raw_id, receipt, receipt_id, directory_id = _hold_online_mr_raw_pair(
+    raw, raw_id, receipt, receipt_id, directory_id = _hold_mr_raw_pair(
         runtime, site, root, held, admitted.session_id,
     )
     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
@@ -191,8 +191,9 @@ def _recover_ordinary_mr_dispatch(runtime, site, root, source):
                 if (target.kind, target.role, target.address) != ("mr", admitted.role, origin.address):
                     raise PermissionError("ordinary MR dispatch target differs from its original endpoint")
                 with _hold_retired_mr_launch(runtime, origin.launch_id) as held:
-                    raw, raw_id, receipt, receipt_id, directory_id = _hold_online_mr_raw_pair(
+                    raw, raw_id, receipt, receipt_id, directory_id = _hold_mr_raw_pair(
                         runtime, site, root, held, admitted.session_id,
+                        domain_name=mr_command_contract(admitted.operation)[0],
                     )
                     pins = runtime.pins
                     slot = ApprovedMrMeshRawSlot(
@@ -202,6 +203,7 @@ def _recover_ordinary_mr_dispatch(runtime, site, root, source):
                                             admitted.device_id, admitted.address_id, admitted.role),
                         target.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
                         pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
+                        operation=admitted.operation,
                     )
                     require_mr_runtime_dispatch_scope(origin, slot)
                     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
@@ -249,7 +251,7 @@ def _recover_online_mr_terminal_rounds(runtime, site, root, *, source_id, genera
                                                             source_id=source_id, generation_id=generation_id)
                             if (target.kind, target.role, target.address) != ("mr", item.role, address):
                                 raise PermissionError("closed Online MR endpoint differs from the original session")
-                            raw, _, receipt, _, _ = _hold_online_mr_raw_pair(runtime, site, root, held, session_id)
+                            raw, _, receipt, _, _ = _hold_mr_raw_pair(runtime, site, root, held, session_id)
                             if root.api.snapshot_length(raw, 1) or root.api.snapshot_length(receipt, 1):
                                 raise PermissionError("closed Online MR terminal task has conflicting Raw evidence")
                             confirm_recovered_online_mr_terminal_round(

@@ -28,8 +28,11 @@ from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # 
 
 
 @pytest.fixture
-def mr_admission(monkeypatch, tmp_path, enrolled):
-    runtime, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, channel_busy=True)
+def mr_admission(monkeypatch, tmp_path, enrolled, request):
+    operation = getattr(request, "param", "MR_MESH_LINK")
+    runtime, leaf, _, pin, _ = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, channel_busy=True, switch_history=operation == "MR_MESH_SWITCH_HISTORY",
+    )
     with closing(connect(leaf / "static.sqlite3")) as db, db:
         db.execute("UPDATE devices SET kind='mr' WHERE device_id=11")
     for module in (mesh, approvals, dispatch):
@@ -56,18 +59,22 @@ def mr_admission(monkeypatch, tmp_path, enrolled):
         return ProductRuntimeMeshCoordinator(current, operation, budget=budget,
                                              sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
 
-    old = owner(runtime)
+    old = owner(runtime, operation)
     request_id = "d" * 32
     old.prepare(11, 21, request_id)
     prior = old.exact_dispatch_owner(11, 21, request_id)._drain_admission()
     return runtime, owner, prior, calls, old
 
 
+@pytest.mark.parametrize("mr_admission", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"], indirect=True)
 @pytest.mark.parametrize(("proof", "expected"), [
     ("empty", "FAILED"),
     ("sealed", "RAW_ONLY"),
     ("partial-pair", "RUNNING"),
     ("wrong-task", "RUNNING"),
+    ("wrong-operation", "RUNNING"),
+    ("missing-origin", "RUNNING"),
+    ("existing-facts", "RUNNING"),
     ("replaced-raw-file", "RUNNING"),
     ("different-launch", "RUNNING"),
     ("tasks-trigger", "RUNNING"),
@@ -83,6 +90,9 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
     old.provide(ticket, old_dispatch.pending.scope, 22, "fixture", "fixture-secret")
     start_dispatch = old_dispatch._start_dispatch
 
+    if proof == "missing-origin":
+        monkeypatch.setattr("netconsole.backend.v2_product_runtime_mesh.record_mr_runtime_dispatch_origin", lambda *_: None)
+
     def exit_before_ssh(site, task):
         start_dispatch(site, task)
         raise RuntimeError("fixture exit after durable MR dispatch")
@@ -94,18 +104,33 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
     old_dispatch._parked_guard.close()
     assert old_runtime.collector_guard_drained
     payload = b"original ordinary MR capture"
+    domain_name = mesh.mr_command_contract(prior.operation)[0]
+    switch_history = prior.operation == "MR_MESH_SWITCH_HISTORY"
+    other_operation = "MR_MESH_LINK" if switch_history else "MR_MESH_SWITCH_HISTORY"
+    facts_table = "mr_mesh_switch_history_facts" if switch_history else "mr_mesh_link_observations"
     with old_runtime.hold_site() as (site, root, _):
         assert read_collection_task(site, prior.task_id).state == "RUNNING"
-        raw = site.directory / "raw" / "mr_mesh_link" / f"session-{prior.session_id}" / "1.raw"
-        if proof in {"sealed", "partial-pair", "wrong-task"}:
+        raw = site.directory / "raw" / domain_name / f"session-{prior.session_id}" / "1.raw"
+        if proof in {"sealed", "partial-pair", "wrong-task", "wrong-operation"}:
             raw.write_bytes(payload)
-        if proof in {"sealed", "wrong-task"}:
+        if proof in {"sealed", "wrong-task", "wrong-operation"}:
             receipt_slot = replace(slot, task_id=slot.task_id + 1) if proof == "wrong-task" else slot
+            if proof == "wrong-operation":
+                receipt_slot = replace(slot, operation=other_operation)
             raw.with_suffix(".receipt").write_bytes(mesh.canonical_mr_mesh_receipt(receipt_slot, payload, time_ns()))
         if proof in {"tasks-trigger", "sessions-trigger"}:
             table = proof.removesuffix("-trigger")
             with _tasks_transaction(site) as db:
                 db.execute(f"CREATE TRIGGER unexpected_mr_writer AFTER UPDATE ON {table} BEGIN SELECT 1; END")
+        if proof == "existing-facts":
+            fields = ("ACTIVE", "Link establish", -50, -51, "01-01 00:00:01", "00h 00m 07s") if switch_history else (
+                "", "WLAN-Mesh1", "ACTIVE", -50, "11ax", "00h 00m 07s",
+            )
+            with closing(connect(site.directory / "history.sqlite3")) as db, db:
+                db.execute(f"INSERT INTO {facts_table} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    prior.session_id, 1, 1, prior.device_id, prior.address_id, prior.source_id, prior.generation_id,
+                    time_ns(), "fixture-peer", "0011-2233-4455", *fields, "a" * 64,
+                ))
     if proof == "replaced-raw-file":
         original_open = type(root.api).open_checked
 
@@ -138,15 +163,19 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
     with current.hold_site() as (site, _, __):
         status = read_collection_task(site, prior.task_id)
         history = read_collection_history_task(site, prior.task_id)
-        assert (status.session_id, status.state) == (prior.session_id, expected)
+        assert (status.operation, status.session_id, status.state) == (prior.operation, prior.session_id, expected)
         if expected == "RUNNING":
             assert history is None
         else:
-            assert (history.session_id, history.outcome, history.fact_count) == (prior.session_id, expected, None)
+            assert (history.operation, history.session_id, history.outcome, history.fact_count) == (
+                prior.operation, prior.session_id, expected, None,
+            )
             assert status.completed_at_ns == history.observed_at_ns
-            assert bool(history.raw_locator) == (expected == "RAW_ONLY")
+            assert history.raw_locator == (f"{domain_name}/session-{prior.session_id}/1.raw" if expected == "RAW_ONLY" else None)
         with closing(site._open("history")) as db:
-            assert db.execute("SELECT 1 FROM mr_mesh_link_observations").fetchone() is None
+            assert db.execute(f"SELECT COUNT(*) FROM {facts_table}").fetchone() == (int(proof == "existing-facts"),)
+            if switch_history:
+                assert db.execute("SELECT 1 FROM mr_mesh_link_observations").fetchone() is None
         with closing(site._open("dynamic")) as db:
             assert db.execute("SELECT 1 FROM mr_mesh_link_current").fetchone() is None
     if expected == "RAW_ONLY":
@@ -154,12 +183,32 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
             current.enrollment, session_token="a" * 32, launch_id=current.launch_id,
             runtime_admission=current, live_static_enrollment=current.live_static_enrollment,
         ) as app, TestClient(app) as client:
-            response = client.get(f"/api/v2/integer/history-index/mr-mesh/{prior.task_id}/result/raw", params={
+            route = "mr-mesh-switch-history" if switch_history else "mr-mesh"
+            history_url = f"/api/v2/integer/history-index/{route}"
+            result_url = f"{history_url}/{prior.task_id}/result"
+            scope = {
                 "site_id": str(prior.site_id), "requested_launch_id": current.launch_id,
                 "device_id": str(prior.device_id), "address_id": str(prior.address_id), "role": prior.role,
+            }
+            params = {**scope,
                 "session_id": str(prior.session_id), "receipt_sha256": history.raw_receipt_sha256,
-            }, headers={"x-netconsole-session": "a" * 32})
+            }
+            headers = {"x-netconsole-session": "a" * 32}
+            archive = client.get(history_url + "/archive", params={**scope,
+                "from_ns": str(history.observed_at_ns), "before_ns": str(history.observed_at_ns + 1),
+            }, headers=headers)
+            assert archive.status_code == 200, archive.text
+            item, = archive.json()["items"]
+            assert (item["task_id"], item["session_id"], item["operation"], item["raw_locator"]) == (
+                prior.task_id, prior.session_id, prior.operation, history.raw_locator,
+            )
+            response = client.get(result_url + "/raw", params=params, headers=headers)
             assert response.status_code == 200 and response.content == payload
+            assert response.headers["X-NetConsole-Raw-Receipt-SHA256"] == history.raw_receipt_sha256
+            result = client.get(result_url, params=params, headers=headers).json()
+            assert (result["operation"], result["outcome"]) == (prior.operation, "RAW_ONLY")
+            for wrong in ({"session_id": str(prior.session_id + 1)}, {"receipt_sha256": "0" * 64}):
+                assert client.get(result_url + "/raw", params={**params, **wrong}, headers=headers).status_code == 403
     with restart("3" * 32).hold_site() as (site, _, __):
         assert read_collection_task(site, prior.task_id) == status
         assert read_collection_history_task(site, prior.task_id) == history

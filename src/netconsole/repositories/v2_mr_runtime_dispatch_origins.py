@@ -11,15 +11,17 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish,
     _require_collection_domains, _require_committed_admission, _tasks_history_transaction,
 )
+from netconsole.repositories.v2_persistent_mr_mesh_link import _observation_contract
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
+_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY")
 _RUNNING_ORIGIN = """SELECT a.task_id,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
                             o.launch_id,o.address,o.local_device_id,o.directory_id,o.raw_file_id,o.receipt_file_id,
                             o.scope_sha256,a.started_at_ns
                      FROM mr_runtime_dispatch_origins o JOIN collection_admissions a USING(task_id,session_id)
                      JOIN tasks t USING(task_id)
-                     WHERE t.state='RUNNING' AND a.operation='MR_MESH_LINK'
+                     WHERE t.state='RUNNING' AND a.operation IN (?,?)
                        AND a.started_at_ns IS NOT NULL AND a.completed_at_ns IS NULL"""
 
 
@@ -53,7 +55,7 @@ def _scope_digest(slot, launch_id):
 def record_mr_runtime_dispatch_origin(db, admission, slot, launch_id):
     """Record the exact prepared files in the transaction that starts dispatch."""
     target = slot.target
-    if (slot.operation != "MR_MESH_LINK" or not _hex(launch_id, 32) or launch_id == "0" * 32
+    if (slot.operation not in _OPERATIONS or not _hex(launch_id, 32) or launch_id == "0" * 32
             or CollectionAdmission(target.site_id, slot.task_id, slot.session_id, slot.operation,
                                    target.source.source_id, target.source.generation_id,
                                    target.device_id, target.address_id, target.role) != admission):
@@ -73,7 +75,7 @@ def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, ge
             return ()
         rows = db.execute(
             _RUNNING_ORIGIN + " AND o.launch_id<>? AND a.source_id=? AND a.generation_id=? AND a.task_id>?"
-            " ORDER BY a.task_id LIMIT ?", (current_launch, source, generation, after_task_id, limit),
+            " ORDER BY a.task_id LIMIT ?", (*_OPERATIONS, current_launch, source, generation, after_task_id, limit),
         ).fetchall()
     return tuple(MrRuntimeDispatchOrigin(CollectionAdmission(site.site_id, *row[:8]), *row[8:]) for row in rows)
 
@@ -100,18 +102,19 @@ def finish_retired_mr_runtime_dispatch(site, origin, slot, projection):
             site, admission, outcome="RAW_ONLY", error_code="RETIRED_LAUNCH_CLOSED_WITH_RAW",
             observed_at_ns=projection.received_ns, raw_receipt_sha256=projection.receipt_sha256,
             raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
-            raw_locator=f"mr_mesh_link/session-{admission.session_id}/1.raw",
+            raw_locator=f"{admission.operation.lower()}/session-{admission.session_id}/{slot.sequence}.raw",
         )
     with _tasks_history_transaction(site) as db:
         _require_committed_admission(db, admission)
         if not _mr_runtime_dispatch_origin_schema_ready(db):
             raise PermissionError("ordinary MR dispatch origin disappeared")
-        row = db.execute(_RUNNING_ORIGIN + " AND a.task_id=?", (admission.task_id,)).fetchone()
+        row = db.execute(_RUNNING_ORIGIN + " AND a.task_id=?", (*_OPERATIONS, admission.task_id)).fetchone()
         if row is None or MrRuntimeDispatchOrigin(CollectionAdmission(site.site_id, *row[:8]), *row[8:]) != origin:
             raise PermissionError("ordinary MR dispatch origin changed before recovery")
+        observation_table, _, _ = _observation_contract(admission.operation)
         if db.execute(
-            """SELECT 1 FROM history_db.collection_history_index WHERE task_id=? OR session_id=?
-               UNION ALL SELECT 1 FROM history_db.mr_mesh_link_observations WHERE session_id=? LIMIT 1""",
+            f"""SELECT 1 FROM history_db.collection_history_index WHERE task_id=? OR session_id=?
+                UNION ALL SELECT 1 FROM history_db.{observation_table} WHERE session_id=? LIMIT 1""",
             (admission.task_id, admission.session_id, admission.session_id),
         ).fetchone():
             raise PermissionError("ordinary MR dispatch already has committed History")
