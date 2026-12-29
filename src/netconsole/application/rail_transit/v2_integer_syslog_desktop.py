@@ -218,16 +218,17 @@ class _NativeRunHandoff:
             try:
                 for start in range(0,len(entries),NATIVE_SYSLOG_FACTS_GROUP):
                     group=entries[start:start+NATIVE_SYSLOG_FACTS_GROUP]
-                    if len(group)==1:
-                        facts_group=(self.history(group[0][1],publish=True),)
-                    else:
-                        facts_group=publish_closed_syslog_history_group(tuple(
-                            self._history_approval(segment) for _admission,segment in group
-                        ))
+                    facts_group = None
                     # History is durable and independently cold-read before
                     # any Tasks OBSERVED promotion. Interruption still leaves
                     # a recoverable RAW_ONLY task with its committed Facts.
                     try:
+                        if len(group)==1:
+                            facts_group=(self.history(group[0][1],publish=True),)
+                        else:
+                            facts_group=publish_closed_syslog_history_group(tuple(
+                                self._history_approval(segment) for _admission,segment in group
+                            ))
                         if len(group)==1:
                             observed_times=(self._promote_collection_task(group[0][0],group[0][1],len(facts_group[0])),)
                         else:
@@ -239,11 +240,20 @@ class _NativeRunHandoff:
                         # Only the final, fully published group can confirm this stop.
                         if (self.approval.verify_retained_close is not None and start + len(group) == len(entries)
                                 and group[-1][1].slot.segment_id == self.closed.segments
-                                and len(group) == len(facts_group)
-                                and self._facts_total + sum(map(len, facts_group)) == self.closed.records
-                                and all(len(facts) == segment.seal.count
-                                        for (_, segment), facts in zip(group, facts_group, strict=True))):
-                            self._pending_promotion = (group, facts_group)
+                                and self._facts_total + sum(segment.seal.count for _, segment in group) == self.closed.records):
+                            try:
+                                if facts_group is None:
+                                    # A failed publication call may have committed its Facts.
+                                    self.approval.verify_retained_close(self.closed, group)
+                                    facts_group = tuple(self.history(segment, publish=False) for _, segment in group)
+                            except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                                pass
+                            else:
+                                if len(group) == len(facts_group) and all(
+                                    len(facts) == segment.seal.count
+                                    for (_, segment), facts in zip(group, facts_group, strict=True)
+                                ):
+                                    self._pending_promotion = (group, facts_group)
                         raise
                     self._record_promotion(group, facts_group, observed_times)
             except BaseException:
