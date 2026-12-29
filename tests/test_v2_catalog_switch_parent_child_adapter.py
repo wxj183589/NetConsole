@@ -998,6 +998,8 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
 
         close_at = None
         block_session = True
+        previous_current = coordinator.read_current(**current_options)
+        connections_before_stop = len(connections)
         active_cycle = service.reserve_cycle(targets)
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending_round = executor.submit(active_cycle.run_round)
@@ -1009,10 +1011,13 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             finally:
                 resume.set()
             stopped = pending_round.result(timeout=10)
-        native_stop_outcome = "FAILED" if operation == "SWITCH_LLDP" else "CANCELLED"
-        assert len(stopped) == 1 and stopped[0].outcome == native_stop_outcome
+        assert len(stopped) == 1 and stopped[0].outcome == "CANCELLED"
+        assert stopped[0].raw_receipt_sha256 is None and stopped[0].fact_count is None
         assert adapter.read_parent_child(stopped[0].task_id, stopped[0].session_id) == stopped[0]
         assert active_cycle.stop() is True
+        assert active_cycle.stop() is True
+        assert connections[connections_before_stop:] == [stopped[0].session_id]
+        assert coordinator.read_current(**current_options) == previous_current
         successor_cycle = service.reserve_cycle(targets)
         assert all(item.outcome == "OBSERVED" for item in successor_cycle.run_round())
         assert successor_cycle.stop() is True
