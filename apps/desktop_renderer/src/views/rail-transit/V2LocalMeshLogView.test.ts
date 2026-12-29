@@ -127,6 +127,87 @@ describe('V2 local MR log preview', () => {
     wrapper.unmount()
   })
 
+  it.each(['cancelled', 'failed', 'completed', 'returned with a mismatched content digest'])(
+    'keeps the verified preview when full analysis is %s', async (outcome) => {
+      const wrapper = mount(V2LocalMeshLogView)
+      const file = new File(['test'], 'mr.log')
+      await choose(wrapper, file)
+      mocks.inspect.mockResolvedValueOnce(readable)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      const analyze = wrapper.get('[data-testid="mesh-full-analysis-button"]')
+      let finish!: (value: typeof report) => void
+      let reject!: (error: Error) => void
+      mocks.analyze.mockImplementationOnce(() => new Promise((resolve, fail) => { finish = resolve; reject = fail }))
+      await analyze.trigger('click')
+      expect(mocks.analyze).toHaveBeenCalledWith(mocks.runtime.integerPersistentReadOnly, file,
+        readable.raw_sha256, expect.any(AbortSignal))
+      expect(wrapper.get('pre').text()).toBe('日志内容')
+      if (outcome === 'cancelled') {
+        await wrapper.findAll('button').find(button => button.text() === '取消读取')!.trigger('click')
+        expect(mocks.analyze.mock.lastCall?.[3].aborted).toBe(true)
+        finish(report)
+      } else if (outcome === 'failed') {
+        reject(new Error('MESH 分析超时'))
+      } else if (outcome === 'returned with a mismatched content digest') {
+        finish({ ...report, source: { ...report.source, content_sha256: 'f'.repeat(64) } })
+      } else {
+        finish(report)
+      }
+      await flushPromises()
+      expect(wrapper.findAll('pre').map(preview => preview.text())).toContain('日志内容')
+      expect(wrapper.find('[data-testid="mesh-full-analysis"]').exists()).toBe(outcome === 'completed')
+      if (outcome === 'failed') expect(wrapper.get('[role="alert"]').text()).toBe('MESH 分析超时')
+      if (outcome === 'returned with a mismatched content digest') expect(wrapper.get('[role="alert"]').text()).toContain('摘要无效')
+      wrapper.unmount()
+    },
+  )
+
+  it('rejects a supplied digest that differs from the verified preview', async () => {
+    const wrapper = mount(V2LocalMeshLogView)
+    await choose(wrapper, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce(readable)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    await wrapper.get('input[maxlength="64"]').setValue('e'.repeat(64))
+    await wrapper.get('[data-testid="mesh-full-analysis-button"]').trigger('click')
+    expect(mocks.analyze).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('SHA-256')
+    expect(wrapper.get('pre').text()).toBe('日志内容')
+    wrapper.unmount()
+  })
+
+  it.each(['replacement file', 'site switch'])('discards a late full report after a %s', async (change) => {
+    const wrapper = mount(V2LocalMeshLogView)
+    await choose(wrapper, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce(readable)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const analyze = wrapper.get('[data-testid="mesh-full-analysis-button"]')
+    let finish!: (value: typeof report) => void
+    mocks.analyze.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await analyze.trigger('click')
+    const signal: AbortSignal = mocks.analyze.mock.lastCall?.[3]
+    const replacement = new File(['diff'], 'mr.log')
+    if (change === 'replacement file') await choose(wrapper, replacement)
+    else setActiveSiteContext({ site_id: '42' })
+    finish(report)
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find('pre').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mesh-full-analysis"]').exists()).toBe(false)
+    if (change === 'replacement file') {
+      mocks.analyze.mockResolvedValueOnce(report)
+      await analyze.trigger('click')
+      await flushPromises()
+      expect(mocks.analyze).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, replacement, '', expect.any(AbortSignal))
+    }
+    wrapper.unmount()
+  })
+
   it.each(['json', 'zip'])('uses the native Save As action for a verified %s report and supports retry', async (format) => {
     const wrapper = mount(V2LocalMeshLogView)
     const file = new File(['test'], 'mr.log')
@@ -329,6 +410,12 @@ describe('V2 local MR log preview', () => {
     expect(mocks.inspect).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, file,
       readable.raw_sha256, expect.any(AbortSignal), 64)
     expect(reopenedBridge.saveV2MeshPreviewCheckpoint).toHaveBeenCalledExactlyOnceWith(null)
+    mocks.analyze.mockRejectedValueOnce(new Error('无法完成分析'))
+    await reopened.get('[data-testid="mesh-full-analysis-button"]').trigger('click')
+    await flushPromises()
+    expect(mocks.analyze).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, file,
+      readable.raw_sha256, expect.any(AbortSignal))
+    expect(reopened.get('[role="status"]').text()).toContain('查找已到文件末尾')
     reopened.unmount()
   })
 
