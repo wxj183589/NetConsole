@@ -7,7 +7,7 @@ and only a unique AC-scoped integer APID can carry state across observations.
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,7 @@ from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
+from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
 
 if TYPE_CHECKING:
     from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
@@ -81,15 +82,35 @@ def _physical_ap_mac(value: object) -> str | None:
     return mac
 
 
+def conflicting_fit_ap_address_names(address_output: str) -> set[str]:
+    """Find ambiguous AP names in address rows before the resource ledger merges them."""
+    macs_by_name: dict[str, set[str]] = defaultdict(set)
+    names_by_mac: dict[str, set[str]] = defaultdict(set)
+    for line in address_output.splitlines():
+        for name, row in parse_wlan_ap_addresses(line).items():
+            value = row.get("ap_mac")
+            mac = normalize_mac_key(value) if isinstance(value, str) else None
+            if mac is not None:
+                macs_by_name[name].add(mac)
+                names_by_mac[mac].add(name)
+    conflicts = {name for name, macs in macs_by_name.items() if len(macs) > 1}
+    for names in names_by_mac.values():
+        if len(names) > 1:
+            conflicts.update(names)
+    return conflicts
+
+
 def project_fit_ap_snapshot_events(
     snapshots: Iterable[dict], *, captures: Mapping[int, IntegerAcResourceCapture],
+    address_conflicts: Mapping[int, set[str]],
 ) -> dict:
     """Return state changes only across snapshots with the same verified capture scope.
 
     Each input row must already be selected from the exact AC FIT-AP Facts and
     its matching OBSERVED collection-history entry. Captures are keyed by task
     and verified against their original receipts. A missing capture breaks the
-    comparison. Each transition retains both Raw and receipt digests.
+    comparison. Address conflicts are keyed by task and taken from the original
+    address rows. Each transition retains both Raw and receipt digests.
     """
     ordered = [_snapshot(row) for row in snapshots]
     ordered.sort(key=lambda row: (row["observed_at_ns"], row["task_id"]))
@@ -126,7 +147,9 @@ def project_fit_ap_snapshot_events(
                 new_mac_value = item.get("ap_mac")
                 old_mac = _physical_ap_mac(old_mac_value)
                 new_mac = _physical_ap_mac(new_mac_value)
-                if ((old_mac_value and old_mac is None) or (new_mac_value and new_mac is None)
+                if (old_item.get("ap_name") in address_conflicts.get(old_snapshot["task_id"], ())
+                        or item.get("ap_name") in address_conflicts.get(current["task_id"], ())
+                        or (old_mac_value and old_mac is None) or (new_mac_value and new_mac is None)
                         or (old_mac is not None and prior_mac_counts[old_mac] > 1)
                         or (new_mac is not None and current_mac_counts[new_mac] > 1)
                         or (old_mac is not None and new_mac is not None and old_mac != new_mac)):
