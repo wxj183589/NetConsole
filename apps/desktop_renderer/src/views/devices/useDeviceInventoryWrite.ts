@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCatalogDevice, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { changeDeviceBackupAddress, changeDevicePrimaryAddress, getIntegerInventoryDetail, moveDeviceOrganizations, registerDeviceReplacement, retireDeviceSelection, type DeviceBatchDestination, type InventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
+import { changeDeviceBackupAddress, changeDevicePrimaryAddress, getIntegerInventoryDetail, moveDeviceOrganizations, registerDeviceReplacement, retireDeviceSelection, type DeviceBatchMoveDestination, type InventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
@@ -686,12 +686,12 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     if (active(site, launch, stamp)) return completedIds
   }
 
-  async function batchEdit(rows:InventoryDevice[],destination:DeviceBatchDestination|null,label:string,retiring=false):Promise<boolean>{
+  async function batchEdit(rows:InventoryDevice[],destination:DeviceBatchMoveDestination|null,label:string,retiring=false):Promise<boolean>{
     const permitted=()=>retiring?batchRetireAtomicAllowed.value:batchOrganizationAllowed.value
     if(!permitted()||busy.value||rows.length<1||rows.length>100||rows.some(row=>row.retired))return false
     const site=scope.expectedSiteId,launch=scope.expectedLaunchId,stamp=generation
     if(!active(site,launch,stamp))return false
-    const target=destination?{...destination}:null
+    const target = destination ? { ...destination, ancestors: destination.ancestors.map(([id, name]): [string, string] => [id, name]) } : null
     const selection=rows.map(r=>({device_id:identity(r.device_id),name:r.name,kind:r.kind,org_id:identity(r.org_id)||null,primary_address:r.primary_address,backup_address:r.backup_address}))
     const expected=new Set(selection.map(r=>r.device_id))
     if(expected.size!==selection.length)return false
@@ -742,7 +742,7 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         const detail=apiErrorDetail(cause)
         if (!retiring && detail.status === 409 && detail.originalMessage === 'batch destination device identity conflict') {
           summary.value = t('devices.batch.organization_conflict', '调整会使目标组织内出现相同名称、类型和主地址的设备档案（含退役档案），整批未写入。')
-        } else if (!retiring && detail.status === 409 && ['destination organization changed', 'destination organization retired'].includes(detail.originalMessage)) {
+        } else if (!retiring && detail.status === 409 && ['destination organization changed', 'destination organization retired', 'destination organization path changed'].includes(detail.originalMessage)) {
           summary.value = t('devices.batch.organization_target_changed', '目标组织已变化或退役，整批未写入。请刷新组织结构后重新选择目标。')
         } else {
           summary.value=detail.status===409&&detail.originalMessage.includes("current FIT-AP dependents")?"所选AC仍有在役FIT-AP未明确选中，整批未退役。":detail.status===409&&detail.originalMessage.includes("selected device metadata changed")?"所选设备资料已变化，整批未写入。":dispatched?"批量结果未确认，请刷新核对，不要重复提交。":"未执行写入。"
