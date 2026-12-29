@@ -4,22 +4,15 @@ from hashlib import sha256
 from time import time_ns
 
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
-from netconsole.repositories.v2_integer_foundation import _CONFIG_READ_RUNTIME_ORIGINS_DDL, _verify_exact_table
+from netconsole.repositories.v2_integer_foundation import (
+    _CONFIG_READ_RUNTIME_ORIGINS_DDL, _config_read_runtime_origin_schema_ready,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex
-
-_TABLE = "config_read_runtime_origins"
 
 
 def _require_origin_schema(db):
-    objects = db.execute(
-        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
-        (_TABLE, _TABLE),
-    ).fetchall()
-    if not objects:
+    if not _config_read_runtime_origin_schema_ready(db):
         db.execute(_CONFIG_READ_RUNTIME_ORIGINS_DDL)
-    elif objects != [("table", _TABLE)]:
-        raise PermissionError("configuration read origin schema has unexpected objects")
-    _verify_exact_table(db, _TABLE, _CONFIG_READ_RUNTIME_ORIGINS_DDL, "configuration read origin")
     if db.execute(
         "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions','collection_admissions')",
     ).fetchone() is not None:

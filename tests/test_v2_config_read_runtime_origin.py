@@ -129,8 +129,7 @@ def test_new_origin_does_not_backfill_legacy_admission(config_read_origin):
     assert coordinator.cancel(request_id)
 
 
-@pytest.mark.parametrize("config_read_origin", ["CONFIG_SNAPSHOT"], indirect=True)
-@pytest.mark.parametrize("mutation", ["table", "origin_trigger", "admission_trigger"])
+@pytest.mark.parametrize("mutation", ["table", "origin_trigger", "admission_trigger", "indexed"])
 def test_prepare_refuses_unverified_origin_storage(config_read_origin, mutation):
     site, _, coordinator, device, address = config_read_origin
     path = site.directory / "tasks.sqlite3"
@@ -143,10 +142,12 @@ def test_prepare_refuses_unverified_origin_storage(config_read_origin, mutation)
                 "CREATE TRIGGER ignore_origin BEFORE INSERT ON config_read_runtime_origins "
                 "BEGIN SELECT RAISE(IGNORE); END",
             )
-        else:
+        elif mutation == "admission_trigger":
             db.execute(
                 "CREATE TRIGGER ignore_admission BEFORE INSERT ON tasks BEGIN SELECT RAISE(IGNORE); END",
             )
+    if mutation == "indexed":
+        _seed_origin_schema(path, mutation)
     before = path.read_bytes()
     raw_before = sorted((site.directory / "raw").rglob("*"))
     with pytest.raises((ValueError, PermissionError), match="(configuration read origin|schema.*triggers)"):
@@ -178,8 +179,10 @@ def _seed_origin_schema(path, schema):
             db.execute("CREATE TABLE config_read_runtime_origins(value INTEGER) STRICT")
         elif schema == "unknown":
             db.execute("CREATE TABLE unknown_runtime_origins(value INTEGER) STRICT")
-        elif schema in {"empty", "used"}:
+        elif schema in {"empty", "used", "indexed"}:
             db.execute(_CONFIG_READ_RUNTIME_ORIGINS_DDL)
+        if schema == "indexed":
+            db.execute("CREATE INDEX extra_config_read_origin_launch ON config_read_runtime_origins(launch_id)")
         if schema == "used":
             db.execute("INSERT INTO tasks(task_id,state) VALUES (1,'ADMITTED')")
             db.execute("INSERT INTO sessions(session_id,task_id) VALUES (1,1)")
@@ -190,6 +193,7 @@ def _seed_origin_schema(path, schema):
 @pytest.mark.parametrize(("schema", "error"), [
     ("empty", None),
     ("malformed", "unexpected optional native schema"),
+    ("indexed", "unexpected optional native schema"),
     ("unknown", "unexpected store table"),
     ("used", "unused site"),
 ])
@@ -212,7 +216,7 @@ def test_first_source_preserves_optional_configuration_origin_boundary(source_fi
     assert not f.driver.handles
 
 
-@pytest.mark.parametrize("schema", ["absent", "empty", "malformed", "unknown", "used"])
+@pytest.mark.parametrize("schema", ["absent", "empty", "malformed", "indexed", "unknown", "used"])
 def test_address_correction_preserves_optional_configuration_origin_boundary(isolated, schema):
     site = initialize_integer_site(isolated, 77)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.10")

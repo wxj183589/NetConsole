@@ -578,6 +578,20 @@ def _collection_contract(connection, schema, table, previous, current, *extended
                  if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
 
 
+def _config_read_runtime_origin_schema_ready(db: sqlite3.Connection) -> bool:
+    table = "config_read_runtime_origins"
+    objects = db.execute(
+        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
+        (table, table),
+    ).fetchall()
+    if not objects:
+        return False
+    if objects != [("table", table)]:
+        raise ValueError("configuration read origin schema has unexpected objects")
+    _verify_exact_table(db, table, _CONFIG_READ_RUNTIME_ORIGINS_DDL, "configuration read origin")
+    return True
+
+
 def _mr_online_session_schema_ready(db: sqlite3.Connection) -> bool:
     objects = tuple(db.execute(
         "SELECT type,name,tbl_name FROM sqlite_schema "
@@ -1270,11 +1284,9 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 )
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
-        if store == "tasks" and "config_read_runtime_origins" in tables:
+        if store == "tasks":
             try:
-                _verify_exact_table(
-                    db, "config_read_runtime_origins", _CONFIG_READ_RUNTIME_ORIGINS_DDL, "configuration read origin",
-                )
+                _config_read_runtime_origin_schema_ready(db)
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         for table, query in proofs.items():
