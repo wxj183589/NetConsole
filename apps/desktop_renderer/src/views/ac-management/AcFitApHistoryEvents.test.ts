@@ -47,7 +47,7 @@ async function openHistory(page: AcFitApHistoryEventPage) {
       stubs: {
         'el-button': defineComponent({ emits: ['click'], setup(_, { emit, slots }) { return () => h('button', { onClick: () => emit('click') }, slots.default?.()) } }),
         'el-dialog': { template: '<div><slot /></div>' }, 'el-table': { template: '<div><slot /></div>' },
-        'el-table-column': true, 'el-alert': true,
+        'el-table-column': true, 'el-alert': { props: ['title'], template: '<div>{{ title }}</div>' },
       },
       directives: { loading: () => undefined },
     },
@@ -358,5 +358,24 @@ describe('AC FIT-AP history events consumer', () => {
     expect(wrapper.text()).toContain('AC FIT-AP 状态历史读取失败')
     expect(wrapper.find('[data-testid=ac-fit-ap-history-events-open]').exists()).toBe(true)
     wrapper.unmount()
+  })
+
+  it('retains the verified page and Raw when the same window refresh fails', async () => {
+    vi.mocked(getV2PersistedTaskRawEvidence).mockReset().mockResolvedValueOnce(raw({ 'display wlan ap all': 'verified inventory' }))
+    const wrapper = await openHistory({ ...second, events: [event] })
+    try {
+      await wrapper.get('[data-testid=ac-fit-ap-history-current-raw]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('verified inventory')
+      vi.mocked(getAcFitApHistoryEventPage).mockRejectedValueOnce(new Error('temporary failure'))
+      await wrapper.get('[data-testid=ac-fit-ap-history-events-open]').trigger('click')
+      await flushPromises()
+      expect(getAcFitApHistoryEventPage).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).toContain('APID 8')
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('verified inventory')
+      expect(wrapper.text()).toContain('AC FIT-AP 状态历史读取失败')
+    } finally {
+      wrapper.unmount()
+    }
   })
 })
