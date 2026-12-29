@@ -455,7 +455,12 @@ watch(() => props.overview, (value) => {
   selectedSection.value = 'overview'
   clearSectionState()
 })
-watch(() => props.deviceUuid, () => {
+watch(() => props.deviceUuid, (deviceUuid, previousDeviceUuid) => {
+  if (deviceUuid !== previousDeviceUuid) {
+    recentChangeCounts.value = []
+    recentChangeSummaryReady.value = false
+    recentChangeSummaryError.value = ''
+  }
   interfaceDetailGeneration += 1
   interfaceDetailAbortController?.abort()
   interfaceDetailAbortController = null
@@ -813,10 +818,11 @@ function recentSummaryText(): string {
 
 async function loadRecentChangeCounts(): Promise<void> {
   const generation = ++recentChangeSummaryGeneration
+  const previousCounts = recentChangeCounts.value
+  const previousReady = recentChangeSummaryReady.value
   recentChangeSummaryLoading.value = true
   recentChangeSummaryError.value = ''
   recentChangeSummaryReady.value = false
-  recentChangeCounts.value = []
   try {
     const result = await getDeviceRecentChangeCounts(props.deviceUuid)
     if (generation === recentChangeSummaryGeneration) {
@@ -825,6 +831,8 @@ async function loadRecentChangeCounts(): Promise<void> {
     }
   } catch (cause) {
     if (generation === recentChangeSummaryGeneration) {
+      recentChangeCounts.value = previousCounts
+      recentChangeSummaryReady.value = previousReady
       recentChangeSummaryError.value = errorMessage(cause, '加载最近变化失败')
     }
   } finally {
@@ -844,13 +852,17 @@ async function loadRecentChanges(kind: RecentChangesPage['kind'], objectName: st
   recentVisible.value = true
   recentLoading.value = true
   recentError.value = ''
+  const previousPage = recentPage.value
   recentPage.value = null
   const generation = ++recentLoadGeneration
   try {
     const result = await getDeviceRecentChanges(props.deviceUuid, kind, objectName, 1, 10)
     if (generation === recentLoadGeneration) recentPage.value = flattenRecentPage(result, kind, objectName)
   } catch (cause) {
-    if (generation === recentLoadGeneration) recentError.value = errorMessage(cause, '加载最近变化失败')
+    if (generation === recentLoadGeneration) {
+      recentPage.value = previousPage
+      recentError.value = errorMessage(cause, '加载最近变化失败')
+    }
   } finally {
     if (generation === recentLoadGeneration) recentLoading.value = false
   }
@@ -1481,7 +1493,7 @@ function errorMessage(cause: unknown, fallback: string): string {
                     <template #cell-rx_power="{ row, columnDefinition }"><span :class="opticalRxPowerClass(section, columnDefinition.key, row)">{{ formatEnumeratedValue(columnDefinition.key, row[columnDefinition.key], row) }}</span></template>
                     <template #cell-actions="{ row }">
                       <template v-if="['interfaces', 'optical', 'lldp'].includes(section)">
-                        <el-button v-if="recentChangeSummaryError" link disabled :icon="View">加载最近变化失败</el-button>
+                        <el-button v-if="recentChangeSummaryError && !recentChangeSummaryReady" link disabled :icon="View">加载最近变化失败</el-button>
                         <el-button v-else-if="!recentChangeSummaryReady" link disabled :icon="View">最近变化加载中</el-button>
                         <el-button v-else-if="recentCount(section, row) > 0" link :icon="View" @click="openRecentChanges(section, row)">最近变化 ({{ recentCount(section, row) }})</el-button>
                         <span v-else class="recent-change-empty">{{ recentSummaryText() }}</span>
