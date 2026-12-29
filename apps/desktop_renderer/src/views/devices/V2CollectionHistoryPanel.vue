@@ -206,6 +206,10 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
     deviceId: props.deviceId, ...(allAddresses ? undefined : address),
   }
   if (!target || (next && cursor === null)) return
+  const previousTarget = persistedTarget.value
+  const sameTarget = previousTarget?.deviceId === target.deviceId
+    && previousTarget.addressId === target.addressId && previousTarget.role === target.role
+  const previousCursor = persistedCursor.value
   const previousItems = items.value
   const previousRawPreview = rawPreview.value
   const previousSwitchHistory = switchHistory.value
@@ -235,9 +239,9 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
     state.value = 'ready'
   } catch (cause) {
     if (current !== epoch || signal.aborted) return
-    if (next) {
+    if (sameTarget) {
       items.value = previousItems
-      persistedCursor.value = cursor
+      persistedCursor.value = previousCursor
       rawPreview.value = previousRawPreview
       switchHistory.value = previousSwitchHistory
       switchHistoryError.value = previousSwitchHistoryError
