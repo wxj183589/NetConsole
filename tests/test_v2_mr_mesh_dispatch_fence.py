@@ -191,12 +191,13 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
 
         monkeypatch.setattr(type(root.api), "open_checked", replaced_file)
     _write_closed_launch_fixture(old_runtime, "8" * 32 if proof == "different-launch" else old_runtime.launch_id)
-    retired = proof.startswith(("retired-", "replaced-"))
+    device_replaced = proof in {"replaced-sealed", "replaced-wrong-task"}
+    retired = proof == "retired-empty" or device_replaced
     replacement = None
     if retired:
         persistent = PersistentIntegerSite(old_runtime.enrollment.root, prior.site_id)
         assert persistent.retire_managed_device(prior.device_id)
-        if proof.startswith("replaced-"):
+        if device_replaced:
             detail = IntegerCatalog(_ReadOnlySite(site_directory, prior.site_id, Event())).get_device(prior.device_id)
             backup = next(address.address for address in detail.addresses.items if address.role == "BACKUP")
             replacement = register_device_replacement(
@@ -301,6 +302,8 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
         with pytest.raises(PermissionError, match="selected management address is not current"):
             fresh.prepare(11, 21, "5" * 32)
     elif expected == "RUNNING":
+        active_target = current.resolve_target(prior.device_id, prior.address_id)
+        assert (active_target.role, active_target.address) == (prior.role, slot.address)
         with pytest.raises(PermissionError, match="unconfirmed native MR dispatch"):
             fresh.prepare(11, 21, "5" * 32)
     else:
