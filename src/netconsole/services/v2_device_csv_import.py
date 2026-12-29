@@ -50,8 +50,7 @@ def read_device_csv(filename: str, content: bytes) -> tuple[list[str], str, None
         output = StringIO(newline="")
         writer = csv.writer(output, delimiter="\t", lineterminator="\n")
         writer.writerow(_OUTPUT_HEADERS)
-        if has_metadata:
-            writer.writerow(())
+        output_line = 1
         count = 0
         for cells in reader:
             line = reader.line_num
@@ -74,12 +73,17 @@ def read_device_csv(filename: str, content: bytes) -> tuple[list[str], str, None
                 index = indexes.get(column)
                 return "" if index is None else cells[index]
 
-            writer.writerow((
+            row = (
                 value(_NAME), kind, value(_PRIMARY), value(_BACKUP),
                 value("设备ID"), value("原主用地址"), value("建设阶段"),
                 value("当前工作状态"), value("投运状态"), value("当前工作状态说明"),
                 value("投运状态说明"),
-            ))
+            )
+            # Keep the same physical line number for preview errors and receipts.
+            row_lines = 1 + sum(cell.count("\n") for cell in row)
+            output.write("\n" * (line - output_line - row_lines))
+            writer.writerow(row)
+            output_line = line
         normalized = output.getvalue()
         if count == 0:
             raise ValueError("设备 CSV 没有设备记录")
