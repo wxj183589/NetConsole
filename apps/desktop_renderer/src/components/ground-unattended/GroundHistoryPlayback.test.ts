@@ -305,4 +305,40 @@ describe('Ground history playback isolation', () => {
     expect(wrapper.findAll('.chart-stub').every((chart) => chart.text().includes('|2026-11-07T00:15:00.000Z'))).toBe(true)
     wrapper.unmount()
   })
+
+  it('keeps the last verified event page and reports a retryable history error', async () => {
+    const run = { run_id: 'run-1', actual_started_at: '2026-11-07T00:00:00Z', actual_ended_at: '2026-11-07T01:00:00Z' } as GroundRun
+    const train = { train_id: 'train-1', train_no: '001', endpoints: [{ mr_id: 'mr-1', endpoint: 'CT', mr_name: 'MR-1' }] } as GroundTrain
+    const mr = { mr_uuid: 'mr-1', train_id: 'train-1', train_no: '001', role: 'CT', management_ip: '192.0.2.1' }
+    const base = {
+      mr, queried_start: run.actual_started_at, queried_end: run.actual_ended_at,
+      series: { points: [], diagnostics: { truncated: false } }, mesh_events: [], peer_intervals: [], loss_events: [], loss_event_total: 0,
+    } as unknown as GroundMrMonitoring
+    const visiblePage = {
+      mesh_events: [{ id: 'mesh-page-1', event_type: 'MESH_ACTIVELINK_SWITCH', event_time: '2026-11-07T00:15:00Z', old_ap_name: 'AP-1', new_ap_name: 'AP-2' }],
+      loss_events: [{ id: 'loss-page-1', started_at: '2026-11-07T00:16:00Z', ended_at: '', state: 'OPEN', target_ip: '192.0.2.1', loss_count: 3 }],
+      loss_event_total: 4,
+    }
+    api.heartbeat.mockResolvedValue({ mrs: [] })
+    api.monitor.mockResolvedValueOnce(base).mockResolvedValueOnce(visiblePage).mockRejectedValueOnce(new Error('历史查询暂时不可用'))
+    const wrapper = shallowMount(GroundHistoryPlayback, {
+      props: { siteId: 'demo', runs: [run], trains: [train], active: true },
+      global: { stubs: { ElSelect: true, ElOption: true, ElDatePicker: true, ElButton: true, ElAlert: true, ElPagination: true } },
+    })
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { query: () => Promise<void>; loadVisibleEvents: (page?: number) => Promise<void> }
+      await view.query()
+      await view.loadVisibleEvents(1)
+      await flushPromises()
+      const verifiedRows = wrapper.findAll('button.event-row').map((row) => row.text())
+      expect(verifiedRows.some((row) => row.includes('AP-1'))).toBe(true)
+      expect(verifiedRows.some((row) => row.includes('丢包中'))).toBe(true)
+
+      await view.loadVisibleEvents(2)
+      await flushPromises()
+      expect(wrapper.findAll('button.event-row').map((row) => row.text())).toEqual(verifiedRows)
+      expect(wrapper.get('[data-testid="ground-history-event-error"]').attributes('title')).toBe('历史查询暂时不可用')
+    } finally { wrapper.unmount() }
+  })
 })
