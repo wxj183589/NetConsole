@@ -94,6 +94,24 @@ describe('device software version History', () => {
     expect(wrapper.text()).toContain('History temporarily unavailable')
   })
 
+  it('retains the same task Raw preview when a replay retry fails', async () => {
+    const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
+    wrappers.push(wrapper)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="software-version-raw-replay-' + first.task_id + '"]').trigger('click')
+    await flushPromises()
+    const preview = wrapper.get('[data-testid="device-software-version-raw-preview"]').text()
+    expect(preview).toContain('Comware 7.1.070')
+
+    vi.mocked(replayDeviceSoftwareVersionRaw).mockRejectedValueOnce(new Error('Raw temporarily unavailable'))
+    await wrapper.get('[data-testid="software-version-raw-replay-' + first.task_id + '"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="device-software-version-raw-preview"]').text()).toBe(preview)
+    expect(wrapper.get('[role="alert"]').text()).toBe('Raw temporarily unavailable')
+  })
+
   it('does not retain facts from a previous device when the replacement read fails', async () => {
     const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
     wrappers.push(wrapper)

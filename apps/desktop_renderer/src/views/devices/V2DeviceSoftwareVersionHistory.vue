@@ -14,6 +14,7 @@ const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const error = ref('')
 const rawTask = ref('')
 const rawPreview = ref('')
+const rawPreviewTask = ref('')
 const rawNotice = ref('')
 let request: AbortController | undefined
 let generation = 0
@@ -45,6 +46,7 @@ async function load(next = false): Promise<void> {
     items.value = []
     nextCursor.value = null
     rawPreview.value = ''
+    rawPreviewTask.value = ''
     rawNotice.value = ''
     rawTask.value = ''
   }
@@ -74,11 +76,14 @@ async function load(next = false): Promise<void> {
 
 async function replayRaw(item: DeviceSoftwareVersionFact): Promise<void> {
   if (state.value === 'loading' || rawTask.value || !items.value.includes(item)) return
+  const previousPreview = rawPreview.value
+  const previousPreviewTask = rawPreviewTask.value
   request?.abort()
   const current = ++generation
   const controller = request = new AbortController()
   rawTask.value = item.task_id
   rawPreview.value = ''
+  rawPreviewTask.value = ''
   rawNotice.value = ''
   error.value = ''
   try {
@@ -88,8 +93,13 @@ async function replayRaw(item: DeviceSoftwareVersionFact): Promise<void> {
     if (current !== generation || controller.signal.aborted) return
     const text = decodeV2HistoryRawText(bytes)
     rawPreview.value = text.slice(0, 8192) + (text.length > 8192 ? '\n仅显示前 8192 字符' : '')
+    rawPreviewTask.value = item.task_id
   } catch (cause) {
     if (current === generation && !controller.signal.aborted) {
+      if (previousPreviewTask === item.task_id) {
+        rawPreview.value = previousPreview
+        rawPreviewTask.value = previousPreviewTask
+      }
       error.value = cause instanceof Error ? cause.message : 'Raw 历史证据读取失败'
     }
   } finally {
