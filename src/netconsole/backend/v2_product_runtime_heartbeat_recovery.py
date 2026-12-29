@@ -107,6 +107,12 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
                             "source_profile_file_id": runtime._local_profile_id, "receipt_sha256": task.get("receipt_sha256")}
                 or not _hex(task.get("receipt_sha256"), 64)):
             raise PermissionError("Heartbeat recovery task binding differs from the original slot")
+        consumed = _read_proof(control, control.canonical_root / f"{prefix}-consumed.proof", held, forbidden)
+        slots = consumed.get("slots")
+        window = {key: value for key, value in scope.items() if key != "sequence"}
+        if (type(consumed.get("schema")) is not int or type(slots) is not int or not sequence <= slots <= _SLOT_COUNT
+                or consumed != {**window, "kind": "netconsole-v2-runtime-heartbeat-consumed", "slots": slots}):
+            raise PermissionError("Heartbeat recovery window differs from the original slot")
         row = read_heartbeat_recovery_fact(site, run, sequence)
         if row is not None and (row[:8] != (run, sequence, site_id, source, generation, device, address, role)
                                 or row[-1] != task["receipt_sha256"]):
@@ -140,6 +146,9 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         projected = _cold_project(root, folder, held, proof.slot, proof.seal)
         if projected != row:
             raise ValueError("Heartbeat recovery requires the exact Raw-derived Fact or RAW_ONLY evidence")
+        if sequence == slots:
+            # Even a verified last Fact does not establish that the capture source exited.
+            return False
         outcome = "OBSERVED" if row is not None else "RAW_ONLY"
         admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
         evidence = {

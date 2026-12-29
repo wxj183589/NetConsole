@@ -25,7 +25,7 @@ from netconsole.repositories.v2_persistent_heartbeat_facts import (
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     MAX_NATIVE_HEARTBEAT_SLOTS, CollectionAdmission, _require_committed_admission,
-    admit_running_native_heartbeat_window, finish_collection_task, read_collection_task,
+    admit_running_native_heartbeat_window, finish_collection_task, read_collection_task, require_heartbeat_device_drained,
 )
 
 _MAX_SLOTS = MAX_NATIVE_HEARTBEAT_SLOTS
@@ -92,6 +92,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         self._scope = None
         self._used = False
         self._cursor = 0
+        self._capture_failed = False
         self._pending_slot_completion: Callable[[], None] | None = None
         self._rows = []
         self._rows_lock = Lock()
@@ -120,6 +121,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                 site, root, folder, history, _ = opening.enter_context(native._held(first, writer=True))
                 with site.transaction_guard():
                     require_current_heartbeat_target(site, first)
+                    require_heartbeat_device_drained(site, first.device_id)
                     for slot in self.approval.slots:
                         native._publish_approved_empty_pair(
                             root, folder, sequence=slot.sequence, raw_file_id=slot.raw_file_id,
@@ -151,7 +153,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
 
     def persist_raw_fact(self, payload: bytes, received_at: str, timeout_ms: int) -> None:
         with self._lock:
-            if self._owned is None or self._scope is None or self._cursor >= len(self.approval.slots):
+            if (self._owned is None or self._scope is None or self._capture_failed
+                    or self._cursor >= len(self.approval.slots)):
                 raise RuntimeError("Heartbeat native Raw allocation unavailable or exhausted")
             if self._pending_slot_completion is not None:
                 raise RuntimeError("Heartbeat prior slot completion is unconfirmed")
@@ -186,19 +189,19 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         raise
                     # Keep this terminal decision under the same lease if Tasks or
                     # History cannot commit it before the native runner exits.
-                    self._pending_slot_completion = partial(self._complete_failed_capture, admission, slot_index)
-                    self._finish_pending_slot()
+                    self._capture_failed = True
+                    self._pending_slot_completion = partial(
+                        self._finish_collection_task, admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED",
+                    )
+                    if self._cursor < len(self.approval.slots):
+                        self._finish_pending_slot()
                     raise
                 # Raw and Facts have already been verified. Hold the exact
                 # task completion so drain can retry without capturing again.
                 self._stage_task_completion(admission, slot, seal, rows)
-                self._finish_pending_slot()
-
-    def _complete_failed_capture(self, admission, slot_index):
-        self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
-        for pending in self._collection_admissions[slot_index + 1:]:
-            self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
-        self._cursor = len(self.approval.slots)
+                # Leave the last Task pending until the child exit is confirmed.
+                if self._cursor < len(self.approval.slots):
+                    self._finish_pending_slot()
 
     def _complete_deferred_history(self, admission, slot, seal, expected):
         site = self._scope[0]
@@ -256,8 +259,9 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
             if self._scope is not None and self._collection_admissions:
                 with self._scope[0].transaction_guard():
                     self._finish_pending_slot()
+                    error_code = "HEARTBEAT_CAPTURE_FAILED" if self._capture_failed else "HEARTBEAT_WINDOW_STOPPED"
                     for admission in self._collection_admissions[self._cursor:]:
-                        self._finish_collection_task(admission, outcome="CANCELLED", error_code="HEARTBEAT_WINDOW_STOPPED")
+                        self._finish_collection_task(admission, outcome="CANCELLED", error_code=error_code)
             if self._owned is not None:
                 self._owned.close()
                 self._owned = None

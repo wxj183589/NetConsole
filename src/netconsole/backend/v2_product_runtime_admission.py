@@ -27,6 +27,7 @@ from netconsole.backend.v2_product_local_source import (
 from netconsole.repositories.v2_ac_mesh_runtime_origins import has_ac_mesh_runtime_origin_schema
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
+from netconsole.repositories.v2_persistent_collection_tasks import require_heartbeat_device_drained
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
     read_local_source_identity, write_local_source_binding, require_fresh_local_source_site,
@@ -388,6 +389,8 @@ class ProductRuntimeAdmission:
             current = preview_runtime_target(site, device_id, address_id)
             if expected_target is not None and current != expected_target:
                 raise PermissionError("runtime collection target differs from the reserved exact endpoint")
+            if operation == "HEARTBEAT":
+                require_heartbeat_device_drained(site, device_id)
             write_local_source_binding(site, source=(identity.source_id, identity.generation_id),
                                        device_id=device_id, address_id=address_id)
             return resolve_runtime_target(site, device_id, address_id,

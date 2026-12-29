@@ -828,6 +828,34 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
     return result
 
 
+def require_heartbeat_device_drained(site: _ReadOnlySite, device_id: int) -> None:
+    """Keep the exact device fenced across addresses, sources and generations."""
+    _require_collection_domains(site, "tasks")
+    device_id = _positive(device_id, "device_id")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        blocked = db.execute(
+            """SELECT 1 FROM collection_admissions AS ca
+               LEFT JOIN tasks AS t ON t.task_id=ca.task_id
+               LEFT JOIN sessions AS s ON s.session_id=ca.session_id
+               WHERE ca.operation='HEARTBEAT' AND ca.device_id=? AND (
+                    t.state IS NULL OR t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED')
+                    OR s.task_id IS NOT ca.task_id OR s.source_id IS NOT ca.source_id
+                    OR s.generation_id IS NOT ca.generation_id OR ca.completed_at_ns IS NULL
+                    OR ca.outcome IS NOT CASE t.state
+                        WHEN 'COMPLETED' THEN 'OBSERVED' ELSE t.state END
+                    OR (t.state IN ('COMPLETED','RAW_ONLY') AND (
+                        ca.fact_count IS NOT CASE t.state WHEN 'COMPLETED' THEN 1 ELSE 0 END
+                        OR ca.raw_receipt_sha256 IS NULL
+                        OR ca.raw_file_id IS NULL OR ca.receipt_file_id IS NULL OR ca.raw_locator IS NULL
+                    ))
+               ) LIMIT 1""", (device_id,),
+        ).fetchone()
+    if not site.active() or blocked is not None:
+        raise RuntimeError("Heartbeat previous device window drain unconfirmed")
+
+
 def _has_unresolved_config_save_force(db, device_id):
     return db.execute(
         """SELECT 1 FROM collection_admissions AS ca LEFT JOIN tasks AS t USING(task_id)
