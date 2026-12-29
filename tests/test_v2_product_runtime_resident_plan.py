@@ -617,7 +617,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
     "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
     "local-revoke-failure", "local-revoke-uncertain",
     "closed-stop-quick-ping", "closed-stop-heartbeat", "closed-stop-mixed", "closed-stop-wrong-owner",
-    "closed-stop-active-mixed",
+    "closed-stop-active-mixed", "closed-stop-saved-read-failure",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
@@ -665,13 +665,15 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     from netconsole.backend import v2_product_native_launch as native
     from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
+    from netconsole.backend import v2_unattended_plan as plan_review
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.storage import v2_host_operator_approval as grants
 
     channel_busy = recovery_case == "active-channel-busy-revoke"
     closed_stop = recovery_case.startswith("closed-stop-")
     wrong_owner = recovery_case == "closed-stop-wrong-owner"
-    active_stop = recovery_case == "closed-stop-active-mixed"
+    saved_read_failure = recovery_case == "closed-stop-saved-read-failure"
+    active_stop = saved_read_failure or recovery_case == "closed-stop-active-mixed"
     runtime_successor = recovery_case == "closed-stop-mixed"
     owned, leaf, control, _pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True, channel_busy=channel_busy,
@@ -890,7 +892,18 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 yield static
 
         monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", reopen_static)
-        if active_stop:
+        if saved_read_failure:
+            plan_reviewed = plan_review.reviewed_unattended_plan
+            startup_reads = []
+
+            def reject_first_saved_read(*args, **kwargs):
+                startup_reads.append(None)
+                if len(startup_reads) == 1:
+                    raise OSError("isolated saved unattended configuration read failure")
+                return plan_reviewed(*args, **kwargs)
+
+            monkeypatch.setattr(plan_review, "reviewed_unattended_plan", reject_first_saved_read)
+        elif active_stop:
             def reject_changed_probe(device_id, address_id):
                 raise PermissionError("synthetic preflight refusal for the saved probe target")
 
@@ -903,6 +916,11 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             assert observed.status_code == 200, observed.text
             assert observed.json()["cycle"]["rounds_started"] == 0
             stop_path = base + "unattended/stop"
+            if saved_read_failure:
+                assert len(startup_reads) == 1
+                configured = stopped_client.get(plan_route, params=stopped_scope, headers=headers)
+                assert configured.status_code == 200, configured.text
+                assert configured.json()["revision"] == first_intent.plan_digest
             if runtime_successor:
                 for scope, auth, status in [
                     (stopped_scope, {}, 401),
@@ -954,6 +972,10 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                     pending_stop = stopped.read_resident_plan_intent()
                     assert pending_stop.action == "STOP_REQUESTED" and pending_stop.launch_id == stopped.launch_id
                     assert len(actual_runs) == start_count and probe_evidence() == original_evidence
+                    blocked = stopped_client.post(base + "unattended/start", params=stopped_scope,
+                                                  headers=headers, json=start_payload)
+                    assert blocked.status_code == 409, blocked.text
+                    assert stopped.read_resident_plan_intent() == pending_stop
                 finally:
                     parked.rename(closed)
 
@@ -979,6 +1001,19 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
                 assert events[-1]["launch_id"] == stopped.launch_id
                 assert events[-1]["previous_sha256"] == pending_stop.record_sha256
+        if saved_read_failure:
+            reopened = ProductRuntimeAdmission(stopped._selection, stopped.static_receipt, "d" * 32)
+            reopened_scope = base_scope | {"launch_id": reopened.launch_id}
+            with catalog.open_v2_persistent_catalog(
+                reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+                runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+            ) as reopened_app, TestClient(reopened_app) as reopened_client:
+                status = reopened_client.get(base + "unattended/status", params=reopened_scope, headers=headers)
+                assert status.status_code == 200, status.text
+                assert status.json()["cycle"]["state"] == "IDLE"
+                assert reopened.read_resident_plan_intent() is None
+                assert len(actual_runs) == start_count and probe_evidence() == original_evidence
+                _wait(lambda: reopened_app.state.probe_owned_shutdown() == "closed")
         return
 
     preview_target = refused.preview_target

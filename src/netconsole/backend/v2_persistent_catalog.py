@@ -4997,9 +4997,11 @@ def open_v2_persistent_catalog(
                 intent = runtime_admission.read_resident_plan_intent()
                 if intent is None:
                     return
+                # Saved configuration governs renewal. Keep the existing
+                # journal owner available for stop even if that read fails.
+                resident_cycle_launch_id = intent.launch_id
                 switch_rows = intent.plan.get(SWITCH_PLAN_FIELD)
                 if switch_rows:
-                    resident_cycle_launch_id = intent.launch_id
                     resident_recovery_fault = "RESIDENT_SWITCH_RECOVERY_BLOCKED"
                 if intent.action == "STOP_REQUESTED":
                     # A later Static selection cannot discard a stop for the
@@ -5010,7 +5012,6 @@ def open_v2_persistent_catalog(
                 if switch_rows and not can_recover:
                     return
                 if intent.plan["mr_mesh_link"]:
-                    resident_cycle_launch_id = intent.launch_id
                     if intent.mr_cycle is None:
                         resident_recovery_fault = "RESIDENT_MR_OWNER_UNBOUND"
                         return
@@ -5023,7 +5024,6 @@ def open_v2_persistent_catalog(
                     saved[key] for key in ("quick_ping_targets", "heartbeat_targets", "mr_mesh_targets")
                 )):
                     return
-                resident_cycle_launch_id = intent.launch_id
                 if not can_recover:
                     if intent.plan["mr_mesh_link"] and intent.launch_id != runtime_admission.launch_id:
                         resident_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
