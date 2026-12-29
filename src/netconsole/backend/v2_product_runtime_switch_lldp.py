@@ -448,6 +448,13 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
         confirmed = owner.recover_pending_index()
         return super().recover_exact(device_id, address_id, dispatch_id) if confirmed is None else confirmed
 
+    def _control_status(self, item, scheduler):
+        status = super()._control_status(item, scheduler)
+        admission = item.owner._drain_admission()
+        if scheduler.owns_parked_device(f"{admission.site_id}:{admission.device_id}", item.owner):
+            status["individual_cancel_available"] = True
+        return status
+
     def cancel_exact_task(self, scheduler, task_id, session_id):
         owner = self._task_owner(task_id, session_id).owner
         result = super().cancel_exact_task(scheduler, task_id, session_id)
