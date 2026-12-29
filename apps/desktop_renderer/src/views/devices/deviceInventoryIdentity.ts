@@ -70,6 +70,10 @@ export function inventoryDeviceReplacementReady(value: unknown, site: string, la
   return inventoryScopedReady(value, site, launch) && value.device_replacement_enabled === true
 }
 
+export function inventoryPrimaryAddressChangeReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.device_primary_address_change_enabled === true
+}
+
 
 export function inventoryBackupAddReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.device_backup_add_enabled === true

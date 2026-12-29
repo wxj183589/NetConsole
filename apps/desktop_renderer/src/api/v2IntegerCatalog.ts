@@ -25,6 +25,7 @@ export interface IntegerRuntimeReady {
   /** Ordinary protected retirement preserves historical identity. */
   device_retire_enabled?: boolean
   device_replacement_enabled?: boolean
+  device_primary_address_change_enabled?: boolean
   device_batch_organization_enabled?: boolean
   device_batch_retire_enabled?: boolean
   device_batch_create_enabled?: boolean
