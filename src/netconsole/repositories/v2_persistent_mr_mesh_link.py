@@ -39,11 +39,14 @@ class IntegerMrMeshTarget:
 
 
 def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *, allow_retired: bool = False) -> str:
-    """Resolve an exact enrolled MR address. Historical Raw readback can include retired devices."""
+    """Resolve an exact enrolled MR address, including old endpoints for historical readback."""
+    from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+
     if type(site) is not _ReadOnlySite or type(target) is not IntegerMrMeshTarget or not site.active() or target.site_id != site.site_id:
         raise PermissionError("MR Mesh-Link site scope is not active")
     key = target.source
     with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("BEGIN")
         address = db.execute(
             """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
                WHERE d.device_id=? AND d.kind='mr' AND (d.retired=0 OR ?) AND a.address_id=? AND a.role=?
@@ -53,8 +56,8 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *,
             (target.device_id, allow_retired, target.address_id, target.role, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
-    if address is None:
-        raise PermissionError("MR Mesh-Link approved address or source scope changed")
+        if address is None or (not allow_retired and management_address_is_closed(db, target.address_id)):
+            raise PermissionError("MR Mesh-Link approved address or source scope changed")
     return address[0]
 
 
@@ -301,12 +304,14 @@ def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256, *, recov
 
 def read_native_mr_mesh_current(site, *, device_id, address_id, role, source_id, generation_id):
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_exact_table
+    from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 
     device_id, address_id, source_id, generation_id = map(require_id, (device_id, address_id, source_id, generation_id))
     if role not in {"PRIMARY", "BACKUP"} or not site.active():
         raise ValueError("MR Mesh-Link Current requires an exact active target")
     with site.transaction_guard(), closing(site._open("static")) as static, closing(site._open("dynamic")) as dynamic:
         static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("BEGIN")
         enrolled = static.execute(
             """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
                JOIN source_device_bindings b ON b.device_id=d.device_id
@@ -315,7 +320,7 @@ def read_native_mr_mesh_current(site, *, device_id, address_id, role, source_id,
                  AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
                LIMIT 2""", (device_id, address_id, role, source_id, generation_id),
         ).fetchall()
-        if enrolled != [(1,)]:
+        if enrolled != [(1,)] or management_address_is_closed(static, address_id):
             raise PermissionError("MR Mesh-Link Current target or source generation is no longer enrolled")
         if dynamic.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
             (site.site_id, "dynamic", _SCHEMA_VERSION),

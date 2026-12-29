@@ -23,6 +23,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     _validate_scope,
     _verify_collection_schema,
 )
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 
 _OPERATION = "MR_MESH_LINK"
 ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR = "OWNER_EXITED_BEFORE_DISPATCH"
@@ -152,11 +153,19 @@ def _insert_session(db, *, launch_id, device_id, address_id, role, address, peri
     ).fetchone()[0]
 
 
+def _require_open_address(site, address_id):
+    with closing(site._open("static")) as static:
+        static.execute("BEGIN")
+        if management_address_is_closed(static, address_id):
+            raise PermissionError("Online MR address was closed before admission")
+
+
 def create_online_mr_session(site, *, launch_id, device_id, address_id, role, address, period_seconds):
     _launch(launch_id)
     _validate_target(device_id, address_id, role, address, period_seconds)
     with _tasks_transaction(site) as db:
         _require_schema(db)
+        _require_open_address(site, address_id)
         online_id = _insert_session(db, launch_id=launch_id, device_id=device_id, address_id=address_id,
                                     role=role, address=address, period_seconds=period_seconds)
         return _read_session(db, site, online_id)
@@ -175,6 +184,7 @@ def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds
         if not _group_schema_ready(db):
             db.execute(_GROUP_DDL)
         for position, (device_id, address_id, role, address) in enumerate(targets, start=1):
+            _require_open_address(site, address_id)
             online_id = _insert_session(db, launch_id=launch_id, device_id=device_id, address_id=address_id,
                                         role=role, address=address, period_seconds=period_seconds)
             db.execute(

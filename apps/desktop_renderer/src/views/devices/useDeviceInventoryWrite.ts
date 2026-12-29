@@ -21,9 +21,9 @@ function comparableAddress(value: string | null): string | null {
   return value
 }
 
-export type SwitchAddressRole = 'PRIMARY' | 'BACKUP'
+export type ManagementAddressRole = 'PRIMARY' | 'BACKUP'
 
-export function canonicalSwitchAddress(input: string): string {
+export function canonicalManagementAddress(input: string): string {
   const address = input.trim()
   if (address.includes(':') && /^[0-9a-f:.]+$/i.test(address)) {
     try { return new URL('http://[' + address + ']').hostname.slice(1, -1) } catch { return '' }
@@ -32,12 +32,12 @@ export function canonicalSwitchAddress(input: string): string {
   return octets.length === 4 && octets.every(value => /^(0|[1-9][0-9]{0,2})$/.test(value) && Number(value) <= 255) ? address : ''
 }
 
-export function activeSwitchAddress(detail: InventoryDetail, role: SwitchAddressRole) {
-  if (detail.device.kind !== 'switch' || detail.device.retired
+export function activeManagementAddress(detail: InventoryDetail, role: ManagementAddressRole) {
+  if (!['switch', 'mr'].includes(detail.device.kind) || detail.device.retired
     || detail.addresses.has_more !== false || detail.addresses.next_cursor !== null) return
   const matches = detail.addresses.items.filter(item => item.role === role)
   const address = matches[0]
-  if (matches.length === 1 && address?.address && canonicalSwitchAddress(address.address) === address.address) return address
+  if (matches.length === 1 && address?.address && canonicalManagementAddress(address.address) === address.address) return address
 }
 
 function canonicalOrg(value: string) {
@@ -75,7 +75,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const replacementAllowed = ref(false)
   const primaryAddressChangeAllowed = ref(false)
   const backupAddressChangeAllowed = ref(false)
-  const addressChangeAllowed = (role: SwitchAddressRole) =>
+  const addressChangeAllowed = (role: ManagementAddressRole) =>
     role === 'PRIMARY' ? primaryAddressChangeAllowed.value : backupAddressChangeAllowed.value
   const baselineDevice = ref<{ name: string; kind: string; organization: string }>()
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
@@ -532,13 +532,13 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     }
   }
 
-  async function changeSwitchAddress(previous: InventoryDetail, role: SwitchAddressRole, replacement: string, isCurrent: () => boolean,
+  async function changeManagementAddress(previous: InventoryDetail, role: ManagementAddressRole, replacement: string, isCurrent: () => boolean,
     refreshInventory: () => Promise<boolean>): Promise<{ detail?: InventoryDetail } | undefined> {
     if (!addressChangeAllowed(role) || busy.value || !isCurrent()) return
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
-    const current = activeSwitchAddress(previous, role)
-    if (!current || canonicalSwitchAddress(replacement) !== replacement || !replacement || replacement === current.address) return
+    const current = activeManagementAddress(previous, role)
+    if (!current || canonicalManagementAddress(replacement) !== replacement || !replacement || replacement === current.address) return
     const label = role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 
     busy.value = true
@@ -550,7 +550,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!deviceId || !oldId) throw new Error('设备或' + label + '身份无效')
       if (!await confirm({ type: 'WARNING', title: '变更' + label,
         message: '将「' + previous.device.name + '」的' + label + '从 ' + current.address + ' 改为 ' + replacement + '？',
-        detail: '请先停止该设备的采集及控制台会话。已有历史仍关联原地址，请用新地址配置后续采集。',
+        detail: '请先停止该设备的采集及控制台会话。已有历史仍关联原地址，请用新地址配置后续采集。'
+          + (previous.device.kind === 'mr' ? '当前有效的车辆关联会随同一 MR 换址。' : ''),
         confirmText: '确认变更' })) return
       if (!active(site, launch, stamp) || !isCurrent()) return
       await refreshCapability()
@@ -577,8 +578,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const result = await getIntegerInventoryDetail(site, deviceId, { signal: request.signal })
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(result, site, launch)
-      const saved = activeSwitchAddress(result, role)
-      if (identity(result.device.device_id) !== deviceId || !saved
+      const saved = activeManagementAddress(result, role)
+      if (identity(result.device.device_id) !== deviceId || result.device.kind !== previous.device.kind || !saved
         || identity(saved.address_id) !== newId || saved.address !== replacement
         || result.addresses.items.length !== previous.addresses.items.length
         || result.addresses.items.some(item => identity(item.address_id) === oldId)
@@ -603,6 +604,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         ElMessage.warning('新地址已在当前或历史台账中登记，请核对后重新选择。')
       } else if (failure.status === 409 && /^drain |^stop and drain |requires confirmed .*drain/.test(failure.originalMessage)) {
         ElMessage.warning('请停止相关采集计划及控制台会话，等待任务结束后刷新核对。')
+      } else if (failure.status === 409 && failure.originalMessage.startsWith('resolve future or conflicting vehicle assignments')) {
+        ElMessage.warning('原 MR 地址有未来或冲突的车辆关联，请先在基础资料核对。')
       } else if (failure.status === 409 && failure.originalMessage.includes('enrolled local collector source endpoint')) {
         ElMessage.warning('原地址是已配置的本机采集源，请先调整采集源。')
       } else {
@@ -774,5 +777,5 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, replaceRetired, replacementAllowed, changeSwitchAddress, addressChangeAllowed, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
+  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, replaceRetired, replacementAllowed, changeManagementAddress, addressChangeAllowed, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }

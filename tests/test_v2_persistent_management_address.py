@@ -49,12 +49,153 @@ from test_v2_runtime_metadata_write import admitted as runtime_fixture
 admitted = runtime_fixture
 
 
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_native_mr_address_change_preserves_vehicle_and_exact_history(admitted, monkeypatch, role):
+    from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.backend import v2_product_local_source
+    from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
+    from netconsole.repositories.v2_online_mr_sessions import create_online_mr_session, finish_online_mr_session
+
+    owner = admitted.owner
+    old_ip = "192.0.2.71"
+    other_role = "BACKUP" if role == "PRIMARY" else "PRIMARY"
+    other_ip = "192.0.2.72"
+    new_ip = "192.0.2.73"
+    changed_at = 1_800_000_000_000_000_001
+    successor_start = "2027-01-15T08:00:00.000Z"
+    predecessor_end = "2027-01-15T08:00:00.001Z"
+    start = "2026-12-01T00:00:00.000Z"
+    monkeypatch.setattr(addresses, "time_ns", lambda: changed_at)
+
+    def prepare(site):
+        vehicle = site.register_vehicle("Train-MR")
+        device = site.register_device("Train MR", kind="mr")
+        old_id = site.register_management_address(device, role, old_ip)
+        other_id = site.register_management_address(device, other_role, other_ip)
+        with closing(site._open("static", writable=True)) as db, db:
+            _create_vehicle_assignment_schema(db)
+        return vehicle, device, old_id, other_id
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        vehicle, device, old_id, other_id = session.mutate(prepare)
+
+    monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, 1)
+    target = owner.allocate_target(device, old_id, "MR_MESH_LINK")
+    raw_bytes = b"synthetic MR command with no parseable observations"
+    received_ns = changed_at - 1
+    with owner.hold_site() as (site, root, held):
+        source_scope = {"source_id": target.source_id, "generation_id": target.generation_id}
+        online = create_online_mr_session(site, launch_id=owner.launch_id, device_id=device, address_id=old_id,
+                                          role=role, address=old_ip, period_seconds=30)
+        task = admit_collection_task(site, operation="MR_MESH_LINK", session_id=None, device_id=device,
+                                     address_id=old_id, role=role, admitted_at_ns=received_ns - 1, **source_scope)
+        transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+        domain, kind, command, _ = mr_command_contract(task.operation)
+        locator = f"{domain}/session-{task.session_id}/1.raw"
+        path = site.directory / "raw" / locator
+        path.parent.mkdir(parents=True)
+        path.write_bytes(raw_bytes)
+        receipt_path = path.with_suffix(".receipt")
+        receipt = json.dumps({
+            "kind": kind, "schema": 1,
+            "target": {"site_id": 8, "device_id": device, "address_id": old_id, "role": role,
+                       "source": source_scope | {"local_device_id": target.local_device_id}},
+            "address": old_ip, "task_id": task.task_id, "session_id": task.session_id, "sequence": 1,
+            "command": command, "received_ns": received_ns, "size": len(raw_bytes),
+            "raw_sha256": sha256(raw_bytes).hexdigest(),
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        receipt_path.write_bytes(receipt)
+        digest = sha256(receipt).hexdigest()
+        finish_collection_task(
+            site, task, outcome="RAW_ONLY", fact_count=None, raw_receipt_sha256=digest, raw_locator=locator,
+            raw_file_id=_pin_raw_object(root, path, held)[1], receipt_file_id=_pin_raw_object(root, receipt_path, held)[1],
+            observed_at_ns=received_ns,
+        )
+
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    rail = "/api/v2/integer/catalog/rail-base-data"
+    device_path = f"/api/v2/integer/catalog/devices/{device}"
+    field = role.lower() + "_address"
+    payload = {f"expected_{field}_id": str(old_id), f"expected_{field}": old_ip, f"replacement_{field}": new_ip}
+    assignment_request = {"vehicle_id": str(vehicle), "device_id": str(device), "address_id": str(old_id),
+                          "role": role, "expected_address": old_ip, "effective_from": start}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assigned = client.post(rail + "/vehicle-assignments", params=scope, headers=headers, json=assignment_request)
+        assert assigned.status_code == 200, assigned.text
+        old_assignment = assigned.json()["vehicle_assignments"][0]
+        path = device_path + f"/change-{role.lower()}-address"
+        blocked = client.post(path, params=scope, headers=headers, json=payload)
+        assert blocked.status_code == 409 and "Online MR" in blocked.json()["detail"], blocked.text
+        with owner.hold_site() as (site, _, __):
+            finish_online_mr_session(site, online, launch_id=owner.launch_id, state="STOPPED")
+        conflict = client.post(path, params=scope, headers=headers, json=payload | {f"replacement_{field}": other_ip})
+        assert conflict.status_code == 409 and "already belongs" in conflict.json()["detail"], conflict.text
+        saved = client.post(path, params=scope, headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["device_id"] == device
+        new_id = saved.json()["address_id"]
+        assert new_id not in {old_id, other_id}
+        retried = client.post(path, params=scope, headers=headers, json=payload)
+        assert retried.json() == saved.json()
+        stale = client.post(rail + "/vehicle-assignments", params=scope, headers=headers,
+                            json=assignment_request | {"effective_from": predecessor_end})
+        assert stale.status_code == 409, stale.text
+        invalid_end = client.put(rail + f"/vehicle-assignments/{old_assignment['assignment_id']}", params=scope,
+                                 headers=headers, json={"expected_effective_until": predecessor_end,
+                                                        "effective_until": "2027-01-15T08:00:00.002Z"})
+        assert invalid_end.status_code == 409, invalid_end.text
+        with owner.hold_site() as (site, _, __):
+            with pytest.raises(PermissionError, match="address was closed"):
+                create_online_mr_session(site, launch_id=owner.launch_id, device_id=device, address_id=old_id,
+                                         role=role, address=old_ip, period_seconds=30)
+
+    reopened = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        scope["requested_launch_id"] = reopened.launch_id
+        record = client.get(rail, params=scope, headers=headers)
+        assert record.status_code == 200, record.text
+        assert {(row["address_id"], row["role"], row["address"]) for row in record.json()["mr_addresses"]} == {
+            (new_id, role, new_ip), (other_id, other_role, other_ip),
+        }
+        old, new = record.json()["vehicle_assignments"]
+        assert old == old_assignment | {"effective_until": predecessor_end}
+        assert new == old_assignment | {"assignment_id": new["assignment_id"], "address_id": new_id,
+                                        "address": new_ip, "effective_from": successor_start}
+        old_address = client.get(device_path + "/management-address-history", params=scope, headers=headers)
+        assert old_address.status_code == 200, old_address.text
+        assert old_address.json()["items"] == [{"address_id": old_id, "role": role, "address": old_ip,
+                                                "opened_at_ns": None, "closed_at_ns": str(changed_at)}]
+        history = "/api/v2/integer/history-index/mr-mesh"
+        history_scope = scope | {"device_id": str(device), "address_id": str(old_id), "role": role}
+        result = client.get(history + "/archive", params=history_scope | {
+            "from_ns": str(received_ns), "before_ns": str(changed_at),
+        }, headers=headers)
+        assert result.status_code == 200, result.text
+        archived, = result.json()["items"]
+        assert archived["task_id"] == task.task_id and archived["outcome"] == "RAW_ONLY"
+        raw = client.get(f"{history}/{task.task_id}/result/raw", params=history_scope | {
+            "session_id": str(task.session_id), "receipt_sha256": digest,
+        }, headers=headers)
+        assert raw.status_code == 200 and raw.content == raw_bytes, raw.text
+        assert raw.headers["x-netconsole-raw-receipt-sha256"] == digest
+        assert client.get(history + "/latest", params=history_scope, headers=headers).status_code == 403
+        latest = client.get(history + "/latest", params=history_scope | {"address_id": str(new_id)}, headers=headers)
+        assert latest.status_code == 200 and latest.json()["command"] is None, latest.text
+
+
 def _change(admitted, *, role="PRIMARY", old_id=1, old_ip="192.0.2.1", new_ip="192.0.2.2", approve=True):
     owner = admitted.owner
-    change = (addresses.change_switch_primary_address if role == "PRIMARY"
-              else partial(addresses.change_switch_management_address, role=role))
     operation = partial(
-        change, device_id=admitted.device,
+        addresses.change_management_address, device_id=admitted.device, role=role,
         expected_address_id=old_id, expected_address=old_ip, replacement_address=new_ip,
     )
     with owner.metadata_writer().open(runtime=owner) as session:

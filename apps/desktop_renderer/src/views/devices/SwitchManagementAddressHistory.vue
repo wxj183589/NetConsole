@@ -7,7 +7,7 @@ import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
-const props = defineProps<{ siteId: string; launchId: string; deviceId: string }>()
+const props = defineProps<{ siteId: string; launchId: string; deviceId: string; deviceKind: string }>()
 const expanded = ref(false)
 const loading = ref(false)
 const error = ref(false)
@@ -30,7 +30,7 @@ function reset() {
   cursor.value = null
   requestedBefore = null
 }
-watch(() => [props.siteId, props.launchId, props.deviceId], reset, { flush: 'sync' })
+watch(() => [props.siteId, props.launchId, props.deviceId, props.deviceKind], reset, { flush: 'sync' })
 onBeforeUnmount(reset)
 
 function formatTime(value: string | null): string {
@@ -112,12 +112,19 @@ function toggle() {
       <el-button v-if="next !== null" link :disabled="loading" @click="load(next)">下一页历史地址</el-button>
       <section v-if="selected && !error" :key="String(selected.address_id)">
         <div>地址 ID {{ selected.address_id }} · 启用时间 {{ formatTime(selected.opened_at_ns) }}</div>
-        <V2CollectionHistoryPanel :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
-          :address-id="selected.address_id" :address-role="selected.role" operation="SWITCH_LLDP"
-          persisted-switch-lldp lock-switch-address />
-        <V2CollectionHistoryPanel :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
-          :address-id="selected.address_id" :address-role="selected.role" operation="SWITCH_PORT_INVENTORY"
-          persisted-switch-ports lock-switch-address />
+        <template v-if="deviceKind === 'switch'">
+          <V2CollectionHistoryPanel :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="selected.address_id" :address-role="selected.role" operation="SWITCH_LLDP"
+            persisted-switch-lldp lock-switch-address />
+          <V2CollectionHistoryPanel :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="selected.address_id" :address-role="selected.role" operation="SWITCH_PORT_INVENTORY"
+            persisted-switch-ports lock-switch-address />
+        </template>
+        <template v-else-if="deviceKind === 'mr'">
+          <V2CollectionHistoryPanel v-for="operation in (['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)"
+            :key="operation" :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="selected.address_id" :address-role="selected.role" :operation="operation" />
+        </template>
       </section>
     </template>
   </div>

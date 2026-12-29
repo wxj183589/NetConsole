@@ -556,6 +556,22 @@ describe('mature persistent inventory', () => {
   const oldAddressPage = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 8, launch_id: launch,
     device_id: highId, items: [oldAddressEntry], next_cursor: null }
 
+  it('opens MR history actions against the closed address from the same device detail', async () => {
+    const mr = { ...device, kind: 'mr' }
+    m.list.mockResolvedValue(page([mr]))
+    m.detail.mockResolvedValue({ ...(await m.detail()), device: mr })
+    m.addressHistory.mockReset().mockResolvedValue(oldAddressPage)
+    const wrapper = open(false, false, false, true); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+    const history = wrapper.get('.closed-address-history')
+    await history.get('[data-testid="switch-closed-address-' + oldAddressId + '"]').trigger('click'); await flushPromises()
+    expect(history.findAll('[data-testid="native-mr-archive-history"]')).toHaveLength(3)
+    expect(history.findAll('[data-testid="native-mr-archive-export"]')).toHaveLength(3)
+    expect(history.find('[data-testid="switch-port-history-selected"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('opens history and exact Raw for the old endpoint from the same switch detail', async () => {
     m.addressHistory.mockReset().mockResolvedValue(oldAddressPage)
     m.persistedHistory.mockResolvedValue({ site_id: '8', launch_id: launch, next_cursor: null, unknown_time_count: 0,
@@ -2172,7 +2188,7 @@ describe('mature inventory write authorization', () => {
     if (reason === 'missing permission') m.ready.mockResolvedValue(ready)
     if (reason === 'different launch') m.ready.mockResolvedValue({ ...primaryAddressCapability, launch_id: 'b'.repeat(32) })
     if (reason === 'retired switch') m.detail.mockResolvedValue({ ...original, device: { ...device, retired: true } })
-    if (reason === 'non-switch') m.detail.mockResolvedValue({ ...original, device: { ...device, kind: 'mr' } })
+    if (reason === 'non-switch') m.detail.mockResolvedValue({ ...original, device: { ...device, kind: 'other' } })
     if (reason === 'missing primary') m.detail.mockResolvedValue({ ...original, addresses: { ...original.addresses, items: [] } })
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
@@ -2181,8 +2197,9 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it('changes the selected switch primary only after confirmation and exact independent readback', async () => {
-    const { successor } = primaryAddressFixture()
+  it.each(['switch', 'mr'])('changes the selected %s primary only after confirmation and exact independent readback', async kind => {
+    const { original, successor } = primaryAddressFixture()
+    m.detail.mockResolvedValue({ ...original, device: { ...original.device, kind } })
     const wrapper = await openPrimaryAddressChange()
     expect(wrapper.get('.primary-address-current').text()).toBe(device.primary_address)
     m.confirm.mockResolvedValueOnce(false)
@@ -2190,8 +2207,8 @@ describe('mature inventory write authorization', () => {
     expect(m.changePrimaryAddress).not.toHaveBeenCalled()
     expect(m.confirm.mock.lastCall?.[0].message).toContain(device.primary_address)
     expect(m.confirm.mock.lastCall?.[0].message).toContain(newPrimary)
-    m.detail.mockResolvedValueOnce(successor)
-    m.list.mockResolvedValueOnce(page([successor.device]))
+    m.detail.mockResolvedValueOnce({ ...successor, device: { ...successor.device, kind } })
+    m.list.mockResolvedValueOnce(page([{ ...successor.device, kind }]))
     await wrapper.get(submitPrimaryButton).trigger('click'); await flushPromises()
     expect(m.changePrimaryAddress).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
       expected_primary_address_id: originalPrimaryId,

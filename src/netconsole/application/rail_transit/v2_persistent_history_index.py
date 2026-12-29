@@ -1,6 +1,6 @@
 """Independent closed-site metadata read; no collection, Raw or full detail grant."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 from types import SimpleNamespace
@@ -14,11 +14,11 @@ from netconsole.core.v2_history_index_scope import HistoryIndexSelection
 from netconsole.application.rail_transit.v2_persistent_heartbeat import (
     FPING_OUTPUT_LIMIT, _RECEIPT_LIMIT, _project, _receipt,
 )
-from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding, read_imported_heartbeat_binding
 from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_history_index import read_history_index
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 
@@ -84,17 +84,15 @@ def read_enrolled_history_index(site, selection, *, after=None, limit=32):
     return read_history_index(site, selection, after=after, limit=limit)
 
 
-def _require_enrolled_history_target(site, device_id, address_id, role):
-    catalog = IntegerCatalog(site)
-    detail = catalog.get_device(
-        device_id, after_address_id=address_id - 1 or None, limit=1,
-    )
-    if (
-        detail is None or detail.device.device_id != device_id
-        or len(detail.addresses.items) != 1
-        or (detail.addresses.items[0].address_id, detail.addresses.items[0].role)
-        != (address_id, role)
-    ):
+def _require_enrolled_history_target(site, device_id, address_id, role, *, current_only=False):
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        active = active_management_address_filter(db) if current_only else ""
+        found = db.execute(
+            "SELECT 1 FROM management_addresses a WHERE a.device_id=? AND a.address_id=? AND a.role=?" + active,
+            (device_id, address_id, role),
+        ).fetchone()
+    if found is None:
         raise PermissionError("selected History address is not registered for this enrolled device and role")
 
 
