@@ -8,10 +8,11 @@ import type {
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), heartbeatRaw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
 
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history, getVehicleOnlineMrRounds: requests.rounds }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
+vi.mock('../../api/v2IntegerHistoryIndex', () => ({ getEnrolledHeartbeatRawEvidence: requests.heartbeatRaw }))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistoryRawEvidence: requests.raw,
   getV2PersistedTaskRawEvidence: requests.taskRaw,
@@ -363,8 +364,14 @@ it('expands all verified switch observations with the exact capture context and 
 
 it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)('reads %s Raw through the selected evidence route and displays its payload', async (kind) => {
   const isMr = kind !== 'QUICK_PING' && kind !== 'HEARTBEAT'
-  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '31'))
-  requests.raw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
+  const pageFor = (query: NativeVehicleHistoryQuery) => {
+    const page = historyPage(query, '31')
+    if (kind === 'HEARTBEAT') page.received_from = new Date(Date.parse(query.receivedFrom) + 1_000).toISOString()
+    return page
+  }
+  requests.history.mockImplementation(pageFor)
+  requests.raw.mockRejectedValue(new Error('live collection readback requires an exact finite owner Task'))
+  requests.heartbeatRaw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
   requests.quickPingRaw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
   requests.mrRaw.mockResolvedValue(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]))
 
@@ -379,7 +386,9 @@ it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'M
     await flushPromises()
 
     const [query] = requests.history.mock.calls[0]!
-    const reference = historyPage(query, '31').items[0]!.raw_ref
+    const page = pageFor(query)
+    const item = page.items[0]!
+    const reference = item.raw_ref
     const receipt = reference.receipt_sha256
     if (isMr) {
       expect(requests.mrRaw).toHaveBeenCalledExactlyOnceWith({ ...binding, deviceId: '21', addressId: '23', role: 'PRIMARY',
@@ -387,14 +396,43 @@ it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'M
       expect(wrapper.text()).toContain('中文')
     } else {
       if (kind === 'QUICK_PING') expect(requests.quickPingRaw).toHaveBeenCalledExactlyOnceWith(binding, reference, expect.any(AbortSignal))
-      else expect(requests.raw).toHaveBeenCalledExactlyOnceWith(binding, '31', receipt, expect.any(AbortSignal))
+      else expect(requests.heartbeatRaw).toHaveBeenCalledExactlyOnceWith({ ...binding, kind: 'HEARTBEAT',
+        deviceId: '21', addressId: '23', role: 'PRIMARY', from: page.received_from, before: page.received_before,
+        collectionId: '32' }, { run_id: '32', sequence: 5, session_id: null, task_id: null, capture_launch_id: null,
+        source_id: '5', generation_id: '6', device_id: '21', address_id: '23', role: 'PRIMARY',
+        received_at: item.received_at, received_utc: item.received_utc,
+        vehicle_location: { status: 'MATCHED', vehicle_id: '71', fleet_code: 'T-071' },
+      }, receipt, expect.any(AbortSignal))
       expect(wrapper.text()).toContain('{"evidence":"verified"}')
     }
     expect(requests.quickPingRaw).toHaveBeenCalledTimes(kind === 'QUICK_PING' ? 1 : 0)
-    expect(requests.raw).toHaveBeenCalledTimes(kind === 'HEARTBEAT' ? 1 : 0)
+    expect(requests.raw).not.toHaveBeenCalled()
+    expect(requests.heartbeatRaw).toHaveBeenCalledTimes(kind === 'HEARTBEAT' ? 1 : 0)
     expect(requests.mrRaw).toHaveBeenCalledTimes(isMr ? 1 : 0)
     expect(wrapper.find('[data-testid="native-vehicle-history-save-raw"]').exists()).toBe(isMr)
     expect(wrapper.text()).toContain('task 31')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('retains a machine-return Heartbeat fact without offering native Raw replay', async () => {
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
+    const page = historyPage(query, '31')
+    page.items[0]!.fact.origin = 'MACHINE_RETURN'
+    return page
+  })
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('HEARTBEAT')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="vehicle-history-row"]').text()).toContain('31 ·')
+    expect(wrapper.find('[data-testid="native-vehicle-history-read-raw"]').exists()).toBe(false)
+    expect(requests.heartbeatRaw).not.toHaveBeenCalled()
+    expect(requests.raw).not.toHaveBeenCalled()
   } finally {
     wrapper.unmount()
   }
