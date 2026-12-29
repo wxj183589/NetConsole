@@ -28,6 +28,7 @@ import {
   previewConfigSaveForce,
 } from './persistent-catalog-launch.mjs'
 import { requestDeviceDiagnosticBatch, runDeviceDiagnosticBatch } from '../src/main/device-diagnostic-batch.ts'
+import { runSelectedStaticImport, runStaticCatalogImport } from './persistent-catalog-import-action.mjs'
 
 const flag = '--v2-persistent-catalog'
 
@@ -222,14 +223,13 @@ test('readiness requires existing session header, no-store, exact persistent sco
   } finally { await new Promise(resolve => server.close(resolve)) }
 })
 
-test('selected Static import accepts an uncertain receipt and reports child exit without a receipt', async context => {
+async function withStaticImportWire(context, preview, run) {
   const child = new EventEmitter()
+  const requests = new EventEmitter()
   child.stdin = new EventEmitter()
   child.stdout = new PassThrough()
   const commands = []
-  const preview = { site_id: '2', display_name: 'Synthetic site', filename: 'Static.json', snapshot_schema: 16,
-    snapshot_sha256: 'a'.repeat(64), has_syslog_settings: true, organizations: 3, devices: 1, management_addresses: 0,
-    ports: 0, fit_ap_ac: 0, rail_segments: 1, fit_ap_segments: 0, vehicles: 0, fit_ap_segment_assignment_periods: 2 }
+  let approvedSiteId = preview.site_id
   const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
   const server = createServer((req, res) => {
     const first = commands[0]
@@ -244,15 +244,34 @@ test('selected Static import accepts an uncertain receipt and reports child exit
     commands.push(command)
     if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
       site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
-      selected_static_export: true, selected_static_import: true, import_site_id: preview.site_id, import_preview: preview })
+      selected_static_export: true, selected_static_import: true, import_site_id: approvedSiteId, import_preview: preview })
+    else requests.emit('command', command)
   }
   child.stdin.end = () => child.emit('close', 1, null)
 
   const mockedSpawn = context.mock.method(childProcess, 'spawn', () => child)
   syncBuiltinESMExports()
   try {
-    const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
-      pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    const launch = (siteId = preview.site_id) => {
+      approvedSiteId = siteId
+      return launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
+        pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    }
+    await run({ launch, commands, requests, emit, child })
+  } finally {
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+    await new Promise(resolve => server.close(resolve))
+  }
+}
+
+test('selected Static import accepts an uncertain receipt and reports child exit without a receipt', async context => {
+  const preview = { site_id: '2', display_name: 'Synthetic site', filename: 'Static.json', snapshot_schema: 16,
+    snapshot_sha256: 'a'.repeat(64), has_syslog_settings: true, organizations: 3, devices: 1, management_addresses: 0,
+    ports: 0, fit_ap_ac: 0, rail_segments: 1, fit_ap_segments: 0, vehicles: 0, fit_ap_segment_assignment_periods: 2 }
+  await withStaticImportWire(context, preview, async ({ launch, commands, emit, child }) => {
+    const owned = await launch()
     assert.deepEqual(owned.importPreview, preview)
     const approved = owned.importStaticSnapshot()
     const approvalCommand = commands.at(-1)
@@ -286,14 +305,82 @@ test('selected Static import accepts an uncertain receipt and reports child exit
     child.emit('close', 1, null)
     assert.equal(await lost, 'unconfirmed')
     assert.equal((await owned.getBackendStatus()).state, 'failed')
-  } finally {
-    mockedSpawn.mock.restore()
-    syncBuiltinESMExports()
-    child.stdout.end()
-    await new Promise(resolve => server.close(resolve))
-  }
+  })
 })
 
+// Exact private DTO emitted by Python for a canonical Static schema 9 package.
+const vehiclePreview = { site_id: '1', display_name: 'Synthetic performance test', filename: 'synthetic-vehicle.json',
+  snapshot_schema: 9, snapshot_sha256: '6bb0bf2fe3d6ba7558179a79dffaf8754194f3a5564f003a2a33b851b649cc4e',
+  has_syslog_settings: true, organizations: 1, devices: 3, management_addresses: 1, ports: 8,
+  fit_ap_ac: 0, rail_segments: 0, fit_ap_segments: 0, vehicles: 1, vehicle_device_address_assignments: 1 }
+const vehicleStaticFile = 'D:\\Downloads\\synthetic-vehicle.json'
+
+test('schema-9 approved and selected imports confirm the exact preview through the child protocol', async context => {
+  await withStaticImportWire(context, vehiclePreview, async ({ launch, requests, emit }) => {
+    const owned = await launch()
+    const isCurrent = () => true
+    const confirm = async preview => {
+      assert.deepEqual(preview, vehiclePreview)
+      return true
+    }
+    const waitForCommand = () => once(requests, 'command', { signal: AbortSignal.timeout(2000) })
+    const approvedCommand = waitForCommand()
+    const approved = runStaticCatalogImport({ owned, isCurrent, confirm })
+    const [approval] = await Promise.race([approvedCommand, approved.then(result => assert.fail('Approved command missing: ' + result))])
+    assert.deepEqual(approval, { command: 'import-static', site_id: 8, launch_id: owned.launchId, request_id: approval.request_id })
+    emit({ event: 'static-import', request_id: approval.request_id, status: 'imported' })
+    assert.equal(await approved, 'imported')
+
+    const selectionCommand = waitForCommand()
+    const selected = runSelectedStaticImport({ owned, isCurrent, confirm,
+      choose: async () => ({ canceled: false, filePaths: [vehicleStaticFile] }) })
+    const stoppedBeforeApply = selected.then(result => assert.fail('Selected command missing: ' + result))
+    const [selection] = await Promise.race([selectionCommand, stoppedBeforeApply])
+    assert.deepEqual(selection, { command: 'preview-selected-static', site_id: 8, launch_id: owned.launchId,
+      request_id: selection.request_id, path: vehicleStaticFile })
+    const applyCommand = waitForCommand()
+    emit({ event: 'static-selected-preview', request_id: selection.request_id, status: 'preview',
+      preview_id: selection.request_id, preview: vehiclePreview })
+    const [apply] = await Promise.race([applyCommand, stoppedBeforeApply])
+    assert.deepEqual(apply, { command: 'import-selected-static', site_id: 8, launch_id: owned.launchId,
+      request_id: apply.request_id, preview_id: selection.request_id })
+    emit({ event: 'static-selected-import', request_id: apply.request_id, status: 'imported' })
+    assert.equal(await selected, 'imported')
+  })
+})
+
+test('schema-9 child protocol rejects mismatched sites and malformed import receipts', async context => {
+  await withStaticImportWire(context, vehiclePreview, async ({ launch, commands }) => {
+    await assert.rejects(launch('3'))
+    assert.equal(commands.some(command => command.command === 'import-static'), false)
+  })
+  await withStaticImportWire(context, vehiclePreview, async ({ launch, commands, emit, child }) => {
+    const owned = await launch()
+    const selected = owned.previewSelectedStatic(vehicleStaticFile)
+    const request = commands.at(-1)
+    emit({ event: 'static-selected-preview', request_id: request.request_id, status: 'preview',
+      preview_id: request.request_id, preview: { ...vehiclePreview, site_id: owned.siteId } })
+    assert.equal((await owned.getBackendStatus()).state, 'failed')
+    child.emit('exit', 1, null)
+    assert.equal(await selected, 'unconfirmed')
+    assert.equal(commands.some(command => command.command === 'import-selected-static'), false)
+  })
+  for (const [issue, action, event] of [
+    ['extra', 'importStaticSnapshot', 'static-import'],
+    ['wrong-request', 'importSelectedStatic', 'static-selected-import'],
+  ]) {
+    await withStaticImportWire(context, vehiclePreview, async ({ launch, commands, emit, child }) => {
+      const owned = await launch()
+      const reply = owned[action]('b'.repeat(32))
+      const requestId = commands.at(-1).request_id
+      const receipt = issue === 'extra' ? { request_id: requestId, site_id: '2' } : { request_id: 'f'.repeat(32) }
+      emit({ event, status: 'imported', ...receipt })
+      assert.equal((await owned.getBackendStatus()).state, 'failed')
+      child.emit('exit', 1, null)
+      assert.equal(await reply, 'unconfirmed')
+    })
+  }
+})
 
 test('FIT-AP preparation and cancellation timeouts require exact private drain proof', { timeout: 6000 }, async context => {
   const child = new EventEmitter()
