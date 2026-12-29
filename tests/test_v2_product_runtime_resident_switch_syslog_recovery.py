@@ -11,8 +11,55 @@ from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
 from test_v2_product_runtime_resident_switch import (  # noqa: F401
     _configure_resident_syslog, _events, _ground_requests, _origin_progress, _receive_resident_syslog, _wait,
     cold_switch_launch, enrolled_fit_ap, ordinary, saved_switch_runtime, saved_switch_ac_runtime,
-    switch_mr_runtime, switch_runtime,
+    saved_switch_syslog_runtime, switch_mr_runtime, switch_runtime,
 )
+
+
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [False], indirect=True)
+@pytest.mark.parametrize("missing_close", [False, True], ids=["archived", "missing-close"])
+def test_exact_syslog_stop_fences_initial_pending_switch_plan(
+    saved_switch_syslog_runtime, cold_switch_launch, monkeypatch, missing_close,
+):
+    f, guard, owners, payload, config, _, _ = saved_switch_syslog_runtime
+    append = ProductRuntimeAdmission.append_resident_plan_event
+
+    def interrupt_activation(runtime, action, **kwargs):
+        if action == "ACTIVE":
+            raise OSError("synthetic failure before initial activation")
+        return append(runtime, action, **kwargs)
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "append_resident_plan_event", interrupt_activation)
+    message = b"<34>Dec 22 12:00:00 initial-pending-syslog"
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, call):
+        assert call("POST", "/start", json=payload).status_code == 202
+        _wait(lambda: call("GET", "/status").json()["cycle"], lambda cycle: cycle["state"] == "FAILED")
+        _receive_resident_syslog(call, config, message)
+        owner, = [row for row in call("GET", "/tasks").json()["other_runs"] if row["owner"] == "syslog"]
+        run_id = owner["run_id"]
+        pending = f.runtime.read_resident_plan_intent()
+        assert pending.action == "START_PENDING"
+        stopped = call("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": run_id})
+        assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
+        fence = f.runtime.read_resident_plan_intent()
+        assert (fence.action, fence.previous_sha256) == ("STOP_REQUESTED", pending.record_sha256)
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    old_tasks = synthetic_syslog_task_rows(f.site.directory)
+    cold, cold_owners = cold_switch_launch()
+    if missing_close:
+        control = cold._selection.location.directory
+        (control / f"syslog-runtime-site-{f.site.site_id}-run-{run_id}-{f.launch}-closed.proof").unlink()
+    with _ground_requests(cold, guard, owners=cold_owners) as (_, call):
+        assert cold.read_resident_plan_intent() == fence
+        assert call("GET", "/status").json()["owners"]["syslog"]["state"] == "NOT_STARTED"
+        if missing_close:
+            stopped = call("POST", "/stop")
+            assert stopped.status_code == 202 and stopped.json()["state"] == "DRAIN_PENDING"
+        else:
+            _wait(lambda: call("POST", "/stop"), lambda response: response.status_code == 200)
+    assert cold.read_resident_plan_intent() == (fence if missing_close else None)
+    assert guard.connections == [] and synthetic_syslog_task_rows(f.site.directory) == old_tasks
+    assert_synthetic_syslog_raw_hashes(f.site.directory, [message], expected_runs=1)
 
 
 @pytest.mark.parametrize(("configuration", "gap"), [

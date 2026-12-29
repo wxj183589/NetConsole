@@ -654,6 +654,9 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
 ):
     f, guard, owners, payload, config, ac_owner, ac_connections = saved_switch_syslog_runtime
     if gap == "legacy-listener":
+        from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
+
+        monkeypatch.setattr(resident_plan, "bind_resident_pending_syslog", lambda *_: None)
         append = ProductRuntimeAdmission.append_resident_plan_event
 
         def publish_without_listener(runtime, action, **kwargs):
