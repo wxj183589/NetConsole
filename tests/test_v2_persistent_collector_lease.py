@@ -1773,6 +1773,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
 
     from netconsole.backend import v2_product_local_source as source_profile
+    from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
     from netconsole.storage import v2_catalog_operator_receipt as controls
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
     control = tmp_path / "synthetic-operator-control"
@@ -1783,6 +1784,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
                               volume_id=enrollment.approved_root_volume_id, file_id="c"*32,canonical_root=control)
     monkeypatch.setattr(source_profile, "_protected_profile", protected)
+    monkeypatch.setattr(resident_plan, "_protected_profile", protected)
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
