@@ -1058,36 +1058,60 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("claim_failure", [None, "before_publication", "after_publication"],
-                         ids=["active-publication-failure", "claim-before-publication", "claim-readback-failure"])
-def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(monkeypatch, tmp_path, enrolled, claim_failure):
+@pytest.mark.parametrize(("claim_failure", "with_mr"), [
+    pytest.param(None, False, id="active-publication-failure"),
+    pytest.param("before_publication", False, id="claim-before-publication"),
+    pytest.param("after_publication", False, id="claim-readback-failure"),
+    pytest.param("before_publication", True, id="mr-claim-before-publication"),
+    pytest.param("after_publication", True, id="mr-claim-readback-failure"),
+])
+def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(
+    monkeypatch, tmp_path, enrolled, claim_failure, with_mr,
+):
     import sqlite3
     from collections import Counter
     from contextlib import closing, contextmanager
 
     from netconsole.application.rail_transit import (
         v2_persistent_heartbeat_desktop as heartbeat,
+        v2_persistent_mr_mesh_link as mesh,
         v2_persistent_quick_ping_facts as qp_facts,
         v2_persistent_quick_ping_native as qp_native,
         v2_persistent_quick_ping_raw as qp_raw,
         v2_persistent_quick_ping_raw_provision as qp_provision,
         v2_persistent_quick_ping_runner as qp_runner,
     )
-    from netconsole.backend import electron_integer_quick_ping as qp_desktop, v2_product_native_launch as native
+    from netconsole.backend import (
+        electron_integer_quick_ping as qp_desktop,
+        v2_product_mr_mesh_approval as approvals,
+        v2_product_mr_mesh_dispatch as dispatch,
+        v2_product_native_launch as native,
+        v2_product_ssh_credentials as local_ssh,
+    )
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
     from netconsole.storage import v2_host_operator_approval as grants
     from test_v2_persistent_collector_lease import _RAW_TIME
-    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
     from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
     from test_v2_product_heartbeat_approval import _Child
     from test_v2_product_native_launch import launch_record, stage
 
+    if with_mr:
+        def seed(directory):
+            seed_runtime_heartbeat_catalog(directory)
+            with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+                db.execute("UPDATE devices SET kind='mr' WHERE device_id=33")
+
+        monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog", seed)
     owned, leaf, control, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
     )
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment, qp_facts, qp_raw, qp_runner, qp_provision):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
-    for module in (raw, evidence, qp_raw, qp_provision, resident_plan, native):
+    for module in (raw, evidence, qp_raw, qp_provision, runtime, resident_plan, native):
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     for module in (grants, evidence, syslog_runtime_history):
         monkeypatch.setattr(module, "_protected_profile", protected)
@@ -1125,26 +1149,61 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
 
     monkeypatch.setattr(qp_native, "_spawn_desktop", lambda target, *_args: QuickChild(target))
     monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    if with_mr:
+        for module in (mesh, approvals, dispatch):
+            monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+        monkeypatch.setattr(mesh, "runtime_mode", lambda: mesh.RuntimeMode.DESKTOP)
+        monkeypatch.setattr(local_ssh, "_protected_profile", protected)
+        monkeypatch.setattr(local_ssh, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        monkeypatch.setattr(local_ssh, "protect_windows_data", lambda data, entropy: data[::-1])
+        monkeypatch.setattr(local_ssh, "unprotect_windows_data", lambda data, entropy: data[::-1])
+        publish = dispatch._publish_approved_empty_pair
+        monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+            *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+        ))
+
+        @contextmanager
+        def ssh_session(slot, *, credential_provider, budget, sample, stop):
+            assert credential_provider(slot).slot == slot
+            assert (slot.target.device_id, slot.target.address_id) == (33, 23)
+
+            def send_command(command, **_kwargs):
+                assert command == MR_MESH_COMMAND
+                calls["mr_mesh_link"] += 1
+                return _RESPONSE.decode()
+
+            yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+
+        monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", ssh_session)
+
     start_target = {"device_id": "11", "address_id": "22"}
     plan = {"quick_ping_targets": [start_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
-            "syslog": True, "period_seconds": 1 if claim_failure else 3600}
+            "mr_mesh_targets": [{"device_id": "33", "address_id": "23"}] if with_mr else [],
+            "syslog": True, "period_seconds": 1 if claim_failure and not with_mr else 3600}
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     headers = {"x-netconsole-session": "a" * 32}
     base = "/api/v2/integer/"
     ground = base + "unattended/"
 
+    budget = ResourceBudget()
+
     @contextmanager
     def open_product(admission):
+        owners = {"MR_MESH_LINK": ProductRuntimeMeshCoordinator(
+            admission, "MR_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )} if with_mr else None
         with catalog.open_v2_persistent_catalog(
             admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
             runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment,
+            runtime_finite_owners=owners,
         ) as app, TestClient(app) as client:
             scope = {"site_id": str(admission.enrollment.site_id), "launch_id": admission.launch_id}
 
-            def http(method, path, expected=200, **kwargs):
-                response = client.request(method, path, params=scope, headers=headers, **kwargs)
+            def http(method, path, expected=200, *, raw_params=None, **kwargs):
+                response = client.request(method, path, params=scope if raw_params is None else raw_params,
+                                          headers=headers, **kwargs)
                 assert response.status_code == expected, response.text
-                return response.json()
+                return response.json() if raw_params is None else response.content
 
             try:
                 yield app, http
@@ -1166,7 +1225,11 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
 
     def persisted_tasks():
         with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
-            return db.execute("SELECT task_id, state FROM tasks ORDER BY task_id").fetchall()
+            return (
+                db.execute("SELECT task_id, state FROM tasks ORDER BY task_id").fetchall(),
+                db.execute("SELECT * FROM mr_online_sessions ORDER BY online_session_id").fetchall(),
+                db.execute("SELECT * FROM mr_online_session_rounds ORDER BY online_session_id, round_number").fetchall(),
+            )
 
     if claim_failure:
         initial_receipt = owned.static_receipt
@@ -1178,9 +1241,18 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         revision = saved["saved_listener"]["revision"]
         http("PUT", ground + "plan", json={"plan": plan, "expected_revision": None, "syslog_revision": revision})
         request = plan | {"syslog_revision": revision}
-        http("POST", ground + "start", 202, json=request)
-        expected_rounds = 2 if claim_failure else 1
-        _wait(lambda: http("GET", ground + "status")["cycle"]["rounds_completed"] >= expected_rounds)
+        if with_mr:
+            local_ssh.ProductSshCredentialStore(owned).save(33, 23, local_ssh.SshConfiguration(22, "fixture", "synthetic"))
+        start = http("POST", ground + "start", 202, json=request)
+        assert all(result["status"] != "UNCONFIRMED" for result in start["start_results"]), start
+        expected_rounds = 2 if claim_failure and not with_mr else 1
+
+        def first_rounds_finished():
+            cycle = http("GET", ground + "status")["cycle"]
+            assert cycle["state"] != "FAILED", cycle["fault"]
+            return cycle["rounds_completed"] >= expected_rounds
+
+        _wait(first_rounds_finished)
         receive(http, first)
         if claim_failure:
             first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
@@ -1190,6 +1262,11 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     original = owned.read_resident_plan_intent()
     assert original.action == "ACTIVE"
     assert all(calls[source] >= expected_rounds for source in ("quick_ping", "heartbeat"))
+    if with_mr:
+        assert calls["mr_mesh_link"] == 1
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            original_mr, = db.execute("""SELECT task_id, session_id, raw_receipt_sha256, raw_locator
+                FROM collection_history_index WHERE operation='MR_MESH_LINK' AND outcome='OBSERVED'""").fetchall()
 
     receipt = owned.static_receipt
     if claim_failure:
@@ -1236,8 +1313,13 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
                 else:
                     assert prior.action == "RECOVERY_CLAIM" and prior.launch_id == interrupted.launch_id
                     assert json.loads(published_path.read_bytes())["previous_sha256"] == original.record_sha256
+                    if with_mr:
+                        assert prior.mr_cycle["targets"] == original.mr_cycle["targets"]
+                        assert prior.mr_cycle["cycle_id"] != original.mr_cycle["cycle_id"]
                 status = http("GET", ground + "status")
                 assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
+                assert status["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+                http("POST", ground + "start", 409, json=request)
                 with monkeypatch.context() as unavailable:
                     def fail_journal_read():
                         raise OSError("fixture stop journal read temporarily unavailable")
@@ -1254,6 +1336,8 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             actions.append("RECOVERY_CLAIM")
         assert [event["action"] for event in events] == [*actions, "STOP_REQUESTED", "REVOKED"]
         assert events[-2]["previous_sha256"] == prior.record_sha256
+        if with_mr:
+            assert events[-2]["mr_cycle"] == events[-1]["mr_cycle"] == prior.mr_cycle
         native.persist_product_native_launch_closed(interrupted._selection, receipt, interrupted.launch_id)
         ticket.rename(control / f"product-native-launch-{interrupted.launch_id}-retired.json")
         reopened = runtime.ProductRuntimeAdmission(owned._selection, receipt, "c" * 32)
@@ -1264,6 +1348,13 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             original_item, original_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(reopened, int(first_task["task_id"]))
             assert original_item.session_id == int(first_task["session_id"])
             assert original_bytes == original_raw[leaf / "raw" / original_item.raw_locator]
+            if with_mr:
+                task_id, session_id, receipt_sha256, raw_locator = original_mr
+                raw_bytes = http("GET", base + f"tasks/history/{task_id}/raw", raw_params={
+                    "site_id": str(reopened.enrollment.site_id), "requested_launch_id": reopened.launch_id,
+                    "session_id": str(session_id), "receipt_sha256": receipt_sha256,
+                })
+                assert raw_bytes == original_raw[leaf / "raw" / raw_locator]
         assert calls == original_calls and persisted_tasks() == original_tasks
         assert {path: path.read_bytes() for path in (leaf / "raw").rglob("*") if path.is_file()} == original_raw
         return
