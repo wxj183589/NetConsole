@@ -8,7 +8,7 @@ from netconsole.repositories.v2_persistent_device_batch import (
     BatchScopeChanged,
     _validate_destination,
 )
-from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids
+from netconsole.repositories.v2_persistent_rail_placement import _has_organization_retirements
 
 _MAX=5000
 
@@ -113,10 +113,17 @@ def close_vehicle_device_address_assignment(site, *, assignment_id: int, expecte
 def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
-        homes=db.execute("""SELECT h.org_id,h.name,h.kind,h.parent_org_id,p.name FROM organizations h
-            LEFT JOIN organizations p ON p.org_id=h.parent_org_id
-            WHERE h.kind IN ('depot','parking_yard') ORDER BY h.org_id LIMIT ?""",(_MAX+1,)).fetchall()
-        stations=db.execute("SELECT s.org_id,s.name,s.parent_org_id,p.name FROM organizations s LEFT JOIN organizations p ON p.org_id=s.parent_org_id WHERE s.kind='station' ORDER BY s.org_id LIMIT ?",(_MAX+1,)).fetchall()
+        active_only = ""
+        if _has_organization_retirements(db):
+            active_only = "AND NOT EXISTS (SELECT 1 FROM organization_retirements r WHERE r.org_id=o.org_id)"
+        homes = db.execute(f"""SELECT o.org_id,o.name,o.kind,o.parent_org_id,p.name FROM organizations o
+            LEFT JOIN organizations p ON p.org_id=o.parent_org_id
+            WHERE o.kind IN ('depot','parking_yard') {active_only}
+            ORDER BY o.org_id LIMIT ?""", (_MAX+1,)).fetchall()
+        stations = db.execute(f"""SELECT o.org_id,o.name,o.parent_org_id,p.name FROM organizations o
+            LEFT JOIN organizations p ON p.org_id=o.parent_org_id
+            WHERE o.kind='station' {active_only}
+            ORDER BY o.org_id LIMIT ?""", (_MAX+1,)).fetchall()
         profile=db.execute("SELECT display_name FROM site_profile WHERE site_id=?",(site.site_id,)).fetchone()
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
         vehicles=db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id LIMIT ?",(_MAX+1,)).fetchall()
@@ -133,8 +140,6 @@ def read_rail_base_data(site):
                 JOIN management_addresses m ON m.address_id=a.address_id AND m.device_id=a.device_id AND m.role=a.role
                 ORDER BY a.assignment_id LIMIT ?""",(_MAX+1,)).fetchall()
         if max(map(len,(homes,stations,segments,vehicles,assignments,mr_addresses)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
-        ids=_active_station_ids(db,tuple(r[0] for r in homes+stations))
-        homes=[r for r in homes if r[0] in ids];stations=[r for r in stations if r[0] in ids]
         names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
         if any(a not in names or b not in names for _,a,b,_ in segments) or any(h is not None and h not in home_names for _,_,h in vehicles):raise ValueError("rail resource references invalid")
     parent_names={r[0]:r[3] for r in stations}

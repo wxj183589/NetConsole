@@ -2,10 +2,12 @@ import csv
 from contextlib import closing
 from io import StringIO
 
+import pytest
 from fastapi.testclient import TestClient
 from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.repositories import v2_persistent_rail_base_data as rail_base
 from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
 
 
@@ -191,6 +193,105 @@ def test_vehicle_assignment_capacity_rejects_before_committing(admitted, monkeyp
     assert (overflow.status_code, current.status_code, persisted) == (400, 200, [row["assignment_id"] for row in before])
     assert "workspace limit exceeded" in overflow.json()["detail"]
     assert current.json()["vehicle_assignments"] == before
+
+
+@pytest.mark.parametrize("retired_kind", ["station", "depot", "parking_yard"])
+def test_rail_base_capacity_uses_active_organizations(admitted, monkeypatch, retired_kind):  # noqa: F811
+    monkeypatch.setattr(rail_base, "_MAX", 2)
+    owner = admitted.owner
+
+    def prepare_mr(site):
+        mr = site.save_device("Capacity MR", kind="mr", primary_address="192.0.2.77")
+        with closing(site._open("static", writable=True)) as db, db:
+            _create_vehicle_assignment_schema(db)
+            address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (mr,)).fetchone()
+        return mr, address
+
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        retired = writer.mutate(lambda site: site.register_organization("Retired", retired_kind, admitted.line))
+        writer.mutate(lambda site: site.retire_unused_organization(
+            retired, expected_name="Retired", expected_kind=retired_kind, expected_parent_id=admitted.line,
+        ), organization_retirement=True)
+        north = writer.mutate(lambda site: site.register_organization("North", "station", admitted.line))
+        south = writer.mutate(lambda site: site.register_organization("South", "station", admitted.line))
+        depot = writer.mutate(lambda site: site.register_organization("Depot", "depot", admitted.line))
+        yard = writer.mutate(lambda site: site.register_organization("Yard", "parking_yard", admitted.line))
+        segment = writer.mutate(lambda site: site.register_rail_segment(north, south, "UP"))
+        mr, address = writer.mutate(prepare_mr)
+
+    path = "/api/v2/integer/catalog/rail-base-data"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    homes = {"depot": depot, "parking_yard": yard}
+    categories = ("stations", "segments", "vehicles")
+    nonstatic = {file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")
+                 if file.name != "static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        initial = client.get(path, params=scope, headers=headers)
+        assert initial.status_code == 200, initial.text
+        data = initial.json()
+        assert [(row["org_id"], row["parent_org_id"]) for row in data["stations"]] == [
+            (north, admitted.line), (south, admitted.line),
+        ]
+        assert {row["kind"]: row["org_id"] for row in data["homes"]} == homes
+        assert [row["segment_id"] for row in data["segments"]] == [segment]
+
+        create = {"fleet_code": "Capacity Train", "home": {
+            "org_id": str(depot), "name": "Depot", "kind": "depot", "parent_org_id": str(admitted.line),
+        }}
+        if retired_kind != "station":
+            rejected = client.post(f"{path}/vehicles", params=scope, headers=headers, json=create | {"home": {
+                "org_id": str(retired), "name": "Retired", "kind": retired_kind, "parent_org_id": str(admitted.line),
+            }})
+            assert rejected.status_code == 409, rejected.text
+        created = client.post(f"{path}/vehicles", params=scope, headers=headers, json=create)
+        assert created.status_code == 200, created.text
+        vehicle = created.json()["vehicle_id"]
+        updated = client.put(f"{path}/vehicles/{vehicle}", params=scope, headers=headers, json={
+            "fleet_code": "Capacity Train", "expected_fleet_code": "Capacity Train", "expected_home_org_id": str(depot),
+            "home": {"org_id": str(yard), "name": "Yard", "kind": "parking_yard", "parent_org_id": str(admitted.line)},
+        })
+        assert updated.status_code == 200, updated.text
+        assert [(row["vehicle_id"], row["home_org_id"]) for row in updated.json()["vehicles"]] == [(vehicle, yard)]
+
+        saved = client.post(f"{path}/vehicle-assignments", params=scope, headers=headers, json={
+            "vehicle_id": str(vehicle), "device_id": str(mr), "address_id": str(address), "role": "PRIMARY",
+            "effective_from": "2026-12-21T00:00:00.000Z",
+        })
+        assert saved.status_code == 200, saved.text
+        assignment = saved.json()["assignment_id"]
+        end = "2026-12-21T12:00:00.000Z"
+        closed = client.put(f"{path}/vehicle-assignments/{assignment}", params=scope, headers=headers,
+                            json={"expected_effective_until": None, "effective_until": end})
+        assert closed.status_code == 200, closed.text
+        assert [(row["assignment_id"], row["effective_until"]) for row in closed.json()["vehicle_assignments"]] == [
+            (assignment, end),
+        ]
+
+        for category, expected in zip(categories, (["North", "South"], ["North"], ["Capacity Train"])):
+            exported = client.get(f"{path}/export", params=scope | {"category": category}, headers=headers)
+            assert exported.status_code == 200, exported.text
+            _, *rows = csv.reader(StringIO(exported.content.decode("utf-8-sig")))
+            assert [row[1] for row in rows] == expected
+
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            writer.mutate(lambda site: site.register_organization("Over capacity", retired_kind, admitted.line))
+        assert client.get(path, params=scope, headers=headers).status_code == 503
+        assert client.post(f"{path}/vehicles", params=scope, headers=headers,
+                           json=create | {"fleet_code": "Rejected Train"}).status_code == 400
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT org_id FROM organization_retirements").fetchall() == [(retired,)]
+        assert db.execute("SELECT name FROM organizations WHERE org_id=?", (retired,)).fetchone() == ("Retired",)
+        assert db.execute("SELECT vehicle_id,home_org_id FROM vehicles").fetchall() == [(vehicle, yard)]
+        assert db.execute("SELECT assignment_id,effective_until FROM vehicle_device_address_assignments").fetchall() == [
+            (assignment, end),
+        ]
+    assert all(file.read_bytes() == before for file, before in nonstatic.items())
 
 
 def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitted):  # noqa: F811
