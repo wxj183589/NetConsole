@@ -14,7 +14,7 @@ from netconsole.repositories.online_mr_diagnosis_repository import (
     OnlineMrDatabaseError,
     OnlineMrDiagnosisRepository,
 )
-from netconsole.services.fping_legacy_parser import parse_fping_lines
+from netconsole.core.mr_collect.parser.fping_parser import parse_fping_lines
 from netconsole.services.network_tools.iperf_parser import parse_iperf_error_lines, parse_iperf_lines, read_iperf_text, summarize_iperf_zero_samples
 from netconsole.services.ap_identity import ApIdentityQueryService
 from netconsole.services.online_mr_parser import parse_ap_radio_statistics_text, parse_channel_busy_text, parse_interface_rate_text, parse_mesh_link_text, parse_switch_history_text
