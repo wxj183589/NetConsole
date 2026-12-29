@@ -38,19 +38,19 @@ class IntegerMrMeshTarget:
             raise ValueError("MR Mesh-Link requires exact integer MR identity and address role")
 
 
-def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget) -> str:
-    """Resolve the enrolled native MR address without opening or creating Tasks."""
+def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *, allow_retired: bool = False) -> str:
+    """Resolve an exact enrolled MR address. Historical Raw readback can include retired devices."""
     if type(site) is not _ReadOnlySite or type(target) is not IntegerMrMeshTarget or not site.active() or target.site_id != site.site_id:
         raise PermissionError("MR Mesh-Link site scope is not active")
     key = target.source
     with site.transaction_guard(), closing(site._open("static")) as db:
         address = db.execute(
             """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
-               WHERE d.device_id=? AND d.kind='mr' AND d.retired=0 AND a.address_id=? AND a.role=?
+               WHERE d.device_id=? AND d.kind='mr' AND (d.retired=0 OR ?) AND a.address_id=? AND a.role=?
                AND ?=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)
                AND EXISTS(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id
                           AND b.source_id=? AND b.generation_id=? AND b.local_device_id=?)""",
-            (target.device_id, target.address_id, target.role, key.generation_id, key.source_id,
+            (target.device_id, allow_retired, target.address_id, target.role, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
     if address is None:
@@ -58,13 +58,14 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget) ->
     return address[0]
 
 
-def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, operation="MR_MESH_LINK"):
+def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *,
+                            operation="MR_MESH_LINK", allow_retired: bool = False):
     """Read one exact independently approved MR admission, not the site-wide task list."""
     if operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
         raise ValueError("unsupported exact MR operation")
     require_id(task_id)
     require_id(session_id)
-    address = current_mr_mesh_address(site, target)
+    address = current_mr_mesh_address(site, target, allow_retired=allow_retired)
     key = target.source
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         task = db.execute(
