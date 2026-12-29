@@ -398,19 +398,19 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
             raise ValueError("invalid stored LLDP neighbor evidence")
         ip = _canonical_ip(peer.get("neighbor_ip"))
         matched = owners.get(ip, set())
+        reported_mac = peer.get("neighbor_mac")
+        if matched and status_mac_owners is not None:
+            # An ambiguous or rejected observation still rules out a unique
+            # MAC owner elsewhere, including when a retired address was reused.
+            mac = _complete_mac(reported_mac)
+            if mac is not None:
+                status_mac_owners[mac].update(matched)
         if len(matched) != 1:
             ambiguous.update(matched.intersection(ids))
             continue
         ap = next(iter(matched))
         if ap not in ids:
             continue
-        reported_mac = peer.get("neighbor_mac")
-        if status_mac_owners is not None:
-            # Rejected evidence cannot establish an identity, but its removal
-            # must not silently make another AP's reported MAC unique.
-            mac = _complete_mac(reported_mac)
-            if mac is not None:
-                status_mac_owners[mac].add(ap)
         if _verify_lldp is not None and not _verify_lldp(row[:6]):
             unavailable_associations.add(ap)
             continue

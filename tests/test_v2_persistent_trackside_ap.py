@@ -77,9 +77,21 @@ def test_trackside_reused_address_keeps_old_observation_out_of_successor_consume
     site, scope, original, unaffected, _, ac, source, peer, lldp, _ = inventory
     with closing(site._open("static")) as static:
         station, = static.execute("SELECT org_id FROM devices WHERE device_id=?", (original,)).fetchone()
-    lldp([peer, peer | {"neighbor_ip": "192.0.2.22", "neighbor_mac": "aa:bb:cc:dd:ee:01",
-                       "local_interface": "GE1/0/7"}], stamp=102)
-    publish_trackside_ap_states(inventory, [{"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"}])
+    alternative = site.save_device("TEST duplicate MAC AP", kind="fit_ap", org_id=station,
+                                   primary_address="192.0.2.29")
+    for local_id, ap in ((5, alternative), (6, unaffected)):
+        site.enroll_fit_ap(ap, ac)
+        site.bind_source_device(SourceDeviceKey(source, 1, local_id), ap)
+    unique_mac = "aa:bb:cc:dd:ee:01"
+    lldp([
+        peer,
+        peer | {"neighbor_ip": "192.0.2.29", "local_interface": "GE1/0/9"},
+        peer | {"neighbor_ip": "192.0.2.22", "neighbor_mac": unique_mac, "local_interface": "GE1/0/7"},
+    ], stamp=102)
+    publish_trackside_ap_states(inventory, [
+        {"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"},
+        {"ap_mac": unique_mac, "state_raw": "R/M"},
+    ])
     protected = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3") if path.name != "static.sqlite3"}
 
     app = FastAPI()
@@ -88,10 +100,17 @@ def test_trackside_reused_address_keeps_old_observation_out_of_successor_consume
     params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
     headers = {DESKTOP_SESSION_HEADER: _TOKEN}
     with TestClient(app) as client:
+        def status_counts(**filters):
+            response = client.get(_PATH + "/summary", params=params | filters, headers=headers)
+            assert response.status_code == 200, response.text
+            summary = response.json()
+            return summary["last_reported_online_count"], summary["last_reported_offline_count"], summary["unknown_count"]
+
         initial = client.get(_PATH, params=params, headers=headers)
         assert initial.status_code == 200, initial.text
         old = next(row for row in initial.json()["items"] if row["fit_ap_id"] == original)
         assert old["association_state"] == "reported_ip_match" and old["lldp_observed_at_ns"] == "102"
+        assert status_counts(ap_name="duplicate MAC AP") == (0, 0, 1)
         with pytest.raises(ValueError, match="requires no collection evidence"):
             site.save_device("TEST unplanned AP", kind="fit_ap", org_id=station, device_id=original,
                              primary_address="192.0.2.23", backup_address=None)
@@ -99,22 +118,24 @@ def test_trackside_reused_address_keeps_old_observation_out_of_successor_consume
         successor = site.save_device("TEST replacement AP", kind="fit_ap", org_id=station,
                                      primary_address=peer["neighbor_ip"])
         site.enroll_fit_ap(successor, ac)
-        site.bind_source_device(SourceDeviceKey(source, 1, 5), successor)
+        site.bind_source_device(SourceDeviceKey(source, 1, 7), successor)
 
         response = client.get(_PATH, params=params, headers=headers)
         assert response.status_code == 200, response.text
         rows = {row["fit_ap_id"]: row for row in response.json()["items"]}
-        assert set(rows) == {unaffected, successor}
+        assert set(rows) == {unaffected, alternative, successor}
         assert rows[unaffected]["association_state"] == "reported_ip_match"
         assert rows[unaffected]["interface_name"] == "GE1/0/7"
+        assert rows[alternative]["association_state"] == "reported_ip_match"
+        assert rows[alternative]["interface_name"] == "GE1/0/9"
         row = rows[successor]
         assert row["association_state"] == "ambiguous"
         assert all(row[key] is None for key in ("switch_device_id", "switch_address_id", "device_name",
                                                "interface_name", "ap_mac", "lldp_observed_at_ns"))
-        summary = client.get(_PATH + "/summary", params=params | {"ap_name": "replacement"}, headers=headers)
-        assert summary.status_code == 200, summary.text
-        summary_data = summary.json()
-        assert summary_data["last_reported_online_count"] == 0 and summary_data["unknown_count"] == 1
+        assert status_counts(ap_name="replacement") == (0, 0, 1)
+        assert status_counts(ap_name="duplicate MAC AP") == (0, 0, 1)
+        assert status_counts(ap_name="planned missing AP") == (1, 0, 0)
+        assert status_counts() == (1, 0, 2)
 
     export = build_trackside_ap_workbook(scope, launch_id=_LAUNCH, selected_ids=(successor,))
     workbook = load_workbook(BytesIO(export.data), data_only=True)
