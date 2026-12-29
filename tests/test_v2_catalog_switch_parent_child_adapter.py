@@ -800,6 +800,13 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
                 read_app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
                 v2_product_tasks_history.install_persisted_task_history(read_app, view, f.launch, f.runtime)
                 with TestClient(read_app) as read_client:
+                    page = read_client.get("/api/v2/integer/tasks/history", params={
+                        "site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+                        "operation": operation, "state": "DRAIN_UNCONFIRMED",
+                    }, headers={"X-NetConsole-Session": "b" * 32})
+                    assert page.status_code == 200, page.text
+                    pending = next(row for row in page.json()["items"] if row["task_id"] == native.task_id)
+                    assert pending["raw_receipt_sha256"] is None
                     denied = read_client.get(f"/api/v2/integer/tasks/history/{native.task_id}/raw", params={
                         "site_id": str(f.site.site_id), "requested_launch_id": f.launch,
                         "session_id": str(native.session_id), "receipt_sha256": uncertain.raw_receipt_sha256,
@@ -1059,8 +1066,16 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     headers = {"X-NetConsole-Session": "b" * 32}
     stopped = FastAPI()
     stopped.add_middleware(DesktopSessionMiddleware, token="b" * 32)
-    stopped_site = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("tasks", "history"))
+    stopped_site = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static", "tasks", "history"))
     v2_product_tasks_history.install_closed_task_summaries(stopped, stopped_site, restarted.launch_id)
+
+    def history_rows(reader):
+        page = reader.get("/api/v2/integer/tasks/history", params={
+            **query, "operation": operation, "device_id": str(device), "address_id": str(address), "role": "PRIMARY",
+        }, headers=headers)
+        assert page.status_code == 200, page.text
+        return {row["task_id"]: row for row in page.json()["items"]}
+
     with (
         v2_persistent_catalog.open_v2_persistent_catalog(
             restarted.enrollment, session_token="b" * 32, launch_id=restarted.launch_id,
@@ -1069,6 +1084,15 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         TestClient(app) as client,
         TestClient(stopped) as stopped_client,
     ):
+        for reader in (client, stopped_client):
+            listed = history_rows(reader)
+            for expected, state in ((evidence, "COMPLETED"), (failed, "RAW_ONLY"),
+                                    (failed_with_raw, "FAILED"), (failed_without_raw, "FAILED")):
+                row = listed[expected.task_id]
+                assert (row["session_id"], row["state"], row["fact_count"], row["raw_receipt_sha256"]) == (
+                    expected.session_id, state, expected.fact_count, expected.raw_receipt_sha256,
+                )
+
         for item, other in ((evidence, failed), (failed, evidence), (failed_with_raw, evidence)):
             launch_local = f"/api/v2/integer/collection-history/{item.task_id}/raw"
             assert client.get(launch_local, params=query, headers=headers).status_code == 403
@@ -1136,9 +1160,20 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         try:
             for reader in (client, stopped_client):
                 assert reader.get(raw_path, params=exact, headers=headers).status_code == 409
+                assert history_rows(reader)[item.task_id]["raw_receipt_sha256"] is None
         finally:
             with closing(f.site._open("tasks", writable=True)) as db, db:
                 db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (original_error, item.task_id))
+        with closing(f.site._open("history", writable=True)) as db, db:
+            db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?", (changed_digest, item.task_id))
+        try:
+            for reader in (client, stopped_client):
+                assert history_rows(reader)[item.task_id]["raw_receipt_sha256"] is None
+                assert reader.get(raw_path, params=exact, headers=headers).status_code == 409
+        finally:
+            with closing(f.site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
+                           (item.raw_receipt_sha256, item.task_id))
         assert client.get(raw_path, params=exact, headers=headers).content == original_raw
         facts_route = "switch-lldp-neighbors" if operation == "SWITCH_LLDP" else "switch-port-facts"
         assert client.get(raw_path.removesuffix("raw") + facts_route, params=exact, headers=headers).status_code == 409

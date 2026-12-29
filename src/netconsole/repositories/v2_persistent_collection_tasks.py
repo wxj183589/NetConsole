@@ -1961,6 +1961,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 and _is_confirmed_failed_config_raw(sid, locator, facts, completed, error_code)
                 or op == "AC_FIT_AP_RESOURCES" and role in _ROLES and raw_file != receipt_file
                 and _is_confirmed_failed_ac_raw(sid, locator, facts, completed, error_code)
+                or op in _NATIVE_SWITCH_RAW_DOMAINS and facts is None and role in _ROLES
+                and raw_file != receipt_file and locator == f"{_NATIVE_SWITCH_RAW_DOMAINS[op]}/session-{sid}/1.raw"
+                and _is_confirmed_native_close(completed, error_code)
                 or op in _FINITE_MR_RAW_OPERATIONS and facts is None and role in _ROLES
                 and raw_file != receipt_file and locator == f"{op.lower()}/session-{sid}/1.raw"
                 and _is_confirmed_native_close(completed, error_code)
