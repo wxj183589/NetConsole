@@ -63,8 +63,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_fit_ap_resources_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_optical_refresh":
         return _ac_fit_ap_optical_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "ac_ap_extensions_refresh":
-        return _ac_ap_extensions_refresh(params, progress_callback, should_cancel)
     if job.task_type == "omnipeek_name_table_preview":
         return _omnipeek_name_table_preview(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_history_snapshot":
@@ -933,18 +931,6 @@ def _ac_fit_ap_optical_refresh(params: dict[str, Any], progress: ProgressCallbac
         "resources": resources,
         "optical_rows": enriched,
     }
-
-
-def _ac_ap_extensions_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-
-    _emit(progress, "ac_ap_extensions_refresh", 0, 1, "正在读取 AP 扩展信息")
-    _check_cancel(should_cancel)
-    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
-    rows = repository.list_ap_extension_points(search=str(params.get("search") or ""))
-    _emit(progress, "ac_ap_extensions_refresh", 1, 1, "AP 扩展信息刷新完成")
-    return {"rows": rows}
 
 
 def _omnipeek_name_table_preview(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
