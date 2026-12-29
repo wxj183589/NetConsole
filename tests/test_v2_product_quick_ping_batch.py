@@ -396,10 +396,12 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
     ("direct", "rollback"),
     ("direct", "after_commit"),
     ("direct", "late_exit_after_commit"),
+    ("direct", "late_cleanup_after_commit"),
     ("direct", "shutdown_rollback"),
     ("batch", "rollback"),
     ("batch", "after_commit"),
     ("batch", "late_exit_after_commit"),
+    ("batch", "late_cleanup_after_commit"),
     ("batch", "shutdown_rollback"),
 ])
 def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_path, enrolled, entry, fault):
@@ -413,7 +415,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     raw_saved, child_stopped, drain = Event(), Event(), Event()
     terminal_entered, terminal_resume = Event(), Event()
-    late_exit = fault == "late_exit_after_commit"
+    late_exit = fault in {"late_exit_after_commit", "late_cleanup_after_commit"}
     recover_exit = Event()
     payload = b"finite Quick Ping raw evidence"
     launches = []
@@ -440,7 +442,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                 terminal_entered.set()
                 assert terminal_resume.wait(8)
         finish(site, admission, **kwargs)
-        if kwargs["outcome"] == "CANCELLED" and fault in {"after_commit", "late_exit_after_commit"} and busy:
+        if kwargs["outcome"] == "CANCELLED" and (fault == "after_commit" or late_exit) and busy:
             inject_busy()
 
     monkeypatch.setattr(collection_tasks, "_commit_collection_finish", commit_terminal)
@@ -457,7 +459,11 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
             assert drain.wait(5)
 
         def finish(self):
-            return None if late_exit and not recover_exit.is_set() else 0
+            if late_exit and not recover_exit.is_set():
+                if fault == "late_cleanup_after_commit":
+                    raise OSError("transient stdout cleanup failure")
+                return None
+            return 0
 
     def spawn(*args):
         launches.append(args)
