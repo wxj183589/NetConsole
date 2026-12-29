@@ -136,6 +136,16 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: selection)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_kw: f.receipt)
+
+    @contextmanager
+    def synthetic_data_root(candidate):
+        assert candidate == f.receipt.root
+        yield SimpleNamespace(
+            canonical_root=candidate, volume_id=f.receipt.root_volume_id,
+            file_id=f.receipt.root_file_id,
+        )
+
+    monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", synthetic_data_root)
     monkeypatch.setattr(bootstrap, "pin_operator_private_windows_profile", lambda *_: nullcontext())
     monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_: None)
 
