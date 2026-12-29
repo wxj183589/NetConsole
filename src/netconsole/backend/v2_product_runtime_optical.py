@@ -1,10 +1,11 @@
 """Ordinary authenticated FIT-AP optical selection on the enrolled V2 site."""
 
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from hashlib import sha256
 import re
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval, _fit_ap_optical_rows, _MAX_OPTICAL_BYTES
@@ -21,7 +22,9 @@ from netconsole.backend.v2_persistent_collection_admission import catalog_collec
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, read_collection_history_task, _read_completed_raw_binding,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history,
+    read_collection_history_task, _read_completed_raw_binding, _require_raw_tasks_history_binding,
     validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_fit_ap_optical_batch_origins import admit_optical_batch_target
@@ -118,7 +121,8 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
 
     def __init__(self, admission, binding, *, budget, sample, ordinary_preparation):
         self._runtime_admission, self._runtime_binding = admission, binding
-        self._cancelled_unstarted = False
+        self._settled_unstarted = False
+        self._target_rejected_at_ns = None
         self.ordinary_preparation = ordinary_preparation
         super().__init__(
             admission._selection, admission._receipt, admission.launch_id,
@@ -171,11 +175,9 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         ):
             raise PermissionError("runtime optical task is not the exact prepared admission")
         if _read_current_fit_ap_address(site, grant.slot.capture.target) != grant.slot.target.approved_address:
-            finish_collection_task(
-                site, grant.admission, outcome="FAILED", error_code="target_changed_before_dispatch",
-            )
-            self._used = True
-            self.pending.discard()
+            self._target_rejected_at_ns = time_ns()
+            super().request_shutdown()
+            self._settle_unstarted(site)
             raise PermissionError("runtime optical target differs from current Static relation")
         return grant.admission
 
@@ -203,39 +205,44 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         if not self._lock.acquire(blocking=False):
             return
         try:
-            if not self._used and (not self._cancelled_unstarted or self._close_unconfirmed):
-                self._cancel_unstarted()
+            if not self._used and (not self._settled_unstarted or self._close_unconfirmed):
+                self._settle_unstarted()
         finally:
             self._lock.release()
 
-    def _cancel_unstarted(self):
+    def _settle_unstarted(self, native_site=None):
         """Settle the original admission under the same lock as dispatch."""
-        from netconsole.repositories.v2_persistent_collection_tasks import (
-            CollectionHistoryItem, CollectionTaskStatus, validate_collection_history_tasks_binding,
-        )
-
         admission = self._runtime_binding.admission
         task_scope = (admission.task_id, admission.session_id, admission.operation)
+        rejected_at = self._target_rejected_at_ns
+        outcome = "FAILED" if rejected_at is not None else "CANCELLED"
+        error_code = "target_changed_before_dispatch" if rejected_at is not None else "owner_stopped_before_dispatch"
         self._close_unconfirmed = True
-        with self._runtime_admission.hold_site() as (site, _, __), site.transaction_guard():
+        scope = self._runtime_admission.hold_site() if native_site is None else nullcontext((native_site, None, None))
+        with scope as (site, _, __), site.transaction_guard():
             task = read_collection_task(site, admission.task_id)
             history = read_collection_history_task(site, admission.task_id)
             if task == CollectionTaskStatus(*task_scope, "ADMITTED", None, None, None):
                 if history is not None:
                     return False
-                finish_collection_task(site, admission, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
+                finish_collection_task(
+                    site, admission, outcome=outcome, error_code=error_code, observed_at_ns=rejected_at,
+                )
                 task = read_collection_task(site, admission.task_id)
                 history = read_collection_history_task(site, admission.task_id)
-            if history is None or task != CollectionTaskStatus(
-                *task_scope, "CANCELLED", "CANCELLED", None, history.observed_at_ns,
-            ) or history != CollectionHistoryItem(
+            if history is None:
+                return False
+            completed_at = history.observed_at_ns if rejected_at is None else rejected_at
+            if task != CollectionTaskStatus(*task_scope, outcome, outcome, None, completed_at) or history != CollectionHistoryItem(
                 admission.task_id, admission.session_id, admission.site_id, admission.operation, admission.source_id,
                 admission.generation_id, admission.device_id, admission.address_id, admission.role,
-                history.observed_at_ns, "CANCELLED", None, None, None, None, None,
+                completed_at, outcome, None, None, None, None, None,
             ):
                 return False
-            validate_collection_history_tasks_binding(site, (history,))
-        self._cancelled_unstarted = True
+            committed_error = _require_raw_tasks_history_binding(site, history)
+            if rejected_at is not None and committed_error != error_code:
+                return False
+        self._settled_unstarted = True
         self._close_unconfirmed = False
         return True
 
@@ -249,7 +256,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
                 # run() checks the stop flag under this same lock, including
                 # when the HTTP route already selected this owner for scheduling.
                 super().request_shutdown()
-                return self._cancel_unstarted()
+                return self._settle_unstarted()
             if preparation_only or self._close_unconfirmed or self._readback is None or self._readback.admission != admission:
                 return False
         finally:
@@ -262,7 +269,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
     @property
     def unattended_state(self):
         state = super().unattended_state
-        return "STOPPED" if state == "NOT_STARTED" and self._cancelled_unstarted else state
+        return "STOPPED" if state == "NOT_STARTED" and self._settled_unstarted else state
 
     def failed_raw_receipt(self,site,task):
         """A stopped FAILED owner may advertise only its exact sealed receipt.
