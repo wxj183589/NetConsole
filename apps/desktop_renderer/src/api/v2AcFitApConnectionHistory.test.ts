@@ -37,6 +37,29 @@ describe('AC FIT-AP connection history API', () => {
     expect(String(vi.mocked(apiRequest).mock.calls[1]?.[0])).toContain('after_task_id=10')
   })
 
+  it.each([42, '9223372036854775807'])('accepts verified FIT-AP ID %s without losing precision', async fit_ap_id => {
+    const observation = { ...row, fit_ap_id }
+    vi.mocked(apiRequest).mockResolvedValue(page({ observations: [observation] }))
+    await expect(getAcFitApConnectionHistoryPage(target, {
+      fromNs: '0', beforeNs: '100000', signal: new AbortController().signal,
+    })).resolves.toMatchObject({ observations: [observation] })
+  })
+
+  it.each([null, 0, '42', 9007199254740992, '9223372036854775808'])('rejects invalid FIT-AP ID %s', async fit_ap_id => {
+    vi.mocked(apiRequest).mockResolvedValue({ ...page(), observations: [{ ...row, fit_ap_id }] })
+    await expect(getAcFitApConnectionHistoryPage(target, {
+      fromNs: '0', beforeNs: '100000', signal: new AbortController().signal,
+    })).rejects.toThrow(/invalid evidence/)
+  })
+
+  it('rejects a FIT-AP ID without a verified connection record', async () => {
+    const observation = { ...row, fit_ap_id: 42, record: null, reason: 'CONNECTION_RECORD_ABSENT' }
+    vi.mocked(apiRequest).mockResolvedValue(page({ observations: [observation] }))
+    await expect(getAcFitApConnectionHistoryPage(target, {
+      fromNs: '0', beforeNs: '100000', signal: new AbortController().signal,
+    })).rejects.toThrow(/invalid evidence/)
+  })
+
   it.each([
     'CONNECTION_RECORD_NOT_CAPTURED', 'CONNECTION_RECORD_UNAVAILABLE', 'CONNECTION_RECORD_ABSENT',
   ])('accepts exact AC Raw without a connection record for %s', async reason => {

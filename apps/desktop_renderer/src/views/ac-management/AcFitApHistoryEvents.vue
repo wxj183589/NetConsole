@@ -31,7 +31,7 @@ const rawCommand = ref<RawCommand>(inventoryCommand)
 const rawOffset = ref(0)
 const rawOutput = computed(() => rawPreview.value?.outputs[rawCommand.value])
 const rawPage = computed(() => rawOutput.value?.slice(rawOffset.value, rawOffset.value + rawPreviewLimit))
-const connectionObservation = ref<AcFitApConnectionObservation['record']>()
+const connectionObservation = ref<AcFitApConnectionObservation>()
 const rawLoading = ref(false)
 const rawError = ref('')
 const days = ref(1)
@@ -186,7 +186,7 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
       && row.raw_receipt_sha256 === event.raw_receipt_sha256 && row.reason === null
       && row.record?.apid === String(event.apid))
     if (matches.length !== 1) throw new Error('未核实所选快照的 AP 连接记录。')
-    connectionObservation.value = matches[0]?.record
+    connectionObservation.value = matches[0]
   } catch (cause) {
     if (rawController === request) rawError.value = cause instanceof Error ? cause.message : 'AC 连接记录读取失败'
   } finally {
@@ -274,9 +274,12 @@ onBeforeUnmount(() => {
       <section v-if="rawLoading || rawError || connectionObservation || rawPreview" class="event-evidence">
         <p v-if="rawLoading" role="status">正在核验连接记录证据…</p>
         <el-alert v-if="rawError" :title="rawError" type="error" :closable="false" show-icon />
-        <div v-if="connectionObservation" data-testid="ac-fit-ap-history-connection-observation">
-          <p>{{ connectionObservation.ap_name }} · APID {{ connectionObservation.apid }} · {{ connectionObservation.state }}</p>
-          <p>设备记录时间 {{ connectionObservation.device_time }}<template v-if="connectionObservation.ip"> · {{ connectionObservation.ip }}</template></p>
+        <div v-if="connectionObservation?.record" data-testid="ac-fit-ap-history-connection-observation">
+          <p>
+            {{ connectionObservation.record.ap_name }} · APID {{ connectionObservation.record.apid }} · {{ connectionObservation.record.state }}<template
+              v-if="connectionObservation.fit_ap_id !== undefined"> · FIT-AP ID {{ connectionObservation.fit_ap_id }}</template>
+          </p>
+          <p>设备记录时间 {{ connectionObservation.record.device_time }}<template v-if="connectionObservation.record.ip"> · {{ connectionObservation.record.ip }}</template></p>
         </div>
         <div v-if="rawPreview" class="event-raw-preview" data-testid="ac-fit-ap-history-raw-preview">
           <p>{{ rawPreview.snapshot }} · 任务 {{ rawPreview.taskId }} · 会话 {{ rawPreview.sessionId }}</p>

@@ -152,7 +152,9 @@ onBeforeUnmount(() => {
           <tr v-for="row in observations" :key="`${row.observed_at_ns}:${row.task_id}`">
             <td>{{ observationTime(row.observed_at_ns) }}</td>
             <template v-if="row.record">
-              <td>{{ row.record.ap_name }} / {{ row.record.apid }}</td>
+              <td>
+                {{ row.record.ap_name }} / {{ row.record.apid }}<template v-if="row.fit_ap_id !== undefined"> · FIT-AP ID {{ row.fit_ap_id }}</template>
+              </td>
               <td>{{ row.record.state }}</td>
               <td>{{ row.record.ip || '—' }}</td>
               <td>{{ row.record.device_time }}</td>
