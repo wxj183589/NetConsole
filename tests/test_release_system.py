@@ -30,13 +30,14 @@ TEST_BUILD_TIME = "2026-07-15T00:00:00Z"
 
 
 def _build_metadata(
-    *, commit: str = TEST_COMMIT, dirty: bool = False
+    *, commit: str = TEST_COMMIT, dirty: bool = False, app_version: str = APP_VERSION,
 ) -> dict[str, object]:
+    product_version = app_version.removeprefix("v")
     return {
-        "app_version": APP_VERSION,
-        "product_version": APP_VERSION.removeprefix("v"),
+        "app_version": app_version,
+        "product_version": product_version,
         "build_number": 0,
-        "file_version": f"{APP_VERSION.removeprefix('v')}.0",
+        "file_version": f"{product_version}.0",
         "git_commit_full": commit,
         "git_commit_short": commit[:8],
         "build_time_utc": TEST_BUILD_TIME,
@@ -51,7 +52,7 @@ def _build_metadata(
 def _web_metadata(
     *, app_version: str = APP_VERSION, commit: str = TEST_COMMIT
 ) -> dict[str, object]:
-    metadata = _build_metadata(commit=commit)
+    metadata = _build_metadata(commit=commit, app_version=app_version)
     return {
         **metadata,
         "app_version": app_version,
@@ -120,6 +121,22 @@ def test_render_version_info_contains_requested_product_version():
     assert "filevers=(1, 0, 7, 0)" in text
     assert "prodvers=(1, 0, 7, 0)" in text
     assert "ProductVersion', '1.0.7.0'" in text
+
+
+def test_v2_backend_version_info_and_release_directory_use_product_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    metadata = _build_metadata(app_version=V2_PRODUCT_VERSION)
+    metadata.update(build_number=7, file_version=f"{V2_PRODUCT_VERSION}.7")
+    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", metadata)
+    monkeypatch.setattr(clean_build_spec, "VERSION_INFO_FILE", tmp_path / "version_info.txt")
+
+    text = clean_build_spec.write_version_info_file().read_text(encoding="utf-8")
+    numbers = V2_PRODUCT_VERSION.partition("-")[0].replace(".", ", ")
+    assert f"filevers=({numbers}, 7)" in text
+    assert f"ProductVersion', '{V2_PRODUCT_VERSION}'" in text
+    assert f"FileVersion', '{V2_PRODUCT_VERSION}.7'" in text
+    assert "OriginalFilename', 'NetConsoleBackend.exe'" in text
+    assert build_release.load_config().release_version_dir.name == V2_PRODUCT_VERSION
 
 
 def test_package_smoke_reads_current_changelog_version_from_product_source():
@@ -242,7 +259,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(
     (renderer_dir / "dist").mkdir()
     (renderer_dir / "dist" / "index.html").write_text("stale", encoding="utf-8")
     calls: list[tuple[list[str], Path]] = []
-    build_metadata = _build_metadata()
+    build_metadata = _build_metadata(app_version=expected_version)
 
     def fake_run(command, *, cwd, check, env):
         assert check is True
@@ -348,10 +365,12 @@ def test_packaged_desktop_renderer_metadata_uses_desktop_renderer_path(
         json.dumps(_web_metadata(app_version=expected_version)),
         encoding="utf-8",
     )
-    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", _build_metadata())
+    monkeypatch.setattr(
+        clean_build_spec, "_BUILD_METADATA", _build_metadata(app_version=expected_version),
+    )
 
     clean_build_spec.validate_packaged_web_frontend(tmp_path)
-    assert clean_build_spec.require_build_metadata()["app_version"] == APP_VERSION
+    assert clean_build_spec.require_build_metadata()["app_version"] == expected_version
     if profile == "v2-product":
         (renderer_dist / "desktop-renderer-build-meta.json").write_text(
             json.dumps(_web_metadata()), encoding="utf-8",

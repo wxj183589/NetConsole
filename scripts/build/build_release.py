@@ -30,7 +30,7 @@ from scripts.build.build_metadata import (
     collect_build_metadata,
     encode_build_metadata,
 )
-from scripts.build.build_config import BuildConfig, load_config
+from scripts.build.build_config import BuildConfig, backend_build_version, load_config
 from scripts.build.check_runtime_deps import check_locked_environment
 from scripts.build.web_frontend_meta import (
     RENDERER_PROFILE_ENV,
@@ -141,10 +141,8 @@ def validate_config(config: BuildConfig, *, editions: tuple[str, ...] = ()) -> N
         raise BuildError(
             "Missing required build input:\n" + "\n".join(str(path) for path in missing)
         )
-    if not config.app_version.startswith("v"):
-        raise BuildError(
-            f"APP_VERSION must keep the existing v prefix: {config.app_version}"
-        )
+    if config.app_version != backend_build_version():
+        raise BuildError(f"Backend version does not match the build profile: {config.app_version}")
 
 
 def install_dependencies(backend: str) -> None:

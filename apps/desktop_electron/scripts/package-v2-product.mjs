@@ -19,7 +19,7 @@ export const V2_PNPM_PATH_ENV = 'NETCONSOLE_PNPM_PATH'
 export const V2_PNPM_VERSION = '11.16.0'
 export const WINDOWS_MAX_PATH = 260
 export const V2_PRODUCT_TARGETS = Object.freeze(['portable', 'nsis'])
-export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v2'
+export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v3'
 export const V2_PRODUCT_BUILD_METADATA_NAME = 'v2-product-build-metadata.json'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -298,6 +298,9 @@ function productRendererEvidence(backendRoot, backendMetadata, sourceCommit) {
   const path = join(rendererRoot, 'desktop-renderer-build-meta.json')
   const renderer = readJson(path)
   const backend = readJson(backendMetadata)
+  if (backend.app_version !== V2_PRODUCT_VERSION || backend.product_version !== V2_PRODUCT_VERSION) {
+    throw new Error('V2 prepared Backend version does not match the current product')
+  }
   if (typeof sourceCommit !== 'string' || !/^[0-9a-f]{40}$/u.test(sourceCommit)) {
     throw new Error('V2 prepared Renderer source commit is not a complete SHA')
   }
@@ -320,7 +323,8 @@ function productRendererEvidence(backendRoot, backendMetadata, sourceCommit) {
     || !renderer.build_time_utc.endsWith('Z')
     || typeof renderer.build_dirty !== 'boolean'
     || typeof renderer.published !== 'boolean'
-    || ['git_commit_full', 'git_commit_short', 'frontend_commit', 'backend_commit',
+    || ['app_version', 'product_version', 'file_version',
+      'git_commit_full', 'git_commit_short', 'frontend_commit', 'backend_commit',
       'build_time_utc', 'build_dirty', 'build_source', 'build_number', 'published']
       .some((field) => renderer[field] !== backend[field])
   ) {
@@ -380,6 +384,7 @@ export function createPreparedBundleMetadata(
       preload_sha256: sha256(productFiles.preload),
     },
     backend: {
+      version: backendBuild.product_version,
       executable_sha256: sha256(backendExecutable),
       build_metadata_sha256: sha256(backendMetadata),
       build_git_commit_full: backendBuild.git_commit_full,
@@ -437,6 +442,9 @@ export function verifyPreparedBundle(unpackedRoot, expectedMetadata, { requireAp
   const metadata = readJson(join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME))
   if (metadata.schema !== V2_PRODUCT_BUILD_METADATA_SCHEMA) {
     throw new Error(`V2 prepared dir build metadata schema mismatch: ${metadata.schema || '<missing>'}`)
+  }
+  if (metadata.product_app?.version !== V2_PRODUCT_VERSION || metadata.backend?.version !== V2_PRODUCT_VERSION) {
+    throw new Error('V2 prepared dir product and Backend version must match the current product')
   }
   if (expectedMetadata) assertPreparedMetadata(metadata, expectedMetadata)
   const preparedBackend = join(preparedBackendRoot, 'NetConsoleBackend.exe')

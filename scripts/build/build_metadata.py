@@ -73,9 +73,9 @@ def collect_build_metadata(
 
 
 def verify_package_source(root: Path, *, package_version: str) -> None:
-    from netconsole.core.version import APP_VERSION
+    from netconsole.core.version import V2_PRODUCT_VERSION
 
-    metadata = collect_build_metadata(root, app_version=APP_VERSION, release=True)
+    metadata = collect_build_metadata(root, app_version=V2_PRODUCT_VERSION, release=True)
     try:
         upstream = _git(root, "rev-parse", "@{upstream}")
     except BuildMetadataError as exc:
@@ -84,7 +84,7 @@ def verify_package_source(root: Path, *, package_version: str) -> None:
         raise BuildMetadataError("V2 正式打包要求 HEAD 与 upstream 一致")
     if package_version != metadata["product_version"]:
         raise BuildMetadataError(
-            "Electron package.json version 与 Backend APP_VERSION 不一致："
+            "Electron Product 与 Backend V2_PRODUCT_VERSION 不一致："
             f"{package_version!r} != {metadata['product_version']!r}"
         )
 
@@ -105,8 +105,8 @@ def validate_build_metadata(payload: dict[str, Any], *, release: bool) -> None:
     if release and bool(payload.get("build_dirty")):
         raise BuildMetadataError("正式 release 构建不能标记为 dirty")
     product_version = str(payload.get("product_version") or "")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", product_version):
-        raise BuildMetadataError("ProductVersion 必须是三段正式版本号")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", product_version):
+        raise BuildMetadataError("ProductVersion 必须包含三段数字，可带预发布标识")
     if str(payload.get("app_version") or "").removeprefix("v") != product_version:
         raise BuildMetadataError("ProductVersion 与 APP_VERSION 不一致")
     try:

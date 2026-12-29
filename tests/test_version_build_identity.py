@@ -12,7 +12,7 @@ from scripts.build.build_metadata import (
     collect_build_metadata,
     verify_package_source,
 )
-from netconsole.core.version import APP_VERSION
+from netconsole.core.version import APP_VERSION, V2_PRODUCT_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -93,7 +93,7 @@ def test_v2_package_source_requires_clean_synced_checkout_at_backend_version(tmp
     git("config", "commit.gpgsign", "false")
     git("config", "core.hooksPath", str(tmp_path / "disabled-hooks"))
     git("commit", "--allow-empty", "-m", "source")
-    version = APP_VERSION.removeprefix("v")
+    version = V2_PRODUCT_VERSION
 
     with pytest.raises(BuildMetadataError, match="已设置远端 upstream"):
         verify_package_source(tmp_path, package_version=version)
@@ -103,8 +103,8 @@ def test_v2_package_source_requires_clean_synced_checkout_at_backend_version(tmp
     git("branch", "--set-upstream-to=github/nc-v2")
     verify_package_source(tmp_path, package_version=version)
 
-    with pytest.raises(BuildMetadataError, match="Backend APP_VERSION 不一致"):
-        verify_package_source(tmp_path, package_version="0.0.0")
+    with pytest.raises(BuildMetadataError, match="Backend V2_PRODUCT_VERSION 不一致"):
+        verify_package_source(tmp_path, package_version=APP_VERSION.removeprefix("v"))
 
     untracked = tmp_path / "untracked.txt"
     untracked.touch()

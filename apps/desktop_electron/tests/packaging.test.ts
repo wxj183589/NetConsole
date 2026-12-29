@@ -304,7 +304,7 @@ describe('Electron-only packaging', () => {
     expect(script).toContain("const workspaceRoot = basename(projectParent).toLowerCase() === 'worktrees'")
     expect(script).toContain("resolve(workspaceRoot, 'NetConsole', ...relative)")
     expect(script).toContain("'--release'")
-    expect(script).toContain("['-m', 'scripts.build.build_metadata', '--package-version', version]")
+    expect(script).toContain("['-m', 'scripts.build.build_metadata', '--package-version', V2_PRODUCT_VERSION]")
     expect(script).not.toContain('scripts.build.build_installer')
   })
 
