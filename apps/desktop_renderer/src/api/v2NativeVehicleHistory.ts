@@ -228,9 +228,11 @@ function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is Native
     && (item.fact.rtt_ms === null || typeof item.fact.rtt_ms === 'number' && Number.isFinite(item.fact.rtt_ms))
     && typeof item.fact.origin === 'string' && isId(item.fact.task_id) && isSequence(kind, item.fact.sequence)
     && isSequence(kind, item.raw_ref.sequence)
+    && String(item.fact.task_id) === String(item.raw_ref.task_id)
+    && String(item.fact.sequence) === String(item.raw_ref.sequence)
+    && (kind !== 'HEARTBEAT' || (isId(item.fact.run_id) && String(item.fact.run_id) === String(item.raw_ref.collection_id)))
     && (kind !== 'QUICK_PING' || (
-      String(item.fact.task_id) === String(item.raw_ref.task_id) && validIntegerId(String(item.raw_ref.task_id))
-      && isId(item.fact.session_id) && String(item.fact.session_id) === String(item.raw_ref.collection_id)
+      isId(item.fact.session_id) && String(item.fact.session_id) === String(item.raw_ref.collection_id)
       && validIntegerId(String(item.raw_ref.collection_id))
       && (item.raw_ref.sequence === 0 || item.raw_ref.sequence === 1 || item.raw_ref.sequence === 2)
       && item.fact.sequence === item.raw_ref.sequence

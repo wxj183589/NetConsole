@@ -187,3 +187,21 @@ it.each([{}, { task_id: 52 }, { collection_id: 62 }, { sequence: 1 }, { capture_
     else await expect(getNativeVehicleHistory(context)).resolves.toMatchObject({ items: [row] })
   },
 )
+
+it.each([{}, { task_id: 52 }, { collection_id: '9007199254740992' }, { sequence: 2 }, { receipt_sha256: 'a'.repeat(64) }])(
+  'binds Heartbeat Raw to the exact history task, run and sequence %j', async override => {
+    const query = { ...context, kind: 'HEARTBEAT' as const }
+    const fact = { kind: query.kind, task_id: 51, run_id: '9007199254740993', sequence: 1,
+      outcome: 'NO_REPLY', rtt_ms: null, origin: 'NATIVE_CAPTURE', receipt_sha256: 'b'.repeat(64) }
+    const row = { received_at: context.receivedFrom, received_utc: context.receivedFrom, source_id: 31, generation_id: 41,
+      device_id: 21, address_id: 23, role: 'PRIMARY',
+      vehicle_location: { status: 'MATCHED', vehicle_id: 71, fleet_code: 'T-071', assignment_ids: [81] },
+      fact, raw_ref: { kind: query.kind, task_id: '51', collection_id: fact.run_id, sequence: '1',
+        receipt_sha256: fact.receipt_sha256, ...override } }
+    request.mockResolvedValue({ site_id: 41, launch_id: context.launchId, vehicle_id: 71, assignment_id: 81,
+      kind: query.kind, received_from: context.receivedFrom, received_before: context.receivedBefore,
+      items: [row], has_more: false, next_cursor: null })
+    if (Object.keys(override).length) await expect(getNativeVehicleHistory(query)).rejects.toThrow('Native vehicle History response identity')
+    else await expect(getNativeVehicleHistory(query)).resolves.toMatchObject({ items: [row] })
+  },
+)
