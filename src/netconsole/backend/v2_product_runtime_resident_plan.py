@@ -19,6 +19,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_PLAN_FIELD,
+    SWITCH_OPERATIONS,
     SWITCH_PLAN_FIELD,
     is_unattended_switch_ac_plan,
     is_unattended_switch_syslog_plan,
@@ -74,8 +75,9 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
         if plan.get("syslog_enabled"):
             return switch_syslog_run_id is not None and is_unattended_switch_syslog_plan(plan)
         if plan.get("mr_mesh_link"):
+            operations = {row["operation"] for row in plan[SWITCH_PLAN_FIELD]}
             return (mr_cycle is not None
-                    and all(row["operation"] == "SWITCH_LLDP" for row in plan[SWITCH_PLAN_FIELD])
+                    and len(operations) == 1 and operations.issubset(SWITCH_OPERATIONS)
                     and not any(plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)))
         return is_unattended_switch_ac_plan(plan) or not any(
             plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)
