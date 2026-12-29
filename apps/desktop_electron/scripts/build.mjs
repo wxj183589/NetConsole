@@ -146,8 +146,8 @@ export async function buildV2Product(
               : {}),
         },
         // Dual packaging uses the NSIS project config for both targets.
-        // Each Portable invocation owns its own NSIS extraction directory.
-        ...(target === 'dir' ? {} : { portable: { unpackDirName: false } }),
+        // In the pinned builder, true omits UNPACK_DIR_NAME and uses per-run $PLUGINSDIR.
+        ...(target === 'dir' ? {} : { portable: { unpackDirName: true } }),
         // V2 never uses the V1 HKLM DataRoot include; its operator authority is per-user.
         ...(target === 'nsis'
           ? { nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
