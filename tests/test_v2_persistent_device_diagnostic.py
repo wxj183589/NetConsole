@@ -18,6 +18,7 @@ from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
+from netconsole.repositories.v2_persistent_management_address import change_management_address
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from threading import Event
@@ -98,8 +99,10 @@ def test_device_diagnostic_accepts_registered_h3c_mobile_router_profile(monkeypa
     }
 
 
-@pytest.mark.parametrize(("outcome", "fact_count"), [("OBSERVED", 1), ("RAW_ONLY", None)])
-def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_path, outcome, fact_count):
+@pytest.mark.parametrize(("outcome", "fact_count", "close_address"), [
+    ("OBSERVED", 1, False), ("RAW_ONLY", None, False), ("OBSERVED", 1, True),
+])
+def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_path, outcome, fact_count, close_address):
     site = ordinary.site
     schema_backup = tmp_path / "diagnostic-schema-backup"
     schema_backup.mkdir()
@@ -210,11 +213,21 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
     owner.request_shutdown()
     assert owner.shutdown_drained
 
+    replacement_backup = "192.0.2.83" if close_address else "192.0.2.82"
+    if close_address:
+        line = site.register_organization("Diagnostic test line", "line")
+        site.register_site_profile("Diagnostic test site", line)
+        site.set_syslog_settings()
+        changed = change_management_address(
+            site, device, role="BACKUP", expected_address_id=backup, expected_address="192.0.2.82",
+            replacement_address=replacement_backup, allow_period_schema=True,
+        )
+        assert changed != backup
     assert site.retire_managed_device(device)
     replacement = register_device_replacement(
         site, device, expected_primary_address_id=primary,
         name="Diagnostic switch", kind="switch", org_id=None,
-        primary_address="192.0.2.81", backup_address="192.0.2.82",
+        primary_address="192.0.2.81", backup_address=replacement_backup,
     )
     with closing(site._open("static")) as db:
         replacement_address, = db.execute(
@@ -230,6 +243,15 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
     params = cold_scope | target | {"operation": operation, "role": "BACKUP", "limit": 50}
     headers = {DESKTOP_SESSION_HEADER: "d" * 32}
     with open_product(cold_runtime, cold_owner, cold_launch, "d" * 32) as app, TestClient(app) as client:
+        addresses_path = "/api/v2/integer/catalog/devices/{}/management-address-history"
+        if close_address:
+            addresses = client.get(addresses_path.format(device), params=cold_scope, headers=headers)
+            assert addresses.status_code == 200, addresses.text
+            closed, = addresses.json()["items"]
+            assert (str(closed["address_id"]), closed["role"], closed["address"]) == (str(backup), "BACKUP", "192.0.2.82")
+            successor = client.get(addresses_path.format(replacement), params=cold_scope, headers=headers)
+            assert successor.status_code == 200, successor.text
+            assert successor.json()["items"] == []
         retired_current = client.get(version_path + "/current", params=cold_scope | target, headers=headers)
         assert retired_current.status_code == 404, retired_current.text
         current = client.get(version_path + "/current", params=cold_scope | replacement_target, headers=headers)
