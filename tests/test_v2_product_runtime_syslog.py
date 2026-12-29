@@ -957,6 +957,202 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
+def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(monkeypatch, tmp_path, enrolled):
+    from collections import Counter
+    from contextlib import contextmanager
+
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as heartbeat,
+        v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_native as qp_native,
+        v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_runner as qp_runner,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop, v2_product_native_launch as native
+    from netconsole.storage import v2_host_operator_approval as grants
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_product_native_launch import launch_record, stage
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
+    )
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment, qp_facts, qp_raw, qp_runner, qp_provision):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence, qp_raw, qp_provision, resident_plan, native):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    for module in (grants, evidence, syslog_runtime_history):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+    _use_synthetic_resident_plan_files(monkeypatch)
+    for module in (qp_desktop, qp_native):
+        monkeypatch.setattr(module, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+    calls = Counter()
+
+    class QuickChild:
+        def __init__(self, target):
+            self.target = target
+
+        def records(self):
+            calls["quick_ping"] += 1
+            for seq in range(3):
+                payload = {"resp": {"host": self.target, "seq": seq, "size": 72, "rtt": 0.1}}
+                yield (json.dumps(payload) + "\n").encode(), _RAW_TIME, 100
+            payload = {"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}
+            yield (json.dumps(payload) + "\n").encode(), _STAMP, 100
+
+        def request_stop(self):
+            pass
+
+        def finish(self):
+            return 0
+
+    def fping(**kwargs):
+        calls["heartbeat"] += 1
+        kwargs["process_observer"](_Child())
+        probe = {"resp": {"host": kwargs["target"], "seq": 1, "rtt": 4.25}}
+        kwargs["persist_timed_output"](json.dumps(probe).encode(), _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(qp_native, "_spawn_desktop", lambda target, *_args: QuickChild(target))
+    monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    start_target = {"device_id": "11", "address_id": "22"}
+    plan = {"quick_ping_targets": [start_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
+            "syslog": True, "period_seconds": 3600}
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    headers = {"x-netconsole-session": "a" * 32}
+    base = "/api/v2/integer/"
+    ground = base + "unattended/"
+
+    @contextmanager
+    def open_product(admission):
+        with catalog.open_v2_persistent_catalog(
+            admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
+            runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            scope = {"site_id": str(admission.enrollment.site_id), "launch_id": admission.launch_id}
+
+            def http(method, path, expected=200, **kwargs):
+                response = client.request(method, path, params=scope, headers=headers, **kwargs)
+                assert response.status_code == expected, response.text
+                return response.json()
+
+            try:
+                yield app, http
+            finally:
+                _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+
+    def receive(http, payload):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(payload, ("127.0.0.1", config.port))
+        _wait(lambda: http("GET", base + "syslog/status")["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+
+    first = b"<34>Dec 22 12:00:00 host before-recovery-claim"
+    second = b"<34>Dec 22 12:00:01 host interrupted-recovery-claim"
+    third = b"<34>Dec 22 12:00:02 host after-recovery-claim"
+    with open_product(owned) as (_app, http):
+        http("POST", base + "runtime/local-source", json=start_target)
+        initial = http("GET", base + "syslog/config")["saved_listener"]["revision"]
+        saved = http("PUT", base + "syslog/config", json={**config.as_settings(), "expected_revision": initial})
+        revision = saved["saved_listener"]["revision"]
+        http("PUT", ground + "plan", json={"plan": plan, "expected_revision": None, "syslog_revision": revision})
+        request = plan | {"syslog_revision": revision}
+        http("POST", ground + "start", 202, json=request)
+        _wait(lambda: http("GET", ground + "status")["cycle"]["rounds_completed"] == 1)
+        receive(http, first)
+    original = owned.read_resident_plan_intent()
+    assert original.action == "ACTIVE"
+    assert calls == {"quick_ping": 1, "heartbeat": 1}
+
+    receipt = owned.static_receipt
+    interrupted = runtime.ProductRuntimeAdmission(owned._selection, receipt, "b" * 32)
+    ticket, _ = stage(control, dict(launch_record(receipt), launch_id=interrupted.launch_id))
+    assert native.consume_product_native_launch(interrupted._selection, receipt) == interrupted.launch_id
+    append = interrupted.append_resident_plan_event
+
+    def fail_before_active(action, **kwargs):
+        if action == "ACTIVE":
+            assert kwargs["prior"].action == "RECOVERY_CLAIM"
+            raise OSError("interrupted before ACTIVE publication")
+        return append(action, **kwargs)
+
+    monkeypatch.setattr(interrupted, "append_resident_plan_event", fail_before_active)
+    with open_product(interrupted) as (_app, http):
+        _wait(lambda: http("GET", ground + "status")["cycle"]["state"] == "FAILED")
+        assert http("GET", ground + "status")["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+        claim = interrupted.read_resident_plan_intent()
+        assert claim.action == "RECOVERY_CLAIM" and claim.launch_id == interrupted.launch_id
+        assert (claim.source_id, claim.generation_id, claim.plan, claim.syslog_revision) == (
+            original.source_id, original.generation_id, original.plan, original.syslog_revision,
+        )
+        receive(http, second)
+        assert calls == {"quick_ping": 1, "heartbeat": 1}
+    assert_synthetic_syslog_raw_hashes(leaf, (first, second), expected_runs=2)
+    archived_raw = {path: path.read_bytes() for path in (leaf / "raw" / "syslog").rglob("*") if path.is_file()}
+    assert archived_raw
+
+    def assert_recovery_refused(admission, prior):
+        with open_product(admission) as (_app, http):
+            status = http("GET", ground + "status")
+            assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
+            http("POST", ground + "start", 409, json=request)
+            assert admission.read_resident_plan_intent() == prior
+        assert calls == {"quick_ping": 1, "heartbeat": 1}
+
+    native.persist_product_native_launch_closed(interrupted._selection, receipt, interrupted.launch_id)
+    ticket.rename(control / f"product-native-launch-{interrupted.launch_id}-retired.json")
+    closed = control / f"product-native-launch-{interrupted.launch_id}-closed.proof"
+    refused = runtime.ProductRuntimeAdmission(owned._selection, receipt, "c" * 32)
+    wrong_close = closed.rename(control / f"product-native-launch-{refused.launch_id}-closed.proof")
+    try:
+        assert_recovery_refused(refused, claim)
+    finally:
+        wrong_close.rename(closed)
+    original_proof = closed.read_bytes()
+    closed.write_bytes(native._canonical(dict(json.loads(original_proof), launch_id=refused.launch_id)))
+    try:
+        assert_recovery_refused(runtime.ProductRuntimeAdmission(owned._selection, receipt, "d" * 32), claim)
+    finally:
+        closed.write_bytes(original_proof)
+
+    recovered = runtime.ProductRuntimeAdmission(owned._selection, receipt, "e" * 32)
+    contender = runtime.ProductRuntimeAdmission(owned._selection, receipt, "f" * 32)
+    append_recovered = recovered.append_resident_plan_event
+
+    def compete_after_claim(action, **kwargs):
+        event = append_recovered(action, **kwargs)
+        if action == "RECOVERY_CLAIM":
+            # The interrupted launch's proof cannot close this new claim.
+            assert_recovery_refused(contender, event)
+        return event
+
+    monkeypatch.setattr(recovered, "append_resident_plan_event", compete_after_claim)
+    with open_product(recovered) as (app, http):
+        restored = recovered.read_resident_plan_intent()
+        assert restored.action == "ACTIVE" and restored.launch_id == recovered.launch_id
+        _wait(lambda: http("GET", ground + "status")["cycle"]["rounds_completed"] == 1)
+        cycle = http("GET", ground + "status")["cycle"]
+        assert cycle["state"] == "WAITING" and cycle["rounds_started"] == 1, cycle
+        receive(http, third)
+        http("POST", ground + "start", 409, json=request)
+        _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+        http("POST", ground + "stop")
+    assert calls == {"quick_ping": 2, "heartbeat": 2}
+    assert recovered.read_resident_plan_intent() is None
+    events = [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+    assert [event["action"] for event in events] == [
+        "START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "RECOVERY_CLAIM", "ACTIVE", "STOP_REQUESTED", "REVOKED",
+    ]
+    assert events[3]["previous_sha256"] == claim.record_sha256
+    assert all(path.read_bytes() == contents for path, contents in archived_raw.items())
+    assert_synthetic_syslog_raw_hashes(leaf, (first, second, third), expected_runs=3)
+
+
 @pytest.mark.parametrize("additive", [False, True])
 @pytest.mark.parametrize("cancel_batch", [False, True])
 def test_unattended_start_three_native_sources_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive, cancel_batch):

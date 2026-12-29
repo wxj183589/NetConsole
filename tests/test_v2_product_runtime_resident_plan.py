@@ -107,11 +107,12 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
         _verify_transitions([pending, active, claim, resumed, stop, _event("START_PENDING", 6, "5" * 64)])
 
 
-@pytest.mark.parametrize("selection", ["heartbeat", "quick_ping", "mixed"])
+@pytest.mark.parametrize("selection", ["heartbeat", "quick_ping", "mixed", "mixed_syslog"])
 def test_only_exact_probe_recovery_claim_can_be_reclaimed(selection):
     plan = _PLAN | {
         "quick_ping": [] if selection == "heartbeat" else _PLAN["quick_ping"],
         "heartbeat": [] if selection == "quick_ping" else [{"device_id": 30, "address_id": 31}],
+        "syslog_enabled": selection == "mixed_syslog",
     }
     pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
     active = _event("ACTIVE", 2, "1" * 64, plan=plan)
@@ -127,10 +128,16 @@ def test_only_exact_probe_recovery_claim_can_be_reclaimed(selection):
         _verify_transitions([pending, active, first_claim, second_claim, resumed | {"launch_id": first_claim["launch_id"]}])
 
 
-@pytest.mark.parametrize("source", ["syslog", "mr_mesh_link"])
-def test_recovery_claim_cannot_be_reclaimed_when_an_owner_may_have_started(source):
-    plan = _PLAN | ({"syslog_enabled": True} if source == "syslog"
-                    else {"mr_mesh_link": [{"device_id": 30, "address_id": 31}]})
+@pytest.mark.parametrize("selection", [
+    {"syslog_enabled": True, "period_seconds": None, "quick_ping": []},
+    {"syslog_enabled": True, "ac_fit_ap_resources": [
+        {"device_id": 30, "address_id": 31, "address": "192.0.2.1", "role": "PRIMARY"},
+    ]},
+    {"syslog_enabled": True, "mr_mesh_link": [{"device_id": 30, "address_id": 31}]},
+    {"mr_mesh_link": [{"device_id": 30, "address_id": 31}]},
+], ids=["syslog-only", "syslog-ac", "syslog-mr", "unbound-mr"])
+def test_recovery_claim_cannot_be_reclaimed_for_unsupported_owner_selection(selection):
+    plan = _PLAN | selection
     pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
     active = _event("ACTIVE", 2, "1" * 64, plan=plan)
     claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="e" * 32, plan=plan)
