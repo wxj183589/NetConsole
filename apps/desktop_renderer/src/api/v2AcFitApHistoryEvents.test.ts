@@ -32,6 +32,25 @@ describe('AC FIT-AP history event API', () => {
     await expect(getAcFitApHistoryEventPage(target, { fromNs: '1000000000', beforeNs: '2000000000', after: { observed_at_ns: '1200000000', task_id: '9007199254740996' } })).rejects.toThrow('历史事件游标无效')
   })
 
+  it('rejects unordered events and a cursor older than the last returned event', async () => {
+    const older = {
+      event_kind: 'AP_OFFLINE' as const, ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
+      apid: 8, ap_mac: null, ap_name: 'AP-01', previous_state: 'online' as const, state: 'offline' as const,
+      observed_at_ns: '1100000000', previous_task_id: 30, task_id: 31,
+      previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+      previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+    }
+    const newer = { ...older, event_kind: 'AP_ONLINE' as const, previous_state: 'offline' as const,
+      state: 'online' as const, observed_at_ns: '1200000000', previous_task_id: 31, task_id: 32 }
+    mocks.apiRequest.mockResolvedValueOnce({ ...basePage, events: [newer, older], has_more: false, next_cursor: null })
+    await expect(getAcFitApHistoryEventPage(target, { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }))
+      .rejects.toThrow('历史事件页顺序无效')
+
+    mocks.apiRequest.mockResolvedValueOnce({ ...basePage, events: [older, newer], next_cursor: { observed_at_ns: '1150000000', task_id: 31 } })
+    await expect(getAcFitApHistoryEventPage(target, { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }))
+      .rejects.toThrow('历史事件游标无效')
+  })
+
   it('accepts prior event pages and requires any new Raw session binding to be complete', async () => {
     const event = {
       event_kind: 'AP_OFFLINE', ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,

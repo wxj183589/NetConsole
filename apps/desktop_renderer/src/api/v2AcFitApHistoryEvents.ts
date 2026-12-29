@@ -140,6 +140,18 @@ function validCapwapUpdate(
     && [update.previous_raw_sha256, update.raw_sha256, update.previous_raw_receipt_sha256, update.raw_receipt_sha256].every(digest)
 }
 
+function compareEventCursor(
+  left: { observed_at_ns: string; task_id: IntegerWireId },
+  right: { observed_at_ns: string; task_id: IntegerWireId },
+): number {
+  const leftNs = BigInt(left.observed_at_ns)
+  const rightNs = BigInt(right.observed_at_ns)
+  if (leftNs !== rightNs) return leftNs < rightNs ? -1 : 1
+  const leftTask = BigInt(String(left.task_id))
+  const rightTask = BigInt(String(right.task_id))
+  return leftTask === rightTask ? 0 : leftTask < rightTask ? -1 : 1
+}
+
 export async function getAcFitApHistoryEventPage(
   target: AcFitApHistoryEventTarget, options: { fromNs: number | string; beforeNs: number | string; after?: { observed_at_ns: string; task_id: IntegerWireId }; signal?: AbortSignal },
 ): Promise<AcFitApHistoryEventPage> {
@@ -180,10 +192,19 @@ export async function getAcFitApHistoryEventPage(
     || item.apid !== undefined && !id(item.apid) || item.row_number !== undefined && (!Number.isSafeInteger(item.row_number) || item.row_number < 0))) {
     throw new Error('AC FIT-AP 历史未确认记录无效')
   }
+  let previousEventCursor = options.after ?? null
+  for (const event of page.events) {
+    const currentEventCursor = { observed_at_ns: event.observed_at_ns, task_id: event.task_id }
+    if (previousEventCursor && compareEventCursor(currentEventCursor, previousEventCursor) <= 0) {
+      throw new Error('AC FIT-AP 历史事件页顺序无效')
+    }
+    previousEventCursor = currentEventCursor
+  }
   if (page.has_more) {
     if (!page.next_cursor || !id(page.next_cursor.task_id) || BigInt(ns(page.next_cursor.observed_at_ns)) < from
       || BigInt(ns(page.next_cursor.observed_at_ns)) >= before || options.after && (BigInt(page.next_cursor.observed_at_ns) < BigInt(options.after.observed_at_ns)
-        || BigInt(page.next_cursor.observed_at_ns) === BigInt(options.after.observed_at_ns) && BigInt(page.next_cursor.task_id) <= BigInt(options.after.task_id))) {
+        || BigInt(page.next_cursor.observed_at_ns) === BigInt(options.after.observed_at_ns) && BigInt(page.next_cursor.task_id) <= BigInt(options.after.task_id))
+      || previousEventCursor && compareEventCursor(page.next_cursor, previousEventCursor) < 0) {
       throw new Error('AC FIT-AP 历史事件游标无效')
     }
   } else if (page.next_cursor !== null) throw new Error('AC FIT-AP 历史事件游标无效')
