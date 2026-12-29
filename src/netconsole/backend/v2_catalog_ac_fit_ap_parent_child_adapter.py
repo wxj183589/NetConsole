@@ -170,7 +170,7 @@ class CatalogAcFitApParentChildAdapter:
         outcome = getattr(evidence, "outcome", None)
         if outcome not in _ALLOWED_OUTCOMES:
             raise PermissionError("native AC/FIT-AP result has an unsupported parent outcome")
-        if outcome in {"OBSERVED", "RAW_ONLY"}:
+        if outcome in {"OBSERVED", "RAW_ONLY", "DRAIN_UNCONFIRMED"}:
             fact_count = getattr(evidence, "fact_count", None)
             if (outcome == "OBSERVED" and (type(fact_count) is not int or fact_count < 0)
                     or outcome == "RAW_ONLY" and fact_count is not None
@@ -178,6 +178,13 @@ class CatalogAcFitApParentChildAdapter:
                 raise PermissionError("native AC/FIT-AP success has an invalid fact count")
             digest = getattr(evidence, "raw_receipt_sha256", None)
             refs = getattr(evidence, "receipt_refs", None)
+            if outcome == "DRAIN_UNCONFIRMED":
+                if fact_count is not None:
+                    raise PermissionError("unconfirmed AC/FIT-AP drain cannot claim Facts")
+                if digest is None and refs == ():
+                    return
+                if operation != "AC_FIT_AP_RESOURCES":
+                    raise PermissionError("unconfirmed FIT-AP optical drain cannot claim persisted Raw")
             if (type(digest) is not str or len(digest) != 64
                     or any(character not in "0123456789abcdef" for character in digest)
                     or type(refs) is not tuple or len(refs) != 2
@@ -187,15 +194,10 @@ class CatalogAcFitApParentChildAdapter:
                            or type(item.get("sha256")) is not str or len(item["sha256"]) != 64
                            or any(character not in "0123456789abcdef" for character in item["sha256"])
                            for item in refs)):
-                raise PermissionError("native AC/FIT-AP success lacks exact Raw receipt references")
+                raise PermissionError("native AC/FIT-AP result lacks exact Raw receipt references")
             raw_receipt_refs = tuple(item for item in refs if item["kind"] == "raw_receipt")
             if len(raw_receipt_refs) != 1 or raw_receipt_refs[0]["sha256"] != digest:
                 raise PermissionError("native AC/FIT-AP Raw receipt digest differs from its reference")
-        elif outcome == "DRAIN_UNCONFIRMED":
-            if (getattr(evidence, "fact_count", None) is not None
-                    or getattr(evidence, "raw_receipt_sha256", None) is not None
-                    or getattr(evidence, "receipt_refs", None) != ()):
-                raise PermissionError("unconfirmed AC/FIT-AP drain cannot claim persisted evidence")
 
     def cancel_parent_child(self, task_id: int, session_id: int) -> bool:
         try:

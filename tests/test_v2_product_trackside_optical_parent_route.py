@@ -456,6 +456,98 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     assert client.get(f"{base}/current", params=scope).json()["status"] == "idle"
 
 
+@pytest.mark.parametrize("startup_recovery", [False, True], ids=["stop", "startup"])
+def test_parent_reads_ac_raw_while_close_remains_unconfirmed(ordinary, monkeypatch, startup_recovery):  # noqa: F811
+    from netconsole.application.rail_transit.v2_persistent_ac_resources import _receipt
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
+    from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import CatalogAcFitApParentChildAdapter
+    from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+    from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_parent_child_journal import admit_parent_child_attempt, read_parent_children
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, confirm_collection_drain, finish_collection_task, read_collection_history_task,
+        read_collection_raw_evidence, read_collection_task, transition_collection_task,
+    )
+
+    site, runtime = ordinary.site, ordinary.runtime
+    line = site.register_organization("AC drain test line", "line")
+    site.register_site_profile("AC drain test site", line)
+    ac = site.register_device("AC", kind="ac")
+    site.register_management_address(ac, "PRIMARY", "192.0.2.80")
+    ap = site.register_device("AP-1", kind="fit_ap")
+    site.enroll_fit_ap(ap, ac)
+    site.register_management_address(ap, "PRIMARY", "192.0.2.81")
+    coordinator = ProductRuntimeAcResourceCoordinator(
+        runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(), sample=lambda: ResourceSample(0),
+    )
+    adapters = {TracksideOpticalChildKind.AC_RESOURCES: CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")}
+    client = _client(site, runtime, monkeypatch, adapters=adapters)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    started = client.post(f"{base}/start", params=scope, headers={"Idempotency-Key": "d" * 32},
+                          json={"role": "PRIMARY", "ap_name": "AP-1"})
+    assert started.status_code == 202, started.text
+    parent_id = int(started.json()["parent_task_id"])
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    child = next(row for row in read_parent_children(view, parent_id) if row.identity.child_kind == "AC_RESOURCES")
+    owner = admit_parent_child_attempt(
+        view, parent_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+    ).admission
+    transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    capture = IntegerAcResourceCapture(
+        owner.site_id, owner.source_id, owner.generation_id, owner.device_id, owner.address_id, owner.role, "192.0.2.80",
+    )
+    payload = b"simulated AC resource output"
+    receipt = _receipt(capture, owner.session_id, payload, 20)
+    digest = sha256(receipt).hexdigest()
+    locator = f"ac_fit_ap_resources/session-{owner.session_id}/1.raw"
+    path = site.directory / "raw" / locator
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    path.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20,
+        raw_receipt_sha256=digest, raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator=locator,
+    )
+    newer = admit_collection_task(
+        view, operation=owner.operation, session_id=None, source_id=owner.source_id,
+        generation_id=owner.generation_id, device_id=owner.device_id, address_id=owner.address_id, role=owner.role,
+    )
+    stop_scope = scope | {"parent_task_id": str(parent_id)}
+    if startup_recovery:
+        with client:
+            pass  # The route awaits its startup reconciliation on shutdown.
+        status = client.get(f"{base}/status", params=stop_scope)
+        assert status.status_code == 200, status.text
+        startup_item = next(row for row in status.json()["items"] if row["kind"] == "AC_RESOURCES")
+        assert (startup_item["state"], startup_item["raw_receipt_sha256"]) == ("drain_unconfirmed", digest)
+
+    response = client.post(f"{base}/stop", params=stop_scope)
+    assert response.status_code == 200, response.text
+    uncertain = response.json()
+    assert uncertain["status"] == "running"
+    ac_item = next(row for row in uncertain["items"] if row["kind"] == "AC_RESOURCES")
+    assert ac_item["state"] == "drain_unconfirmed"
+    assert (ac_item["task_id"], ac_item["session_id"], ac_item["fact_count"], ac_item["raw_receipt_sha256"]) == (
+        owner.task_id, owner.session_id, None, digest,
+    )
+    assert client.post(f"{base}/stop", params=stop_scope).json() == uncertain
+    assert read_collection_task(view, owner.task_id).state == "DRAIN_UNCONFIRMED"
+    assert read_collection_task(view, newer.task_id).state == "ADMITTED"
+
+    confirm_collection_drain(view, owner, confirmed_at_ns=25)
+    settled = client.post(f"{base}/stop", params=stop_scope)
+    assert settled.status_code == 200, settled.text
+    failed = next(row for row in settled.json()["items"] if row["kind"] == "AC_RESOURCES")
+    assert failed == ac_item | {"state": "failed", "reason_code": None}
+    history = read_collection_history_task(view, owner.task_id)
+    assert history.outcome == "FAILED"
+    assert read_collection_raw_evidence(view, owner.task_id) == (history, payload, receipt)
+    assert read_collection_task(view, newer.task_id).state == "ADMITTED"
+
+
 def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
     site, runtime = route_runtime
     client = _client(site, runtime, monkeypatch)
