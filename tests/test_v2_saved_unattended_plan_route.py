@@ -82,8 +82,8 @@ def test_saved_plan_route_empty_first_write_cas_cold_read_and_retired_target(adm
     assert not any(item.is_file() for item in (admitted.site.directory/"raw").rglob("*"))
 
 
-@pytest.mark.parametrize("with_mr", [False, True])
-def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewed_selection(admitted, with_mr):
+@pytest.mark.parametrize("switch_operation_with_mr", [None, "SWITCH_LLDP", "SWITCH_PORT_INVENTORY"])
+def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewed_selection(admitted, switch_operation_with_mr):
     owner, site = admitted.owner, admitted.site
     path = "/api/v2/integer/unattended/plan"
     headers = {"x-netconsole-session": "a" * 32}
@@ -102,7 +102,7 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        if with_mr:
+        if switch_operation_with_mr:
             created = client.post("/api/v2/integer/catalog/devices", params={"site_id": scope["site_id"]},
                                   headers=headers, json={"name": "Ground MR", "kind": "mr",
                                   "org_id": str(admitted.line), "primary_address": "192.0.2.81", "backup_address": None})
@@ -111,7 +111,7 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
             with closing(site._open("static")) as db:
                 mr_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (mr,)).fetchone()
             plan = plan | {"mr_mesh_targets": [{"device_id": str(mr), "address_id": str(mr_address)}],
-                           "switch_targets": [row for row in switch_targets if row["operation"] == "SWITCH_LLDP"]}
+                           "switch_targets": [row for row in switch_targets if row["operation"] == switch_operation_with_mr]}
 
         def save(selected, revision):
             return client.put(path, params=scope, headers=headers, json={
@@ -130,7 +130,7 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         assert response.status_code == 200, response.text
         saved = response.json()
         assert saved["revision"] != previous
-        if with_mr:
+        if switch_operation_with_mr:
             assert [row["state"] for row in saved["plan"]["mr_mesh_targets"]] == ["READY"]
         assert saved["plan"]["switch_targets"] == [
             row | {"device_id": admitted.device, "address_id": address_id, "state": "READY", "device_name": "before", "reason": None}
