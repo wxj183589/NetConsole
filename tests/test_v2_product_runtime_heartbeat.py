@@ -844,6 +844,7 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
     from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
     from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
+    from netconsole.backend.v2_persistent_vehicle_history import _read_fact as read_vehicle_fact
     from netconsole.core.v2_history_index_scope import history_utc_millis
 
     owned,leaf,control,_,_ = runtime_site_fixture(monkeypatch,tmp_path,enrolled,additive=additive)
@@ -882,6 +883,11 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
         facts,raw,selected=values
         assert len(facts)==len(raw)==len(selected)==1
         assert facts[0]["items"][0]["outcome"]=="NO_REPLY" and facts[0]["items"][0]["rtt_ms"] is None
+        local_slot = SimpleNamespace(collection_id=facts[0]["remote_session_id"], sequence=1, source_id=target.source_id,
+                                     generation_id=target.generation_id, device_id=11, address_id=22,
+                                     role="BACKUP", received_utc=history_utc_millis(_STAMP))
+        local_fact = read_vehicle_fact(sender, root, held, local_slot, kind="HEARTBEAT")
+        assert local_fact["origin"] == "NATIVE_CAPTURE" and local_fact["outcome"] == "NO_REPLY"
         assert transfer.capture_machine_return_facts(sender,source_id=target.source_id,generation_id=target.generation_id,
                                                     exported_task_ids=selected,read_raw_pair=read_native,operations=operation)==([],{},set())
     receiver_root=tmp_path/"host"
@@ -930,11 +936,28 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
                 source_id=target.source_id,generation_id=target.generation_id,device_id=mapped,address_id=bound.address_id,
                 role="BACKUP",received_utc=history_utc_millis(_STAMP),include_origin=True)
     assert replay()==(row,"MACHINE_RETURN")
+    vehicle_slot = SimpleNamespace(collection_id=bound.session_id, sequence=1, source_id=target.source_id,
+                                   generation_id=target.generation_id, device_id=mapped, address_id=bound.address_id,
+                                   role="BACKUP", received_utc=history_utc_millis(_STAMP))
+
+    def vehicle_fact(**changes):
+        with ExitStack() as held:
+            item = SimpleNamespace(**(vars(vehicle_slot) | changes))
+            return read_vehicle_fact(host, receiver_pin, held, item, kind="HEARTBEAT")
+
+    assert vehicle_fact() == {
+        "kind": "HEARTBEAT", "outcome": "NO_REPLY", "rtt_ms": None, "origin": "MACHINE_RETURN",
+        "receipt_sha256": row[-1], "task_id": bound.task_id, "run_id": bound.session_id, "sequence": 1,
+    }
+    with pytest.raises(PermissionError, match="identity differs"):
+        vehicle_fact(generation_id=target.generation_id + 1)
     imported_raw=receiver.directory/"raw"/bound.raw_locator
     imported_raw.write_bytes(payload+b"x")
     try:
         with pytest.raises(ValueError,match="wrapper differs"):
             replay()
+        with pytest.raises(ValueError, match="wrapper differs"):
+            vehicle_fact()
     finally:
         imported_raw.write_bytes(payload)
     assert replay()==(row,"MACHINE_RETURN")

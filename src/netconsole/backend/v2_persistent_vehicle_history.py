@@ -24,9 +24,6 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import (
     _verify_vehicle_assignment_schema,
 )
-from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_completed_heartbeat_raw_binding,
-)
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     read_native_mesh_history_page,
 )
@@ -200,13 +197,10 @@ def _read_fact(site, root, held, item, *, kind: str) -> dict:
         generation_id=item.generation_id, device_id=item.device_id, address_id=item.address_id,
         role=item.role, received_utc=item.received_utc,
     )
-    row, origin = read_enrolled_heartbeat_fact(
-        site, root, held, **selection, include_origin=True,
-    )
-    binding = read_completed_heartbeat_raw_binding(
-        site, run_id=item.collection_id, sequence=item.sequence, source_id=item.source_id,
-        generation_id=item.generation_id, device_id=item.device_id, address_id=item.address_id,
-        role=item.role, receipt_sha256=row[-1],
+    # The certified binding carries the actual Raw locator for both native
+    # and machine-return observations.
+    (row, binding, _, _), origin = read_enrolled_heartbeat_fact(
+        site, root, held, **selection, include_raw=True, include_origin=True,
     )
     if not site.active():
         raise PermissionError("Native vehicle History lease ended during Fact read")
