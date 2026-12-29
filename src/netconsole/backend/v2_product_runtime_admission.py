@@ -22,7 +22,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_product_local_source import (
-    LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile,
+    LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile, pin_pending_profile,
 )
 from netconsole.repositories.v2_ac_mesh_runtime_origins import has_ac_mesh_runtime_origin_schema
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -30,7 +30,7 @@ from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatal
 from netconsole.repositories.v2_persistent_collection_tasks import require_heartbeat_device_drained
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
-    read_local_source_identity, write_local_source_binding, require_fresh_local_source_site,
+    next_local_source_id, read_local_source_identity, write_local_source_binding, require_fresh_local_source_site,
     issue_peer_source,review_peer_device,bind_reviewed_peer_device,
 )
 from netconsole.storage.v2_catalog_operator_receipt import (
@@ -246,12 +246,14 @@ class ProductRuntimeAdmission:
                     if self._local_profile_id is not None:
                         return "BLOCKED"
                     return "SETUP_REQUIRED"
-                if file_id == self._local_profile_id and read_local_source_identity(
-                    site, identity.source_id, identity.generation_id, identity.name,
-                ):
-                    if identity.state == "COMMITTED":
+                if file_id == self._local_profile_id:
+                    if identity.state == "COMMITTED" and read_local_source_identity(
+                        site, identity.source_id, identity.generation_id, identity.name,
+                    ):
                         return "READY"
-                    if self._pending_source_matches(site, identity):
+                    if identity.state == "PENDING" and (
+                        self._pending_source_matches(site, identity) or self._pending_source_can_retry(site, identity)
+                    ):
                         return "SETUP_REQUIRED"
         except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
             pass
@@ -278,11 +280,21 @@ class ProductRuntimeAdmission:
         try:
             target = resolve_runtime_target(site, identity.device_id, identity.address_id,
                                             source_id=identity.source_id, generation_id=identity.generation_id)
-            return target.local_device_id == identity.local_device_id and read_local_source_identity(
-                site, identity.source_id, identity.generation_id, identity.name,
+            return (
+                target.local_device_id == identity.local_device_id
+                and (identity.expected_endpoint is None or (target.role, target.address) == identity.expected_endpoint)
+                and read_local_source_identity(site, identity.source_id, identity.generation_id, identity.name)
             )
         except (OSError, ValueError, RuntimeError):
             return False
+
+    @staticmethod
+    def _pending_source_can_retry(site, identity):
+        if (identity.expected_endpoint is None or identity.generation_id != 1 or identity.local_device_id != 1
+                or next_local_source_id(site) != identity.source_id):
+            return False
+        target = preview_runtime_target(site, identity.device_id, identity.address_id)
+        return (target.role, target.address) == identity.expected_endpoint
 
     def register_local_source(self, device_id, address_id, *, issued=None):
         """Explicit distinct machine-local source registration; no peer adoption."""
@@ -291,22 +303,36 @@ class ProductRuntimeAdmission:
                 if issued is not None and self._parse_peer_descriptor(issued,require_snapshot=True)!=(existing.name,existing.source_id,existing.generation_id):
                     raise PermissionError("pending peer issued identity differs")
                 if (file_id != self._local_profile_id
-                        or (device_id, address_id) != (existing.device_id, existing.address_id)
-                        or not self._pending_source_matches(site, existing)):
+                        or (device_id, address_id) != (existing.device_id, existing.address_id)):
                     raise PermissionError("local source exists or pending commit unconfirmed")
-                # A lost HTTP acknowledgement must not cause another identity
-                # allocation. Only an exact, independently selected peer retry
-                # can acknowledge the already committed original target. No
-                # mutation or replacement of an existing binding takes place.
-                if existing.state == "COMMITTED" and issued is not None:
-                    return
-                if existing.state != "PENDING":
+                matches = self._pending_source_matches(site, existing)
+                # An exact already-committed peer request can acknowledge a lost response.
+                if existing.state == "COMMITTED":
+                    if issued is not None and matches:
+                        return
                     raise PermissionError("local source exists or pending commit unconfirmed")
+                if not matches:
+                    if issued is not None or not self._pending_source_can_retry(site, existing):
+                        raise PermissionError("local source exists or pending commit unconfirmed")
+
+                    def require_pending_binding(binding):
+                        if (binding.source_id, binding.generation_id, binding.local_device_id) != (
+                            existing.source_id, existing.generation_id, existing.local_device_id,
+                        ) or (binding.role, binding.address) != existing.expected_endpoint:
+                            raise PermissionError("retried local source differs from the original pending intent")
+
+                    with pin_pending_profile(self, control, path, existing, file_id):
+                        write_local_source_binding(
+                            site, source=None, source_name=existing.name, device_id=device_id, address_id=address_id,
+                            before_commit=require_pending_binding,
+                        )
+                    if not self._pending_source_matches(site, existing):
+                        raise PermissionError("local source database identity not committed")
                 finish_profile(self, control, path, existing, file_id)
                 return
             if self._local_profile_id is not None:
                 raise PermissionError("local source provenance removed; cannot recreate")
-            preview_runtime_target(site, device_id, address_id)
+            target = preview_runtime_target(site, device_id, address_id)
             issued_scope=None
             if issued is not None:
                 # Field accepts only a user-selected host-issued descriptor
@@ -321,8 +347,12 @@ class ProductRuntimeAdmission:
 
             def before_commit(binding):
                 nonlocal pending
+                endpoint = (target.role, target.address) if issued_scope is None else None
+                if endpoint is not None and (binding.role, binding.address) != endpoint:
+                    raise PermissionError("local source target differs from the original selected endpoint")
                 pending = LocalSourceIdentity(binding.source_id, binding.generation_id, name,
-                                              binding.device_id, binding.address_id, binding.local_device_id, "PENDING")
+                                              binding.device_id, binding.address_id, binding.local_device_id,
+                                              "PENDING", endpoint)
                 self._local_profile_id = begin_profile(self, control, path, pending)
 
             write_local_source_binding(site, source=None, source_name=name, device_id=device_id,

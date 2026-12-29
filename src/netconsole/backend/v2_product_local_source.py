@@ -1,6 +1,7 @@
 """One-time machine-private source provenance; never a per-operation grant."""
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from ipaddress import ip_address
 import json
 import socket
 
@@ -23,6 +24,7 @@ class LocalSourceIdentity:
     address_id: int
     local_device_id: int
     state: str
+    expected_endpoint: tuple[str, str] | None = None
 
 
 def _metadata(runtime):
@@ -40,6 +42,9 @@ def _wire(value):
 def _payload(runtime, identity):
     value = _metadata(runtime)
     value.update(name=identity.name, state=identity.state)
+    if identity.expected_endpoint is not None:
+        role, address = identity.expected_endpoint
+        value["expected_endpoint"] = {"role": role, "address": address}
     for field in ("source_id", "generation_id", "device_id", "address_id", "local_device_id"):
         value[field] = encode_id(getattr(identity, field))
     return _wire(value)
@@ -61,16 +66,26 @@ def hold_profile(runtime):
                 raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
                 value = json.loads(raw.decode("utf-8"))
                 expected = _metadata(runtime)
-                if (type(value) is not dict or value.keys() != expected.keys() | {
-                            "source_id", "generation_id", "name", "device_id", "address_id", "local_device_id", "state"
-                        } or _wire(value) != raw or any(value[k] != v for k, v in expected.items())
+                fields = expected.keys() | {
+                    "source_id", "generation_id", "name", "device_id", "address_id", "local_device_id", "state",
+                }
+                if (type(value) is not dict or value.keys() not in (fields, fields | {"expected_endpoint"})
+                        or _wire(value) != raw or any(value[k] != v for k, v in expected.items())
                         or type(value["name"]) is not str or not value["name"].startswith("local-collector:")
                         or len(value["name"]) > 255 or value["state"] not in {"PENDING", "COMMITTED"}):
                     raise PermissionError("invalid local source provenance")
+                endpoint = None
+                if "expected_endpoint" in value:
+                    target = value["expected_endpoint"]
+                    if (value["state"] != "PENDING" or type(target) is not dict or set(target) != {"role", "address"}
+                            or target["role"] not in ("PRIMARY", "BACKUP") or type(target["address"]) is not str
+                            or str(ip_address(target["address"])) != target["address"]):
+                        raise PermissionError("invalid pending local source endpoint")
+                    endpoint = (target["role"], target["address"])
                 identity = LocalSourceIdentity(
                     decode_id(value["source_id"]), decode_id(value["generation_id"]), value["name"],
                     decode_id(value["device_id"]), decode_id(value["address_id"]),
-                    decode_id(value["local_device_id"]), value["state"],
+                    decode_id(value["local_device_id"]), value["state"], endpoint,
                 )
             # A committed profile remains pinned against mutation for an actual collection.
             if identity is not None and identity.state == "COMMITTED":
@@ -104,14 +119,25 @@ def begin_profile(runtime, control, path, identity):
     return file_id
 
 
-def finish_profile(runtime, control, path, identity, expected_file_id):
-    """Publish exact committed source after independent SQLite readback."""
-    from dataclasses import replace
-
+@contextmanager
+def pin_pending_profile(runtime, control, path, identity, expected_file_id):
+    """Keep the original intent pinned until the retried Static commit ends."""
     if identity.state != "PENDING":
         raise ValueError("local source intent not pending")
     pending = _payload(runtime, identity)
-    committed = _payload(runtime, replace(identity, state="COMMITTED"))
+    with ExitStack() as read:
+        handle, file_id = _pin_raw_object(control, path, read)
+        if file_id != expected_file_id or control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(pending))) != pending:
+            raise PermissionError("local source pending intent changed")
+        yield
+
+
+def finish_profile(runtime, control, path, identity, expected_file_id):
+    """Publish exact committed source after independent SQLite readback."""
+    if identity.state != "PENDING":
+        raise ValueError("local source intent not pending")
+    pending = _payload(runtime, identity)
+    committed = _payload(runtime, replace(identity, state="COMMITTED", expected_endpoint=None))
     with ExitStack() as write:
         handle, file_id = _pin_raw_object(control, path, write, write=True)
         if file_id != expected_file_id or control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(pending))) != pending:
