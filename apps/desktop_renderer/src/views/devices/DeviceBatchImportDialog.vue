@@ -106,7 +106,7 @@ async function loadWorkbook(event:Event){
   if(!file||busy.value)return
   input.value=''
   if(file.size>1024*1024){error.value='导入文件超过 1 MiB，请精简后再试。';return}
-  if(!/\.(xlsx|csv)$/i.test(file.name)){error.value='请选择 .xlsx 或 V1 .csv 文件。';return}
+  if(!/\.(xlsx|csv)$/i.test(file.name)){error.value='请选择 .xlsx 或 .csv 文件。';return}
   clearWorkbook()
   workbookFile.value=file
   await readWorkbook()

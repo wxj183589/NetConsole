@@ -1,4 +1,4 @@
-"""Adapt confirmed V1 CSV rows to the native V2 device import contract."""
+"""Read the supported device CSV format into the native V2 import table."""
 
 import csv
 from io import StringIO
@@ -18,7 +18,7 @@ _SUPPORTED = {
     _NAME, _PRIMARY, _BACKUP, _KIND, "设备ID", "原主用地址",
     "建设阶段", "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明",
 }
-_V1_KIND = {
+_SOURCE_KIND = {
     "SW": "switch",
     "AC": "ac",
     "FIT-AP": "fit_ap",
@@ -29,7 +29,10 @@ _V1_KIND = {
     "Route": "other",
     "Other": "other",
 }
-def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, None]:
+
+
+def read_device_csv(filename: str, content: bytes) -> tuple[list[str], str, None]:
+    """Validate and normalize a supported device CSV without touching storage."""
     if not filename.lower().endswith(".csv") or any(separator in filename for separator in ("/", "\\")):
         raise ValueError("请选择 .csv 文件")
     if len(content) > MAX_CSV_BYTES:
@@ -39,13 +42,10 @@ def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, N
         reader = csv.reader(StringIO(text, newline=""), strict=True)
         first = next(reader, None)
         has_metadata = bool(first and first[0].strip() == "#NETCONSOLE_META")
-        if has_metadata:
-            header = next(reader, None)
-        else:
-            header = first
+        header = next(reader, None) if has_metadata else first
         required = {_NAME, _PRIMARY, _BACKUP, _KIND}
         if not header or len(header) != len(set(header)) or not required.issubset(header):
-            raise ValueError("V1 CSV 表头不受支持")
+            raise ValueError("设备 CSV 表头不受支持")
         indexes = {name: index for index, name in enumerate(header)}
         output = StringIO(newline="")
         writer = csv.writer(output, delimiter="\t", lineterminator="\n")
@@ -66,9 +66,10 @@ def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, N
                 if header[index] not in _SUPPORTED and value.strip():
                     raise ValueError(f"第 {line} 行包含导入范围外的非空字段，请清空后重试")
             raw_kind = cells[indexes[_KIND]].strip()
-            kind = _V1_KIND.get(raw_kind)
+            kind = _SOURCE_KIND.get(raw_kind)
             if kind is None:
                 raise ValueError(f"第 {line} 行设备类型不受支持")
+
             def value(column: str) -> str:
                 index = indexes.get(column)
                 return "" if index is None else cells[index]
@@ -76,13 +77,14 @@ def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, N
             writer.writerow((
                 value(_NAME), kind, value(_PRIMARY), value(_BACKUP),
                 value("设备ID"), value("原主用地址"), value("建设阶段"),
-                value("当前工作状态"), value("投运状态"), value("当前工作状态说明"), value("投运状态说明"),
+                value("当前工作状态"), value("投运状态"), value("当前工作状态说明"),
+                value("投运状态说明"),
             ))
         normalized = output.getvalue()
         if count == 0:
-            raise ValueError("V1 CSV 没有设备记录")
+            raise ValueError("设备 CSV 没有设备记录")
         if len(normalized.encode("utf-8")) > 65536:
             raise ValueError("CSV 转换后超过 64 KiB，请分批")
         return ["CSV"], normalized, None
     except (csv.Error, UnicodeError, StopIteration) as exc:
-        raise ValueError("V1 CSV 格式无法解析") from exc
+        raise ValueError("设备 CSV 格式无法解析") from exc
