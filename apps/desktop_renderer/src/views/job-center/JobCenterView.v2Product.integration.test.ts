@@ -717,12 +717,13 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
-  it('replays the AC command for the selected historical address and discards late Raw', async () => {
+  it.each([true, false])('replays the selected AC address and discards late Raw (resource clock present: %s)', async (withResourceClock) => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
     const receipt = 'b'.repeat(64)
     const primaryReceipt = 'c'.repeat(64)
     const command = 'display wlan ap all connection-record'
     const reportCommand = 'display wlan ap statistics switch-over-record'
+    const resourceObservation = new Date('2026-12-23T04:56:07Z')
     const older = { session_id: 31, task_id: 30, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED',
       device_id: 11, address_id: 22, role: 'BACKUP', device_name: null, current_address: null,
       admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: receipt,
@@ -758,6 +759,7 @@ describe('JobCenterView V2 product integration', () => {
         session_id: '31', receipt_sha256: receipt })
       mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, task_id: '32', session_id: '33',
         ac_id: '11', address_id: '23', role: 'PRIMARY', raw_receipt_sha256: primaryReceipt, captured_address: '192.0.2.45',
+        ...(withResourceClock ? { observed_at_ns: String(BigInt(resourceObservation.getTime()) * 1000000n) } : {}),
         status: 'observed', records: [{ reported_ap_name: 'AP-01', ap_mac: '001122334455', device_time: '01-10/15:51:27',
           reason: 'VSRP', result: 'Success', tunnel_down_reason: 'No reason' }] })
       await action(0).trigger('click')
@@ -765,6 +767,8 @@ describe('JobCenterView V2 product integration', () => {
       await vi.waitFor(() => expect(preview().text()).toContain('Task 32 · Session 33 · AC 11 · 地址 ID 23 · 采集时主用'))
       expect(preview().text()).toContain('此命令的原始回显为空。')
       await vi.waitFor(() => expect(preview().text()).toContain('AP-0100112233445501-10/15:51:27VSRPSuccessNo reason'))
+      expect(preview().text()).toContain('设备原报时间')
+      expect(preview().text()).toContain('AC 基础资源观测时间（本机时区） ' + (withResourceClock ? resourceObservation.toLocaleString() : '—'))
       expect(preview().get('details pre').text()).toBe('device report bytes')
       const reportRequest = new URL(mocks.apiRequest.mock.calls.at(-1)![0], 'http://localhost')
       expect(reportRequest.pathname).toBe('/api/v2/integer/catalog/ac-fit-ap-resources/switch-over-report')

@@ -39,6 +39,7 @@ const acConnectionPreviewLimit = 8192
 interface AcSwitchOverReport {
   site_id: string; launch_id: string; task_id: string; session_id: string; raw_receipt_sha256: string
   ac_id: string; address_id: string; role: string; captured_address: string
+  observed_at_ns?: string
   status: 'not_captured' | 'rejected' | 'unparseable' | 'partial' | 'observed'
   records: {reported_ap_name: string; ap_mac: string | null; device_time: string; reason: string; result: string; tunnel_down_reason: string}[]
 }
@@ -265,6 +266,10 @@ function displayTime(ns:IntegerWireId | null) {
   const value = new Date(Number(BigInt(ns)/1000000n))
   return Number.isNaN(value.getTime()) ? '—' : value.toLocaleString()
 }
+function displayAcObservationTime(ns: AcSwitchOverReport['observed_at_ns']) {
+  if (typeof ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(ns) || BigInt(ns) > 9223372036854775807n) return '—'
+  return displayTime(ns)
+}
 function leave(){target.value=undefined;targetLabel.value='';reset()}
 onBeforeUnmount(leave)
 onDeactivated(leave)
@@ -332,12 +337,13 @@ onDeactivated(leave)
         <h4>AC 主备切换报表</h4>
         <p v-if="acConnectionPreview.switchOver.error" role="alert">主备切换报表与历史事实无法核实。</p>
         <template v-if="acConnectionPreview.switchOver.report">
-          <p>报告来源 {{acConnectionPreview.switchOver.report.captured_address}}</p>
+          <p>报告来源 {{acConnectionPreview.switchOver.report.captured_address}}
+            · AC 基础资源观测时间（本机时区） {{displayAcObservationTime(acConnectionPreview.switchOver.report.observed_at_ns)}}</p>
           <p v-if="acConnectionPreview.switchOver.report.status === 'partial'">部分报表行无法解析，请查看原始回显。</p>
           <p v-else-if="acConnectionPreview.switchOver.report.status === 'rejected'">设备拒绝读取主备切换报表。</p>
           <p v-else-if="acConnectionPreview.switchOver.report.status === 'unparseable'">设备回显中没有可核实的报表行。</p>
           <div v-if="acConnectionPreview.switchOver.report.records.length" class="ac-connection-output">
-            <table><thead><tr><th>报告 AP 名称</th><th>核实 MAC</th><th>设备时间</th><th>原因</th><th>结果</th><th>隧道断开原因</th></tr></thead>
+            <table><thead><tr><th>报告 AP 名称</th><th>核实 MAC</th><th>设备原报时间</th><th>原因</th><th>结果</th><th>隧道断开原因</th></tr></thead>
               <tbody><tr v-for="(record, index) in acConnectionPreview.switchOver.report.records" :key="index">
                 <td>{{record.reported_ap_name}}</td><td>{{record.ap_mac ?? '未核实'}}</td><td>{{record.device_time}}</td>
                 <td>{{record.reason}}</td><td>{{record.result}}</td><td>{{record.tunnel_down_reason}}</td>
