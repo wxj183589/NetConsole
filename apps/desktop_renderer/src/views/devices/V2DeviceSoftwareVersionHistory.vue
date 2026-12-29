@@ -17,6 +17,11 @@ const rawPreview = ref('')
 const rawNotice = ref('')
 let request: AbortController | undefined
 let generation = 0
+let displayedScope = ''
+
+function scopeKey(): string {
+  return [props.siteId, props.launchId, props.deviceId, props.addressId].join(':')
+}
 
 function formatTime(value: string): string {
   const millis = Number(BigInt(value) / 1_000_000n)
@@ -26,6 +31,11 @@ function formatTime(value: string): string {
 async function load(next = false): Promise<void> {
   const cursor = next ? nextCursor.value : null
   if (next && !cursor) return
+  const requestedScope = scopeKey()
+  const previousItems = items.value
+  const previousCursor = nextCursor.value
+  const previousRawPreview = rawPreview.value
+  const previousRawNotice = rawNotice.value
   request?.abort()
   const current = ++generation
   const controller = request = new AbortController()
@@ -45,9 +55,16 @@ async function load(next = false): Promise<void> {
     if (current !== generation || controller.signal.aborted) return
     items.value = next ? [...items.value, ...page.items] : page.items
     nextCursor.value = page.next_cursor
+    displayedScope = requestedScope
     state.value = 'ready'
   } catch (cause) {
     if (current !== generation || controller.signal.aborted) return
+    if (!next && displayedScope === requestedScope) {
+      items.value = previousItems
+      nextCursor.value = previousCursor
+      rawPreview.value = previousRawPreview
+      rawNotice.value = previousRawNotice
+    }
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '设备软件版本 History 读取失败'
   } finally {

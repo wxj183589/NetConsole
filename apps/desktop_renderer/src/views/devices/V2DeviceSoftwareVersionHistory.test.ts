@@ -79,6 +79,36 @@ describe('device software version History', () => {
     expect(wrapper.find('[data-testid="device-software-version-history-next"]').exists()).toBe(false)
   })
 
+  it('keeps the last verified facts when a same-target refresh fails', async () => {
+    const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.text()).toContain(first.task_id)
+
+    vi.mocked(getDeviceSoftwareVersionHistory).mockReset()
+      .mockRejectedValueOnce(new Error('History temporarily unavailable'))
+    await wrapper.get('header button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(first.task_id)
+    expect(wrapper.text()).toContain('History temporarily unavailable')
+  })
+
+  it('does not retain facts from a previous device when the replacement read fails', async () => {
+    const wrapper = mount(V2DeviceSoftwareVersionHistory, { props: scope })
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.text()).toContain(first.task_id)
+
+    vi.mocked(getDeviceSoftwareVersionHistory).mockReset()
+      .mockRejectedValue(new Error('replacement History unavailable'))
+    await wrapper.setProps({ deviceId: '9007199254740995', addressId: '9007199254740996' })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain(first.task_id)
+    expect(wrapper.text()).toContain('replacement History unavailable')
+  })
+
   it('verifies both the receipt binding and the Fact payload digest on the persisted Raw route', async () => {
     const api = await vi.importActual<typeof import('../../api/v2DeviceSoftwareVersion')>('../../api/v2DeviceSoftwareVersion')
     const payload = 'display version'
