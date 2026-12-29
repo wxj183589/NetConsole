@@ -2611,7 +2611,7 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it.each(['destination organization changed', 'destination organization retired',
+  it.each(['destination organization changed', 'destination organization retired', 'destination organization path changed',
     'batch organization readback mismatch', 'unrecognized write conflict'])(
     'distinguishes target rejection from uncertainty across group and page selections for %s', async reason => {
       const other = { ...device, device_id: '9007199254740994', org_id: 1 }
@@ -2634,8 +2634,8 @@ describe('mature inventory write authorization', () => {
       expect(m.moveBatch).toHaveBeenCalledExactlyOnceWith('8', launch, [device, other].map(row => ({
         device_id: row.device_id, name: row.name, kind: row.kind, org_id: String(row.org_id),
         primary_address: row.primary_address, backup_address: row.backup_address,
-      })), { org_id: '2', name: 'Station', kind: 'station', parent_org_id: '1' })
-      expect(m.confirm.mock.calls[0]?.[0].message).toContain('所选 2 台')
+      })), { org_id: '2', name: 'Station', kind: 'station', parent_org_id: '1', ancestors: [['1', 'Line']] })
+      expect(m.confirm.mock.calls[0]?.[0].message).toContain('所选 2 台调整至「Line / Station」')
       if (reason.startsWith('destination organization ')) {
         expect(wrapper.text()).toContain('目标组织已变化或退役，整批未写入。请刷新组织结构后重新选择目标。')
         expect(wrapper.text()).not.toContain('批量结果未确认')

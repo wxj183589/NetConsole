@@ -229,25 +229,45 @@ const batchDestination=ref('')
 const importOpen=ref(false)
 watch([()=>props.expectedSiteId,()=>props.expectedLaunchId],()=>importOpen.value=false)
 watch([()=>props.expectedSiteId,()=>props.expectedLaunchId],()=>batchDestination.value='')
-const batchDestinationOptions=computed(()=>{
-  const all=new Map(organizations.value.map(r=>[identity(r.org_id),r]))
-  const options=organizations.value.filter(r=>!r.retired).map(row=>{
-    const parts:string[]=[];const seen=new Set<string>();let r:typeof row|undefined=row;let valid=true
-    while(r){const id=identity(r.org_id);if(seen.has(id)||r.retired){valid=false;break}
-      seen.add(id);parts.unshift(r.name);if(r.parent_org_id===null)break
-      r=all.get(identity(r.parent_org_id));if(!r)valid=false}
-    return {row,label:parts.join(" / "),valid}
+const batchDestinationOptions = computed(() => {
+  const all = new Map(organizations.value.map(row => [identity(row.org_id), row]))
+  const options = organizations.value.filter(row => !row.retired).map(row => {
+    const ancestors: [string, string][] = []
+    const seen = new Set([identity(row.org_id)])
+    let parentId = row.parent_org_id
+    let valid = true
+    while (parentId !== null) {
+      const id = identity(parentId)
+      const parent = all.get(id)
+      if (!parent || parent.retired || seen.has(id)) {
+        valid = false
+        break
+      }
+      ancestors.push([id, parent.name])
+      seen.add(id)
+      parentId = parent.parent_org_id
+    }
+    const label = [...ancestors.map(([, name]) => name).reverse(), row.name].join(' / ')
+    return { row, ancestors, label, valid }
   })
-  const counts=new Map<string,number>()
-  for(const o of options)counts.set(o.label,(counts.get(o.label)??0)+1)
-  return options.map(o=>({...o,valid:o.valid&&counts.get(o.label)===1}))
+  const counts = new Map<string, number>()
+  for (const option of options) {
+    counts.set(option.label, (counts.get(option.label) ?? 0) + 1)
+  }
+  return options.map(option => ({ ...option, valid: option.valid && counts.get(option.label) === 1 }))
 })
-async function applyBatchOrganization(){
-  if(!batchDestination.value)return
-  const option=batchDestinationOptions.value.find(o=>identity(o.row.org_id)===batchDestination.value)
-  if(batchDestination.value!=="__ungrouped__"&&(!option||!option.valid))return
-  const d=option?{org_id:identity(option.row.org_id),name:option.row.name,kind:option.row.kind,parent_org_id:identity(option.row.parent_org_id)||null}:null
-  if(await batchEdit(selection.value,d,option?.label??"未分组")){batchDestination.value="";clearSelection()}
+async function applyBatchOrganization() {
+  if (!batchDestination.value) return
+  const option = batchDestinationOptions.value.find(item => identity(item.row.org_id) === batchDestination.value)
+  if (batchDestination.value !== '__ungrouped__' && !option?.valid) return
+  const destination = option ? {
+    org_id: identity(option.row.org_id), name: option.row.name, kind: option.row.kind,
+    parent_org_id: identity(option.row.parent_org_id) || null, ancestors: option.ancestors,
+  } : null
+  if (await batchEdit(selection.value, destination, option?.label ?? '未分组')) {
+    batchDestination.value = ''
+    clearSelection()
+  }
 }
 async function retireSelected(){
   if(selection.value.length===1){await retire(selection.value[0]);return}

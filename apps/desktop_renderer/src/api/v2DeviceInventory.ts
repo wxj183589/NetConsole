@@ -91,8 +91,11 @@ export function getIntegerInventoryDetail(siteId: string, deviceId: string, opti
 }
 
 export interface DeviceBatchDestination {org_id:string;name:string;kind:string;parent_org_id:string|null}
+export interface DeviceBatchMoveDestination extends DeviceBatchDestination {
+  ancestors: [orgId: string, name: string][] // Immediate parent first, ending at the root.
+}
 export interface DeviceBatchSnapshot {device_id:string;name:string;kind:string;org_id:string|null;primary_address:string|null;backup_address:string|null}
-export function moveDeviceOrganizations(siteId:string,launchId:string,targets:DeviceBatchSnapshot[],destination:DeviceBatchDestination|null) {
+export function moveDeviceOrganizations(siteId:string,launchId:string,targets:DeviceBatchSnapshot[],destination:DeviceBatchMoveDestination|null) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_ids:IntegerWireId[];changed_ids:IntegerWireId[];org_id:IntegerWireId|null}>(`/api/v2/integer/catalog/devices/batch-organization?${params}`,{method:'POST',body:JSON.stringify({targets,destination}),coalesce:false})
 }
