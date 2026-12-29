@@ -689,6 +689,7 @@ def open_v2_persistent_catalog(
         aggregate_quick_ping_selected = False
         aggregate_heartbeat_selected = False
         aggregate_single_heartbeat_selected = False
+        aggregate_pending_heartbeat_run_id = None
         aggregate_mesh_selected = False
         aggregate_mesh_cycle_id = None
         aggregate_ac_cycle_owner = None
@@ -4149,6 +4150,7 @@ def open_v2_persistent_catalog(
                                   syslog_revision, period, *, ac_targets=(), switch_targets=(), switch_endpoints=None, resident_recovery=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
+            nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
@@ -4162,6 +4164,7 @@ def open_v2_persistent_catalog(
                 aggregate_quick_ping_selected = bool(targets)
                 aggregate_heartbeat_selected = heartbeat is not None or bool(heartbeat_targets)
                 aggregate_single_heartbeat_selected = period is not None and heartbeat is not None
+                aggregate_pending_heartbeat_run_id = None
                 aggregate_mesh_selected=bool(mesh_targets)
                 aggregate_mesh_cycle_id = None
                 aggregate_ac_cycle_owner = None
@@ -4619,6 +4622,7 @@ def open_v2_persistent_catalog(
                             return "UNCONFIRMED"
 
                     def execute_round():
+                        nonlocal aggregate_pending_heartbeat_run_id
                         outcomes = []
                         fault = round_admission_fault()
                         if fault is not None:
@@ -4701,9 +4705,14 @@ def open_v2_persistent_catalog(
                                     quick_ping_stopping.wait(0.25)
                                 if round_stopping():
                                     if single_heartbeat_cycle and plan_stop is not None and plan_stop.is_set() and heartbeat_run_id is not None:
-                                        drained = heartbeat_owner.stop_exact_run(int(heartbeat_run_id))
-                                        outcomes.append({"owner":"heartbeat","status":"CANCELLED" if drained["drain"] == "DRAINED" else "UNCONFIRMED"})
-                                        if drained["drain"] != "DRAINED":
+                                        # Retain the exact run if the round exits before its drain is confirmed.
+                                        aggregate_pending_heartbeat_run_id = int(heartbeat_run_id)
+                                        drained = heartbeat_owner.stop_exact_run(aggregate_pending_heartbeat_run_id)
+                                        if drained["drain"] == "DRAINED":
+                                            aggregate_pending_heartbeat_run_id = None
+                                            outcomes.append({"owner": "heartbeat", "status": "CANCELLED"})
+                                        else:
+                                            outcomes.append({"owner": "heartbeat", "status": "UNCONFIRMED"})
                                             fault = fault or "HEARTBEAT_DRAIN_UNCONFIRMED"
                                     else:
                                         outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
@@ -5060,6 +5069,7 @@ def open_v2_persistent_catalog(
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
             nonlocal cycle_syslog_scope,cycle_syslog_external
+            nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal ground_syslog_archive_confirmed
@@ -5129,6 +5139,12 @@ def open_v2_persistent_catalog(
                     finally:
                         syslog_lock.release()
                 if unattended_cycles.active:return False
+                if aggregate_pending_heartbeat_run_id is not None:
+                    # The stopped worker left this generation reserved until native drain is proven.
+                    drained = heartbeat_owner.stop_exact_run(aggregate_pending_heartbeat_run_id)
+                    if drained["drain"] != "DRAINED":
+                        return False
+                    aggregate_pending_heartbeat_run_id = None
                 ping_drained = not ping_selected or (not runtime_quick_ping_request.locked()
                     and drain_confirmed(runtime_quick_ping_batch.shutdown_drained))
                 hb_drained = not hb_selected or (
