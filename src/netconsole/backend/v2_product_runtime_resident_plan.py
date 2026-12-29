@@ -20,6 +20,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_PLAN_FIELD,
     SWITCH_PLAN_FIELD,
+    is_unattended_switch_ac_plan,
     plan_digest,
     validate_unattended_plan,
 )
@@ -63,9 +64,11 @@ class ResidentPlanIntent:
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None) -> bool:
     if plan.get(SWITCH_PLAN_FIELD):
-        return action == "ACTIVE" and not any(plan.get(field) for field in (
-            "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, "syslog_enabled",
-        ))
+        return action == "ACTIVE" and (
+            is_unattended_switch_ac_plan(plan) or not any(plan.get(field) for field in (
+                "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, "syslog_enabled",
+            ))
+        )
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
         _is_periodic_probe_plan(plan) or _is_mixed_syslog_probe_plan(plan)
@@ -259,7 +262,7 @@ def _require_resident_switch_recovery(runtime, site, control, held, owner):
             or not _recoverable_prior(owner["action"], owner["plan"])):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
     _require_retired_close(runtime, control, held, owner["launch_id"])
-    require_resident_switch_completed(runtime, site, owner)
+    require_resident_switch_completed(runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
 
 
 def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):

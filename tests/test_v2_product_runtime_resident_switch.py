@@ -3,21 +3,28 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit import v2_persistent_ac_resources as ac_raw
+from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as ac_capture
 from netconsole.backend import v2_ground_switch_cycle as ground
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_product_ac_resource_batch as ac_batch
+from netconsole.backend import v2_product_ac_resources_approval as fixed_ac
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_switch_cycle as switch_cycle
 from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
 from netconsole.backend.v2_product_runtime_resident_plan import ResidentPlanIntent
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -27,6 +34,7 @@ from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_ground_switch_launch import (  # noqa: F401
     _GROUND, _LLDP_OPERATION, _PORT_OPERATION, _TOKEN, _wait, enable_resident_journal, enrolled_fit_ap, ordinary, switch_runtime,
 )
+from test_v2_product_runtime_ac_resources import _OUTPUTS
 
 
 @pytest.fixture
@@ -66,7 +74,9 @@ def _close_observed_switch_launch(f, guard, owners, payload):
     with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
         started = request("POST", "/start", json=payload)
         assert started.status_code == 202, started.text
-        _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
+        status = _wait(lambda: request("GET", "/status").json()["cycle"],
+                       lambda cycle: cycle["rounds_completed"] == 1 or cycle["state"] == "FAILED")
+        assert status["rounds_completed"] == 1, status
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
     active = f.runtime.read_resident_plan_intent()
     assert active.action == "ACTIVE"
@@ -197,7 +207,7 @@ def test_cold_launch_keeps_zero_round_switch_intent_without_creating_a_successor
     assert cold.read_resident_plan_intent() is None
 
 
-def test_switch_claim_shape_excludes_mixed_and_non_active_predecessors(saved_switch_runtime):
+def test_switch_claim_shape_accepts_only_ac_siblings_and_active_predecessors(saved_switch_runtime):
     f, _, _, _, plan = saved_switch_runtime
     active = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, 1, 1, f.launch, "a" * 64,
                                 switch_cycle_id="b" * 32)
@@ -207,11 +217,149 @@ def test_switch_claim_shape_excludes_mixed_and_non_active_predecessors(saved_swi
     for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
         assert not replace(active, action=action).can_recover_in(other_launch)
     target = {"device_id": 2, "address_id": 3}
+    ac_plan = plan | {AC_PLAN_FIELD: [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
+    assert replace(active, plan=ac_plan).can_recover_in(other_launch)
     mixed = {field: [target] for field in ("quick_ping", "heartbeat", "mr_mesh_link")}
-    mixed[AC_PLAN_FIELD] = [target | {"role": "PRIMARY", "address": "192.0.2.1"}]
     mixed["syslog_enabled"] = True
     for field, value in mixed.items():
         assert not replace(active, plan=plan | {field: value}).can_recover_in(other_launch)
+        assert not replace(active, plan=ac_plan | {field: value}).can_recover_in(other_launch)
+
+
+@pytest.fixture
+def saved_switch_ac_runtime(saved_switch_runtime, switch_runtime, monkeypatch):  # noqa: F811
+    f, guard, owners, payload, plan = saved_switch_runtime
+    _, _, _, _, Credentials, budget, sample = switch_runtime
+    targets = []
+    for host in ("192.0.2.72", "192.0.2.73"):
+        device_id = f.site.register_device(f"Ground AC {host}", kind="ac")
+        address_id = f.site.register_management_address(device_id, "BACKUP", host)
+        targets.append({"device_id": device_id, "address_id": address_id, "role": "BACKUP", "address": host})
+    mixed = plan | {AC_PLAN_FIELD: targets}
+    save_unattended_plan(f.site, mixed, plan_digest(plan))
+    offered = [row | {key: str(row[key]) for key in ("device_id", "address_id")} for row in targets]
+    monkeypatch.setattr(ac_batch, "ProductSshCredentialStore", Credentials)
+    for module in (ac_raw, fixed_ac):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(ac_raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ac_capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = ac_raw._publish_approved_empty_pair
+    monkeypatch.setattr(ac_raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    ac_connections = []
+
+    @contextmanager
+    def session(slot, *, credential_provider, **_kwargs):
+        assert credential_provider(slot).slot == slot
+        ac_connections.append(slot.capture.approved_address)
+        yield SimpleNamespace(host=slot.capture.approved_address,
+                              send_command_timing=lambda command, **_kwargs: _OUTPUTS[command])
+
+    monkeypatch.setattr(fixed_ac, "open_native_ac_resource_ssh_session", session)
+
+    def ac_owner(runtime):
+        return {"AC_FIT_AP_RESOURCES": ProductRuntimeAcResourceCoordinator(
+            runtime, "AC_FIT_AP_RESOURCES", budget=budget, sample=sample,
+        )}
+
+    return f, guard, owners | ac_owner(f.runtime), payload | {"ac_resource_targets": offered}, mixed, ac_owner, ac_connections
+
+
+def _switch_ac_origins(site):
+    with closing(site._open("tasks")) as db:
+        links = db.execute("SELECT * FROM ground_switch_ac_round_batches ORDER BY launch_id,round_number").fetchall()
+        members = db.execute("SELECT * FROM ac_resource_resident_origins ORDER BY task_id").fetchall()
+        return links, members
+
+
+@pytest.mark.parametrize("gap", [None, "legacy", "batch", "member", "raw", "source"])
+def test_switch_ac_cold_recovery_requires_both_halves_of_the_bound_round(saved_switch_ac_runtime, cold_switch_launch, gap):
+    f, guard, owners, payload, _, ac_owner, ac_connections = saved_switch_ac_runtime
+    old = _close_observed_switch_launch(f, guard, owners, payload)
+    original_progress = _origin_progress(f.site)
+    (old_link,), old_members = _switch_ac_origins(f.site)
+    assert old_link[:4] == (old.launch_id, old.switch_cycle_id, 1, old.record_sha256)
+    assert len(old_members) == 2 and {row[6] for row in old_members} == {old_link[4]}
+    assert len(ac_connections) == len(guard.connections) == 2
+    with closing(f.site._open("tasks", writable=True)) as db, db:
+        if gap == "legacy":
+            db.execute("DROP TABLE ground_switch_ac_round_batches")
+        elif gap == "batch":
+            db.execute("UPDATE ground_switch_ac_round_batches SET batch_id=?", ("8" * 32,))
+        elif gap == "member":
+            db.execute("UPDATE ac_resource_resident_origins SET batch_id=? WHERE task_id=?", ("8" * 32, old_members[0][0]))
+        elif gap == "source":
+            db.execute("UPDATE collection_admissions SET source_id=source_id+1 WHERE task_id=?", (old_members[0][0],))
+    if gap == "raw":
+        raw = next((f.site.directory / "raw" / "ac_fit_ap_resources" / f"session-{old_members[0][1]}").glob("*.raw"))
+        raw.unlink()
+
+    cold, cold_owners = cold_switch_launch()
+    with _ground_requests(cold, guard, owners=cold_owners | ac_owner(cold)) as (_, request):
+        if gap is not None:
+            status = request("GET", "/status").json()
+            assert status["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            assert cold.read_resident_plan_intent() == old
+            assert _origin_progress(f.site) == original_progress
+            assert len(ac_connections) == len(guard.connections) == 2
+            return
+
+        status = _wait(lambda: request("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
+        current = cold.read_resident_plan_intent()
+        assert (current.action, current.launch_id, current.plan, current.source_id, current.generation_id) == (
+            "ACTIVE", cold.launch_id, old.plan, old.source_id, old.generation_id,
+        )
+        assert current.switch_cycle_id != old.switch_cycle_id and len(ac_connections) == len(guard.connections) == 4
+        (old_again, new_link), members = _switch_ac_origins(f.site)
+        assert old_again == old_link and members[:2] == old_members
+        assert new_link[:4] == (current.launch_id, current.switch_cycle_id, 1, current.record_sha256)
+        assert new_link[4] != old_link[4] and {row[6] for row in members[2:]} == {new_link[4]}
+        assert {row[7:] for row in members[2:]} == {row[7:] for row in old_members}
+        _wait(lambda: request("POST", "/cycle/stop", json={"generation": status["cycle"]["generation"]}),
+              lambda response: response.status_code == 200)
+
+    assert cold.read_resident_plan_intent() is None
+    assert [event["action"] for event in _events(cold)] == ["START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "ACTIVE",
+                                                            "STOP_REQUESTED", "REVOKED"]
+    assert _origin_progress(f.site)[:1] == original_progress
+
+
+def test_switch_ac_cold_recovery_blocks_after_next_ac_round_failed_before_admission(
+    saved_switch_ac_runtime, cold_switch_launch, monkeypatch,
+):
+    f, guard, owners, payload, plan, ac_owner, ac_connections = saved_switch_ac_runtime
+    save_unattended_plan(f.site, plan | {"period_seconds": 1}, plan_digest(plan))
+    started_batches = []
+    start = ProductRuntimeAcResourceCoordinator.start_batch
+
+    def fail_second_batch(coordinator, batch_id, *args, **kwargs):
+        started_batches.append(batch_id)
+        if len(started_batches) == 2:
+            raise PermissionError("synthetic failure before the first new AC Task")
+        return start(coordinator, batch_id, *args, **kwargs)
+
+    monkeypatch.setattr(ProductRuntimeAcResourceCoordinator, "start_batch", fail_second_batch)
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        response = request("POST", "/start", json=payload | {"period_seconds": 1})
+        assert response.status_code == 202, response.text
+        status = _wait(lambda: request("GET", "/status").json()["cycle"], lambda cycle: cycle["state"] == "FAILED")
+        assert status["fault"] == "AC_RESOURCE_ROUND_INCOMPLETE"
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    old = f.runtime.read_resident_plan_intent()
+    (_, old_cycle_id, rounds_started, rounds_completed, closed_at), = _origin_progress(f.site)
+    assert (old_cycle_id, rounds_started, rounds_completed) == (old.switch_cycle_id, 2, 1)
+    assert closed_at is not None
+    links, members = _switch_ac_origins(f.site)
+    assert [row[4] for row in links] == started_batches and {row[6] for row in members} == {started_batches[0]}
+    cold, cold_owners = cold_switch_launch()
+    with _ground_requests(cold, guard, owners=cold_owners | ac_owner(cold)) as (_, request):
+        assert request("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+        assert cold.read_resident_plan_intent() == old
+        assert _switch_ac_origins(f.site) == (links, members)
+        assert len(started_batches) == len(ac_connections) == len(guard.connections) == 2
 
 
 def test_cold_launch_resumes_complete_switch_plan_under_a_new_cycle(saved_switch_runtime, cold_switch_launch, monkeypatch):

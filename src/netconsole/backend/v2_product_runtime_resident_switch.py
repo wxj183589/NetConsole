@@ -2,13 +2,22 @@
 
 from contextlib import closing
 
+from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+    _native_capture_from_receipt, verify_ac_resource_readback,
+)
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import ParentChildEvidence
 from netconsole.backend.v2_product_runtime_ground_switch_recovery import _hold_empty_dispatch_raw
 from netconsole.backend.v2_product_switch_cycle import _TERMINAL_OUTCOMES, read_ground_switch_round_evidence
-from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD
-from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
+from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD, is_unattended_switch_ac_plan
+from netconsole.repositories.v2_ac_resource_resident_origins import read_resident_ac_batch_origins
+from netconsole.repositories.v2_ground_switch_dispatch_origins import (
+    read_ground_switch_ac_round_batch, read_ground_switch_cycle_origin,
+)
 from netconsole.repositories.v2_integer_foundation import _ground_switch_dispatch_origin_schema_ready
 from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_collection_history_task, read_exact_persisted_task_raw_evidence,
+)
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 
@@ -42,7 +51,7 @@ def require_resident_switch_unstarted(site, owner):
             raise PermissionError("resident switch endpoint changed before activation")
 
 
-def require_resident_switch_completed(runtime, site, owner):
+def require_resident_switch_completed(runtime, site, owner, *, activation_sha256):
     """Read the last complete observed round of the exact sealed predecessor."""
     origin = _require_switch_cycle(site, owner)
     if origin.closed_at_ns is None or not (origin.rounds_started == origin.rounds_completed > 0):
@@ -51,6 +60,8 @@ def require_resident_switch_completed(runtime, site, owner):
         members = read_ground_switch_round_evidence(
             runtime, launch_id=origin.launch_id, cycle_id=origin.cycle_id, round_number=origin.rounds_completed,
         )
+        if is_unattended_switch_ac_plan(owner["plan"]):
+            _require_resident_switch_ac_completed(site, origin, owner, activation_sha256)
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch recovery lacks original round evidence") from exc
     if len(members) != len(origin.targets) or any(
@@ -58,6 +69,28 @@ def require_resident_switch_completed(runtime, site, owner):
         or evidence.raw_receipt_sha256 is None for _, evidence in members
     ):
         raise PermissionError("resident switch recovery lacks a complete round of original observations")
+
+
+def _require_resident_switch_ac_completed(site, origin, owner, activation_sha256):
+    batch_id = read_ground_switch_ac_round_batch(site, origin, activation_sha256=activation_sha256)
+    for ac_origin in read_resident_ac_batch_origins(site, owner, activation_sha256=activation_sha256, batch_id=batch_id):
+        task_id, session_id = ac_origin[:2]
+        device_id, address_id, role, address = ac_origin[7:]
+        indexed = read_collection_history_task(site, task_id)
+        if (indexed is None or indexed.raw_receipt_sha256 is None
+                or (indexed.session_id, indexed.operation, indexed.outcome, indexed.source_id,
+                    indexed.generation_id, indexed.device_id, indexed.address_id, indexed.role) != (
+                        session_id, "AC_FIT_AP_RESOURCES", "OBSERVED", origin.source_id, origin.generation_id,
+                        device_id, address_id, role,
+                    )):
+            raise PermissionError("resident Ground AC batch lacks an original terminal observation")
+        item, payload, receipt = read_exact_persisted_task_raw_evidence(
+            site, task_id, session_id, indexed.raw_receipt_sha256,
+        )
+        capture = _native_capture_from_receipt(item, payload, receipt)
+        if item != indexed or capture is None or capture.approved_address != address:
+            raise PermissionError("resident Ground AC batch Raw differs from the exact capture endpoint")
+        verify_ac_resource_readback(site, item, payload)
 
 
 def require_resident_switch_terminal(runtime, site, root, held, owner):
