@@ -1,5 +1,6 @@
 from contextlib import closing, contextmanager
 from functools import partial
+import sqlite3
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwit
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
@@ -113,6 +115,57 @@ def switch_runtime(ordinary, monkeypatch):  # noqa: F811
     payload = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": False, "syslog_revision": None,
                "period_seconds": 3600, "switch_targets": [_selection(op, device, address) for op in reversed(owners)]}
     return f, guard, owners, payload, Credentials, budget, sample
+
+
+@pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
+def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switch_runtime, monkeypatch, operation):
+    f, guard, owners, payload, *_ = switch_runtime
+    offered = next(target for target in payload["switch_targets"] if target["operation"] == operation)
+    connect = sqlite3.connect
+    attempted = []
+
+    def reject_origin_write(action, table, *_):
+        if action == sqlite3.SQLITE_INSERT and table == "ground_switch_dispatch_origins":
+            attempted.append(table)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def guarded_connect(database, *args, **kwargs):
+        db = connect(database, *args, **kwargs)
+        if str(database).endswith("/tasks.sqlite3?mode=rw"):
+            db.set_authorizer(reject_origin_write)
+        return db
+
+    uri = (f.site.directory / "tasks.sqlite3").as_uri() + "?mode=ro"
+
+    def task_snapshot():
+        with closing(connect(uri, uri=True)) as db:
+            return (
+                db.execute("SELECT name FROM sqlite_schema ORDER BY name").fetchall(),
+                db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                db.execute("SELECT * FROM sessions ORDER BY session_id").fetchall(),
+                db.execute("SELECT * FROM collection_admissions ORDER BY task_id").fetchall(),
+            )
+
+    before = task_snapshot()
+    monkeypatch.setattr(collection_tasks.sqlite3, "connect", guarded_connect)
+    with catalog.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, path, **kwargs):
+            return client.request(method, _GROUND + path, params=guard.scope, headers=guard.headers, **kwargs)
+
+        try:
+            launched = request("POST", "/start", json={**payload, "switch_targets": [offered]})
+            assert launched.status_code == 202, launched.text
+            result = _wait(lambda: request("GET", "/status").json(),
+                           lambda status: status["cycle"]["state"] in {"WAITING", "FAILED"})
+            assert (result["cycle"]["state"], guard.connections, task_snapshot()) == ("FAILED", [], before)
+            assert attempted == ["ground_switch_dispatch_origins"]
+        finally:
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
 
 
 @pytest.mark.parametrize("global_stop", [False, True], ids=["generation_stop", "launch_shutdown"])
