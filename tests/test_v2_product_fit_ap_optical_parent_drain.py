@@ -1,6 +1,10 @@
 """Catalog parent coverage using real AC and FIT-AP Owners and synthetic SSH."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from threading import Event
@@ -19,6 +23,7 @@ from netconsole.backend import v2_product_fit_ap_optical_approval as optical_app
 from netconsole.backend import v2_product_local_source as profile
 from netconsole.backend import v2_product_runtime_admission as admission_module
 from netconsole.backend import v2_product_ssh_credentials as ssh
+from netconsole.backend import v2_product_trackside_optical_parent_route as route
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import CatalogAcFitApParentChildAdapter
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
@@ -29,6 +34,7 @@ from netconsole.backend.v2_product_trackside_optical_parent_route import install
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceSample
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.repositories.v2_parent_child_journal import read_parent_journal
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task, read_collection_raw_evidence, read_collection_task,
@@ -370,3 +376,147 @@ def test_parent_optical_preserves_exact_drain_receipt(ordinary, optical_parent, 
             close_confirmed.set()
             if parked is not None and not coordinator.recover_parked_owner(parked, scheduler, f.ap):
                 parked.confirm_drain()
+
+
+def test_unified_stop_waits_for_recovered_optical_parent(ordinary, optical_parent, monkeypatch):  # noqa: F811
+    live, _, address_id = optical_parent
+    f = ordinary
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    close_confirmed = Event()
+    open_session = optical_approval.open_native_fit_ap_ssh_session
+
+    @contextmanager
+    def delayed_close(slot, **kwargs):
+        with open_session(slot, **kwargs) as session:
+            yield session
+        raise HostFitApSshCloseUnconfirmed("synthetic FIT-AP close pending", close_confirmed.is_set)
+
+    monkeypatch.setattr(optical_approval, "open_native_fit_ap_ssh_session", delayed_close)
+    with TestClient(live.app) as original:
+        started = original.post(f"{base}/start", params=live.parent_scope,
+                                headers=live.headers | {"Idempotency-Key": "f" * 32},
+                                json={"role": "PRIMARY", "ap_name": "same name AP"})
+        assert started.status_code == 202, started.text
+        parent_id = started.json()["parent_task_id"]
+        original_scope = live.parent_scope | {"parent_task_id": parent_id}
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            before = original.get(f"{base}/status", params=original_scope, headers=live.headers).json()
+            if before["status"] == "drain_unconfirmed":
+                break
+            sleep(0.01)
+        else:
+            pytest.fail(f"original parent did not record the native drain: {before}")
+
+        original_item = next(item for item in before["items"] if item["kind"] == "FIT_AP_OPTICAL")
+        task_id = int(original_item["task_id"])
+        with f.runtime.hold_site() as (site, _, __):
+            before_history, payload, receipt = read_collection_raw_evidence(site, task_id)
+            before_current = read_fit_ap_optical_current(site, fit_ap_id=f.ap, address_id=address_id, after="", limit=8)
+
+        pending = original.post("/api/v2/integer/unattended/stop", params=live.stop_scope, headers=live.headers)
+        assert pending.status_code == 202, pending.text
+        runtime = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "b" * 32)
+        optical = ProductRuntimeOpticalCoordinator(
+            runtime, "FIT_AP_OPTICAL", budget=f.coordinator._budget, sample=f.coordinator._sample,
+        )
+        with live.open_product(runtime, optical) as restarted, TestClient(restarted.app) as cold:
+            recovered_scope = restarted.parent_scope | {"parent_task_id": parent_id}
+
+            def stop():
+                return cold.post("/api/v2/integer/unattended/stop", params=restarted.stop_scope, headers=restarted.headers)
+
+            try:
+                blocked = stop()
+                assert (blocked.status_code, blocked.json()["state"]) == (202, "DRAIN_PENDING"), blocked.text
+                recovered = cold.get(f"{base}/status", params=recovered_scope, headers=restarted.headers).json()
+                assert recovered["status"] == "drain_unconfirmed" and recovered["items"] == before["items"]
+            finally:
+                close_confirmed.set()
+                deadline = monotonic() + 8
+                while pending.status_code == 202 and monotonic() < deadline:
+                    pending = original.post("/api/v2/integer/unattended/stop", params=live.stop_scope, headers=live.headers)
+                    sleep(0.01)
+                assert pending.status_code == 200, pending.text
+
+            closed = stop()
+            assert (closed.status_code, closed.json()["state"]) == (200, "DRAINED"), closed.text
+            assert stop().json() == closed.json()
+            assert not optical._prepared
+            settled = cold.get(f"{base}/status", params=recovered_scope, headers=restarted.headers).json()
+            assert settled["parent_task_id"] == parent_id
+            settled_item = next(item for item in settled["items"] if item["kind"] == "FIT_AP_OPTICAL")
+            assert settled_item == original_item | {"state": "failed", "reason_code": None}
+            with runtime.hold_site() as (site, _, __):
+                history, cold_payload, cold_receipt = read_collection_raw_evidence(site, task_id)
+                assert (history.outcome, history.generation_id, history.raw_receipt_sha256) == (
+                    "FAILED", before_history.generation_id, before_history.raw_receipt_sha256,
+                )
+                assert (cold_payload, cold_receipt) == (payload, receipt)
+                assert read_fit_ap_optical_current(site, fit_ap_id=f.ap, address_id=address_id, after="", limit=8) == before_current
+    assert f.calls == ["display transceiver diagnosis interface", "closed"]
+
+
+def test_optical_parent_cancel_intent_survives_child_process_exit(ordinary, optical_parent, monkeypatch):  # noqa: F811
+    product, _, _ = optical_parent
+    f = ordinary
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    reached = Event()
+    release = Event()
+    to_thread = route.asyncio.to_thread
+
+    async def pause_dispatch(function, *args):
+        if function.__name__ == "dispatch_parent":
+            reached.set()
+            assert await to_thread(release.wait, 20)
+        return await to_thread(function, *args)
+
+    monkeypatch.setattr(route.asyncio, "to_thread", pause_dispatch)
+    with TestClient(product.app) as original:
+        try:
+            started = original.post(f"{base}/start", params=product.parent_scope,
+                                    headers=product.headers | {"Idempotency-Key": "c" * 32},
+                                    json={"role": "PRIMARY", "ap_name": "same name AP"})
+            assert started.status_code == 202 and reached.wait(3), started.text
+            parent_id = str(started.json()["parent_task_id"])
+            with f.runtime.hold_site() as (site, _, __):
+                parent = read_parent_journal(site, int(parent_id))
+            process = subprocess.run(
+                [sys.executable, "-c", """
+import os
+import sys
+from pathlib import Path
+from threading import Event
+from netconsole.repositories.v2_parent_child_journal import request_parent_cancel
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+path, site_id, parent_id, revision = sys.argv[1:]
+assert 'test-data' in Path(path).parts and os.environ['NETCONSOLE_RUNTIME_MODE'] == 'test'
+site = _ReadOnlySite(Path(path), int(site_id), Event())
+assert request_parent_cancel(site, int(parent_id), expected_revision=int(revision)).cancel_intent
+os._exit(79)
+""", str(f.site.directory), str(f.site.site_id), parent_id, str(parent.revision)],
+                env=os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            assert process.returncode == 79, process.stdout + process.stderr
+            runtime = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "b" * 32)
+            optical = ProductRuntimeOpticalCoordinator(
+                runtime, "FIT_AP_OPTICAL", budget=f.coordinator._budget, sample=f.coordinator._sample,
+            )
+            with product.open_product(runtime, optical) as restarted, TestClient(restarted.app) as cold:
+                scope = restarted.parent_scope | {"parent_task_id": parent_id}
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    recovered = cold.get(f"{base}/status", params=scope, headers=restarted.headers).json()
+                    if recovered["status"] == "cancelled":
+                        break
+                    sleep(0.01)
+                else:
+                    pytest.fail(f"cold startup did not finish the original cancelled parent: {recovered}")
+                assert str(recovered["parent_task_id"]) == parent_id
+                assert all(item["state"] == "cancelled" and item["task_id"] is None for item in recovered["items"])
+                assert not optical._prepared
+        finally:
+            release.set()
+    assert not f.calls

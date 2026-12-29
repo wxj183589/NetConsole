@@ -330,27 +330,30 @@ def install_persistent_trackside_optical_parent_route(
             # Startup recovery reconciles exact admitted owners without replay.
             _LOG.exception("Persistent optical parent dispatch failed for task %s", parent_task_id)
 
+    def unfinished_parents(journal_site):
+        after_parent_task_id = 0
+        while True:
+            parents = read_unfinished_parent_journals_page(
+                journal_site, after_parent_task_id=after_parent_task_id, limit=64,
+            )
+            for parent in parents:
+                if parent.operation == _OPERATION:
+                    yield parent
+            if len(parents) < 64:
+                return
+            after_parent_task_id = parents[-1].parent_task_id
+
     def recover_unfinished_parents() -> None:
         try:
             with held_site() as journal_site:
-                after_parent_task_id = 0
-                while True:
-                    parents = read_unfinished_parent_journals_page(
-                        journal_site, after_parent_task_id=after_parent_task_id, limit=64,
-                    )
-                    for parent in parents:
-                        after_parent_task_id = parent.parent_task_id
-                        try:
-                            # Recovery only reads/reconciles exact persisted owner attempts.
-                            # The service intentionally never dispatches an owner here.
-                            service.recover(journal_site, parent.parent_task_id)
-                        except Exception:
-                            _LOG.exception(
-                                "Persistent optical parent recovery failed for task %s",
-                                parent.parent_task_id,
-                            )
-                    if len(parents) < 64:
-                        break
+                for parent in unfinished_parents(journal_site):
+                    try:
+                        # The service reconciles exact persisted attempts without dispatching owners.
+                        service.recover(journal_site, parent.parent_task_id)
+                    except Exception:
+                        _LOG.exception(
+                            "Persistent optical parent recovery failed for task %s", parent.parent_task_id,
+                        )
         except Exception:
             _LOG.exception("Unable to open persistent optical parent journal for recovery")
 
@@ -376,21 +379,19 @@ def install_persistent_trackside_optical_parent_route(
         with lifetime_lock:
             if starts_in_progress or dispatch_tasks or (recovery_task is not None and not recovery_task.done()):
                 return False
-            parent_ids = tuple(owned_parents)
-        if not launch_stopping() or not parent_ids:
+        if not launch_stopping():
             return True
+        drained = True
         with held_site() as journal_site:
-            for parent_id in parent_ids:
-                parent = read_parent_journal(journal_site, parent_id)
-                if parent.aggregate_state not in _TERMINAL_STATES:
-                    if not parent.cancel_intent:
-                        return False
-                    parent = service.cancel(journal_site, parent_id, request_cancel=False)
+            # A previous process can leave an unresolved parent outside owned_parents.
+            for pending in unfinished_parents(journal_site):
+                parent = service.cancel(journal_site, pending.parent_task_id)
                 if parent.aggregate_state in _TERMINAL_STATES:
                     with lifetime_lock:
-                        owned_parents.discard(parent_id)
-        with lifetime_lock:
-            return not owned_parents
+                        owned_parents.discard(parent.parent_task_id)
+                else:
+                    drained = False
+        return drained
 
     def forget_dispatch(task: asyncio.Task) -> None:
         with lifetime_lock:
