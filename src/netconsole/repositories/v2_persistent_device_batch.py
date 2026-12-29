@@ -26,11 +26,25 @@ def parse_device_move(payload):
         if any(a is not None and (type(a) is not str or not 1<=len(a)<=45) for a in (r["primary_address"],r["backup_address"])):raise ValueError("invalid selected management address")
         result.append((_id(r["device_id"]),r["name"],r["kind"],_id(r["org_id"],True),r["primary_address"],r["backup_address"]))
     if len({r[0] for r in result})!=len(result):raise ValueError("duplicate selected device")
-    d=payload["destination"]
-    if d is not None:
-        if type(d) is not dict or set(d)!={"org_id","name","kind","parent_org_id"} or type(d["name"]) is not str or not 1<=len(d["name"])<=255 or d["kind"] not in ("line","station","depot","parking_yard","other"):raise ValueError("exact destination organization snapshot required")
-        d=(_id(d["org_id"]),d["name"],d["kind"],_id(d["parent_org_id"],True))
-    return result,d
+    destination = payload["destination"]
+    if destination is None:
+        return result, None
+    fields = {"org_id", "name", "kind", "parent_org_id"}
+    if (type(destination) is not dict or set(destination) not in (fields, fields | {"ancestors"})
+            or type(destination["name"]) is not str or not 1 <= len(destination["name"]) <= 255
+            or destination["kind"] not in ("line", "station", "depot", "parking_yard", "other")):
+        raise ValueError("exact destination organization snapshot required")
+    snapshot = (_id(destination["org_id"]), destination["name"], destination["kind"],
+                _id(destination["parent_org_id"], True))
+    if "ancestors" not in destination:
+        return result, snapshot
+    ancestors = destination["ancestors"]
+    if type(ancestors) is not list or any(
+        type(item) is not list or len(item) != 2 or type(item[1]) is not str or not 1 <= len(item[1]) <= 255
+        for item in ancestors
+    ):
+        raise ValueError("exact destination organization ancestor identities required")
+    return result, (*snapshot, tuple((_id(org_id), name) for org_id, name in ancestors))
 
 def _validate_destination(db,d):
     if d is None:return None
@@ -40,6 +54,27 @@ def _validate_destination(db,d):
         _verify_org_retirement_schema(db)
         if db.execute("SELECT 1 FROM organization_retirements WHERE org_id=?",(i,)).fetchone():raise BatchScopeChanged("destination organization retired")
     return i
+
+
+def _validate_move_destination(db, destination):
+    if destination is None:
+        return None
+    target = _validate_destination(db, destination[:4])
+    if len(destination) == 5:
+        parent = destination[3]
+        for org_id, name in destination[4]:
+            if org_id != parent:
+                raise BatchScopeChanged("destination organization path changed")
+            actual = db.execute(
+                "SELECT name,parent_org_id FROM organizations WHERE org_id=?", (org_id,),
+            ).fetchone()
+            if actual is None or actual[0] != name:
+                raise BatchScopeChanged("destination organization path changed")
+            parent = actual[1]
+        if parent is not None:
+            raise BatchScopeChanged("destination organization path changed")
+    return target
+
 
 def _read_devices(db,targets):
     ids=[r[0] for r in targets];ph=",".join("?" for _ in ids)
@@ -52,7 +87,7 @@ def _read_devices(db,targets):
 def move_device_organizations(site,targets,destination):
     with closing(site._open("static",writable=True)) as db,db:
         db.execute("BEGIN IMMEDIATE")
-        target=_validate_destination(db,destination);current=_read_devices(db,targets)
+        target=_validate_move_destination(db,destination);current=_read_devices(db,targets)
         if any(current.get(r[0])!=(*r[1:],0) for r in targets):raise BatchScopeChanged("selected device metadata changed or retired")
         changed=[r[0] for r in targets if r[3]!=target]
         if changed:
@@ -83,7 +118,7 @@ def readback_device_organizations(site,targets,destination,changed):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
         try:
-            target=_validate_destination(db,destination)
+            target=_validate_move_destination(db,destination)
         except BatchScopeChanged:
             # The move has committed. A stale independent readback must not
             # reuse a pre-write rejection that promises no devices moved.

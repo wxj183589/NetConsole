@@ -10,6 +10,7 @@ from hashlib import sha256
 import asyncio
 import logging
 import re
+from sqlite3 import DatabaseError
 from threading import Event, Lock
 from typing import Any, Mapping
 
@@ -30,6 +31,8 @@ from netconsole.repositories.v2_static_catalog_export import export_static_catal
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
 _OPERATION = "FIT_AP_OPTICAL_PARENT"
 _ROLES = {"PRIMARY", "BACKUP"}
+_TERMINAL_STATES = {"SUCCEEDED": "completed", "PARTIAL": "partial", "FAILED": "failed", "CANCELLED": "cancelled"}
+_ARCHIVE_PAGE_SIZE = 20
 _SQLITE_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _LOG = logging.getLogger(__name__)
 
@@ -225,8 +228,7 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
             "ac_id": (str(identity.resource_id) if kind == "FIT_AP_OPTICAL" else
                         str(identity.target_id) if kind == "AC_RESOURCES" else None),
         })
-    aggregate = {"SUCCEEDED": "completed", "PARTIAL": "partial", "FAILED": "failed",
-                 "CANCELLED": "cancelled", "PENDING": "preparing", "RUNNING": "running",
+    aggregate = {**_TERMINAL_STATES, "PENDING": "preparing", "RUNNING": "running",
                  "CANCEL_REQUESTED": "cancel_requested", "DRAIN_UNCONFIRMED": "drain_unconfirmed"}.get(parent.aggregate_state, "preparing")
     summary = {key: sum(row[key] for row in by_kind.values()) for key in ("total", "completed", "failed", "cancelled", "active")}
     summary["by_kind"] = by_kind
@@ -244,7 +246,7 @@ def install_persistent_trackside_optical_parent_route(
         create_parent_journal, finish_child_attempt, finish_pending_child,
         read_parent_children, read_parent_journal,
         request_parent_cancel, resolve_child_drain, admit_parent_child_attempt,
-        read_unfinished_parent_journals_page,
+        read_terminal_parent_journal_summaries, read_unfinished_parent_journals_page,
     )
     _Journal.create_parent_journal = staticmethod(create_parent_journal)
     _Journal.read_parent_children = staticmethod(read_parent_children)
@@ -425,6 +427,33 @@ def install_persistent_trackside_optical_parent_route(
                 return {"site_id": str(native_site.site_id), "launch_id": launch_id, "parent_task_id": None, "status": "idle", "summary": {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0, "by_kind": {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0} for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")}}, "items": []}
             return _wire(parents[0], read_parent_children(native_site, parents[0].parent_task_id), launch_id, static_site)
 
+    @router.get("/archive")
+    def archive(
+        request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...),
+        before_parent_task_id: str | None = Query(None),
+    ):
+        guard(request, response, site_id, requested_launch_id)
+        keys = sorted(key for key, _ in request.query_params.multi_items())
+        if keys not in (["requested_launch_id", "site_id"], ["before_parent_task_id", "requested_launch_id", "site_id"]):
+            raise HTTPException(400, detail="invalid parent archive query")
+        before = None if before_parent_task_id is None else _parent_task_id(before_parent_task_id)
+        try:
+            with held_site() as native_site:
+                static_site_in(native_site)
+                rows = read_terminal_parent_journal_summaries(
+                    native_site, operation=_OPERATION, before_parent_task_id=before, limit=_ARCHIVE_PAGE_SIZE + 1,
+                )
+        except (OSError, ValueError, RuntimeError, DatabaseError) as exc:
+            raise HTTPException(409, detail="persisted parent archive unavailable", headers={"Cache-Control": "no-store"}) from exc
+        page = rows[:_ARCHIVE_PAGE_SIZE]
+        return {
+            "site_id": site_id, "launch_id": launch_id,
+            "items": [{"parent_task_id": str(task_id), "status": _TERMINAL_STATES[state],
+                       "role": role, "created_at_ns": str(created_at_ns)}
+                      for task_id, state, role, created_at_ns in page],
+            "next_cursor": str(page[-1][0]) if len(rows) > _ARCHIVE_PAGE_SIZE else None,
+        }
+
     @router.get("/status")
     def status_route(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
         guard(request, response, site_id, requested_launch_id)
@@ -432,7 +461,7 @@ def install_persistent_trackside_optical_parent_route(
             with held_site() as native_site:
                 static_site = static_site_in(native_site)
                 parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
-                if parent.site_id != native_site.site_id:
+                if parent.site_id != native_site.site_id or parent.operation != _OPERATION:
                     raise HTTPException(404, detail="parent task not found")
                 return _wire(parent, read_parent_children(native_site, parent.parent_task_id), launch_id, static_site)
         except (KeyError, ValueError) as exc:

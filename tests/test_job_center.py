@@ -72,6 +72,26 @@ def test_registry_contains_all_existing_task_types() -> None:
     } <= tasks
 
 
+def test_all_native_background_job_entrypoints_are_registered() -> None:
+    """Guard every direct BackgroundJob call against an unregistered task type."""
+
+    native_entrypoints = {
+        "ac_command_action_execute",
+        "ac_fit_ap_delete_many",
+        "file_management_download",
+        "file_management_mesh_import",
+        "fit_ap_metadata_import",
+        "fit_ap_metadata_save",
+        "ground_syslog_delete",
+        "omnipeek_name_table_preview",
+        "online_mr_collection_start",
+        "open_source_notice_scan",
+        "system_maintenance_cleanup",
+    }
+
+    assert native_entrypoints <= set(registered_task_types())
+
+
 def test_task_state_transition_model_covers_every_state_and_rejects_late_overwrites() -> None:
     active = frozenset({TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING, TaskState.STOPPING})
     def snapshot(state: TaskState) -> TaskSnapshot:
@@ -150,6 +170,15 @@ def test_retired_trackside_interface_history_preserves_trackside_jobs() -> None:
         legacy_tasks.run_background_task(
             BackgroundJob(task_type="trackside_interface_history_page", params={})
         )
+
+
+@pytest.mark.parametrize("task_type", ("vehicle_mr_mapping_load", "vehicle_mr_event_page", "vehicle_mr_history_query"))
+def test_retired_vehicle_mr_read_tasks_use_native_query_api(task_type: str) -> None:
+    from netconsole.services.job_center.handlers import legacy_tasks
+
+    assert task_type not in set(registered_task_types())
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
 def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:

@@ -689,6 +689,7 @@ def open_v2_persistent_catalog(
         aggregate_quick_ping_selected = False
         aggregate_heartbeat_selected = False
         aggregate_single_heartbeat_selected = False
+        aggregate_pending_heartbeat_run_id = None
         aggregate_mesh_selected = False
         aggregate_mesh_cycle_id = None
         aggregate_ac_cycle_owner = None
@@ -1319,6 +1320,7 @@ def open_v2_persistent_catalog(
                 "device_retire_enabled": ordinary_static_write,
                 "device_replacement_enabled": ordinary_static_write,
                 "device_primary_address_change_enabled": ordinary_static_write,
+                "device_backup_address_change_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
@@ -1429,7 +1431,8 @@ def open_v2_persistent_catalog(
                 **binding, "fit_ap_id": encode_id(ap), "ac_id": encode_id(ac),
                 "assignment_period": str(value.assignment_period),
                 "updated_at_ns": None if value.updated_at_ns is None else str(value.updated_at_ns),
-                "mileage": value.mileage, "location_note": value.location_note, "editable": writable,
+                "mileage": value.mileage, "location_note": value.location_note,
+                "direction": value.direction, "editable": writable,
                 "station_override": point_station_view(value.station_override),
                 "effective_station": point_station_view(value.station_override or value.registered_station),
             }, value
@@ -2633,32 +2636,34 @@ def open_v2_persistent_catalog(
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "old_device_id": encode_id(original_id), "device_id": encode_id(replacement_id)}
 
-            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-primary-address")
-            def change_primary_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
-                                       device_id: str, payload: object = Body(...)) -> dict:
+            def change_management_address(request: Request, response: Response, site_id: str,
+                                          requested_launch_id: str, device_id: str, payload: object, *, role: str) -> dict:
                 from netconsole.backend.v2_product_local_source import hold_profile
                 from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
                 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
                 from netconsole.repositories.v2_persistent_management_address import (
-                    change_switch_primary_address, read_current_primary_successor,
+                    change_switch_management_address, read_current_management_address_successor,
                 )
 
                 writer = write_scope(site_id, response, metadata=True)
                 if (requested_launch_id != launch_id or
                         sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
                     raise HTTPException(409, "management address change requires the exact active scope", headers=_NO_STORE)
-                if (type(payload) is not dict or set(payload) != {
-                    "expected_primary_address_id", "expected_primary_address", "replacement_primary_address",
-                } or any(type(value) is not str for value in payload.values())):
-                    raise HTTPException(422, "exact old and new primary management addresses required", headers=_NO_STORE)
+                address_field = f"{role.lower()}_address"
+                old_id_field = f"expected_{address_field}_id"
+                old_address_field = f"expected_{address_field}"
+                new_address_field = f"replacement_{address_field}"
+                if (type(payload) is not dict or set(payload) != {old_id_field, old_address_field, new_address_field}
+                        or any(type(value) is not str for value in payload.values())):
+                    raise HTTPException(422, f"exact old and new {role.lower()} management addresses required", headers=_NO_STORE)
                 try:
                     selected_device = require_id(_optional_id(device_id))
-                    old_id = require_id(_optional_id(payload["expected_primary_address_id"]))
+                    old_id = require_id(_optional_id(payload[old_id_field]))
                 except ValueError as exc:
                     raise HTTPException(400, "invalid management address identity", headers=_NO_STORE) from exc
                 addresses = {
-                    "expected_address_id": old_id, "expected_address": payload["expected_primary_address"],
-                    "replacement_address": payload["replacement_primary_address"],
+                    "role": role, "expected_address_id": old_id, "expected_address": payload[old_address_field],
+                    "replacement_address": payload[new_address_field],
                 }
 
                 def change(current, **options):
@@ -2675,13 +2680,13 @@ def open_v2_persistent_catalog(
                         if file_id != runtime_metadata._local_profile_id:
                             raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
                         if local is not None and (local.device_id, local.address_id) == (selected_device, old_id):
-                            raise DeviceEditConflict("the current primary is the enrolled local collector source endpoint")
-                        return change_switch_primary_address(current, selected_device, **addresses, **options)
+                            raise DeviceEditConflict(f"the current {role.lower()} is the enrolled local collector source endpoint")
+                        return change_switch_management_address(current, selected_device, **addresses, **options)
 
                 try:
                     # Confirm a repeated request from the approved snapshot without creating another generation.
                     with runtime_metadata.hold_site() as (current, _, __):
-                        successor = read_current_primary_successor(current, selected_device, **addresses)
+                        successor = read_current_management_address_successor(current, selected_device, **addresses)
                     if successor is None:
                         if not aggregate_start_lock.acquire(blocking=False):
                             raise DeviceEditConflict("unattended plan admission is in progress")
@@ -2692,7 +2697,7 @@ def open_v2_persistent_catalog(
                                     raise DeviceEditConflict("drain the unattended plan for this device before changing its address")
                             successor = mutate(writer, change, management_address_periods=True)
                             with runtime_metadata.hold_site() as (current, _, __):
-                                readback = read_current_primary_successor(current, selected_device, **addresses)
+                                readback = read_current_management_address_successor(current, selected_device, **addresses)
                             if readback != successor:
                                 raise DeviceEditConflict("management address successor readback differs; refresh before retrying")
                         finally:
@@ -2704,7 +2709,17 @@ def open_v2_persistent_catalog(
                 except ValueError as exc:
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "device_id": encode_id(selected_device), "old_address_id": encode_id(old_id),
-                        "address_id": encode_id(successor), "primary_address": addresses["replacement_address"]}
+                        "address_id": encode_id(successor), address_field: addresses["replacement_address"]}
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-primary-address")
+            def change_primary_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                       device_id: str, payload: object = Body(...)) -> dict:
+                return change_management_address(request, response, site_id, requested_launch_id, device_id, payload, role="PRIMARY")
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-backup-address")
+            def change_backup_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                      device_id: str, payload: object = Body(...)) -> dict:
+                return change_management_address(request, response, site_id, requested_launch_id, device_id, payload, role="BACKUP")
 
         @app.post("/api/v2/integer/catalog/devices/batch-organization")
         @app.post("/api/v2/integer/catalog/devices/batch-retire")
@@ -3809,10 +3824,21 @@ def open_v2_persistent_catalog(
                     raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
                 resident_run = resident_syslog_only_scope == (application, raw_scope)
                 owned_cycle_run = cycle_syslog_scope == (application, raw_scope)
+                start_pending = aggregate_start_lock.locked()
+                switch_cycle = aggregate_switch_cycle
+                if owned_cycle_run and switch_cycle is not None and not start_pending:
+                    switch_cycle.close_admission()
+                    cycle = unattended_cycles.snapshot()
+                    if cycle["local_stop_available"]:
+                        try:
+                            # Prevent the next finite stage while this exact listener's archive is retried.
+                            unattended_cycles.request_local_stop(cycle["generation"])
+                        except ValueError:
+                            pass  # A concurrent drain is stopping or has released this generation.
                 # An explicit stop of the bound listener must also fence cold renewal of its plan.
-                if ((resident_run and (aggregate_start_lock.locked() or not request_resident_stop_locked()
+                if ((resident_run and (start_pending or not request_resident_stop_locked()
                                        or resident_stop_pending is None))
-                        or (owned_cycle_run and (aggregate_start_lock.locked()
+                        or (owned_cycle_run and (start_pending
                             or not request_resident_stop_locked(switch_syslog_run_id=selected)))):
                     response.status_code = 202
                     return {"site_id": encode_id(site.site_id), "launch_id": launch_id, "run_id": encode_id(selected),
@@ -4149,6 +4175,7 @@ def open_v2_persistent_catalog(
                                   syslog_revision, period, *, ac_targets=(), switch_targets=(), switch_endpoints=None, resident_recovery=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
+            nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
@@ -4162,6 +4189,7 @@ def open_v2_persistent_catalog(
                 aggregate_quick_ping_selected = bool(targets)
                 aggregate_heartbeat_selected = heartbeat is not None or bool(heartbeat_targets)
                 aggregate_single_heartbeat_selected = period is not None and heartbeat is not None
+                aggregate_pending_heartbeat_run_id = None
                 aggregate_mesh_selected=bool(mesh_targets)
                 aggregate_mesh_cycle_id = None
                 aggregate_ac_cycle_owner = None
@@ -4369,13 +4397,14 @@ def open_v2_persistent_catalog(
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         has_probes = bool(targets or heartbeat or heartbeat_targets)
                         mixed_syslog_probes = syslog_revision is not None and period is not None and has_probes
-                        if (resident_recovery is not None and not (ac_targets or switch_targets)
-                                and (mixed_syslog_probes or resident_mr_targets is not None)):
+                        if (resident_recovery is not None and not switch_targets
+                                and (ac_targets or mixed_syslog_probes or resident_mr_targets is not None)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
-                            resident_recovery_fault = ("RESIDENT_ADMISSION_UNCONFIRMED" if mixed_syslog_probes
-                                                       else "RESIDENT_MR_RECOVERY_UNCONFIRMED")
+                            resident_recovery_fault = ("RESIDENT_MR_RECOVERY_UNCONFIRMED"
+                                                       if resident_mr_targets is not None and not mixed_syslog_probes
+                                                       else "RESIDENT_ADMISSION_UNCONFIRMED")
                         if switch_cycle is not None:
                             # A failed claim write may leave either the predecessor or its successor as owner.
                             try:
@@ -4619,6 +4648,7 @@ def open_v2_persistent_catalog(
                             return "UNCONFIRMED"
 
                     def execute_round():
+                        nonlocal aggregate_pending_heartbeat_run_id
                         outcomes = []
                         fault = round_admission_fault()
                         if fault is not None:
@@ -4701,9 +4731,14 @@ def open_v2_persistent_catalog(
                                     quick_ping_stopping.wait(0.25)
                                 if round_stopping():
                                     if single_heartbeat_cycle and plan_stop is not None and plan_stop.is_set() and heartbeat_run_id is not None:
-                                        drained = heartbeat_owner.stop_exact_run(int(heartbeat_run_id))
-                                        outcomes.append({"owner":"heartbeat","status":"CANCELLED" if drained["drain"] == "DRAINED" else "UNCONFIRMED"})
-                                        if drained["drain"] != "DRAINED":
+                                        # Retain the exact run if the round exits before its drain is confirmed.
+                                        aggregate_pending_heartbeat_run_id = int(heartbeat_run_id)
+                                        drained = heartbeat_owner.stop_exact_run(aggregate_pending_heartbeat_run_id)
+                                        if drained["drain"] == "DRAINED":
+                                            aggregate_pending_heartbeat_run_id = None
+                                            outcomes.append({"owner": "heartbeat", "status": "CANCELLED"})
+                                        else:
+                                            outcomes.append({"owner": "heartbeat", "status": "UNCONFIRMED"})
                                             fault = fault or "HEARTBEAT_DRAIN_UNCONFIRMED"
                                     else:
                                         outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
@@ -4736,7 +4771,7 @@ def open_v2_persistent_catalog(
                             if status != "COMPLETED" and not round_stopping():
                                 fault = "AC_RESOURCE_ROUND_INCOMPLETE"
                         if switch_cycle is not None and fault is None and not round_stopping():
-                            confirm_listener = (lambda: syslog_runtime_fault() is None) if (
+                            confirm_listener = (lambda: syslog_runtime_fault() is None and not round_stopping()) if (
                                 resident_active is not None and resident_active.switch_syslog_run_id is not None
                             ) else None
                             switch_results, fault = switch_cycle.run_round(
@@ -5060,6 +5095,7 @@ def open_v2_persistent_catalog(
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
             nonlocal cycle_syslog_scope,cycle_syslog_external
+            nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal ground_syslog_archive_confirmed
@@ -5129,6 +5165,12 @@ def open_v2_persistent_catalog(
                     finally:
                         syslog_lock.release()
                 if unattended_cycles.active:return False
+                if aggregate_pending_heartbeat_run_id is not None:
+                    # The stopped worker left this generation reserved until native drain is proven.
+                    drained = heartbeat_owner.stop_exact_run(aggregate_pending_heartbeat_run_id)
+                    if drained["drain"] != "DRAINED":
+                        return False
+                    aggregate_pending_heartbeat_run_id = None
                 ping_drained = not ping_selected or (not runtime_quick_ping_request.locked()
                     and drain_confirmed(runtime_quick_ping_batch.shutdown_drained))
                 hb_drained = not hb_selected or (

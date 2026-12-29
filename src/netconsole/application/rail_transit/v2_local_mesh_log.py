@@ -211,7 +211,7 @@ def _preview_fields(raw: bytes, lines: list[str], *, parsed_line_count: int | No
              "previous_sample_time": event.previous_sample_time.isoformat() if event.previous_sample_time else None,
              "current_sample_time": event.current_sample_time.isoformat() if event.current_sample_time else None,
              "observed_window_ms": event.observed_window_ms, "from_peer_mac": event.from_peer_mac,
-             "to_peer_mac": event.to_peer_mac, "source_line_number": event.source_line_number}
+             "to_peer_mac": event.to_peer_mac, "source_line_number": line_offset + event.source_line_number}
             for event in events
         ],
         "scan": scan,

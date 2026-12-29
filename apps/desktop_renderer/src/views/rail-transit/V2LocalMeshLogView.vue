@@ -14,7 +14,7 @@ const expected = ref('')
 const result = shallowRef<LocalMeshInspection>()
 const error = ref('')
 const busy = ref(false)
-const searchEnd = shallowRef<LocalMeshInspection['scan']>()
+const searchEnd = shallowRef<LocalMeshInspection>()
 const analysis = shallowRef<LocalMeshAnalysisResult>()
 const saving = ref(false)
 let request: AbortController | undefined
@@ -128,7 +128,7 @@ async function inspect(previous?: PreviewPosition) {
     } else if (checkpoint.value?.raw_sha256 === value.raw_sha256) {
       void setCheckpoint(binding.siteId)
     }
-    if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchEnd.value = value.scan
+    if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchEnd.value = value
     else result.value = value
   } catch (cause) {
     if (current()) error.value = cause instanceof Error ? cause.message : t('mesh_local.failed', '无法读取此原始日志。')
@@ -143,16 +143,27 @@ async function inspect(previous?: PreviewPosition) {
 async function analyze() {
   const binding = scope.value
   const selected = file.value
-  if (!binding || !selected || busy.value) return
-  resetInspection()
+  if (!binding || !selected || busy.value || readScope() !== binding) return
+  const verified = searchEnd.value ?? result.value
+  const suppliedDigest = expected.value.trim().toLowerCase()
+  if (verified && suppliedDigest && suppliedDigest !== verified.raw_sha256) {
+    error.value = t('mesh_local.preview_digest_conflict', '输入的原始文件 SHA-256 与已核验预览不一致。')
+    return
+  }
+  analysis.value = undefined
   const own = request = new AbortController()
+  const current = () => request === own && !own.signal.aborted && readScope() === binding && file.value === selected
   busy.value = true
   error.value = ''
   try {
-    const value = await analyzeLocalMeshLog(binding, selected, expected.value, own.signal)
-    if (request === own && !own.signal.aborted && scope.value === binding && file.value === selected) analysis.value = value
+    const value = await analyzeLocalMeshLog(binding, selected, verified?.raw_sha256 ?? suppliedDigest, own.signal)
+    if (!current()) return
+    if (verified && value.source.content_sha256 !== verified.content_sha256) {
+      throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+    }
+    analysis.value = value
   } catch (cause) {
-    if (request === own && !own.signal.aborted) error.value = cause instanceof Error ? cause.message : 'MESH 分析失败。'
+    if (current()) error.value = cause instanceof Error ? cause.message : 'MESH 分析失败。'
   } finally {
     if (request === own) { request = undefined; busy.value = false }
   }
@@ -317,7 +328,7 @@ onBeforeUnmount(resetInspection)
         @click="inspect(result)">{{ t('mesh_local.search_next', '查找后续观测') }}</button>
       <p v-else-if="!searchEnd && result.preview_search === 'FOUND'">{{ t('mesh_local.preview_eof', '此预览已到文件末尾。') }}</p>
     </template>
-    <p v-if="searchEnd" role="status">{{ t('mesh_local.search_eof', '查找已到文件末尾，未找到后续有效链路观测。') }} {{ scanSummary(searchEnd) }}</p>
+    <p v-if="searchEnd" role="status">{{ t('mesh_local.search_eof', '查找已到文件末尾，未找到后续有效链路观测。') }} {{ scanSummary(searchEnd.scan) }}</p>
   </section>
 </template>
 

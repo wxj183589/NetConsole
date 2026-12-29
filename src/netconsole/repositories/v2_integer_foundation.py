@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
+    FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
@@ -74,6 +74,13 @@ FIT_AP_POINT_METADATA_DDL = """CREATE TABLE fit_ap_point_metadata (
 FIT_AP_STATION_OVERRIDE_COLUMN = "station_org_id INTEGER REFERENCES organizations(org_id)"
 # SQLite appends the column before the closing parenthesis on ALTER TABLE.
 FIT_AP_STATION_OVERRIDE_DDL = FIT_AP_POINT_METADATA_DDL.removesuffix(") STRICT") + f", {FIT_AP_STATION_OVERRIDE_COLUMN}) STRICT"
+FIT_AP_POINT_DIRECTION_COLUMN = "direction TEXT CHECK(direction IS NULL OR direction IN ('UP', 'DOWN'))"
+FIT_AP_POINT_DIRECTION_DDL = FIT_AP_STATION_OVERRIDE_DDL.removesuffix(") STRICT") + f", {FIT_AP_POINT_DIRECTION_COLUMN}) STRICT"
+FIT_AP_POINT_METADATA_SCHEMAS = {
+    FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA: FIT_AP_POINT_METADATA_DDL,
+    FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA: FIT_AP_STATION_OVERRIDE_DDL,
+    FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA: FIT_AP_POINT_DIRECTION_DDL,
+}
 
 
 def fit_ap_point_metadata_schema(db: sqlite3.Connection) -> int:
@@ -81,10 +88,12 @@ def fit_ap_point_metadata_schema(db: sqlite3.Connection) -> int:
     row = db.execute("SELECT sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()
     if row is None:
         return 0
-    extended = row[0] is not None and " ".join(row[0].split()) == " ".join(FIT_AP_STATION_OVERRIDE_DDL.split())
-    ddl = FIT_AP_STATION_OVERRIDE_DDL if extended else FIT_AP_POINT_METADATA_DDL
-    _verify_exact_table(db, table, ddl, "Static FIT-AP point metadata")
-    return FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA if extended else FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA
+    actual = " ".join((row[0] or "").split())
+    for version, ddl in FIT_AP_POINT_METADATA_SCHEMAS.items():
+        if actual == " ".join(ddl.split()):
+            _verify_exact_table(db, table, ddl, "Static FIT-AP point metadata")
+            return version
+    raise ValueError("unexpected Static FIT-AP point metadata schema")
 
 
 def fit_ap_point_metadata_projections(schema: int):
@@ -92,9 +101,11 @@ def fit_ap_point_metadata_projections(schema: int):
         return ()
     fields = ("fit_ap_id", "mileage", "location_note", "updated_at_ns")
     ids = (0, 3)
-    if schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
+    if schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
         fields += ("station_org_id",)
         ids += (4,)
+    if schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA:
+        fields += ("direction",)
     return (("fit_ap_point_metadata", fields, ids),)
 
 
@@ -2229,7 +2240,7 @@ class IntegerSite:
             ):
                 if db.execute(query, params).fetchone() is not None:
                     raise ValueError("organization is referenced and must be retained")
-            if (fit_ap_point_metadata_schema(db) == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
+            if (fit_ap_point_metadata_schema(db) >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
                     and db.execute("SELECT 1 FROM fit_ap_point_metadata WHERE station_org_id=? LIMIT 1", (org_id,)).fetchone() is not None):
                 raise ValueError("organization is referenced by a FIT-AP station override")
             try:
@@ -2830,8 +2841,7 @@ def _build_integer_site(
                 if "management_address_periods" in snapshot.records:
                     connection.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
                 if "fit_ap_point_metadata" in snapshot.records:
-                    connection.execute(FIT_AP_STATION_OVERRIDE_DDL if snapshot.schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
-                                       else FIT_AP_POINT_METADATA_DDL)
+                    connection.execute(FIT_AP_POINT_METADATA_SCHEMAS[snapshot.schema])
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:

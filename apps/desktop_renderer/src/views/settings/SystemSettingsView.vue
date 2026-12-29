@@ -3,11 +3,12 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
-  clearRawCaptures, deleteRawCapture, getRawCaptureSnapshot, getSystemSettings, reloadSystemSettings, saveSystemSettings,
+  clearRawCaptures, deleteRawCapture, getRawCaptureSnapshot, getSystemSettings, getTracksideOpticalSettings,
+  reloadSystemSettings, saveSystemSettings, saveTracksideOpticalSettings, type TracksideOpticalSettingsSnapshot,
 } from '../../api/systemSettings'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
-import { downloadBackendResource, getPlatformAdapter } from '../../platform/runtime'
+import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import { applySystemAppearance, publishSystemAppearanceChange } from '../../settings/appearance'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
@@ -43,6 +44,11 @@ const rawCaptureMaxGb = computed<number | 'unlimited'>({
   set: value => { form.raw_capture_max_gb = value === 'unlimited' ? null : value },
 })
 const opticalDraft = ref('')
+const nativeOptical = ref<{ scope: { siteId: string; launchId: string }; settings: TracksideOpticalSettingsSnapshot } | null>(null)
+const savedOpticalThreshold = computed(() => v2Product
+  ? nativeOptical.value?.settings.threshold_dbm : snapshot.value?.values.optical_rx_power_alarm_threshold)
+const defaultOpticalThreshold = computed(() => v2Product
+  ? nativeOptical.value?.settings.default_threshold_dbm : snapshot.value?.defaults.optical_rx_power_alarm_threshold)
 const opticalThreshold = computed(() => {
   const value = opticalDraft.value.trim()
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) return null
@@ -51,31 +57,35 @@ const opticalThreshold = computed(() => {
 })
 const opticalError = computed(() => opticalDirty.value && opticalThreshold.value === null
   ? t('settings.optical.invalid', '请输入有效的数值。') : '')
-const opticalDirty = computed(() => snapshot.value?.values.optical_rx_power_alarm_threshold !== undefined
-  && opticalThreshold.value !== snapshot.value.values.optical_rx_power_alarm_threshold)
-function formatThreshold(value?: number): string {
-  if (value === undefined) return ''
+const opticalDirty = computed(() => savedOpticalThreshold.value !== undefined
+  && (opticalThreshold.value !== savedOpticalThreshold.value
+    || (opticalThreshold.value === null && opticalDraft.value.trim() !== '')))
+function formatThreshold(value?: number | null): string {
+  if (value == null) return ''
   const text = String(value)
   if (text.includes('e')) return text
   const [integer, fraction = ''] = text.split('.')
   return `${integer}.${fraction.padEnd(2, '0')}`
 }
 function resetOpticalThreshold(): void {
-  opticalDraft.value = formatThreshold(snapshot.value?.defaults.optical_rx_power_alarm_threshold)
+  opticalDraft.value = formatThreshold(defaultOpticalThreshold.value)
 }
 const closeToTrayEnabled = ref(true)
 const closeToTrayAvailable = ref(false)
 const closeToTraySaving = ref(false)
 const desktopHost = Boolean(window.netconsoleDesktop)
 let removeCloseToTrayListener: (() => void) | undefined
+let mounted = false
 const dirty = computed(() => Boolean(baseline.value && JSON.stringify(form) !== JSON.stringify(baseline.value)))
 const anyDirty = computed(() => dirty.value || opticalDirty.value)
 const restartSettingsDirty = ref(false)
 watch(() => anyDirty.value || saving.value || restartSettingsDirty.value,
   value => window.netconsoleDesktop?.reportUnsavedSystemSettings?.(value), { flush: 'sync' })
 onMounted(() => {
+  mounted = true
   window.addEventListener('beforeunload', beforeUnload)
-  if (!v2Product) {
+  if (v2Product) void loadNativeOptical()
+  else {
     void load()
     void loadRawCapture()
   }
@@ -86,6 +96,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  mounted = false
   window.netconsoleDesktop?.reportUnsavedSystemSettings?.(false)
   window.removeEventListener('beforeunload', beforeUnload)
   if (dirty.value) restoreAppearance()
@@ -107,6 +118,60 @@ async function load(): Promise<void> {
     try { acceptSnapshot(await getSystemSettings()) }
     catch (cause) { error.value = message(cause, '系统设置加载失败') }
   } finally { loading.value = false }
+}
+
+function requireCurrentOpticalScope(scope: { siteId: string; launchId: string }): void {
+  const active = getRuntimeConfig().integerPersistentReadOnly
+  if (scope.siteId !== active?.siteId || scope.launchId !== active.launchId) {
+    throw new Error('当前局点会话已变更，请重新加载光衰设置')
+  }
+}
+
+async function loadNativeOptical(): Promise<void> {
+  if (loading.value || saving.value) return
+  const active = getRuntimeConfig().integerPersistentReadOnly
+  if (!active) {
+    error.value = '当前局点会话不可用'
+    return
+  }
+  const scope = { siteId: active.siteId, launchId: active.launchId }
+  loading.value = true
+  error.value = ''
+  nativeOptical.value = null
+  opticalDraft.value = ''
+  try {
+    const settings = await getTracksideOpticalSettings(scope)
+    if (!mounted) return
+    requireCurrentOpticalScope(scope)
+    nativeOptical.value = { scope, settings }
+    opticalDraft.value = formatThreshold(settings.threshold_dbm)
+  } catch (cause) {
+    if (mounted) error.value = message(cause, '光衰设置加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function saveNativeOptical(): Promise<void> {
+  const current = nativeOptical.value
+  const threshold = opticalThreshold.value
+  if (saving.value || !current || !opticalDirty.value || threshold === null) return
+  saving.value = true
+  error.value = ''
+  try {
+    requireCurrentOpticalScope(current.scope)
+    const settings = await saveTracksideOpticalSettings(current.scope, threshold, current.settings.version)
+    if (!mounted) return
+    requireCurrentOpticalScope(current.scope)
+    nativeOptical.value = { scope: current.scope, settings }
+    opticalDraft.value = formatThreshold(settings.threshold_dbm)
+    window.dispatchEvent(new Event(OPTICAL_ALARM_THRESHOLD_CHANGED))
+    ElMessage.success('设置已保存')
+  } catch (cause) {
+    if (mounted) showError(cause, '光衰设置保存失败')
+  } finally {
+    saving.value = false
+  }
 }
 
 async function loadCloseToTrayState(): Promise<void> {
@@ -199,6 +264,10 @@ function acceptSnapshot(value: SystemSettingsSnapshot): void {
 }
 function resetDefaults(): void { if (snapshot.value) { Object.assign(form, cloneValues(snapshot.value.defaults)); resetOpticalThreshold(); previewAppearance() } }
 function cancelChanges(): void {
+  if (v2Product) {
+    opticalDraft.value = formatThreshold(savedOpticalThreshold.value)
+    return
+  }
   if (baseline.value) {
     Object.assign(form, cloneValues(baseline.value))
     opticalDraft.value = formatThreshold(baseline.value.optical_rx_power_alarm_threshold)
@@ -293,28 +362,36 @@ function message(cause: unknown, fallback: string): string { return cause instan
 
     <section v-if="v2Product" class="settings-band" data-testid="v2-settings-unavailable">
       <h2>其他设置</h2>
-      <p class="settings-help">当前版本仅开放已接通的桌面行为设置；其他设置项暂不可用，未调用旧设置接口。</p>
+      <p class="settings-help">其余设置项暂不可用。</p>
     </section>
 
-    <template v-if="!v2Product">
     <section class="settings-band">
-      <h2>{{ t('settings.optical.title', '光衰告警') }}</h2>
+      <div class="section-heading">
+        <h2>{{ t('settings.optical.title', '光衰告警') }}</h2>
+        <div v-if="v2Product" class="inline-actions">
+          <el-button data-testid="reload-optical-settings" :disabled="loading || saving" @click="loadNativeOptical">重载</el-button>
+          <el-button data-testid="cancel-optical-settings" :disabled="!opticalDirty || saving" @click="cancelChanges">取消修改</el-button>
+          <el-button data-testid="save-optical-settings" type="primary" :loading="saving" :disabled="!opticalDirty || Boolean(opticalError) || saving" @click="saveNativeOptical">保存</el-button>
+        </div>
+      </div>
       <el-form class="settings-grid" label-position="top">
         <el-form-item :label="t('settings.optical.threshold', '光衰告警阈值')" :error="opticalError">
           <el-input v-model="opticalDraft" data-testid="optical-alarm-threshold"
-            :aria-label="t('settings.optical.threshold', '光衰告警阈值')" :disabled="!snapshot || saving">
+            :aria-label="t('settings.optical.threshold', '光衰告警阈值')" :disabled="defaultOpticalThreshold === undefined || saving"
+            :placeholder="savedOpticalThreshold === null ? '未配置' : undefined">
             <template #append>dBm</template>
           </el-input>
         </el-form-item>
         <div class="inline-actions">
           <el-button data-testid="reset-optical-alarm-threshold"
-            :disabled="!snapshot || saving || opticalThreshold === snapshot.defaults.optical_rx_power_alarm_threshold"
+            :disabled="defaultOpticalThreshold === undefined || saving || opticalThreshold === defaultOpticalThreshold"
             @click="resetOpticalThreshold">{{ t('settings.optical.reset', '恢复默认') }}</el-button>
         </div>
       </el-form>
       <p class="settings-help">{{ t('settings.optical.help', '当设备光模块的接收光功率低于设定阈值时，系统将其标记为光衰告警。阈值越接近 0，告警标准越严格。') }}</p>
     </section>
 
+    <template v-if="!v2Product">
     <section class="settings-band">
       <h2>原始采集数据</h2>
       <el-form class="settings-grid" label-position="top">

@@ -107,6 +107,7 @@ function hasVerifiedReceipt(row: PersistedTaskRow): boolean {
 async function replayRaw(row: PersistedTaskRow): Promise<void> {
   if (state.value === 'loading' || rawTask.value || !canReadRaw(row)) return
   const receipt = row.raw_receipt_sha256!
+  const previousPreview = rawPreview.value?.taskId === String(row.task_id) ? rawPreview.value : undefined
   const currentGeneration = ++generation
   const controller = request = new AbortController()
   rawTask.value = String(row.task_id)
@@ -125,6 +126,7 @@ async function replayRaw(row: PersistedTaskRow): Promise<void> {
     }
   } catch (cause) {
     if (currentGeneration === generation && !controller.signal.aborted && scopeMatches()) {
+      rawPreview.value = previousPreview
       error.value = cause instanceof Error ? cause.message : 'Raw 历史证据读取失败'
     }
   } finally {

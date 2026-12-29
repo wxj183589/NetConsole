@@ -169,6 +169,25 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.text()).toContain('Raw 已校验并保存')
   })
 
+  it('keeps the verified Raw preview when replaying the same task fails', async () => {
+    m.canCollect.mockReturnValue(false)
+    m.readHistory.mockResolvedValueOnce(page([rawOnly]))
+    m.replayRaw.mockResolvedValueOnce(new TextEncoder().encode('verified diagnostic output'))
+      .mockRejectedValueOnce(new Error('temporary Raw failure'))
+    const wrapper = open()
+    await click(wrapper, '备 · 192.0.2.42')
+    const history = wrapper.get(historySection)
+    const replay = '[data-testid=device-diagnostic-raw-replay-' + rawOnly.task_id + ']'
+    await history.get(replay).trigger('click')
+    await flushPromises()
+    expect(history.get('[data-testid=device-diagnostic-raw-preview]').text()).toBe('verified diagnostic output')
+
+    await history.get(replay).trigger('click')
+    await flushPromises()
+    expect(history.get('[data-testid=device-diagnostic-raw-preview]').text()).toBe('verified diagnostic output')
+    expect(history.text()).toContain('temporary Raw failure')
+  })
+
   it('does not offer replay or save without a verified receipt', async () => {
     m.readHistory.mockResolvedValueOnce(page([{ ...rawOnly, raw_receipt_sha256: null }]))
     const wrapper = open()

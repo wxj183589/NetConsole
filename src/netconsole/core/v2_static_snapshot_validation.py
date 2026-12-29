@@ -41,6 +41,7 @@ FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA = 16
 MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA = 17
 FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA = 18
 FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA = 19
+FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA = 20
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -200,7 +201,7 @@ def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
 
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
     if table == "fit_ap_point_metadata":
-        fields = {key: row[key] for key in ("mileage", "location_note")}
+        fields = {key: row[key] for key in ("mileage", "location_note", "direction") if key in row}
         if validate_fit_ap_point_fields(fields) != fields:
             raise ValueError("FIT-AP point metadata is not canonical")
         parsed = {"fit_ap_id": _id(row["fit_ap_id"], f"{table}.fit_ap_id"), **fields,
@@ -403,7 +404,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
         SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
         MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA,
-        FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
+        FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA, FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA,
     )
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
@@ -419,8 +420,10 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_MANAGEMENT_ADDRESS_PERIOD_FIELDS)
     if schema >= FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA:
         tables.update(_FIT_AP_POINT_METADATA_FIELDS)
-        if schema == FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
+        if schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA:
             tables["fit_ap_point_metadata"] += ("station_org_id",)
+        if schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA:
+            tables["fit_ap_point_metadata"] += ("direction",)
     if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
@@ -833,7 +836,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
             _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
             SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
             MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA,
-            FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
+            FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA, FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA,
         )
     ):
         raise ValueError("unrecognized Static snapshot contract")

@@ -16,7 +16,6 @@ from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowServ
 from netconsole.services.rail_transit.online_mr_diagnosis_parser import (
     OnlineMrParseSummary,
 )
-from netconsole.services.vehicle_mr_online import VehicleMrTrainMapping
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -318,7 +317,6 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
     )
 
     from netconsole.services import mesh_import_service
-    from netconsole.services import vehicle_mr_online
     from netconsole.services.online_mr import parsed_database_upgrade
     from netconsole.services.rail_transit import online_mr_diagnosis_parser
 
@@ -347,12 +345,6 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
         "rebuild",
         lambda *_args, **_kwargs: {"mesh_samples": 1, "active_segments": 1},
     )
-    monkeypatch.setattr(
-        vehicle_mr_online.VehicleMrOnlineStore,
-        "list_mappings",
-        lambda _self: [VehicleMrTrainMapping(train_id="01", tc1_peer_name="AP-01")],
-    )
-
     mesh = run_job(
         BackgroundJob(
             job_id="mesh-shadow",
@@ -381,14 +373,6 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
             },
         )
     )
-    vehicle = run_job(
-        BackgroundJob(
-            job_id="vehicle-shadow",
-            task_type="vehicle_mr_mapping_load",
-            params={"site_name": "demo", "data_root": str(tmp_path)},
-        )
-    )
-
     assert mesh.ok is True
     assert {
         key: mesh.result[key]
@@ -411,13 +395,9 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
     assert online.result["mesh_samples"] == 1
     assert online.result["active_segments"] == 1
     assert online.result["identity_shadow"]["available"] is True
-    assert vehicle.ok is True
-    assert vehicle.result["count"] == 1
-    assert vehicle.result["mappings"][0]["tc1_peer_name"] == "AP-01"
-    assert vehicle.result["identity_shadow"]["available"] is True
 
 
-def test_shadow_failure_keeps_all_three_jobs_finished(
+def test_shadow_failure_keeps_both_jobs_finished(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -437,7 +417,6 @@ def test_shadow_failure_keeps_all_three_jobs_finished(
     )
 
     from netconsole.services import mesh_import_service
-    from netconsole.services import vehicle_mr_online
     from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
     from netconsole.services.online_mr import parsed_database_upgrade
     from netconsole.services.rail_transit import online_mr_diagnosis_parser
@@ -449,12 +428,6 @@ def test_shadow_failure_keeps_all_three_jobs_finished(
             imported_count=1, parsed_record_count=2
         ),
     )
-    monkeypatch.setattr(
-        vehicle_mr_online.VehicleMrOnlineStore,
-        "list_mappings",
-        lambda _self: [VehicleMrTrainMapping(train_id="01", tc1_peer_name="AP-01")],
-    )
-
     class FakeParser:
         def __init__(self, session_dir: Path) -> None:
             self.db_path = session_dir / "parsed" / "online_diagnosis.sqlite"
@@ -479,10 +452,6 @@ def test_shadow_failure_keeps_all_three_jobs_finished(
     monkeypatch.setattr(
         MrMeshIdentityShadowService, "shadow_online_mr_parse_result", fail
     )
-    monkeypatch.setattr(
-        MrMeshIdentityShadowService, "shadow_vehicle_mr_mapping_result", fail
-    )
-
     jobs = [
         BackgroundJob(
             job_id="mesh-shadow-failed",
@@ -506,18 +475,12 @@ def test_shadow_failure_keeps_all_three_jobs_finished(
                 "data_root": str(tmp_path),
             },
         ),
-        BackgroundJob(
-            job_id="vehicle-shadow-failed",
-            task_type="vehicle_mr_mapping_load",
-            params={"site_name": "demo", "data_root": str(tmp_path)},
-        ),
     ]
 
     results = [run_job(job) for job in jobs]
 
     assert all(result.ok is True for result in results)
     assert [result.result["identity_shadow"]["available"] for result in results] == [
-        False,
         False,
         False,
     ]
@@ -527,7 +490,6 @@ def test_shadow_failure_keeps_all_three_jobs_finished(
     )
     assert results[0].result["parsed_record_count"] == 2
     assert results[1].result["mesh_samples"] == 3
-    assert results[2].result["mappings"][0]["tc1_peer_name"] == "AP-01"
 
 
 def test_shadow_static_boundaries_and_production_consumers_remain_unaware() -> None:
