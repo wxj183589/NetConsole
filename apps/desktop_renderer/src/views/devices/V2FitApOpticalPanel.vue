@@ -17,12 +17,14 @@ const addressId = ref('')
 const addressRole = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value)?.role)
 const page = ref<FitApOpticalPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const retryAfter = ref<string>()
 let request: AbortController | undefined
 
 function reset() {
   request?.abort()
   request = undefined
   page.value = undefined
+  retryAfter.value = undefined
   state.value = 'idle'
 }
 
@@ -43,17 +45,22 @@ async function load(after?: string) {
   request?.abort()
   const current = new AbortController()
   request = current
+  retryAfter.value = after
   state.value = 'loading'
-  page.value = undefined
+  const previousPage = page.value
   try {
     const result = await getFitApOpticalPage({
       siteId: props.siteId, launchId: props.launchId, fitApId: props.fitApId, addressId: addressId.value,
     }, { after, signal: current.signal })
     if (request !== current || current.signal.aborted) return
     page.value = result
+    retryAfter.value = undefined
     state.value = 'ready'
   } catch {
-    if (request === current && !current.signal.aborted) state.value = 'error'
+    if (request === current && !current.signal.aborted) {
+      page.value = previousPage
+      state.value = 'error'
+    }
   }
 }
 
@@ -78,11 +85,12 @@ onUnmounted(reset)
     </label>
     <p v-else>无可用管理地址。</p>
     <p v-if="state === 'loading'" role="status">正在读取光衰事实…</p>
-    <template v-else-if="state === 'error'">
-      <p role="alert">当前光衰数据不可用。</p>
-      <button type="button" @click="load()">重试</button>
-    </template>
-    <template v-else-if="page">
+    <template v-else>
+      <template v-if="state === 'error'">
+        <p role="alert">当前光衰数据不可用。</p>
+        <button type="button" @click="load(retryAfter)">重试</button>
+      </template>
+      <template v-if="page">
       <p v-if="!page.items.length" role="status">本页无已验证的当前光衰记录。</p>
       <table v-else>
         <thead><tr><th>接口</th><th>模块 / 光状态</th><th>接收 (dBm)</th><th>发送 (dBm)</th><th>观测时间 (Unix ns)</th></tr></thead>
@@ -98,6 +106,7 @@ onUnmounted(reset)
       </table>
       <button type="button" @click="load()">返回首页</button>
       <button v-if="page.next_cursor !== null" type="button" @click="load(page.next_cursor)">下一页</button>
+      </template>
     </template>
     <V2CollectionHistoryPanel
       v-if="addressId"
