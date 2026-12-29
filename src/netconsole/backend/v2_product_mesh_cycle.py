@@ -1,4 +1,5 @@
 """Periodic MR/AC Mesh-Link and MR Channel Busy observation over native finite owners."""
+from contextlib import ExitStack
 from dataclasses import dataclass, asdict
 from ipaddress import ip_address
 import json
@@ -375,23 +376,24 @@ class ProductMeshCycle:
                 on_failure()
 
     def recover_terminal_for_status(self, cycle_id):
-        """Retry an exact drained session's terminal write after SQLite contention."""
-        with self._lock:
-            if (
-                self._cycle_id != cycle_id or self._active or not self._online_finish_busy
-                or self._parked is not None or self._pending_pre_dispatch is not None
-                or self._started != self._completed
-            ):
+        """Retry exact Online MR terminal writes after SQLite contention."""
+        with self._lock, ExitStack() as held:
+            if self._cycle_id != cycle_id or self._active or self._parked is not None:
                 return
-            # Polling skips an occupied runtime transaction gate. The eventual
-            # terminal write uses the same reentrant gate and zero SQLite busy timeout.
+            if self._pending_pre_dispatch is not None:
+                # This retry verifies the original coordinator reservation before
+                # entering the runtime transaction gate. Preserve that lock order.
+                coordinator_lock = self.coordinator._lock
+                if not coordinator_lock.acquire(blocking=False):
+                    return
+                held.callback(coordinator_lock.release)
+            elif not self._online_finish_busy or self._started != self._completed:
+                return
             gate = self.runtime.pins.reservation.runtime_guard.transaction_gate
             if not gate.acquire(blocking=False):
                 return
-            try:
-                self.observe_recovery()
-            finally:
-                gate.release()
+            held.callback(gate.release)
+            self.observe_recovery()
 
     def observe_recovery(self):
         with self._lock:
