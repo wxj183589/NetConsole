@@ -7,6 +7,8 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { registerDesktopIpc } from '../src/main/ipc'
+import { BackendDownloadManager } from '../src/main/backend-download'
+import { validatePersistentArtifactRequest } from '../src/main/persistent-artifact-download'
 import { GrantedPathRegistry } from '../src/main/path-access'
 import { createDesktopBridge, type IpcRendererLike } from '../src/preload/bridge'
 import { DESKTOP_IPC, type BackendDownloadRequest } from '../src/shared/bridge'
@@ -29,6 +31,53 @@ const cleanup: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   await Promise.all(cleanup.splice(0).map((callback) => callback()))
+})
+
+it('saves a native vehicle workbook only with a granted target and verified receipt, including after reopening', async () => {
+  const content = Buffer.from('vehicle probe workbook transport fixture')
+  const digest = createHash('sha256').update(content).digest('hex')
+  const launch = 'a'.repeat(32)
+  const nextLaunch = 'b'.repeat(32)
+  const scope = { siteId: '19', launchId: launch }
+  const siteQuery = { site_id: scope.siteId, requested_launch_id: launch }
+  const route = '/api/v2/integer/vehicle-quality/exports/93/artifacts/93'
+  const server = await loopbackServer((_request, response) => {
+    response.writeHead(200, {
+      'Cache-Control': 'no-store', 'Content-Length': content.length, 'X-Content-Sha256': digest,
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    response.end(content)
+  })
+  cleanup.push(server.close)
+  const directory = await mkdtemp(resolve(tmpdir(), 'netconsole-vehicle-quality-save-'))
+  cleanup.push(() => rm(directory, { recursive: true, force: true }))
+  const target = resolve(directory, '报告.xlsx')
+  const second = resolve(directory, '原报告.xlsx')
+  const paths = new GrantedPathRegistry()
+  const manager = new BackendDownloadManager({
+    backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: server.token }) },
+    window: {} as never,
+    dialog: { showSaveDialog: vi.fn(async () => ({ canceled: false, filePath: second })) },
+    pathRegistry: paths, downloadsDirectory: () => directory, exclusivePublication: true,
+  })
+  cleanup.push(() => manager.shutdown())
+  const artifact = { apiPath: route, query: siteQuery, suggestedName: '车辆通信质量报告.xlsx',
+    expectedSizeBytes: content.length, expectedSha256: digest }
+  const selected = { ...artifact, destinationPath: target }
+  expect(() => validatePersistentArtifactRequest({ ...selected, expectedSha256: undefined }, scope)).toThrow()
+  expect(() => validatePersistentArtifactRequest({ ...selected, apiPath: route.replace('/93/artifacts', '/94/artifacts') }, scope)).toThrow()
+  expect((await manager.download(validatePersistentArtifactRequest(selected, scope))).status).toBe('failed')
+  await paths.grantSavePath(target)
+  const wrongDigest = validatePersistentArtifactRequest({ ...selected, expectedSha256: 'f'.repeat(64) }, scope)
+  expect(await manager.download(wrongDigest)).toMatchObject({ status: 'failed', errorCode: 'FILE_INTEGRITY_MISMATCH' })
+  expect(await readdir(directory)).toEqual([])
+  expect((await manager.download(validatePersistentArtifactRequest(selected, scope))).status).toBe('saved')
+  expect(await readFile(target)).toEqual(content)
+  const reopened = { siteId: scope.siteId, launchId: nextLaunch }
+  expect(() => validatePersistentArtifactRequest(artifact, reopened)).toThrow()
+  const renewed = { ...artifact, query: { ...siteQuery, requested_launch_id: nextLaunch } }
+  expect((await manager.download(validatePersistentArtifactRequest(renewed, reopened))).status).toBe('saved')
+  expect(await readFile(second)).toEqual(content)
 })
 
 describe('artifact save bridge integration', () => {

@@ -58,6 +58,11 @@ class SelectedConfigUpgrade:
 
 
 def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
+    if capability == "VEHICLE_QUALITY_EXPORT_SCHEMA_V1":
+        from netconsole.repositories.v2_product_export_tasks import vehicle_quality_export_schema_ready
+
+        with runtime.hold_site() as (site, _, __):
+            return not vehicle_quality_export_schema_ready(site)
     if capability == "SYSLOG_REPORTER_ROLE_SCHEMA_V1":
         with runtime.hold_site() as (site, _, __):
             return syslog_reporter_role_schema_upgrade_needed(site)
@@ -249,6 +254,7 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
                "device-diagnostic" if capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else
                "online-mr-session" if capability=="MR_ONLINE_SESSION_SCHEMA_V1" else
                "syslog-reporter-role" if capability=="SYSLOG_REPORTER_ROLE_SCHEMA_V1" else
+               "vehicle-quality-export" if capability=="VEHICLE_QUALITY_EXPORT_SCHEMA_V1" else
                "mr-mesh-current" if capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else
                "mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else
                "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else
@@ -329,7 +335,8 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","CONFIG_SAVE_FORCE_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                                                                                "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
                                                                                "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1",
-                                                                               "MR_ONLINE_SESSION_SCHEMA_V1","SYSLOG_REPORTER_ROLE_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
+                                                                               "MR_ONLINE_SESSION_SCHEMA_V1","SYSLOG_REPORTER_ROLE_SCHEMA_V1",
+                                                                               "VEHICLE_QUALITY_EXPORT_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
         raise PermissionError("configuration maintenance selection changed after confirmation")
     with native_launch._hold_launch_record(selection,original,**({"current_receipt":current} if selection.additive else {})) as (record,control), ExitStack() as readers:
         if record["launch_id"]!=launch_id or read_approved_catalog_receipt(selection.location,expected_site_id=current.site_id,
@@ -436,6 +443,10 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                         require_online_mr_session_schema(site)
                     elif action.capability=="SYSLOG_REPORTER_ROLE_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
+                    elif action.capability=="VEHICLE_QUALITY_EXPORT_SCHEMA_V1":
+                        from netconsole.repositories.v2_product_export_tasks import upgrade_stopped_vehicle_quality_export_schema
+
+                        upgrade_stopped_vehicle_quality_export_schema(site, backup_root=result.directory, recheck_stopped=recheck)
                     elif action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_mr_mesh_current_schema(site)
@@ -464,7 +475,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                 except BaseException:
                     # Confirm exact prior bytes before declaring a safe abort.
                     rollback_files=("history.sqlite3","dynamic.sqlite3") if action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3","dynamic.sqlite3") if action.capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3")
-                    if action.capability=="MR_ONLINE_SESSION_SCHEMA_V1":
+                    if action.capability in {"MR_ONLINE_SESSION_SCHEMA_V1", "VEHICLE_QUALITY_EXPORT_SCHEMA_V1"}:
                         rollback_files=("tasks.sqlite3",)
                     elif action.capability=="SYSLOG_REPORTER_ROLE_SCHEMA_V1":
                         rollback_files=("history.sqlite3",)

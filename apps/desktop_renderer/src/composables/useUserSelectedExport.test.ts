@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   getActiveSite: vi.fn(),
   getTask: vi.fn(),
   getPlatformAdapter: vi.fn(),
+  getRuntimeConfig: vi.fn(),
+  getNativeVehicleQualityExport: vi.fn(),
 }))
 
 vi.mock('../api/siteStorage', () => ({
@@ -19,6 +21,12 @@ vi.mock('../api/siteStorage', () => ({
 vi.mock('../platform/runtime', () => ({
   downloadBackendResource: mocks.downloadBackendResource,
   getPlatformAdapter: mocks.getPlatformAdapter,
+  getRuntimeConfig: mocks.getRuntimeConfig,
+}))
+
+vi.mock('../api/v2VehicleQualityExports', async importOriginal => ({
+  ...await importOriginal<typeof import('../api/v2VehicleQualityExports')>(),
+  readNativeVehicleQualityExport: mocks.getNativeVehicleQualityExport,
 }))
 
 vi.mock('../api/tasks', () => ({
@@ -78,6 +86,41 @@ beforeEach(() => {
 })
 
 describe('useUserSelectedExport', () => {
+  it('uses the native scoped task for an XLSX and retries the same artifact at a new path', async () => {
+    const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+    const taskId = 'vehicle-quality-12-' + scope.launchId + '-93'
+    const apiPath = '/api/v2/integer/vehicle-quality/exports/93/artifacts/93'
+    const query = { site_id: scope.siteId, requested_launch_id: scope.launchId }
+    const nativeArtifact = {
+      ...artifact('车辆通信质量报告.xlsx'), api_path: apiPath, query, artifact_id: '93',
+      media_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }
+    const firstPath = 'D:/operator/车辆通信质量报告.xlsx'
+    const secondPath = 'D:/operator/重选报告.xlsx'
+    mocks.getRuntimeConfig.mockReturnValue({ integerPersistentReadOnly: scope })
+    mocks.chooseSavePath.mockResolvedValueOnce({ cancelled: true })
+      .mockResolvedValueOnce({ cancelled: false, path: firstPath })
+      .mockResolvedValueOnce({ cancelled: false, path: secondPath })
+    mocks.getNativeVehicleQualityExport.mockResolvedValue({ status: 'COMPLETED', artifact_download: nativeArtifact })
+    mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'failed', error: '文件已存在' })
+    const submit = vi.fn().mockResolvedValue({ task_id: '93' })
+    const options = {
+      action: 'rail.native_vehicle_quality_xlsx' as const, suggestedName: nativeArtifact.display_name,
+      submit, taskId: () => taskId,
+    }
+    expect(await submitExportAfterDestinationSelected(options)).toEqual({ status: 'cancelled' })
+    expect(submit).not.toHaveBeenCalled()
+    await submitExportAfterDestinationSelected(options)
+    await saveReadyArtifact(taskId, nativeArtifact)
+    expect(bindingForTask(taskId)?.state).toBe('save_failed')
+    expect(await retryArtifactSave(taskId)).toBe(true)
+    expect(mocks.getNativeVehicleQualityExport).toHaveBeenCalledWith(scope, '93')
+    expect(mocks.getTask).not.toHaveBeenCalled()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath, query, destinationPath: secondPath, expectedSha256: SHA256, expectedSizeBytes: 128,
+    }))
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
   it('does not submit an export when Save As is cancelled', async () => {
     mocks.chooseSavePath.mockResolvedValueOnce({ cancelled: true })
     const submit = vi.fn()

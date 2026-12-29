@@ -4,6 +4,13 @@ import { qualityWindow } from './vehicleQualityWindow'
 import { nativeVehicleHistoryTimelineResult } from '../../adapters/historyV2NativeVehicle'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
+import {
+  cancelNativeVehicleQualityExport, listNativeVehicleQualityExports, submitNativeVehicleQualityExport,
+  vehicleQualityExportBindingId, type NativeVehicleQualityExport,
+} from '../../api/v2VehicleQualityExports'
+import { retryArtifactSave, submitExportAfterDestinationSelected, useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { downloadBackendResource } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
 const dayMillis = 86_400_000
@@ -21,6 +28,25 @@ const loadingPage = ref(false)
 const error = ref('')
 let catalogRequest: AbortController | undefined
 let pageRequest: AbortController | undefined
+const action = 'rail.native_vehicle_quality_xlsx'
+const reportName = '车辆通信质量报告.xlsx'
+const exportSaving = ref(false)
+const exportError = ref('')
+const exportTasks = shallowRef<NativeVehicleQualityExport[]>()
+const exportCursor = ref<string>()
+const { pending } = useUserSelectedExport()
+const activeExport = computed(() => pending.value.filter(binding => binding.action === action
+  && binding.context.siteId === props.siteId && binding.context.launchId === props.launchId).at(-1))
+const currentScope = () => ({ siteId: props.siteId, launchId: props.launchId })
+const isCurrentScope = (scope: ReturnType<typeof currentScope>) => scope.siteId === props.siteId && scope.launchId === props.launchId
+const exportStatus = {
+  task_running: '正在生成报告', artifact_ready: '报告已生成', saving: '正在保存报告', saved: '报告已保存',
+  save_failed: '保存失败', browser_started: '已发起浏览器下载', task_failed: '报告生成失败', task_cancelled: '报告已取消',
+}
+const historyStatus: Record<NativeVehicleQualityExport['status'], string> = {
+  ADMITTED: '等待生成', RUNNING: '正在生成', CANCEL_REQUESTED: '正在取消', COMPLETED: '已生成',
+  FAILED: '生成失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '生成进程退出未确认',
+}
 
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const assignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
@@ -136,8 +162,99 @@ function milliseconds(value: number | null): string {
   return value === null ? '—' : `${value.toFixed(1)} ms`
 }
 
+async function startQualityExport(): Promise<void> {
+  const target = assignment.value
+  const [from, before] = range.value ?? []
+  if (!target || exportSaving.value) return
+  const duration = (before?.getTime() ?? NaN) - (from?.getTime() ?? NaN)
+  if (!from || !before || !Number.isFinite(duration) || duration <= 0 || duration > 31 * dayMillis) {
+    exportError.value = '请选择不超过 31 天且开始早于结束的接收时间。'
+    return
+  }
+  const scope = currentScope()
+  const selectedKind = kind.value
+  exportSaving.value = true
+  exportError.value = ''
+  try {
+    await submitExportAfterDestinationSelected({
+      action, suggestedName: reportName, context: scope,
+      submit: () => {
+        if (!isCurrentScope(scope)) throw new Error('局点或运行身份已变化，请重新选择。')
+        return submitNativeVehicleQualityExport(scope, target, selectedKind, from, before)
+      },
+      taskId: task => vehicleQualityExportBindingId(scope, task.task_id),
+    })
+  } catch (cause) {
+    if (isCurrentScope(scope)) exportError.value = cause instanceof Error ? cause.message : '车辆探测报告提交失败。'
+  } finally {
+    exportSaving.value = false
+  }
+}
+
+async function cancelQualityExport(): Promise<void> {
+  const task = activeExport.value
+  if (!task || task.state !== 'task_running') return
+  try {
+    await cancelNativeVehicleQualityExport(currentScope(), task.taskId.split('-').at(-1) || '')
+  } catch (cause) {
+    exportError.value = cause instanceof Error ? cause.message : '取消车辆探测报告失败。'
+  }
+}
+
+async function retryQualityExport(): Promise<void> {
+  const task = activeExport.value
+  if (!task || exportSaving.value) return
+  exportSaving.value = true
+  exportError.value = ''
+  try {
+    await retryArtifactSave(task.taskId)
+  } catch (cause) {
+    exportError.value = cause instanceof Error ? cause.message : '重新保存车辆探测报告失败。'
+  } finally {
+    exportSaving.value = false
+  }
+}
+
+async function loadQualityExports(cursor?: string): Promise<void> {
+  const scope = currentScope()
+  exportError.value = ''
+  try {
+    const result = await listNativeVehicleQualityExports(scope, cursor)
+    if (isCurrentScope(scope)) {
+      exportTasks.value = result.items
+      exportCursor.value = result.cursor ?? undefined
+    }
+  } catch (cause) {
+    if (isCurrentScope(scope)) exportError.value = cause instanceof Error ? cause.message : '车辆探测报告记录读取失败。'
+  }
+}
+
+async function saveHistoryExport(task: NativeVehicleQualityExport): Promise<void> {
+  const artifact = task.artifact_download
+  const scope = currentScope()
+  if (!artifact || task.site_id !== scope.siteId || task.launch_id !== scope.launchId) return
+  exportSaving.value = true
+  exportError.value = ''
+  try {
+    const result = await downloadBackendResource({
+      apiPath: artifact.api_path, query: artifact.query, suggestedName: artifact.display_name,
+      filters: exportDefinition(action).filters, expectedSizeBytes: artifact.size_bytes, expectedSha256: artifact.sha256,
+    })
+    if (result.status === 'failed') exportError.value = result.error || '车辆探测报告另存失败。'
+  } catch (cause) {
+    if (isCurrentScope(scope)) exportError.value = cause instanceof Error ? cause.message : '车辆探测报告另存失败。'
+  } finally {
+    exportSaving.value = false
+  }
+}
+
 watch([assignmentId, kind, range], resetPage, { flush: 'sync' })
-watch(() => [props.siteId, props.launchId], () => { void loadCatalog() }, { immediate: true, flush: 'sync' })
+watch(() => [props.siteId, props.launchId], () => {
+  exportTasks.value = undefined
+  exportCursor.value = undefined
+  exportError.value = ''
+  void loadCatalog()
+}, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
 </script>
 
@@ -154,7 +271,26 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
       </el-select>
       <el-date-picker v-model="range" type="datetimerange" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点（不含）" />
       <el-button native-type="submit" type="primary" :loading="loadingPage" :disabled="!assignment">查询</el-button>
+      <el-button :loading="exportSaving" :disabled="!assignment || ['task_running', 'saving', 'artifact_ready'].includes(activeExport?.state ?? '')"
+        @click="startQualityExport">导出 XLSX</el-button>
+      <el-button @click="loadQualityExports()">导出记录</el-button>
     </form>
+    <p v-if="activeExport" role="status">
+      {{ exportStatus[activeExport.state] }}{{ activeExport.error ? ' · ' + activeExport.error : '' }}
+      <el-button v-if="activeExport.state === 'task_running'" @click="cancelQualityExport">取消生成</el-button>
+      <el-button v-if="activeExport.state === 'save_failed'" :disabled="exportSaving" @click="retryQualityExport">重新选择保存位置</el-button>
+    </p>
+    <el-alert v-if="exportError" :title="exportError" type="error" :closable="false" />
+    <section v-if="exportTasks" aria-label="车辆探测报告导出记录">
+      <p v-if="!exportTasks.length" role="status">暂无车辆探测报告导出记录</p>
+      <ul v-else>
+        <li v-for="task in exportTasks" :key="task.task_id">
+          任务 {{ task.task_id }} · {{ historyStatus[task.status] }}
+          <el-button v-if="task.artifact_download" :disabled="exportSaving" @click="saveHistoryExport(task)">另存原报告</el-button>
+        </li>
+      </ul>
+      <el-button v-if="exportCursor" @click="loadQualityExports(exportCursor)">更早的记录</el-button>
+    </section>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-if="loadingCatalog" role="status">正在读取车辆地址目录</p>
     <p v-else-if="catalog && !assignments.length" role="status">当前没有已登记的车辆 MR 地址分配。</p>

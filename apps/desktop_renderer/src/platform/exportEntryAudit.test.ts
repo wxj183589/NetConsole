@@ -40,6 +40,7 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/rail-transit/TimelinePage.vue', ['rail.ground_history'], ['startGroundHistoryExport']),
   entry('views/rail-transit/RailHistoryV2View.vue', ['rail.history_v2_facts', 'rail.history_v2_facts_json'], ['startGroundHistoryExport']),
   entry('views/rail-transit/VehicleQualityHistoryReport.vue', ['rail.vehicle_quality_history'], ['startVehicleQualityHistoryExport']),
+  entry('views/rail-transit/NativeVehicleQualityHistory.vue', ['rail.native_vehicle_quality_xlsx'], ['submitNativeVehicleQualityExport']),
   entry('components/ground-unattended/GroundHistoryPlayback.vue', ['rail.ground_history', 'rail.ground_history_json', 'rail.ground_archive_syslog'], ['startGroundHistoryExport']),
   entry('views/rail-transit/VehicleMrOnlineView.vue',
     ['rail.vehicle_history', 'rail.vehicle_mapping_template'],
