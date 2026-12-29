@@ -46,6 +46,7 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
   let rowRequest: AbortController | undefined
   let orgRequest: AbortController | undefined
   let detailRequest: AbortController | undefined
+  let failedPageTurn: 'previous' | 'next' | undefined
 
   const sameScope = (result: { site_id: IntegerWireId; launch_id: string }, site: string, launch: string) =>
     identity(result.site_id) === site && result.launch_id === launch
@@ -105,6 +106,7 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
     const request = rowRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId
     loading.value = true
+    failedPageTurn = undefined
     if (reset) rows.value = []
     error.value = ''
     next.value = null
@@ -125,6 +127,7 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
       return true
     } catch (cause) {
       if (!request.signal.aborted && rowRequest === request) {
+        if (rollback) failedPageTurn = page.value < rollback.page ? 'previous' : 'next'
         const state = rollback ?? previousPage
         page.value = state.page
         cursors.value = [...state.cursors]
@@ -160,6 +163,12 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
       page.value++
       void load(false, previous)
     }
+  }
+  function retryPage() {
+    if (loading.value) return
+    if (failedPageTurn === 'previous') previousPage()
+    else if (failedPageTurn === 'next') nextPage()
+    else void load()
   }
 
   async function showDetail(row: Pick<InventoryDevice, 'device_id'>, part?: 'addresses' | 'ports' | 'fit_aps', position?: InventoryDetailPosition) {
@@ -271,6 +280,6 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
   return {
     rows, organizations, organizationsLoaded, tree, names, searchInput, search, group, kind, size, page, next, loading, loaded, error, organizationError,
     selected, detail, detailLoading, detailError, fitApSearchInput, fitApSearch, searchFitAps, load, loadOrganizations, searchDevices, selectGroup,
-    previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
+    previousPage, nextPage, retryPage, showDetail, closeDetail, presentVerifiedDetail,
   }
 }
