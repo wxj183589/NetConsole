@@ -16,7 +16,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
     _ac_resource_batch_origin_schema_ready, _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL,
-    _organization_retirement_triggers,
+    _organization_retirement_triggers, _syslog_reporter_role_schema_present,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
@@ -97,6 +97,12 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         optional["unattended_plan_ac_targets"]=_AC_TARGETS_DDL
         optional["unattended_plan_switch_targets"] = _SWITCH_TARGETS_DDL
     expected = _expected_tables(domain)
+    if domain == "history" and _syslog_reporter_role_schema_present(db):
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='syslog_reporter_roles' AND sql IS NOT NULL"
+        ).fetchone():
+            raise ValueError("Syslog reporter role schema has unexpected indexes")
+        expected.add("syslog_reporter_roles")
     if domain == "tasks":
         try:
             if _config_read_runtime_origin_schema_ready(db):

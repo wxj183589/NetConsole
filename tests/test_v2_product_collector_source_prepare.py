@@ -86,8 +86,12 @@ def source_fixture(monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("existing_guard,current_tables", [(False, True), (True, True), (True, False)])
-def test_exact_first_source_is_committed_and_never_repeated(source_fixture, existing_guard, current_tables, monkeypatch):
+@pytest.mark.parametrize("existing_guard,current_tables,reporter_roles", [
+    (False, True, True), (True, True, True), (True, False, True), (False, True, False),
+])
+def test_exact_first_source_is_committed_and_never_repeated(
+    source_fixture, existing_guard, current_tables, reporter_roles, monkeypatch,
+):
     f = source_fixture
     if existing_guard:
         f.guard.touch()
@@ -95,6 +99,9 @@ def test_exact_first_source_is_committed_and_never_repeated(source_fixture, exis
         with closing(sqlite3.connect(f.directory / "dynamic.sqlite3")) as db, db:
             db.execute("DROP TABLE heartbeat_current")
             db.execute("DROP TABLE mr_mesh_link_current")
+    if not reporter_roles:
+        with closing(sqlite3.connect(f.directory / "history.sqlite3")) as db, db:
+            db.execute("DROP TABLE syslog_reporter_roles")
     before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3") if p.name != "static.sqlite3"}
 
     def review(scope):
@@ -197,6 +204,43 @@ def test_first_source_rejects_unapproved_or_used_dynamic_store(source_fixture, s
         prepare.prepare_first_product_collector_source(
             f.operator, _REQUEST,
             review=lambda *_: pytest.fail("invalid Dynamic store reached operator review"),
+            confirm=lambda: True,
+        )
+    assert before == {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
+    assert not f.guard.exists() and not f.driver.handles
+
+
+@pytest.mark.parametrize("statements,error", [
+    pytest.param(
+        "DROP TABLE syslog_reporter_roles; CREATE TABLE syslog_reporter_roles (role TEXT) STRICT;",
+        "Syslog reporter role schema is missing or differs", id="malformed-table",
+    ),
+    pytest.param(
+        "CREATE INDEX unexpected_syslog_role_index ON syslog_reporter_roles(role);",
+        "Syslog reporter role schema has unexpected indexes", id="unexpected-index",
+    ),
+    pytest.param(
+        "CREATE TRIGGER unexpected_syslog_role_trigger BEFORE INSERT ON syslog_reporter_roles "
+        "BEGIN SELECT RAISE(IGNORE); END;",
+        "verified closed V2 store", id="unexpected-trigger",
+    ),
+    pytest.param(
+        "INSERT INTO syslog_facts VALUES (1,1,1,1,1,'UDP','192.0.2.1',514,1,0,printf('%064d',0),"
+        "printf('%064d',1),'test','UNINTERPRETED',NULL,NULL,NULL,NULL,NULL,11,13,'MAPPED');"
+        "INSERT INTO syslog_reporter_roles VALUES (1,1,1,11,13,printf('%064d',1),'PRIMARY');",
+        "unused site", id="occupied-history",
+    ),
+])
+def test_first_source_rejects_unapproved_or_used_reporter_role_history(source_fixture, statements, error):
+    f = source_fixture
+    with closing(sqlite3.connect(f.directory / "history.sqlite3")) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(statements)
+
+    before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
+    with pytest.raises(ValueError, match=error):
+        prepare.prepare_first_product_collector_source(
+            f.operator, _REQUEST, review=lambda *_: pytest.fail("invalid History reached operator review"),
             confirm=lambda: True,
         )
     assert before == {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
