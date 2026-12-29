@@ -8,6 +8,7 @@ import re
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 _MAX_LIVE = 8
 _MAX_READ = 8192
@@ -107,32 +108,42 @@ class ProductRuntimeTerminal:
         """Trusted parent only; renderer never sends a raw host or credential to HTTP."""
         self._dimensions(cols, rows)
         if (type(selection) is not NativeTerminalSelection or type(credential) is not NativeTerminalCredential
+                or selection.protocol not in {"SSH", "TELNET"}
                 or (selection.protocol == "SSH" and not credential.username)):
             raise PermissionError("native terminal selected endpoint or credential invalid")
-        if self.selection(selection.device_id,selection.address_id,selection.protocol)!=selection:
-            raise PermissionError("native terminal selected address changed")
-        with self._lock:
-            if self._stopping or len(self._sessions)>=_MAX_LIVE or not decide_pressure(self._sample(),self._budget).may_start_capture:
-                raise RuntimeError("native terminal admission unavailable")
-            handle = require_id(self._next_handle)
-            self._next_handle += 1
-            transport = self._factory(selection,credential)
-            session = _Session(handle,selection,transport)
-            session.lock.acquire()
-            self._sessions[handle]=session
+        session = None
         try:
-            if session.stop.is_set():
-                raise InterruptedError("native terminal opening cancelled")
-            transport.connect(cols,rows)
-            if session.stop.is_set() or self.selection(selection.device_id,selection.address_id,selection.protocol)!=selection:
-                raise PermissionError("native terminal scope changed during connection")
-            session.state="OPEN"
+            # Static may reuse this address on a new device after retirement.
+            # Keep its writer out until connection and endpoint readback finish.
+            with self.admission.hold_site() as (site, _, __):
+                target = preview_runtime_target(site, selection.device_id, selection.address_id)
+                if (target.role, target.address) != (selection.role, selection.address):
+                    raise PermissionError("native terminal selected address changed")
+                with self._lock:
+                    if (self._stopping or len(self._sessions) >= _MAX_LIVE
+                            or not decide_pressure(self._sample(), self._budget).may_start_capture):
+                        raise RuntimeError("native terminal admission unavailable")
+                    handle = require_id(self._next_handle)
+                    self._next_handle += 1
+                    transport = self._factory(selection, credential)
+                    session = _Session(handle, selection, transport)
+                    session.lock.acquire()
+                    self._sessions[handle] = session
+                if session.stop.is_set():
+                    raise InterruptedError("native terminal opening cancelled")
+                transport.connect(cols, rows)
+                if session.stop.is_set() or preview_runtime_target(site, target.device_id, target.address_id) != target:
+                    raise PermissionError("native terminal scope changed during connection")
+            session.state = "OPEN"
             return session.snapshot()
         except BaseException:
+            if session is None:
+                raise
             self._close_locked(session)
             raise RuntimeError("native terminal connection unavailable") from None
         finally:
-            session.lock.release()
+            if session is not None:
+                session.lock.release()
 
     def _session(self, handle):
         require_id(handle)
