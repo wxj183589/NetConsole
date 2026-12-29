@@ -95,7 +95,7 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
     const previousPage: InventoryPageState = {
       page: page.value, cursors: [...cursors.value], next: next.value, rows: rows.value,
     }
-    const previousDetail: InventoryDetailState | undefined = !reset && !preserveDetail && detail.value && selected.value
+    const previousDetail: InventoryDetailState | undefined = !preserveDetail && detail.value && selected.value
       ? { selected: selected.value, detail: detail.value, detailError: detailError.value,
           fitApSearchInput: fitApSearchInput.value, fitApSearch: fitApSearch.value }
       : undefined
@@ -125,19 +125,17 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
       return true
     } catch (cause) {
       if (!request.signal.aborted && rowRequest === request) {
-        if (!reset) {
-          const state = rollback ?? previousPage
-          page.value = state.page
-          cursors.value = [...state.cursors]
-          next.value = state.next
-          rows.value = state.rows
-          if (previousDetail) {
-            selected.value = previousDetail.selected
-            detail.value = previousDetail.detail
-            detailError.value = previousDetail.detailError
-            fitApSearchInput.value = previousDetail.fitApSearchInput
-            fitApSearch.value = previousDetail.fitApSearch
-          }
+        const state = rollback ?? previousPage
+        page.value = state.page
+        cursors.value = [...state.cursors]
+        next.value = state.next
+        rows.value = state.rows
+        if (previousDetail) {
+          selected.value = previousDetail.selected
+          detail.value = previousDetail.detail
+          detailError.value = previousDetail.detailError
+          fitApSearchInput.value = previousDetail.fitApSearchInput
+          fitApSearch.value = previousDetail.fitApSearch
         }
         error.value = cause instanceof Error ? cause.message : '设备目录读取失败'
       }
