@@ -58,7 +58,7 @@ def _read_retired_mr_source(site, candidate):
     return SourceDeviceKey(admitted.source_id, admitted.generation_id, rows[0][0])
 
 
-def _read_dispatched_mr_raw(runtime, site, root, held, candidate):
+def _read_dispatched_mr_raw(runtime, site, root, held, candidate, source, current_address):
     admitted = candidate.admission
     base = site.directory / "raw" / "mr_mesh_link"
     directory = base / f"session-{admitted.session_id}"
@@ -79,24 +79,12 @@ def _read_dispatched_mr_raw(runtime, site, root, held, candidate):
         raise PermissionError("dispatched Online MR Raw files alias protected evidence")
     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
     receipt_length = root.api.snapshot_length(receipt, 4096)
-    empty = raw_length == receipt_length == 0
-    if not empty and not (raw_length and receipt_length and candidate.task_state == "RUNNING"):
+    if raw_length == receipt_length == 0:
+        if current_address != candidate.address:
+            raise PermissionError("dispatched Online MR endpoint differs from the original session")
+        return None
+    if not (raw_length and receipt_length and candidate.task_state == "RUNNING"):
         raise PermissionError("dispatched Online MR lacks complete started command evidence")
-    try:
-        target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
-                                        source_id=admitted.source_id, generation_id=admitted.generation_id)
-    except PermissionError:
-        if empty:
-            raise
-        source = _read_retired_mr_source(site, candidate)
-    else:
-        if (target.kind, target.role) != ("mr", admitted.role):
-            raise PermissionError("dispatched Online MR target differs from the original session")
-        if empty:
-            if target.address != candidate.address:
-                raise PermissionError("dispatched Online MR endpoint differs from the original session")
-            return None
-        source = SourceDeviceKey(target.source_id, target.generation_id, target.local_device_id)
     payload = root.api.read_snapshot(raw, raw_length)
     body = root.api.read_snapshot(receipt, receipt_length)
     fields = json.loads(body)
@@ -127,6 +115,19 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
             admitted = candidate.admission
             after_task_id = admitted.task_id
             try:
+                try:
+                    target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
+                                                    source_id=admitted.source_id, generation_id=admitted.generation_id)
+                except PermissionError:
+                    if candidate.task_state != "RUNNING":
+                        raise
+                    target_source = _read_retired_mr_source(site, candidate)
+                    current_address = None
+                else:
+                    if (target.kind, target.role) != ("mr", admitted.role):
+                        raise PermissionError("dispatched Online MR target differs from the original session")
+                    target_source = SourceDeviceKey(target.source_id, target.generation_id, target.local_device_id)
+                    current_address = target.address
                 location = runtime._selection.location
                 with _protected_profile(location.directory) as control, ExitStack() as held:
                     if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
@@ -135,7 +136,9 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
                         runtime._selection, runtime._receipt, control, held,
                         launch_id=candidate.launch_id, static_file_id=runtime.pins.static_file_id,
                     )
-                    projection = _read_dispatched_mr_raw(runtime, site, root, held, candidate)
+                    projection = _read_dispatched_mr_raw(
+                        runtime, site, root, held, candidate, target_source, current_address,
+                    )
                     finish_retired_online_mr_dispatched_round(
                         site, candidate, current_launch_id=runtime.launch_id, projection=projection,
                     )
