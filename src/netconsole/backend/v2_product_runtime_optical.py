@@ -122,7 +122,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
     def __init__(self, admission, binding, *, budget, sample, ordinary_preparation):
         self._runtime_admission, self._runtime_binding = admission, binding
         self._settled_unstarted = False
-        self._target_rejected_at_ns = None
+        self._unstarted_failure: tuple[int, str] | None = None
         self.ordinary_preparation = ordinary_preparation
         super().__init__(
             admission._selection, admission._receipt, admission.launch_id,
@@ -175,9 +175,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         ):
             raise PermissionError("runtime optical task is not the exact prepared admission")
         if _read_current_fit_ap_address(site, grant.slot.capture.target) != grant.slot.target.approved_address:
-            self._target_rejected_at_ns = time_ns()
-            super().request_shutdown()
-            self._settle_unstarted(site)
+            self._reject_unstarted("target_changed_before_dispatch", site)
             raise PermissionError("runtime optical target differs from current Static relation")
         return grant.admission
 
@@ -210,13 +208,22 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         finally:
             self._lock.release()
 
+    def reject_before_dispatch(self, error_code):
+        with self._lock:
+            if not self._used and not self._stop.is_set():
+                self._reject_unstarted(error_code)
+
+    def _reject_unstarted(self, error_code, native_site=None):
+        self._unstarted_failure = (time_ns(), error_code)
+        super().request_shutdown()
+        self._settle_unstarted(native_site)
+
     def _settle_unstarted(self, native_site=None):
         """Settle the original admission under the same lock as dispatch."""
         admission = self._runtime_binding.admission
         task_scope = (admission.task_id, admission.session_id, admission.operation)
-        rejected_at = self._target_rejected_at_ns
-        outcome = "FAILED" if rejected_at is not None else "CANCELLED"
-        error_code = "target_changed_before_dispatch" if rejected_at is not None else "owner_stopped_before_dispatch"
+        rejected_at, error_code = self._unstarted_failure or (None, "owner_stopped_before_dispatch")
+        outcome = "CANCELLED" if rejected_at is None else "FAILED"
         self._close_unconfirmed = True
         scope = self._runtime_admission.hold_site() if native_site is None else nullcontext((native_site, None, None))
         with scope as (site, _, __), site.transaction_guard():
@@ -922,9 +929,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         target=OpticalGroupTarget(str(device_id),str(address_id),str(target_binding.ac_id),target_binding.role,owner._runtime_binding.slot.target.approved_address)
         store=ProductSshCredentialStore(self._admission)
         key,_=self.batch._credential_key(store,target)
-        config=store.resolve(device_id,address_id,expected_scope=key)
-        if config is None or not self.batch.lease_active():
-            raise PermissionError("optical parent child credential or lease unavailable")
+        if not self.batch.lease_active():
+            raise PermissionError("optical parent child lease unavailable")
         scheduler = self.batch.scheduler
         site_id = self._admission.enrollment.site_id
         device_key = f"{site_id}:{device_id}"
@@ -932,7 +938,22 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         def run(stop):
             if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
                 return False
-            self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
+            try:
+                if self.batch._credential_key(store, target)[0] != key:
+                    raise OpticalBatchScopeChanged("optical credential scope changed before dispatch")
+                config = store.resolve(device_id, address_id, expected_scope=key)
+                if config is None:
+                    raise PermissionError("saved optical credential unavailable before dispatch")
+            except OpticalBatchScopeChanged:
+                owner.reject_before_dispatch("target_changed_before_dispatch")
+                return False
+            except PermissionError:
+                owner.reject_before_dispatch("saved_credential_unavailable_before_dispatch")
+                return False
+            try:
+                self.provide(request_id, owner.pending.scope, config.port, config.username, config.password)
+            finally:
+                del config
             try:
                 return self.run(device_id,address_id,dispatch_id=request_id)
             except NativeFitApOpticalDeferred:
