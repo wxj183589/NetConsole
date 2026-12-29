@@ -146,12 +146,15 @@ async function openChannelBusyFacts(item:HistoryItem){
 }
 function opticalExportRange() {
   const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
-  if (!Number.isFinite(from) || !Number.isFinite(before) || before <= from) throw new Error('请选择有效的光衰历史时间范围。')
+  if (!Number.isFinite(from) || !Number.isFinite(before) || before <= from || before - from > 31 * 86400000)
+    throw new Error('请选择有效的 31 天以内任务完成时间窗口。')
   return { from: new Date(from).toISOString(), before: new Date(before).toISOString() }
 }
 async function exportOpticalHistory() {
   if (props.operation !== 'FIT_AP_OPTICAL' || exporting.value) return
   const current = epoch
+  const start = rangeStart.value, end = rangeEnd.value
+  const stillCurrent = () => current === epoch && start === rangeStart.value && end === rangeEnd.value
   try {
     if (props.addressRole !== 'PRIMARY' && props.addressRole !== 'BACKUP') throw new Error('FIT-AP 光衰导出缺少管理地址角色。')
     const range = opticalExportRange()
@@ -163,19 +166,22 @@ async function exportOpticalHistory() {
     request.filters = exportDefinition('rail.history_v2_facts_json').filters
     exporting.value = true; exportNotice.value = ''
     const result = await downloadBackendResource(request)
-    if (current !== epoch) return
+    if (!stillCurrent()) return
     exportNotice.value = result.status === 'saved' ? 'FIT-AP 光衰历史 JSON 已保存。'
       : result.status === 'cancelled' ? '已取消保存 FIT-AP 光衰历史 JSON。'
       : 'FIT-AP 光衰历史 JSON 保存未确认。'
   } catch (cause) {
-    if (current === epoch) exportNotice.value = cause instanceof Error ? cause.message : 'FIT-AP 光衰历史导出失败。'
+    if (stillCurrent()) exportNotice.value = cause instanceof Error ? cause.message : 'FIT-AP 光衰历史导出失败。'
   } finally {
-    if (current === epoch) exporting.value = false
+    exporting.value = false
   }
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
-watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()},{flush:'sync'})
+watch([rangeStart,rangeEnd],()=>{
+  exportNotice.value=''
+  if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()
+},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
 
@@ -232,6 +238,8 @@ async function load(next=false, allAddresses=false) {
   if (persistedPortHistory.value) return loadPersistedSwitchPorts(next, allAddresses)
   const cursor=next?formalCursor.value:null
   if(next&&!cursor)return
+  const previousItems = items.value
+  const previousCursor = formalCursor.value
   reset(); formalCursor.value=cursor; const current=epoch
   state.value = 'loading'
   error.value = ''
@@ -262,6 +270,10 @@ async function load(next=false, allAddresses=false) {
     state.value = 'ready'
   } catch (cause) {
     if(current!==epoch)return
+    if(next){
+      items.value=previousItems
+      formalCursor.value=previousCursor
+    }
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '统一采集历史读取失败'
   }
@@ -344,6 +356,7 @@ async function loadLocalOptical(next=false){
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
     state.value='error';error.value='请选择有效的 31 天以内任务完成时间窗口。';return
   }
+  const previousPage=localOpticalPage.value
   reset();localOptical.value=true;state.value='loading'
   const current=epoch,signal=(controller=new AbortController()).signal
   try{
@@ -353,6 +366,8 @@ async function loadLocalOptical(next=false){
     localOpticalPage.value=result;localOpticalCursor.value=result.next_cursor;state.value='ready'
   }catch(cause){
     if(current!==epoch||signal.aborted)return
+    localOpticalPage.value=previousPage
+    localOpticalCursor.value=previousPage?.next_cursor??null
     error.value=cause instanceof Error?cause.message:'本机光衰历史证据不可读取。';state.value='error'
   }
 }
@@ -534,7 +549,8 @@ async function replay(item: HistoryItem) {
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   const persistedBinding = persistedPortRawBinding(item)
   if (showingPersistedPorts.value && !persistedBinding) return
-  if (persistedBinding && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
+  if ((props.operation === 'SWITCH_LLDP' || props.operation === 'SWITCH_PORT_INVENTORY')
+      && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
   rawRequest?.abort()
   const request=rawRequest=new AbortController()
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
@@ -632,7 +648,7 @@ function persistedSwitchRow(item: HistoryItem): PersistedTaskRow {
 async function openSwitchHistory(item: HistoryItem) {
   if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
   if (showingPersistedPorts.value && !persistedPortRawBinding(item)) return
-  if (showingPersistedPorts.value && replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
+  if (replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
     rawRequest?.abort()
     rawRequest = undefined
     rawPreview.value = undefined

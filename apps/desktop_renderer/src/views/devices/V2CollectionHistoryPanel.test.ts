@@ -43,6 +43,27 @@ it('exports FIT-AP optical History JSON through the native Save As path', async 
   wrapper.unmount()
 })
 
+it('unlocks optical export after a stale save and enforces the local history window', async () => {
+  let finish!: () => void
+  mocks.downloadBackendResource.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ status: 'saved' })
+  }))
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY' } })
+  const button = wrapper.get('[data-testid="export-optical-history"]')
+  await button.trigger('click')
+  await wrapper.setProps({ addressRole: 'BACKUP' })
+  finish()
+  await flushPromises()
+  expect(button.attributes('disabled')).toBeUndefined()
+  expect(wrapper.text()).not.toContain('已保存')
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-01-01T12:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-02-01T12:01')
+  await button.trigger('click')
+  expect(wrapper.text()).toContain('31 天以内')
+  expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
+  wrapper.unmount()
+})
+
 it('reports Save As cancellation without creating another request', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'cancelled' })
   const wrapper = mount(Panel, { props: { ...props, addressRole: 'BACKUP' } })
@@ -466,6 +487,48 @@ it('disables formal Raw replay when History has no committed receipt digest', as
   await flushPromises()
   expect(wrapper.findAll('button').find(button => button.text() === '回放 Raw')?.attributes('disabled')).toBeDefined()
   expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('keeps %s Facts and Raw on the same task during late reads', async operation => {
+  const items = ['12','14'].map((task_id, index) => ({
+    task_id, session_id: String(Number(task_id) + 1), site_id: props.siteId, operation,
+    source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+    role: 'PRIMARY', observed_at_ns: String(101 + index), outcome: 'OBSERVED', fact_count: 0,
+    raw_receipt_sha256: (index ? 'b' : 'a').repeat(64),
+  }))
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation, device_id: props.deviceId, address_id: props.addressId,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items,
+  })
+  const wrapper = mount(Panel, { props: { ...props, operation } })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  const raw = wrapper.findAll('button').filter(button => button.text() === '回放 Raw')
+  const facts = wrapper.findAll(operation === 'SWITCH_LLDP' ? '[data-testid="collection-history-switch-lldp"]'
+    : '[data-testid="collection-history-switch-port-facts"]')
+  let finish!: () => void
+  mocks.getV2CollectionHistoryRawEvidence.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve(new TextEncoder().encode('late task 12'))
+  }))
+  await raw[0]!.trigger('click')
+  exactSwitchHistoryMock.mockResolvedValueOnce({ task_id: '14', captured_address: '192.0.2.14', items: [] })
+  await facts[1]!.trigger('click')
+  expect(mocks.getV2CollectionHistoryRawEvidence.mock.lastCall?.[3].aborted).toBe(true)
+  finish()
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('late task 12')
+  expect(wrapper.text()).toContain('192.0.2.14')
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('same task'))
+  await raw[1]!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('192.0.2.14')
+  expect(wrapper.text()).toContain('same task')
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('new task'))
+  await raw[0]!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('192.0.2.14')
+  expect(wrapper.text()).toContain('new task')
   wrapper.unmount()
 })
 
@@ -912,6 +975,29 @@ it('advances formal Mesh History with the exact timestamp and task cursor', asyn
   wrapper.unmount()
 })
 
+it('keeps the last formal History page and cursor when continuation fails', async () => {
+  const meshProps = { ...props, operation: 'MR_MESH_LINK' as const }
+  const first = {
+    site_id: meshProps.siteId, launch_id: meshProps.launchId, operation: meshProps.operation,
+    device_id: meshProps.deviceId, address_id: meshProps.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX' as const,
+    items: [{ task_id: '12', session_id: '13', site_id: meshProps.siteId, operation: meshProps.operation,
+      source_id: null, generation_id: null, device_id: meshProps.deviceId, address_id: meshProps.addressId,
+      role: 'PRIMARY' as const, observed_at_ns: '101', outcome: 'OBSERVED' as const, fact_count: 2,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: null, receipt_file_id: null, raw_locator: 'mesh/session-13/1.raw' }],
+    next_cursor: { observed_at_ns: '101', task_id: '12' },
+  }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('continuation unavailable'))
+  const wrapper = mount(Panel, { props: meshProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('12')
+  expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(true)
+  expect(wrapper.get('[role="alert"]').text()).toContain('continuation unavailable')
+  wrapper.unmount()
+})
+
 it('reads only reconciled imported AC in the selected time range and clears evidence on device change', async () => {
   const meshProps={...props,operation:'AC_MESH_LINK' as const,addressRole:'BACKUP'}
   const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'AC_MESH_LINK',
@@ -1119,6 +1205,7 @@ it('shows scoped native historical optical values and exact continuation without
       {interface:'ge1/0/3',rx_dbm:null,tx_dbm:null,module_status:'failed',optical_status:'alarm'}]}
   const mark={observed_at_ns:firstTime,task_id:'12'}
   opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[{...row,ac_id:capturedAcId}],scanned_count:8,next_cursor:mark})
+    .mockRejectedValueOnce(new Error('temporary optical read error'))
     .mockResolvedValueOnce({items:[{...row,task_id:'13',captured_at_ns:nextTime,completed_at_ns:nextTime,
       observations:[{interface:'GE1/0/2',rx_dbm:-11.11,tx_dbm:null}]}],scanned_count:1,next_cursor:null})
   const wrapper=mount(Panel,{props})
@@ -1143,6 +1230,10 @@ it('shows scoped native historical optical values and exact continuation without
   }, { task_id: '12', session_id: '21', ac_id: capturedAcId, raw_receipt_sha256: 'a'.repeat(64) }, expect.any(AbortSignal))
   expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified local optical raw')
+  await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('temporary optical read error')
+  expect(wrapper.get('[aria-label="本机光衰历史"]').text()).toContain('-7.55')
   await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
   await flushPromises()
   expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
