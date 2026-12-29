@@ -29,6 +29,9 @@ const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'cancel
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const kind = computed(() => props.detail.device.kind)
 const retiredSwitch = computed(() => kind.value === 'switch' && props.detail.device.retired)
+const retiredOptical = computed(() => kind.value === 'fit_ap' && props.detail.device.retired)
+const heading = computed(() => retiredSwitch.value ? '交换机历史' : kind.value === 'switch' ? '当前 LLDP 邻居'
+  : retiredOptical.value ? 'AP 光衰历史' : '当前 AP 光功率')
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
@@ -57,7 +60,7 @@ function resetFacts(resetOpticalCollection = false) {
   state.value = 'idle'
 }
 function resetScope() { selectedAddress.value = ''; resetFacts(true) }
-watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value], resetScope, { flush: 'sync' })
+watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value, props.detail.device.retired], resetScope, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (rows, previous) => {
   const selected = rows.find(row => row[0] === selectedAddress.value)
   const before = previous.find(row => row[0] === selectedAddress.value)
@@ -100,7 +103,7 @@ function switchScope(): SwitchLldpScope {
 }
 
 const opticalCollectionApproved = computed(() => {
-  if (kind.value !== 'fit_ap' || !selectedAddress.value) return false
+  if (kind.value !== 'fit_ap' || retiredOptical.value || !selectedAddress.value) return false
   try {
     return canRequestV2NativeCollection('fit-ap', identity(props.detail.device.device_id), selectedAddress.value)
   } catch { return false }
@@ -170,6 +173,7 @@ async function collectSwitch(): Promise<void> {
 }
 
 async function readOptical(cursor?: string) {
+  if (retiredOptical.value) return
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
   const address = selectedAddress.value
   const previousOptical = opticalAddress.value === address ? optical.value : undefined
@@ -210,9 +214,9 @@ async function readOptical(cursor?: string) {
 </script>
 
 <template>
-  <section class="device-detail-section inventory-facts" :aria-label="retiredSwitch ? '交换机历史' : kind === 'switch' ? '当前 LLDP 邻居' : '当前 AP 光功率'">
+  <section class="device-detail-section inventory-facts" :aria-label="heading">
     <template v-if="!retiredSwitch">
-    <h3>{{ kind === 'switch' ? '当前 LLDP 邻居' : '当前 AP 光功率' }}</h3>
+    <h3>{{ heading }}</h3>
     <p v-if="!addresses.length">没有已配置的管理地址。</p>
     <div v-else class="fact-addresses" role="group" aria-label="选择要查看的管理地址">
       <button v-for="address in addresses" :key="identity(address.address_id)" type="button"
@@ -221,7 +225,9 @@ async function readOptical(cursor?: string) {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
-    <p v-if="state === 'idle' && addresses.length && kind !== 'switch'">选择管理地址读取已保存观测。</p>
+    <p v-if="state === 'idle' && addresses.length && kind !== 'switch' && !selectedAddress">
+      {{ retiredOptical ? '选择管理地址读取光衰历史。' : '选择管理地址读取已保存观测。' }}
+    </p>
     <p v-else-if="state === 'loading'" role="status">正在读取已保存的观测记录…</p>
     <p v-if="state === 'error'" role="alert">当前观测资料无法核验，请重新读取。</p>
     <template v-if="optical">
@@ -242,7 +248,7 @@ async function readOptical(cursor?: string) {
         <dt>观测时间</dt><dd>{{ formatTime(row.observed_at_ns) }}</dd>
       </dl>
     </template>
-    <div v-if="selectedAddress && kind !== 'switch' && state !== 'loading'" class="fact-actions">
+    <div v-if="selectedAddress && kind !== 'switch' && !retiredOptical && state !== 'loading'" class="fact-actions">
       <el-button link @click="readOptical(opticalRetryCursor)">重新读取</el-button>
       <el-button v-if="state !== 'error' && next !== null" link @click="readOptical(next)">下一页</el-button>
     </div>
@@ -252,10 +258,10 @@ async function readOptical(cursor?: string) {
       :addresses="addresses" :selected-address-id="selectedAddressId" :history-only="retiredSwitch"
       :enrolled-history-read="props.enrolledHistoryRead" />
     <V2CollectionHistoryPanel
-      v-if="selectedAddress && kind === 'fit_ap'"
+      v-if="selectedAddressId && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
-      :device-id="props.detail.device.device_id" :address-id="selectedAddress"
-      :address-role="addresses.find(address => identity(address.address_id) === selectedAddress)?.role" />
+      :device-id="props.detail.device.device_id" :address-id="selectedAddressId"
+      :address-role="addresses.find(address => identity(address.address_id) === selectedAddressId)?.role" />
   </section>
 </template>
 
