@@ -251,6 +251,16 @@ def test_ac_fit_ap_delete_many_uses_native_handler_not_legacy_dispatch() -> None
         )
 
 
+def test_unused_fit_ap_detail_load_is_not_registered() -> None:
+    from netconsole.services.job_center.handlers import device_jobs, legacy_tasks
+
+    assert "fit_ap_detail_load" not in device_jobs.HANDLERS
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="fit_ap_detail_load", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

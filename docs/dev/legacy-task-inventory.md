@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1517 行、56 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 41 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1491 行、55 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 40 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 37 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 36 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 41 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 40 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -45,6 +45,8 @@ W050 退役无消费者的 `ac_station_online_history_page` 与 `ac_ap_history_p
 
 W051 迁移 `ac_fit_ap_delete_many`：正式 Handler 已使用当前局点 AC 校验、FIT-AP Repository 删除和 AP Identity 索引重建；旧兼容分支/helper 已删除，保留原 task type、删除计数和失败边界。
 
+W051 退役无消费者的 `fit_ap_detail_load`：全仓没有正式 Renderer、IPC、API 或 Service 调用方，FIT-AP 详情已由 `ac_fit_ap_detail_refresh` 原生任务链提供；旧 `device_jobs` Registry 项、legacy 分支/helper 和专属入口已删除。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -55,7 +57,7 @@ W051 迁移 `ac_fit_ap_delete_many`：正式 Handler 已使用当前局点 AC �
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 41 个 Legacy task type
+## 40 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |

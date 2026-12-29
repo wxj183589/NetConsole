@@ -73,8 +73,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _online_mr_report_export(params, progress_callback, should_cancel)
     if job.task_type == "device_detail_load_all":
         return _device_detail_load_all(params, progress_callback, should_cancel)
-    if job.task_type == "fit_ap_detail_load":
-        return _fit_ap_detail_load(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_collection_devices_refresh":
         return _online_mr_collection_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_mark_stale_sessions":
@@ -1228,30 +1226,6 @@ def _device_detail_load_all(params: dict[str, Any], progress: ProgressCallback |
         ),
     )
     return {"fact": fact, "interfaces": interfaces, "optical_modules": optical_modules, "lldp": lldp, "trackside": trackside}
-
-
-def _fit_ap_detail_load(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.ac.ac_models import is_ac_device_type
-    from netconsole.services.device_scope import require_current_debug_device
-
-    repository = _ac_repository(params)
-    ac_uuid = str(params.get("ac_uuid") or "")
-    ac_device = DeviceRepository(Database(Path(str(params.get("db_path") or "")))).get_by_uuid(ac_uuid)
-    if ac_device is None or not is_ac_device_type(
-        ac_device.device_type,
-        vendor=ac_device.device_vendor,
-    ):
-        raise ValueError("目标 AC 在当前局点不存在")
-    require_current_debug_device(ac_device)
-    ap_key = str(params.get("ap_key") or "")
-    resource = repository.get_fit_ap_resource_by_uuid(ac_uuid, ap_key) or repository.get_fit_ap_resource(ac_uuid, ap_key) or {}
-    ap_uuid = str(resource.get("ap_uuid") or ap_key)
-    optical = repository.get_fit_ap_optical_by_uuid(ac_uuid, ap_uuid) or {}
-    metadata = repository.get_fit_ap_metadata_by_uuid(ap_uuid) or {}
-    summary = dict(optical)
-    return {"resource": resource, "optical": optical, "metadata": metadata, "optical_summary": summary, "ap_uuid": ap_uuid}
 
 
 def _online_mr_collection_devices_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
