@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing, contextmanager
 from io import StringIO
 import json
 from sqlite3 import connect
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -25,9 +26,11 @@ from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
-@pytest.mark.parametrize("terminal_fault", ["sqlite_busy", "identity_mismatch"])
+@pytest.mark.parametrize(("terminal_fault", "completed_before_stop"), [
+    ("sqlite_busy", 1), ("identity_mismatch", 1), ("sqlite_busy", 0),
+])
 def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
-    monkeypatch, tmp_path, enrolled, terminal_fault,
+    monkeypatch, tmp_path, enrolled, terminal_fault, completed_before_stop,
 ):
     runtime, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     with closing(connect(leaf / "static.sqlite3")) as db, db:
@@ -43,12 +46,16 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
         ),
     )
     runtime.register_local_source(11, 21)
+    before_first_dispatch, release_first_dispatch = Event(), Event()
 
     class CredentialStore:
         def __init__(self, current):
             assert current is runtime
 
         def status(self, device, address):
+            if not completed_before_stop and current_thread().name == "v2-mesh-observation-cycle":
+                before_first_dispatch.set()
+                assert release_first_dispatch.wait(timeout=10)
             target = runtime.preview_target(device, address)
             return {"configured": True, "unreadable": False, "role": target.role,
                     "address": target.address, "scope_key": str(address)}
@@ -58,6 +65,7 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
             return SimpleNamespace(port=22, username="fixture", password="fixture")
 
     commands = []
+    closed_sessions = []
 
     @contextmanager
     def open_session(slot, *, credential_provider, **_options):
@@ -67,7 +75,10 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
             commands.append(command)
             return _RESPONSE.decode()
 
-        yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+        try:
+            yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+        finally:
+            closed_sessions.append(slot.session_id)
 
     monkeypatch.setattr(cycles, "ProductSshCredentialStore", CredentialStore)
     monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
@@ -82,6 +93,17 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
     params = {"site_id": site_id, "requested_launch_id": launch}
     headers = {"x-netconsole-session": "a" * 32}
     route = "/api/v2/integer/catalog/mesh-cycle/mr-mesh-link"
+
+    def start(cycle_id):
+        output = StringIO()
+        assert cycles.runtime_mesh_cycle_private_command(
+            {"command": "start-mesh-cycle", "request_id": cycle_id, "operation": "mr-mesh-link",
+             "site_id": site_id, "launch_id": launch, "target": target, "period_seconds": 3600},
+            coordinators={"MR_MESH_LINK": owner}, site_id=int(site_id), launch_id=launch,
+            running=lambda: True, output=output,
+        )
+        assert json.loads(output.getvalue())["status"] == "accepted"
+
     with (
         catalog.open_v2_persistent_catalog(
             runtime.enrollment, session_token=headers["x-netconsole-session"], launch_id=launch,
@@ -92,29 +114,30 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
         closing(connect(leaf / "tasks.sqlite3", isolation_level=None, timeout=0)) as writer,
         ExitStack() as cleanup,
     ):
-        output = StringIO()
-        assert cycles.runtime_mesh_cycle_private_command(
-            {"command": "start-mesh-cycle", "request_id": request_id, "operation": "mr-mesh-link",
-             "site_id": site_id, "launch_id": launch, "target": target, "period_seconds": 3600},
-            coordinators={"MR_MESH_LINK": owner}, site_id=int(site_id), launch_id=launch,
-            running=lambda: True, output=output,
-        )
-        assert json.loads(output.getvalue())["status"] == "accepted"
+        start(request_id)
+        cleanup.callback(release_first_dispatch.set)
         cleanup.callback(owner.cycle.stop)
-        _wait(lambda: owner.cycle.snapshot()["state"] == "waiting" or not owner.cycle.active)
+        if completed_before_stop:
+            _wait(lambda: owner.cycle.snapshot()["state"] == "waiting" or not owner.cycle.active)
+        else:
+            assert before_first_dispatch.wait(timeout=5)
         prior = owner.cycle.snapshot()
-        assert prior["state"] == "waiting", (prior, commands)
-        admitted_task = int(prior["last"]["task_id"])
+        assert prior["rounds_started"] == prior["rounds_completed"] == completed_before_stop
         session_id = int(prior["online_session_id"])
-        with runtime.hold_site() as (site, _, __):
-            task_before = read_collection_task(site, admitted_task)
-            history_before = read_collection_history_task(site, admitted_task)
-            assert read_online_mr_session(site, session_id)[1][0].confirmed
-        raw = (leaf / "raw" / history_before.raw_locator).read_bytes()
-        assert raw == _RESPONSE
+        if completed_before_stop:
+            assert prior["state"] == "waiting", (prior, commands)
+            admitted_task = int(prior["last"]["task_id"])
+            with runtime.hold_site() as (site, _, __):
+                task_before = read_collection_task(site, admitted_task)
+                history_before = read_collection_history_task(site, admitted_task)
+                assert read_online_mr_session(site, session_id)[1][0].confirmed
+            raw = (leaf / "raw" / history_before.raw_locator).read_bytes()
+            assert raw == _RESPONSE
+        else:
+            assert prior["state"] == "preparing" and prior["last"] is None
 
-        def stop():
-            return client.post(route + "/stop", params=params | {"cycle_id": request_id}, headers=headers)
+        def stop(cycle_id=request_id):
+            return client.post(route + "/stop", params=params | {"cycle_id": cycle_id}, headers=headers)
 
         def wrong_identity(*_args, **_kwargs):
             raise PermissionError("fixture session identity differs")
@@ -126,6 +149,7 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
                 else:
                     fault.setattr(cycles, "finish_online_mr_session", wrong_identity)
                 assert stop().status_code == 202
+                release_first_dispatch.set()
                 _wait(lambda: owner.cycle.snapshot()["state"] == "drain_unconfirmed")
                 assert client.get(route, params=params, headers=headers).json()["state"] == "drain_unconfirmed"
         finally:
@@ -142,30 +166,64 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
         def forbid_raw_recheck(*_):
             pytest.fail("stop status tried to reread the finished round's Raw")
 
-        monkeypatch.setattr(RuntimeMrMeshOwner, "read_collection_evidence", forbid_raw_recheck)
-        if terminal_fault == "sqlite_busy":
-            gate = runtime.pins.reservation.runtime_guard.transaction_gate
-            with ThreadPoolExecutor(max_workers=1) as worker, gate:
-                requested = worker.submit(client.get, route, params=params, headers=headers)
-                still_busy = requested.result(timeout=3)
-                assert still_busy.status_code == 200 and still_busy.json()["state"] == "drain_unconfirmed"
+        with monkeypatch.context() as proof:
+            proof.setattr(RuntimeMrMeshOwner, "read_collection_evidence", forbid_raw_recheck)
+            if terminal_fault == "sqlite_busy":
+                gate = runtime.pins.reservation.runtime_guard.transaction_gate
+                with ThreadPoolExecutor(max_workers=1) as worker, gate:
+                    requested = worker.submit(client.get, route, params=params, headers=headers)
+                    still_busy = requested.result(timeout=3)
+                    assert still_busy.status_code == 200 and still_busy.json()["state"] == "drain_unconfirmed"
 
-        polled = client.get(route, params=params, headers=headers)
-        assert polled.status_code == 200
-        if terminal_fault == "identity_mismatch":
-            assert polled.json()["state"] == "drain_unconfirmed"
-            polled = stop()
+            polled = client.get(route, params=params, headers=headers)
             assert polled.status_code == 200
+            if terminal_fault == "identity_mismatch":
+                assert polled.json()["state"] == "drain_unconfirmed"
+                polled = stop()
+                assert polled.status_code == 200
+            assert client.get(route, params=params, headers=headers).json() == polled.json()
         stopped = polled.json()
         assert stopped["cycle_id"] == request_id and stopped["state"] == "stopped"
-        assert stopped["last"] == prior["last"] and stopped["rounds_completed"] == 1
-        assert client.get(route, params=params, headers=headers).json() == stopped
+        assert stopped["last"] == prior["last"] and stopped["rounds_completed"] == completed_before_stop
 
         with runtime.hold_site() as (site, _, __):
             session, rounds, _ = read_online_mr_session(site, session_id)
             assert session.state == "STOPPED" and session.closed_at_ns is not None
-            assert rounds[0].task_id == admitted_task and rounds[0].confirmed
-            assert read_collection_task(site, admitted_task) == task_before
-            assert read_collection_history_task(site, admitted_task) == history_before
-        assert (leaf / "raw" / history_before.raw_locator).read_bytes() == raw
+            assert len(rounds) == completed_before_stop
+            if completed_before_stop:
+                assert rounds[0].task_id == admitted_task and rounds[0].confirmed
+                assert read_collection_task(site, admitted_task) == task_before
+                assert read_collection_history_task(site, admitted_task) == history_before
+        if completed_before_stop:
+            assert (leaf / "raw" / history_before.raw_locator).read_bytes() == raw
+            assert commands == [mesh.mr_command_contract("MR_MESH_LINK")[2]]
+            assert closed_sessions == [task_before.session_id]
+            return
+
+        assert commands == closed_sessions == []
+        assert writer.execute("SELECT count(*) FROM collection_admissions WHERE operation='MR_MESH_LINK'").fetchone() == (0,)
+        assert not (leaf / "raw" / "mr_mesh_link").exists()
+
+        restarted_id = "e" * 32
+        start(restarted_id)
+        assert stop().status_code == 409
+        _wait(lambda: owner.cycle.snapshot()["state"] == "waiting" or not owner.cycle.active)
+        restarted = client.get(route, params=params, headers=headers).json()
+        assert restarted["cycle_id"] == restarted_id and restarted["state"] == "waiting", restarted
+        assert restarted["rounds_started"] == restarted["rounds_completed"] == 1
+        new_session_id = int(restarted["online_session_id"])
+        assert new_session_id != session_id
+        new_task_id = int(restarted["last"]["task_id"])
+        with runtime.hold_site() as (site, _, __):
+            new_task = read_collection_task(site, new_task_id)
+            new_history = read_collection_history_task(site, new_task_id)
+            assert read_online_mr_session(site, session_id) == (session, rounds, None)
+            new_round, = read_online_mr_session(site, new_session_id)[1]
+            assert new_round.confirmed and new_round.task_id == new_task_id
+        assert new_task.state == "COMPLETED" and new_history.outcome == "OBSERVED"
+        assert new_history.fact_count > 0
+        assert (leaf / "raw" / new_history.raw_locator).read_bytes() == _RESPONSE
         assert commands == [mesh.mr_command_contract("MR_MESH_LINK")[2]]
+        assert closed_sessions == [new_task.session_id]
+        assert stop(restarted_id).status_code in {200, 202}
+        _wait(lambda: owner.cycle.shutdown_drained)
