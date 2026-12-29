@@ -73,7 +73,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         dict(_organization_retirement_triggers()) if domain == "static" and "organization_retirements" in tables else {}
     )
     if dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) != expected_triggers:
-        raise ValueError("collector source registration requires verified native V2 store triggers")
+        raise ValueError("collector source registration requires a verified closed V2 store (trigger definitions differ)")
     optional = {}
     if domain == "history":
         optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL,
