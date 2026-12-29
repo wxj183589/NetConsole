@@ -1349,6 +1349,57 @@ def test_organization_creation_keeps_catalog_ready_when_snapshot_is_full(admitte
         ]
 
 
+def test_organization_rename_capacity_preserves_station_and_segment(admitted, monkeypatch):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        station = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        endpoint = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        segment = session.mutate(lambda site: site.register_rail_segment(station, endpoint, "UP"))
+    before_receipt = owner.static_receipt
+    before_snapshot = admitted.site._export_complete_static_snapshot()
+    paths = (admitted.marker, admitted.receipt_path, *admitted.site.directory.glob("*.sqlite3"))
+    before = {path: path.read_bytes() for path in paths}
+    path = f"/api/v2/integer/catalog/organizations/{station}/rename"
+    rail_base = "/api/v2/integer/catalog/rail-base-data"
+    scope = {"site_id": "8"}
+    read_scope = {**scope, "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    payload = {"name": "A renamed station", "expected_name": "A", "expected_kind": "station",
+               "expected_parent_id": admitted.line}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        original = client.get(rail_base, params=read_scope, headers=headers)
+        assert original.status_code == 200, original.text
+        with monkeypatch.context() as limits:
+            limits.setattr(foundation, "_STATIC_EXPORT_BYTES", len(before_snapshot))
+            rejected = client.put(path, params=scope, headers=headers, json=payload)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED"
+            assert rejected.headers["cache-control"] == "no-store"
+            assert all(file.read_bytes() == content for file, content in before.items())
+            assert owner.static_receipt == admitted.admission().static_receipt == before_receipt
+            assert client.get(rail_base, params=read_scope, headers=headers).json() == original.json()
+
+        saved = client.put(path, params=scope, headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["org_id"] == station
+        refreshed = client.get(rail_base, params=read_scope, headers=headers).json()
+        assert refreshed["stations"][0] == original.json()["stations"][0] | {"name": payload["name"]}
+        assert refreshed["segments"][0] == original.json()["segments"][0] | {"from_station": payload["name"]}
+
+    restarted = admitted.admission()
+    assert restarted.static_receipt != before_receipt
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT name, parent_org_id FROM organizations WHERE org_id=?", (station,)).fetchone() == (
+            payload["name"], admitted.line,
+        )
+        assert db.execute("SELECT from_org_id, to_org_id FROM rail_segments WHERE segment_id=?", (segment,)).fetchone() == (
+            station, endpoint,
+        )
+
+
 @pytest.mark.parametrize("change", ["rename", "move", "retire"])
 def test_organization_creation_rejects_changed_parent_without_publishing(admitted, change):
     owner = admitted.owner
