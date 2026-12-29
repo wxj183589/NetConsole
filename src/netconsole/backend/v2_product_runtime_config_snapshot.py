@@ -612,6 +612,14 @@ class RuntimeConfigSnapshotOwner:
 
 
 class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+    def __init__(self, admission, operation, *, budget, sample):
+        super().__init__(admission, operation, budget=budget, sample=sample)
+        if operation == "CONFIG_SNAPSHOT":
+            from netconsole.backend.v2_product_runtime_config_snapshot_recovery import (
+                recover_prior_config_snapshot_pre_dispatch_tasks,
+            )
+            recover_prior_config_snapshot_pre_dispatch_tasks(admission)
+
     def parked_dispatch(self, device_id, address_id, dispatch_id):
         # A queued request rejected after stop has no native session to park.
         owner = super().parked_dispatch(device_id, address_id, dispatch_id)
