@@ -1,10 +1,11 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from io import StringIO
 import json
 from threading import Event
 from time import monotonic,sleep
 
+import pytest
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as product
 from netconsole.backend import v2_product_runtime_config_snapshot as owner_module
@@ -18,6 +19,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa:F401
 from test_v2_product_runtime_optical import ordinary  # noqa:F401
+from test_v2_runtime_metadata_write import admitted  # noqa:F401
 from test_v2_config_snapshot_capture import _RUNNING,_SAVED
 
 def test_selected_configuration_group_preflight_and_shared_actual_tasks(ordinary,monkeypatch):
@@ -127,3 +129,96 @@ def test_selected_configuration_group_preflight_and_shared_actual_tasks(ordinary
         assert result["items"][0]["raw_receipt_sha256"]
         assert result["items"][1]["state"]=="not_submitted" and result["items"][1]["task_id"] is None
         assert len(calls)==5
+
+
+
+def test_config_batch_rejects_corrected_address_before_admitting_tasks(admitted, monkeypatch):
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend import v2_product_runtime_config_snapshot_recovery as recovery
+    from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
+
+    runtime = admitted.owner
+    device, address = admitted.device, 1
+
+    def register_anchor(site):
+        anchor = site.save_device("Source anchor", kind="switch", org_id=admitted.line, primary_address="192.0.2.2")
+        with closing(site._open("static")) as db:
+            anchor_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (anchor,)).fetchone()
+        return anchor, anchor_address
+
+    with runtime.metadata_writer().open(runtime=runtime) as writer:
+        anchor = writer.mutate(register_anchor)
+    for module in (profile, admission):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
+    monkeypatch.setattr(recovery, "_protected_profile", profile._protected_profile)
+    runtime.register_local_source(*anchor)
+    preview_target = runtime.preview_target(device, address)
+    assert preview_target.address == "192.0.2.1"
+
+    def correct_address(ip):
+        source = f"名称\t类型\t主地址\t备用地址\nbefore\tswitch\t{ip}\t\n"
+        destination = (admitted.line, "line", "line", None)
+        with runtime.hold_site() as (site, _, __):
+            preview = preview_device_import(site, source, destination, "DEVICE_NAME", "UPDATE_ONLY")
+        assert not preview["errors"]
+        with runtime.metadata_writer().open(runtime=runtime) as writer:
+            writer.mutate(lambda site: create_device_import(
+                site, source, destination, preview["preview_digest"], "DEVICE_NAME", "UPDATE_ONLY",
+            ))
+
+    def stored_evidence():
+        directory = admitted.site.directory
+        databases = tuple((directory / f"{name}.sqlite3").read_bytes() for name in ("tasks", "history", "dynamic"))
+        return databases, tuple(sorted((directory / "raw").rglob("*")))
+
+    original_evidence = stored_evidence()
+    visited = []
+
+    def credential_status(_store, device_id, address_id):
+        assert (device_id, address_id) == (device, address)
+        visited.append((device_id, address_id))
+        if len(visited) == 2:
+            correct_address("192.0.2.4")
+        return {"configured": True, "unreadable": False, "role": preview_target.role,
+                "address": preview_target.address, "scope_key": "synthetic"}
+
+    monkeypatch.setattr(local_ssh.ProductSshCredentialStore, "status", credential_status)
+    monkeypatch.setattr(owner_module, "_open_direct", lambda *_a, **_kw: pytest.fail("stale batch opened SSH"))
+    budget = ResourceBudget()
+    owner = owner_module.ProductRuntimeConfigSnapshotCoordinator(
+        runtime, "CONFIG_SNAPSHOT", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    launch = runtime.launch_id
+    scope = {"site_id": str(admitted.site.site_id), "requested_launch_id": launch}
+    token = "a" * 32
+    with product.open_v2_persistent_catalog(
+        runtime.enrollment, session_token=token, launch_id=launch, runtime_admission=runtime,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_finite_owners={"CONFIG_SNAPSHOT": owner},
+    ) as app, TestClient(app) as client:
+        output = StringIO()
+        assert runtime_config_batch_private_command({
+            "command": "start-config-batch", "request_id": "b" * 32, "site_id": scope["site_id"], "launch_id": launch,
+            "targets": [{"device_id": str(device), "address_id": str(address), "role": preview_target.role,
+                         "address": preview_target.address}],
+        }, owner=owner, site_id=admitted.site.site_id, launch_id=launch, running=lambda: True, output=output)
+        assert json.loads(output.getvalue())["status"] == "accepted"
+        for _ in range(200):
+            response = client.get("/api/v2/integer/catalog/config-snapshot/batch", params=scope,
+                                  headers={DESKTOP_SESSION_HEADER: token})
+            assert response.status_code == 200, response.text
+            result = response.json()
+            if result["status"] not in {"preflight", "running"}:
+                break
+            sleep(.025)
+        else:
+            pytest.fail("group did not finalize")
+
+    assert visited == [(device, address)] * 2
+    assert runtime.preview_target(device, address).address == "192.0.2.4"
+    with runtime.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        binding = db.execute("SELECT 1 FROM source_device_bindings WHERE device_id=?", (device,)).fetchone()
+    item, = result["items"]
+    assert (binding, item["task_id"], item["session_id"]) == (None, None, None), result
+    assert stored_evidence() == original_evidence
+    correct_address("192.0.2.5")
+    assert runtime.preview_target(device, address).address == "192.0.2.5"

@@ -109,7 +109,7 @@ class ProductConfigBatch:
         status=store.status(device,address)
         if (status["configured"],status["unreadable"],status["role"],status["address"])!=(True,False,target.role,target.address):
             raise PermissionError("configuration group saved credential unavailable")
-        return status["scope_key"]
+        return status["scope_key"], current
 
     def _running(self):
         return not self._stop.is_set() and self.lease_active()
@@ -122,7 +122,8 @@ class ProductConfigBatch:
             for index,target in enumerate(targets):
                 if not self._running():return
                 try:
-                    keys.append(self._credential(store,target))
+                    key, _ = self._credential(store, target)
+                    keys.append(key)
                     self._change(index,state="ready")
                 except (OSError,RuntimeError,ValueError,DatabaseError):
                     keys.append(None);self._change(index,state="blocked",reason="target_or_saved_credential_unavailable")
@@ -134,9 +135,12 @@ class ProductConfigBatch:
                 dispatch=token_hex(16);owner=None
                 try:
                     self._change(index,state="preparing")
-                    if self._credential(store,target)!=key:
+                    current_key, expected_target = self._credential(store, target)
+                    if current_key != key:
                         raise PermissionError("configuration group saved credential changed")
-                    scope,owner=self.coordinator.prepare_batch_target(device,address,dispatch)
+                    scope, owner = self.coordinator.prepare_batch_target(
+                        device, address, dispatch, expected_target=expected_target,
+                    )
                     a=owner._runtime_binding.admission
                     self._change(index,task_id=str(a.task_id),session_id=str(a.session_id))
                     with self._lock:self._current=(index,target,dispatch,owner)

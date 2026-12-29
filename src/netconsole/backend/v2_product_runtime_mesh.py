@@ -363,7 +363,8 @@ class ProductRuntimeFiniteCoordinator:
         if len(self._prepared) >= _MAX_RETAINED:
             self._prepared.popitem(last=False)
 
-    def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None) -> dict:
+    def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None,
+                expected_target=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -381,6 +382,8 @@ class ProductRuntimeFiniteCoordinator:
                 options["radio"] = radio
             if online_session is not None:
                 options["online_session"] = online_session
+            if expected_target is not None:
+                options["expected_target"] = expected_target
             if self.operation == "AC_MESH_LINK":
                 options["request_sha256"] = sha256(request_id.encode("ascii")).hexdigest()
             owner = self._make_owner(device_id, address_id, **options)
