@@ -18,7 +18,12 @@ const deviceUuid = computed(() => String(route.params.deviceId || ''))
 const opticalHistoryInterface = computed(() => typeof route.query.optical_history_interface === 'string' ? route.query.optical_history_interface : '')
 const siteChanged = ref(false)
 const nativeMode = computed(() => Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value==='v2-product')
-const nativeTarget = computed(() => scopedDeviceArchiveIdentity(route.query.site_id,route.params.deviceId))
+const nativeSiteId = computed(() => {
+  const routeSiteId = route.query.site_id
+  if (typeof routeSiteId === 'string' && routeSiteId) return routeSiteId
+  return getRuntimeConfig().integerPersistentReadOnly?.siteId
+})
+const nativeTarget = computed(() => scopedDeviceArchiveIdentity(nativeSiteId.value,route.params.deviceId))
 
 function leavePreviousSiteDetail(): void {
   siteChanged.value = true
