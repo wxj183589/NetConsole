@@ -232,6 +232,27 @@ it.each([
   }finally{wrapper.unmount()}
 })
 
+it('keeps verified AP events and the original continuation after a failed first-page refresh',async()=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  m.api.mockResolvedValueOnce({...header,items:[row(sha)],scanned_count:32,has_more:true,
+    next_cursor:{received_ns:received,session_id:3,raw_stream_id:4,sequence:35}})
+    .mockRejectedValueOnce(new Error('refresh failed'))
+    .mockResolvedValueOnce({...header,items:[{...row(sha),sequence:36}],scanned_count:1,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    const read=wrapper.get('[data-testid="ap-connection-read"]')
+    await read.trigger('click');await flushPromises()
+    const verified=wrapper.get('[data-testid="ap-connection-row"]').text()
+    await read.trigger('click');await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('仍显示上次核证')
+    expect(wrapper.get('[data-testid="ap-connection-row"]').text()).toBe(verified)
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    expect(m.api).toHaveBeenLastCalledWith(expect.stringContaining('after_sequence=35'),expect.any(Object))
+    expect(wrapper.get('[data-testid="ap-connection-row"]').text()).toContain('序号 36')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+
 it('filters reported Peer and Radio MACs exactly across scanned batches without merging distinct evidence',async()=>{
   const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
   const first={...row(sha),peer_mac:'0200-0000-00b1',peer_radio_mac:'0200-0000-00a1'}

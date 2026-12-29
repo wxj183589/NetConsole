@@ -20,6 +20,7 @@ afterEach(() => { vi.useRealTimers(); clearSiteContext(); setSiteContextMode('le
 
 it('opens the formal MR Mesh-Link desktop path, collects through Electron, and reads reconciled History', async () => {
   vi.useFakeTimers()
+  let failTasks = false
   vi.setSystemTime('2026-12-22T00:00:10Z')
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
@@ -99,6 +100,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
           peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
           radio_mode: '11ac', reported_online_time: '1d' }] }] }
     }
+    if (failTasks && path.startsWith('/api/v2/integer/collection-history?')) throw new Error('task read unavailable')
     if (path.startsWith('/api/v2/integer/collection-history?')) return {
       site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
       evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '51', session_id: '52', site_id: '41', operation: 'MR_MESH_LINK',
@@ -131,7 +133,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     const vm = wrapper.vm as unknown as { native: {
       selectDevice: (value: string) => Promise<void>; collect: () => Promise<void>; loadRaw: (item: unknown) => Promise<void>
       stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }; busy:{value:boolean}; collecting:{value:boolean};feedback:{value:string};taskError:{value:string}
-      currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
+      currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }; historyError: { value: string }
       rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }; historyHasMore: { value: boolean }
       observations: { value: Array<{ peer_name: string }> }; loadMoreHistory: () => Promise<void>
     } }
@@ -166,6 +168,14 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(taskHistoryQueries().at(-1)?.get('before_observed_at_ns')).toBe(historyQueries().at(-1)?.get('before_ns'))
     await expectFreshHistory()
     const firstRange = historyQueries().at(-1)!
+    failTasks = true
+    await readHistory.trigger('click')
+    await flushPromises()
+    expect(vm.native.historyError.value).toContain('task read unavailable')
+    expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1'])
+    expect(vm.native.historyItems.value).toHaveLength(2)
+    expect(vm.native.historyHasMore.value).toBe(true)
+    failTasks = false
     const taskQueriesBeforePaging = taskHistoryQueries().length
     await vm.native.loadMoreHistory()
     await flushPromises()
