@@ -356,7 +356,8 @@ function updateSelection(currentRows: InventoryDevice[]) {
   selectionNotice.value = ''
 }
 
-watch(rows, () => { void restorePageSelection() }, { flush: 'sync' })
+// Wait for this page to reach the table before restoring its checkboxes.
+watch(rows, () => { void restorePageSelection() })
 watch(inventoryTable, () => { void restorePageSelection() })
 watch(canSelect, value => {
   if (value) void restorePageSelection()
