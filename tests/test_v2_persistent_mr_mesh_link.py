@@ -143,14 +143,15 @@ def native_mr(tmp_path, monkeypatch, request):
                                       identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex(),
                                       operation, 2 if operation == "MR_CHANNEL_BUSY" else None)
 
-    def confirmed_response(payload=_RESPONSE):
+    def confirmed_response(payload=_RESPONSE, *, approved_slot=slot, received_ns=1797897600123456789):
         # TEST stand-in for the missing independently authorized production MR
         # producer. Use real shared Raw-first primitive, not fabricated DB facts.
-        body = mesh.canonical_mr_mesh_receipt(slot,payload,1797897600123456789)
-        _publish_approved_empty_pair(root,folder,sequence=1,raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id,payload=payload,receipt=body,
+        target_folder = folder.with_name(f"session-{approved_slot.session_id}")
+        body = mesh.canonical_mr_mesh_receipt(approved_slot, payload, received_ns)
+        _publish_approved_empty_pair(root,target_folder,sequence=approved_slot.sequence,raw_file_id=approved_slot.raw_file_id,
+            receipt_file_id=approved_slot.receipt_file_id,payload=payload,receipt=body,
             payload_limit=mesh.MAX_MR_MESH_RAW,receipt_limit=4096,write_and_flush=flush)
-        return mesh.ApprovedMrMeshProjection(slot,sha256(body).hexdigest())
+        return mesh.ApprovedMrMeshProjection(approved_slot, sha256(body).hexdigest())
 
     return site, slot, raw, receipt, events, confirmed_response
 
@@ -1359,6 +1360,87 @@ def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempot
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
         )
     assert current is not None and current["task_id"] == slot.task_id
+
+
+@pytest.mark.parametrize(("recover", "offset", "expected"), [
+    (True, -1, "history_only"),
+    (True, 0, "conflict"),
+    (True, 1, "current"),
+    (False, -1, "conflict"),
+])
+def test_mr_mesh_recovery_compares_exact_current_without_relaxing_live_dispatch(native_mr, recover, offset, expected):
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, read_collection_raw_evidence, read_collection_task,
+    )
+    from netconsole.repositories.v2_persistent_mr_mesh_link import (
+        read_native_mr_mesh_current, start_mr_mesh_dispatch,
+    )
+
+    site, slot, raw, _, events, confirm = native_mr
+    stamp = 1797897600123456789
+    baseline = confirm(received_ns=stamp)
+    assert mesh.project_mr_mesh(baseline) == 2
+    scope = dict(device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+                 source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id)
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as view, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        baseline_current = read_native_mr_mesh_current(view, **scope)
+        assert baseline_current["task_id"] == slot.task_id
+        admission = admit_collection_task(
+            view, operation=slot.operation, session_id=None, admitted_at_ns=stamp - 2, **scope,
+        )
+        start_mr_mesh_dispatch(view, admission)
+        folder = raw.parent.with_name(f"session-{admission.session_id}")
+        folder.mkdir()
+        candidate_raw, candidate_receipt = folder / "1.raw", folder / "1.receipt"
+        candidate_raw.touch()
+        candidate_receipt.touch()
+        candidate_slot = replace(
+            slot, task_id=admission.task_id, session_id=admission.session_id,
+            directory_id=mesh._pin_raw_object(root, folder, None, directory=True)[1],
+            raw_file_id=mesh._pin_raw_object(root, candidate_raw, None)[1],
+            receipt_file_id=mesh._pin_raw_object(root, candidate_receipt, None)[1],
+        )
+        payload = _RESPONSE.replace(b"51   74ad", b"48   74ad")
+        candidate = replace(confirm(payload, approved_slot=candidate_slot, received_ns=stamp + offset),
+                            received_ns=stamp + offset)
+        receipt_bytes = candidate_receipt.read_bytes()
+        if recover:
+            mesh.retry_closed_mr_mesh_index(candidate, operation=slot.operation, error_code="PUBLISH_UNCONFIRMED")
+            assert mesh.preview_mr_mesh_raw_only(candidate) == ("RAW_ONLY", 2)
+            with pytest.raises(PermissionError, match="scope changed"):
+                mesh.promote_mr_mesh_raw_only(replace(candidate, slot=replace(candidate_slot, task_id=slot.task_id)))
+
+        publish = mesh.promote_mr_mesh_raw_only if recover else mesh.project_mr_mesh
+        if expected == "conflict":
+            with pytest.raises(ValueError, match="stale or conflicts at the same receipt time"):
+                publish(candidate)
+            assert read_collection_task(view, admission.task_id).state == ("RAW_ONLY" if recover else "RUNNING")
+            with closing(site._open("history")) as db:
+                assert db.execute("SELECT 1 FROM mr_mesh_link_observations WHERE session_id=?",
+                                  (admission.session_id,)).fetchone() is None
+        else:
+            assert publish(candidate) == publish(candidate) == 2
+            task = read_collection_task(view, admission.task_id)
+            assert (task.state, task.outcome, task.fact_count) == ("COMPLETED", "OBSERVED", 2)
+            indexed, replayed_raw, replayed_receipt = read_collection_raw_evidence(view, admission.task_id)
+            assert (indexed.session_id, indexed.observed_at_ns, indexed.raw_receipt_sha256) == (
+                admission.session_id, stamp + offset, candidate.receipt_sha256,
+            )
+            assert (replayed_raw, replayed_receipt) == (payload, receipt_bytes)
+            facts = mesh.read_mr_mesh(candidate)
+            assert tuple(row[8:16] for row in facts) == parse_native_mr_mesh_rows(payload)
+
+        current = read_native_mr_mesh_current(view, **scope)
+        if expected == "current":
+            assert (current["task_id"], current["received_ns"], current["receipt_sha256"]) == (
+                admission.task_id, stamp + offset, candidate.receipt_sha256,
+            )
+        else:
+            assert current == baseline_current
+        assert (candidate_raw.read_bytes(), candidate_receipt.read_bytes()) == (payload, receipt_bytes)
+        assert events == ["1.raw", "1.receipt", "1.raw", "1.receipt"]
 
 
 def test_local_recovery_requires_exact_original_positive_close_and_confirmation(formal_mr_owner, monkeypatch):
