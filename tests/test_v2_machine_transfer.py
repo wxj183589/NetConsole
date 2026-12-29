@@ -3258,7 +3258,9 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
     from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
     from netconsole.storage import v2_persistent_bootstrap as storage
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history,read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history, read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+    )
     from netconsole.application.rail_transit.v2_machine_transfer import _address_id
     from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
     from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -3310,6 +3312,8 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     recipient.bind_source_device(SourceDeviceKey(source,generation,11),11)
     recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
     receiver.register_local_source(11,21)
+    with receiver.hold_site() as (view, _, __), receiver.hold_local_source(view) as local_source:
+        assert local_source.source_id != source
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
     if stage in {"before_raw","after_facts"}:
@@ -3325,6 +3329,11 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
         checkpoint=json.loads(pending)["inflight"]
         assert checkpoint[1] and checkpoint[2]
         receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        with receiver.hold_site() as (view, _, __):
+            task = read_collection_task(view, checkpoint[1])
+            assert (task.session_id, task.state, task.outcome) == (checkpoint[2], "RUNNING", None)
+            assert read_collection_history_task(view, task.task_id) is None
+        assert marker.read_bytes() == pending
         if stage=="after_facts":
 
             with closing(recipient._open("history",writable=True)) as db,db:

@@ -123,6 +123,9 @@ def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
                                 _recover_resident_ac_origin(runtime, site, root, admission, origin, activation)
                                 recovered += 1
                                 continue
+                            if admission.source_id != identity.source_id:
+                                # The machine-transfer checkpoint owns peer admissions.
+                                continue
                             # A History row or an already published Fact is a
                             # conflicting partial outcome. Preserve it for review.
                             if (read_collection_history_task(site, admission.task_id) is not None
