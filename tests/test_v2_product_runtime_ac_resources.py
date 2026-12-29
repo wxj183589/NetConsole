@@ -1368,6 +1368,99 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     with fresh.hold_site() as (native, _, __):
         reopened, payload = collection_tasks.read_closed_collection_raw(native, task_id)
     assert reopened == history and payload == original_raw.content
+    fresh_owner = ProductRuntimeAcResourceCoordinator(
+        fresh, "AC_FIT_AP_RESOURCES", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    cold_scope = scope | {"requested_launch_id": fresh.launch_id}
+    original_scope = cold_scope | {"batch_launch_id": f.launch, "batch_id": result["batch_id"]}
+    with product.open_v2_persistent_catalog(
+        fresh.enrollment, session_token="b" * 32, launch_id=fresh.launch_id,
+        live_static_enrollment=fresh.live_static_enrollment, runtime_admission=fresh,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES": fresh_owner},
+    ) as app, TestClient(app) as client:
+        status_path = path + "/batch/status"
+        assert client.get(status_path, params=original_scope).status_code == 401
+        assert client.get(status_path, params=scope, headers=headers).status_code == 409
+        assert client.get(status_path, params=cold_scope, headers=headers).json()["status"] == "idle"
+        assert client.get(status_path, params=original_scope | {"batch_launch_id": "0" * 32}, headers=headers).status_code == 404
+        assert client.get(status_path, params=original_scope | {"batch_id": "a" * 32}, headers=headers).status_code == 404
+        replay = client.get(status_path, params=original_scope, headers=headers)
+        assert replay.status_code == 200 and replay.headers["cache-control"] == "no-store", replay.text
+        assert replay.json() == result | {
+            "launch_id": fresh.launch_id, "batch_launch_id": f.launch, "selected_count": len(targets),
+            "items": [row | {"name": None} for row in result["items"]],
+        }
+        failed_batch = client.get(status_path, params=original_scope | {"batch_id": batch_id}, headers=headers)
+        assert failed_batch.json()["items"] == [closed_row | {"name": None, "reason": None}], failed_batch.text
+        assert client.post(path + "/batch/stop", params=cold_scope | {"batch_id": batch_id}, headers=headers).status_code == 409
+        for row in result["items"]:
+            stored_task = client.get(f'/api/v2/integer/tasks/{row["task_id"]}', params=cold_scope, headers=headers)
+            assert stored_task.status_code == 200, stored_task.text
+            assert str(stored_task.json()["task"]["session_id"]) == row["session_id"]
+            stored_raw = client.get(f'/api/v2/integer/tasks/history/{row["task_id"]}/raw', params=cold_scope | {
+                "session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"],
+            }, headers=headers)
+            assert stored_raw.status_code == 200 and json.loads(stored_raw.content) == _OUTPUTS, stored_raw.text
+        assert calls == commands
+
+
+def test_ordinary_ac_batch_origin_rolls_back_and_preserves_unresolved_admission(ordinary, monkeypatch, tmp_path):
+    from netconsole.repositories import v2_ac_resource_batch_origins as origins
+    from test_v2_config_read_runtime_origin import _upgrade_diagnostic
+
+    site, runtime = ordinary.site, ordinary.runtime
+    ac = site.register_device("Ordinary AC", kind="ac")
+    address = site.register_management_address(ac, "PRIMARY", "192.0.2.82")
+    target = runtime.allocate_target(ac, address, "AC_FIT_AP_RESOURCES")
+    exact = capture.IntegerAcResourceCapture(site.site_id, target.source_id, target.generation_id, ac, address,
+                                             "PRIMARY", target.address)
+    origin = origins.AcResourceBatchOrigin("d" * 32, 2, 3)
+    transaction = collection_tasks._tasks_transaction
+
+    @contextmanager
+    def reject_origin(native):
+        with transaction(native) as db:
+            db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                              if action == sqlite3.SQLITE_INSERT and table == "ac_resource_batch_origins"
+                              else sqlite3.SQLITE_OK)
+            yield db
+
+    with runtime.hold_site() as (native, _, __):
+        with monkeypatch.context() as patch:
+            patch.setattr(collection_tasks, "_tasks_transaction", reject_origin)
+            with pytest.raises(sqlite3.DatabaseError):
+                origins.admit_ac_resource_batch_target(native, capture=exact, launch_id=runtime.launch_id, origin=origin)
+        with closing(native._open("tasks")) as db:
+            assert db.execute("SELECT COUNT(*) FROM collection_admissions").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+            assert db.execute("SELECT name FROM sqlite_schema WHERE name='ac_resource_batch_origins'").fetchone() is None
+        original = origins.admit_ac_resource_batch_target(native, capture=exact, launch_id=runtime.launch_id, origin=origin)
+    backup = tmp_path / "post-ac-batch-schema-backup"
+    _upgrade_diagnostic(site, backup)
+    with closing(sqlite3.connect(backup / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT task_id,session_id FROM ac_resource_batch_origins").fetchone() == (
+            original.task_id, original.session_id,
+        )
+    fresh = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "f" * 32)
+    from netconsole.backend.v2_persistent_ac_resources import _read_prior_batch
+
+    recovered = _read_prior_batch(fresh, runtime.launch_id, origin.batch_id)
+    assert recovered["status"] == "drain_unconfirmed" and recovered["selected_count"] == 3
+    row, = recovered["items"]
+    assert (row["task_id"], row["session_id"], row["raw_receipt_sha256"]) == (
+        str(original.task_id), str(original.session_id), None,
+    )
+    with fresh.hold_site() as (native, _, __):
+        assert collection_tasks.read_collection_task(native, original.task_id).state == "ADMITTED"
+        assert collection_tasks.read_collection_history_task(native, original.task_id) is None
+        collection_tasks.finish_collection_task(native, original, outcome="FAILED", error_code="SYNTHETIC_TERMINAL")
+    terminal = _read_prior_batch(fresh, runtime.launch_id, origin.batch_id)
+    assert terminal["status"] == "partial" and terminal["selected_count"] == 3
+    assert [(item["task_id"], item["state"]) for item in terminal["items"]] == [(row["task_id"], "failed")]
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE ac_resource_batch_origins SET address='192.0.2.83' WHERE task_id=?", (original.task_id,))
+    with pytest.raises(ValueError, match="origin does not match"):
+        _read_prior_batch(fresh, runtime.launch_id, origin.batch_id)
 
 
 def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary, monkeypatch):
