@@ -220,8 +220,8 @@ async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
 }
 
 
-function usesPersistedSwitchHistory(operation: V2CollectionHistoryOperation): operation is 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY' {
-  return operation === 'SWITCH_LLDP' || operation === 'SWITCH_PORT_INVENTORY'
+function usesPersistedArchiveHistory(operation: V2CollectionHistoryOperation) {
+  return operation === 'SWITCH_LLDP' || operation === 'SWITCH_PORT_INVENTORY' || operation === 'DEVICE_DIAGNOSTIC'
 }
 
 async function loadHistory(nextPage = false) {
@@ -229,7 +229,7 @@ async function loadHistory(nextPage = false) {
   if (!selection || historyState.value === 'loading') return
   const target = selection.collection
   const last = nextPage ? historyItems.value.at(-1) : undefined
-  const persisted = usesPersistedSwitchHistory(target.operation)
+  const persisted = usesPersistedArchiveHistory(target.operation)
   const cursor = nextPage ? persistedCursor : null
   if (nextPage && (!historyMore.value || (persisted ? cursor === null : !last?.recordedAtNs))) return
   const previousItems = nextPage ? [...historyItems.value] : []
@@ -296,7 +296,7 @@ async function readRaw(item: ArchiveHistoryItem) {
   rawPreview.value = undefined
   historyError.value = ''
   try {
-    const payload = usesPersistedSwitchHistory(target.operation)
+    const payload = usesPersistedArchiveHistory(target.operation)
       ? await getV2PersistedTaskRawEvidence({ siteId: target.siteId, launchId: target.launchId },
         item.taskId, item.sessionId, item.receipt, request.signal)
       : await getV2CollectionHistoryRawEvidence(target, item.taskId, item.receipt, request.signal)

@@ -1547,7 +1547,7 @@ def test_direct_heartbeat_rolls_back_a_partially_written_window(monkeypatch, tmp
 
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
 
-    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     inserted = []
     running = []
     capture_attempted = Event()
@@ -1608,6 +1608,144 @@ def test_direct_heartbeat_rolls_back_a_partially_written_window(monkeypatch, tmp
         assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == []
         assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+
+
+    proof, = control.glob("heartbeat-runtime-*-consumed.proof")
+    consumed = json.loads(proof.read_bytes())
+    assert consumed["slots"] == 16 and run.name == f"run-{consumed['run_id']}"
+
+
+@pytest.mark.parametrize("failure, status_code", [("permission", 403), ("proof_acknowledgement", 503)])
+def test_heartbeat_claim_failure_creates_no_tasks(monkeypatch, tmp_path, enrolled, failure, status_code):  # noqa: F811
+    import sqlite3
+    from contextlib import closing
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    prepare = runtime_hb.prepare_runtime_heartbeat
+    write_proof = runtime_hb._write_proof
+    factories = []
+    task_counts_at_claim = []
+    capture_attempted = Event()
+
+    def track_factory(*args):
+        factory = prepare(*args)
+        factories.append(factory)
+        return factory
+
+    def fail_claim(profile, path, record, forbidden):
+        if record["kind"] == "netconsole-v2-runtime-heartbeat-consumed":
+            with closing(sqlite3.connect(leaf / "tasks.sqlite3", timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                task_counts_at_claim.append(db.execute("SELECT count(*) FROM tasks").fetchone())
+                db.rollback()
+            if failure == "permission":
+                raise PermissionError("injected Heartbeat claim rejection")
+            write_proof(profile, path, record, forbidden)
+            raise OSError("injected loss of the consumed proof acknowledgement")
+        write_proof(profile, path, record, forbidden)
+
+    def unexpected_capture(**_kwargs):
+        capture_attempted.set()
+        pytest.fail("fping must not launch after an unacknowledged claim")
+
+    monkeypatch.setattr(runtime_hb, "prepare_runtime_heartbeat", track_factory)
+    monkeypatch.setattr(runtime_hb, "_write_proof", fail_claim)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", unexpected_capture)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        chosen = {"device_id": "11", "address_id": "22"}
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        failed = client.post(base + "heartbeat/start", params=params, headers=headers, json=chosen)
+        assert failed.status_code == status_code, failed.text
+        stopped = client.post(base + "heartbeat/stop", params=params, headers=headers)
+        assert stopped.status_code == 200 and stopped.json()["drained"], stopped.text
+        assert owned.collector_guard_drained
+
+    assert task_counts_at_claim == [(0,)]
+    factory, = factories
+    run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    assert {path.name: path.read_bytes() for path in run.iterdir()} == {
+        f"{slot.sequence}.{suffix}": b"" for slot in factory.slots for suffix in ("raw", "receipt")
+    }
+    if failure == "proof_acknowledgement":
+        proof, = control.glob("heartbeat-runtime-*-consumed.proof")
+        consumed = proof.read_bytes()
+        assert json.loads(consumed)["run_id"] == str(factory.run_id)
+        duplicate = runtime_hb.RuntimeHeartbeatFactory(owned, slots=factory.slots, identity=factory.identity)()
+        with pytest.raises(FileExistsError):
+            duplicate.start()
+        assert proof.read_bytes() == consumed and task_counts_at_claim == [(0,), (0,)]
+    else:
+        assert not list(control.glob("heartbeat-runtime-*-consumed.proof"))
+    assert not capture_attempted.is_set()
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+
+
+def _heartbeat_exit_after_consumed_proof(tmp_path, reservation, leaf, guard):
+    import os
+
+    with pytest.MonkeyPatch.context() as patch:
+        owned, *_ = runtime_site_fixture(patch, tmp_path, (reservation, leaf, guard, [], set()), reuse=True)
+        write_proof = runtime_hb._write_proof
+
+        def hard_exit(profile, path, record, forbidden):
+            write_proof(profile, path, record, forbidden)
+            if record["kind"] == "netconsole-v2-runtime-heartbeat-consumed":
+                os._exit(74)
+
+        patch.setattr(runtime_hb, "_write_proof", hard_exit)
+        patch.setattr(adapter, "run_fping_v5_json", lambda **_: os._exit(75))
+        runtime_hb.prepare_runtime_heartbeat(owned, 11, 22)().start()
+        raise RuntimeError("Heartbeat crash boundary was not reached")
+
+
+def test_heartbeat_exit_at_claim_leaves_no_started_tasks(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    import multiprocessing
+    import sqlite3
+    from contextlib import closing
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    reservation, _, guard, _, _ = enrolled
+    reservation = replace(reservation, enrollment=owned.enrollment)
+    child = multiprocessing.get_context("spawn").Process(
+        target=_heartbeat_exit_after_consumed_proof, args=(tmp_path, reservation, leaf, guard),
+    )
+    child.start()
+    try:
+        child.join(15)
+        assert child.exitcode == 74
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    proof, = control.glob("heartbeat-runtime-*-consumed.proof")
+    consumed = proof.read_bytes()
+    assert json.loads(consumed)["slots"] == 16
+    assert not (leaf / "tasks.sqlite3-journal").exists()
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == []
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    assert restarted.local_source_state() == "READY"
+    assert proof.read_bytes() == consumed
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
 
 
 def test_runtime_heartbeat_high_water_streams_all_names_without_changing_recovery_authority(tmp_path):

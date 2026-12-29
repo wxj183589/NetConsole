@@ -140,7 +140,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind', 'mode', 'format', 'selected_ids']), required: new Set(['site_id', 'requested_launch_id']) },
-  { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format','include_raw_only']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/heartbeat\/history$/, query: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']), required: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']) },
   { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
@@ -1311,8 +1311,11 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   }
   if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') {
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
-    if (!['PRIMARY','BACKUP'].includes(query.role) || !['MR_MESH_LINK','AC_MESH_LINK'].includes(query.operation)
-        || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.origin)) throw new TypeError('invalid exact Mesh-Link export scope')
+    const validCommandScope = 'include_raw_only' in query
+      ? query.include_raw_only === 'true' && query.origin === 'NATIVE_CAPTURE'
+        && ['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'].includes(query.operation)
+      : ['MR_MESH_LINK', 'AC_MESH_LINK'].includes(query.operation) && ['NATIVE_CAPTURE', 'MACHINE_RETURN'].includes(query.origin)
+    if (!['PRIMARY','BACKUP'].includes(query.role) || !validCommandScope) throw new TypeError('invalid exact Mesh-Link export scope')
   }
   if (apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') {
     // Site/time gate without any invented mapped identity. The backend

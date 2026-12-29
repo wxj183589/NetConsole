@@ -1,6 +1,7 @@
 import { apiRequest } from './client'
-import { assertFitApOpticalPage, fitApOpticalPath, localOpticalHistoryPath, assertLocalOpticalHistoryPage } from './v2FitApOpticalScope'
-import type { FitApOpticalPage, FitApOpticalScope, LocalOpticalHistoryPage, LocalOpticalHistoryRange } from './v2FitApOpticalScope'
+import { getVerifiedRawEvidence } from './v2CollectionHistory'
+import { assertFitApOpticalPage, fitApOpticalPath, localOpticalHistoryPath, localOpticalHistoryRawPath, assertLocalOpticalHistoryPage } from './v2FitApOpticalScope'
+import type { FitApOpticalPage, FitApOpticalScope, LocalOpticalHistoryPage, LocalOpticalHistoryRange, LocalOpticalHistoryRawReference } from './v2FitApOpticalScope'
 
 export async function getFitApOpticalPage(
   scope: FitApOpticalScope, options: { after?: string; signal?: AbortSignal } = {},
@@ -16,4 +17,10 @@ export async function getLocalOpticalHistory(scope:FitApOpticalScope, range:Loca
   const page=await apiRequest<LocalOpticalHistoryPage>(localOpticalHistoryPath(scope,range),{signal,coalesce:false})
   assertLocalOpticalHistoryPage(scope,range,page)
   return page
+}
+
+export function getLocalOpticalHistoryRaw(
+  scope: FitApOpticalScope, item: LocalOpticalHistoryRawReference, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  return getVerifiedRawEvidence(localOpticalHistoryRawPath(scope, item), item.raw_receipt_sha256, signal)
 }

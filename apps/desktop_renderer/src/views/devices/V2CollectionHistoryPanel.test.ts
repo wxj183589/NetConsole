@@ -9,7 +9,7 @@ vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.downlo
 const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
 const persistedTaskHistoryMock=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock,readPersistedTaskHistory:persistedTaskHistoryMock}))
-const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
+const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn(),getLocalOpticalHistoryRaw:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
 const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn(),getNativeMrArchiveRawEvidence:vi.fn(),getNativeMrChannelBusyResult:vi.fn(),nativeMrArchiveRawDownloadRequest:vi.fn(()=>({apiPath:'/api/v2/integer/history-index/mr-channel-busy/32/result/raw',query:{site_id:'9007199254740993',receipt_sha256:'d'.repeat(64)},suggestedName:'mr-raw.raw',filters:[]})),nativeMrArchiveDownloadRequest:vi.fn(()=>({
   apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{origin:'NATIVE_CAPTURE',format:'json'},
@@ -24,7 +24,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();persistedTaskHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.getNativeMrArchiveRawEvidence.mockReset();nativeMrMocks.getNativeMrChannelBusyResult.mockReset();nativeMrMocks.nativeMrArchiveRawDownloadRequest.mockClear();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();persistedTaskHistoryMock.mockReset();Object.values(opticalMocks).forEach(mock => mock.mockReset());nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.getNativeMrArchiveRawEvidence.mockReset();nativeMrMocks.getNativeMrChannelBusyResult.mockReset();nativeMrMocks.nativeMrArchiveRawDownloadRequest.mockClear();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -1113,7 +1113,7 @@ it('shows scoped native historical optical values and exact continuation without
   const lower=BigInt(Date.parse(begin))*1000000n,upper=BigInt(Date.parse(end))*1000000n
   const firstTime=String(lower+1n),nextTime=String(lower+2n)
   const capturedAcId='9007199254740997'
-  const row={task_id:'12',source_id:'2',generation_id:'3',captured_at_ns:firstTime,completed_at_ns:firstTime,
+  const row={task_id:'12',session_id:'21',source_id:'2',generation_id:'3',captured_at_ns:firstTime,completed_at_ns:firstTime,
     role:'BACKUP',address:'192.0.2.21',raw_receipt_sha256:'a'.repeat(64),
     observations:[{interface:'GE1/0/2',rx_dbm:-7.55,tx_dbm:0},
       {interface:'ge1/0/3',rx_dbm:null,tx_dbm:null,module_status:'failed',optical_status:'alarm'}]}
@@ -1135,16 +1135,20 @@ it('shows scoped native historical optical values and exact continuation without
   expect(panel.text()).toContain('192.0.2.21 · 备用')
   expect(panel.get('tbody tr td:nth-child(2)').text()).toBe(capturedAcId)
   expect(panel.text()).not.toContain('-11.11')
-  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified local optical raw'))
+  opticalMocks.getLocalOpticalHistoryRaw.mockResolvedValueOnce(new TextEncoder().encode('verified local optical raw'))
   await wrapper.get('[data-testid="local-optical-raw-12"]').trigger('click')
   await flushPromises()
-  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12','a'.repeat(64),expect.any(AbortSignal))
+  expect(opticalMocks.getLocalOpticalHistoryRaw).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, fitApId: props.deviceId, addressId: props.addressId,
+  }, { task_id: '12', session_id: '21', ac_id: capturedAcId, raw_receipt_sha256: 'a'.repeat(64) }, expect.any(AbortSignal))
+  expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified local optical raw')
   await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
   await flushPromises()
   expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
   expect(wrapper.get('[aria-label="本机光衰历史"]').text()).toContain('-11.11')
   expect(wrapper.get('[aria-label="本机光衰历史"] tbody tr td:nth-child(2)').text()).toBe('未报告')
+  expect(wrapper.find('[data-testid="local-optical-raw-13"]').exists()).toBe(false)
   expect(mocks.getV2ImportedResourceHistory).not.toHaveBeenCalled()
   await wrapper.setProps({addressId:'9007199254740996'})
   expect(wrapper.find('[aria-label="本机光衰历史"]').exists()).toBe(false)
@@ -1152,7 +1156,7 @@ it('shows scoped native historical optical values and exact continuation without
 })
 
 it('validates local optical power, status evidence, and scope',async()=>{
-  const {assertLocalOpticalHistoryPage,localOpticalHistoryPath}=await import('../../api/v2FitApOpticalScope')
+  const {assertLocalOpticalHistoryPage,localOpticalHistoryPath,localOpticalHistoryRawPath}=await import('../../api/v2FitApOpticalScope')
   const scope={siteId:props.siteId,launchId:props.launchId,fitApId:props.deviceId,addressId:props.addressId}
   const range={fromNs:'1000',beforeNs:'2000'}
   const row={task_id:'12',source_id:'2',generation_id:'3',captured_at_ns:'1001',completed_at_ns:'1002',
@@ -1162,6 +1166,14 @@ it('validates local optical power, status evidence, and scope',async()=>{
     from_ns:'1000',before_ns:'2000',evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX' as const,
     items:[row],scanned_count:1,next_cursor:null}
   expect(localOpticalHistoryPath(scope,range)).toContain('/local-history?')
+  const rawRef = { task_id: '12', session_id: '21', ac_id: '9007199254740997', raw_receipt_sha256: 'a'.repeat(64) }
+  const [rawPath, rawQuery] = localOpticalHistoryRawPath(scope, rawRef).split('?')
+  expect(rawPath).toBe('/api/v2/integer/catalog/fit-ap-optical/local-history/12/raw')
+  expect(Object.fromEntries(new URLSearchParams(rawQuery))).toEqual({
+    site_id: props.siteId, requested_launch_id: props.launchId, fit_ap_id: props.deviceId, address_id: props.addressId,
+    session_id: '21', ac_id: '9007199254740997', receipt_sha256: rawRef.raw_receipt_sha256,
+  })
+  expect(() => localOpticalHistoryRawPath(scope, { ...rawRef, session_id: '0' })).toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,page)).not.toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,ac_id:'9007199254740997'}]})).not.toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,ac_id:'0'}]})).toThrow()

@@ -7,7 +7,7 @@ accepted here. Existing finite owners retain the same durable claim, Raw-first
 dispatch, exact task completion and cancellation behaviour.
 """
 from collections import OrderedDict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import DatabaseError, OperationalError, SQLITE_BUSY, SQLITE_LOCKED
@@ -17,7 +17,8 @@ from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
     AcMeshProjection, AcMeshSlot, retry_closed_ac_mesh_index,
 )
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
-    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, _held_verified_mr_raw, mr_command_contract, retry_closed_mr_mesh_index,
+    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, _held_verified_mr_raw, _pin_approved_mr_raw_pair,
+    mr_command_contract, retry_closed_mr_mesh_index,
 )
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
@@ -153,8 +154,9 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
 
     def _retain_unconfirmed_close(self, projection, index_error):
         probe = self._exit_probe
-        if (probe is None or type(projection) is not ApprovedMrMeshProjection
-                or projection.received_ns is None or not _is_sqlite_contention(index_error)):
+        if probe is None or not _is_sqlite_contention(index_error):
+            return
+        if projection is not None and (type(projection) is not ApprovedMrMeshProjection or projection.received_ns is None):
             return
 
         def confirm_exit_and_index():
@@ -162,16 +164,37 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
             if not probe():
                 return False
             with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
-                if grant != self._runtime_binding or projection.slot != grant.slot:
+                if grant != self._runtime_binding:
                     return False
-                with _held_verified_mr_raw(projection, publish=True, allow_raw_only=False) as (site, _, _, state):
-                    if state != "RUNNING":
+                if projection is None:
+                    if not self._index_closed_without_raw(grant.slot):
                         return False
-                    self._index_unconfirmed_close(site, self._admission(), projection)
-                    self._exit_probe = probe
+                else:
+                    if projection.slot != grant.slot:
+                        return False
+                    with _held_verified_mr_raw(projection, publish=True, allow_raw_only=False) as (site, _, _, state):
+                        if state != "RUNNING":
+                            return False
+                        self._index_unconfirmed_close(site, self._admission(), projection)
+                self._exit_probe = probe
             return True
 
         self._exit_probe = confirm_exit_and_index
+
+    def _index_closed_without_raw(self, slot: ApprovedMrMeshRawSlot) -> bool:
+        """Keep the original empty Raw pair pinned while retrying the close record."""
+        enrollment = slot.reservation.enrollment
+        with self._reserve() as site, self._pin_readback_root(enrollment.root) as root, ExitStack() as held:
+            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                return False
+            address, state = self._validate_scope(site, slot.target, slot.task_id, slot.session_id)
+            if (address, state) != (slot.address, "RUNNING"):
+                return False
+            raw, receipt = _pin_approved_mr_raw_pair(site, root, held, slot)
+            if root.api.snapshot_length(raw, 1) != 0 or root.api.snapshot_length(receipt, 1) != 0:
+                return False
+            self._index_unconfirmed_close(site, self._admission(), None)
+        return True
 
     def _recover_closed_terminal(self):
         pending = self._pending_closed_index
