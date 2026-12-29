@@ -34,7 +34,7 @@ from netconsole.repositories.v2_integer_quick_ping import (
     TEST_CANCELLED, TEST_FAILED, IntegerQuickPingRequest,
     require_integer_quick_ping_facts_schema, require_integer_quick_ping_task, resolve_integer_quick_ping_target,
 )
-from netconsole.services.job_center.local_process_adapter import default_process_budget
+from netconsole.services.job_center.process_budget import default_process_budget
 
 _API = "/api/v2/integer/quick-ping"
 _START_HEADER = "x-netconsole-quick-ping-start"

@@ -1,166 +1,39 @@
 from __future__ import annotations
 
-import ctypes
 import os
 import subprocess
 import threading
 import time
-from ctypes import wintypes
 from dataclasses import dataclass, field
 from collections.abc import Mapping
 from typing import BinaryIO, Callable
 
 from netconsole.core import app_logger
 from netconsole.services.background_job import BackgroundJob
+from netconsole.services.job_center.process_budget import (
+    ProcessBudget,
+    ProcessBudgetExceeded,
+    ProcessBudgetSnapshot,
+    _ProcessBudgetLease,
+    default_process_budget,
+)
 from netconsole.services.job_center.runtime.task_runtime import TaskLaunch
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.job_center.sensitive_bootstrap import encode_sensitive_bootstrap
+from netconsole.services.job_center.windows_process_tree import (
+    ProcessTreeFactory,
+    ProcessTreeGuard,
+    _WindowsJobObject as _WindowsJobObject,
+    windows_process_tree_factory as _windows_process_tree_factory,
+)
 
 
 PopenFactory = Callable[..., subprocess.Popen[bytes]]
 
 
-class _JobObjectBasicLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_longlong),
-        ("PerJobUserTimeLimit", ctypes.c_longlong),
-        ("LimitFlags", wintypes.DWORD),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", wintypes.DWORD),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", wintypes.DWORD),
-        ("SchedulingClass", wintypes.DWORD),
-    ]
-
-
-class _IoCounters(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_ulonglong),
-        ("WriteOperationCount", ctypes.c_ulonglong),
-        ("OtherOperationCount", ctypes.c_ulonglong),
-        ("ReadTransferCount", ctypes.c_ulonglong),
-        ("WriteTransferCount", ctypes.c_ulonglong),
-        ("OtherTransferCount", ctypes.c_ulonglong),
-    ]
-
-
-class _JobObjectExtendedLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JobObjectBasicLimitInformation),
-        ("IoInfo", _IoCounters),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-class _JobObjectBasicAccountingInformation(ctypes.Structure):
-    _fields_ = [
-        ("TotalUserTime", ctypes.c_longlong),
-        ("TotalKernelTime", ctypes.c_longlong),
-        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
-        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
-        ("TotalPageFaultCount", wintypes.DWORD),
-        ("TotalProcesses", wintypes.DWORD),
-        ("ActiveProcesses", wintypes.DWORD),
-        ("TotalTerminatedProcesses", wintypes.DWORD),
-    ]
-
-
-class _WindowsJobObject:
-    """持有启用 KILL_ON_JOB_CLOSE 的 Windows Job Object。"""
-
-    # A close-only test double must explicitly set this to False. Real Job
-    # Objects own a process tree and require terminate/query/close ordering.
-    owns_process_tree = True
-
-    _EXTENDED_LIMIT_INFORMATION = 9
-    _BASIC_ACCOUNTING_INFORMATION = 1
-    _LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-
-    def __init__(self, handle: int, kernel32: object) -> None:
-        self._handle = handle
-        self._kernel32 = kernel32
-        self._lock = threading.RLock()
-
-    @classmethod
-    def bind(cls, process_handle: int, kernel32: object) -> _WindowsJobObject:
-        handle = kernel32.CreateJobObjectW(None, None)
-        if not handle:
-            raise OSError(ctypes.get_last_error(), "创建 Windows Job Object 失败")
-        try:
-            information = _JobObjectExtendedLimitInformation()
-            information.BasicLimitInformation.LimitFlags = cls._LIMIT_KILL_ON_JOB_CLOSE
-            if not kernel32.SetInformationJobObject(
-                handle,
-                cls._EXTENDED_LIMIT_INFORMATION,
-                ctypes.byref(information),
-                ctypes.sizeof(information),
-            ):
-                raise OSError(ctypes.get_last_error(), "设置 Windows Job Object 失败")
-            if not kernel32.AssignProcessToJobObject(handle, process_handle):
-                raise OSError(ctypes.get_last_error(), "绑定 Worker 到 Windows Job Object 失败")
-            return cls(handle, kernel32)
-        except Exception:
-            kernel32.CloseHandle(handle)
-            raise
-
-    def close(self) -> None:
-        with self._lock:
-            handle = self._handle
-            if not handle:
-                return
-            if not self._kernel32.TerminateJobObject(handle, 1):
-                raise OSError(ctypes.get_last_error(), "终止 Windows Job Object 进程树失败")
-            deadline = time.monotonic() + _PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS
-            while True:
-                if self._is_empty_locked():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Windows Job Object 进程树收口超时")
-                time.sleep(min(_PROCESS_TREE_QUERY_INTERVAL_SECONDS, remaining))
-            if not self._kernel32.CloseHandle(handle):
-                raise OSError(ctypes.get_last_error(), "关闭 Windows Job Object 失败")
-            self._handle = 0
-
-    def is_empty(self) -> bool:
-        with self._lock:
-            return self._is_empty_locked()
-
-    def _is_empty_locked(self) -> bool:
-        if not self._handle:
-            return True
-        information = _JobObjectBasicAccountingInformation()
-        returned = wintypes.DWORD()
-        if not self._kernel32.QueryInformationJobObject(
-            self._handle,
-            self._BASIC_ACCOUNTING_INFORMATION,
-            ctypes.byref(information),
-            ctypes.sizeof(information),
-            ctypes.byref(returned),
-        ):
-            raise OSError(ctypes.get_last_error(), "查询 Windows Job Object 进程树失败")
-        return information.ActiveProcesses == 0
-
-    def terminate(self) -> None:
-        with self._lock:
-            handle = self._handle
-            if not handle:
-                return
-            if not self._kernel32.TerminateJobObject(handle, 1):
-                raise OSError(ctypes.get_last_error(), "终止 Windows Job Object 进程树失败")
-
-
-ProcessTreeGuard = _WindowsJobObject
-ProcessTreeFactory = Callable[[subprocess.Popen[bytes]], ProcessTreeGuard | None]
 # shortcut: bounded retries keep an OS handle failure from becoming an unbounded worker loop.
 _MAX_PROCESS_TREE_CLOSE_ATTEMPTS = 4
 _PROCESS_TREE_RECOVERY_DELAYS = (0.01, 0.05, 0.1, 0.2)
-_PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS = 0.5
-_PROCESS_TREE_QUERY_INTERVAL_SECONDS = 0.01
 _PROCESS_BUDGET_WAIT_RETRY_SECONDS = 0.05
 
 
@@ -175,102 +48,6 @@ class LocalProcessCompletion:
 
 
 CompletionCallback = Callable[[LocalProcessCompletion], None]
-
-
-@dataclass(frozen=True, slots=True)
-class ProcessBudgetSnapshot:
-    limit: int
-    active: int
-    rejected: int
-
-
-class ProcessBudgetExceeded(RuntimeError):
-    def __init__(self, snapshot: ProcessBudgetSnapshot) -> None:
-        self.snapshot = snapshot
-        super().__init__(f"全局 Worker 进程预算已满：{snapshot.active}/{snapshot.limit}")
-
-
-class ProcessBudget:
-    """宿主进程内共享的 Worker 进程准入账本。"""
-
-    def __init__(self, limit: int = 8) -> None:
-        if type(limit) is not int or limit < 1:
-            raise ValueError("Worker 进程预算必须是正整数")
-        self._limit = limit
-        self._active = 0
-        self._rejected = 0
-        self._lock = threading.Lock()
-
-    def reserve(self) -> _ProcessBudgetLease:
-        with self._lock:
-            if self._active >= self._limit:
-                self._rejected += 1
-                raise ProcessBudgetExceeded(self._snapshot_locked())
-            self._active += 1
-        return _ProcessBudgetLease(self)
-
-    def snapshot(self) -> ProcessBudgetSnapshot:
-        with self._lock:
-            return self._snapshot_locked()
-
-    def _release(self) -> None:
-        with self._lock:
-            if self._active <= 0:
-                raise RuntimeError("Worker 进程预算释放次数不匹配")
-            self._active -= 1
-
-    def _snapshot_locked(self) -> ProcessBudgetSnapshot:
-        return ProcessBudgetSnapshot(self._limit, self._active, self._rejected)
-
-
-class _ProcessBudgetLease:
-    def __init__(self, budget: ProcessBudget) -> None:
-        self._budget = budget
-        self._released = False
-        self._lock = threading.Lock()
-
-    def release(self) -> None:
-        with self._lock:
-            if self._released:
-                return
-            self._released = True
-        self._budget._release()
-
-
-# shortcut: only Worker process slots are global here; migrate thread/device sites before claiming a three-dimensional budget.
-_DEFAULT_PROCESS_BUDGET = ProcessBudget()
-
-
-def default_process_budget() -> ProcessBudget:
-    return _DEFAULT_PROCESS_BUDGET
-
-
-def _windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTreeGuard | None:
-    if os.name != "nt":
-        return None
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.QueryInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        wintypes.INT,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.TerminateJobObject.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    process_handle = getattr(process, "_handle", None)
-    if not process_handle:
-        raise OSError("Worker 进程句柄不可用")
-    return _WindowsJobObject.bind(process_handle, kernel32)
 
 
 @dataclass
@@ -330,7 +107,7 @@ class LocalProcessAdapter:
         self._process_tree_factory = process_tree_factory
         self._terminate_timeout_seconds = max(0.01, float(terminate_timeout_seconds))
         self._read_size = max(1024, int(read_size))
-        self._process_budget = process_budget if process_budget is not None else _DEFAULT_PROCESS_BUDGET
+        self._process_budget = process_budget if process_budget is not None else default_process_budget()
         self._states: dict[str, _RunningLocalProcess] = {}
         self._unresolved_states: dict[str, _RunningLocalProcess] = {}
         self._state_lock = threading.RLock()

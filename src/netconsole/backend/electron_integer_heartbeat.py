@@ -30,7 +30,7 @@ from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim, require_heartbeat_test_history,
 )
-from netconsole.services.job_center.local_process_adapter import default_process_budget
+from netconsole.services.job_center.process_budget import default_process_budget
 from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbeat
 
 _API = "/api/v2/integer/heartbeat"
