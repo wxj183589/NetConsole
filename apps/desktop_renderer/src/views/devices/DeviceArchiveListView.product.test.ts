@@ -309,11 +309,17 @@ it('opens exact Heartbeat history and verified Raw on the product archive route'
 })
 
 it.each([
-  { state: 'COMPLETED', outcome: 'OBSERVED', factCount: 2, label: '已发布 · 事实 2 条' },
-  { state: 'RAW_ONLY', outcome: 'RAW_ONLY', factCount: null, label: '原始数据已保存 · 事实 未确认 条' },
-])('reopens retired $outcome diagnostic evidence after restart without exposing it on a same-IP replacement', async ({ state, outcome, factCount, label }) => {
-  const retired = { ...row, retired: true }
-  const replacement = { ...row, device_id: '9007199254741001', name: '替换交换机' }
+  { operation: 'DEVICE_DIAGNOSTIC', kind: 'switch', state: 'COMPLETED', outcome: 'OBSERVED', factCount: 2, label: '已发布 · 事实 2 条' },
+  { operation: 'DEVICE_DIAGNOSTIC', kind: 'switch', state: 'RAW_ONLY', outcome: 'RAW_ONLY', factCount: null, label: '原始数据已保存 · 事实 未确认 条' },
+  { operation: 'CONFIG_SNAPSHOT', kind: 'switch', state: 'COMPLETED', outcome: 'OBSERVED', factCount: 2, label: '已发布 · 事实 2 条' },
+  { operation: 'CONFIG_SNAPSHOT', kind: 'ac', state: 'RAW_ONLY', outcome: 'RAW_ONLY', factCount: null, label: '原始数据已保存 · 事实 未确认 条' },
+])('reopens retired $kind $operation $outcome evidence after restart without exposing it on a same-IP replacement', async ({ operation, kind, state, outcome, factCount, label }) => {
+  if (operation === 'CONFIG_SNAPSHOT') {
+    m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1,
+      profile: 'persistent-readonly', status: 'ready', enrolled_history_read: true })
+  }
+  const retired = { ...row, kind, retired: true }
+  const replacement = { ...row, kind, device_id: '9007199254741001', name: '替换设备' }
   const newBackup = '9007199254741003'
   const replacementAddresses = [{ ...addresses[0]!, address_id: '9007199254741002' },
     { ...addresses[1]!, address_id: newBackup }]
@@ -326,19 +332,22 @@ it.each([
   const page = { ...scope, unknown_time_count: 0, next_cursor: null }
   m.taskRequest.mockResolvedValueOnce({ ...page, items: [], next_cursor: 10 })
     .mockResolvedValueOnce({ ...page,
-      items: [{ ...persistedLldp, operation: 'DEVICE_DIAGNOSTIC', state, outcome, fact_count: factCount }],
+      items: [{ ...persistedLldp, operation, state, outcome, fact_count: factCount }],
     })
     .mockResolvedValueOnce({ ...page, items: [] })
-  m.persistedRaw.mockResolvedValueOnce(new TextEncoder().encode('原设备诊断证据'))
+  m.persistedRaw.mockResolvedValueOnce(new TextEncoder().encode('原设备采集证据'))
   m.download.mockResolvedValue({ status: 'saved' })
   const wrapper = await render()
   try {
     const archiveActions = () => wrapper.findAll('button').filter(element => element.text() === '查看')
-    const selectDiagnostic = async (address: string) => {
+    const selectHistory = async (address: string) => {
       await wrapper.get('select[aria-label="档案管理地址"]').setValue(address)
-      const operation = wrapper.get('select[aria-label="档案观测类型"]')
-      expect(operation.find('option[value="DEVICE_DIAGNOSTIC"]').exists()).toBe(true)
-      await operation.setValue('DEVICE_DIAGNOSTIC')
+      const operationSelect = wrapper.get('select[aria-label="档案观测类型"]')
+      expect(operationSelect.findAll('option').some(option => option.attributes('value') === operation)).toBe(true)
+      if (operation === 'DEVICE_DIAGNOSTIC') {
+        expect(operationSelect.find('option[value="CONFIG_SNAPSHOT"]').exists()).toBe(false)
+      }
+      await operationSelect.setValue(operation)
       await button(wrapper, '读取采集档案').trigger('click')
       await flushPromises()
     }
@@ -347,13 +356,13 @@ it.each([
       const url = new URL(path, 'http://localhost')
       expect(url.pathname).toBe('/api/v2/integer/tasks/history')
       expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
-        device_id: deviceId, address_id: addressId, operation: 'DEVICE_DIAGNOSTIC', role: 'BACKUP' })
+        device_id: deviceId, address_id: addressId, operation, role: 'BACKUP' })
       expect(url.searchParams.get('before_session_id')).toBe(cursor)
       expect(options.signal).toBeInstanceOf(AbortSignal)
     }
     await archiveActions()[0]!.trigger('click'); await flushPromises()
     expect(m.detail.mock.lastCall?.slice(0, 2)).toEqual([site, device])
-    await selectDiagnostic(backup)
+    await selectHistory(backup)
     verifyRequest(device, backup, null)
     expect(wrapper.text()).toContain('本页暂无匹配的采集档案，可继续下一页。')
     await button(wrapper, '下一页历史').trigger('click'); await flushPromises()
@@ -362,19 +371,19 @@ it.each([
     await button(wrapper, '查看原始证据').trigger('click'); await flushPromises()
     expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: site, launchId: launch }, task,
       String(persistedLldp.session_id), digest, expect.any(AbortSignal))
-    expect(wrapper.text()).toContain('原设备诊断证据')
+    expect(wrapper.text()).toContain('原设备采集证据')
     await button(wrapper, '保存完整 Raw').trigger('click'); await flushPromises()
     expect(m.download).toHaveBeenCalledWith(expect.objectContaining({
       apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
       query: { site_id: site, requested_launch_id: launch, session_id: String(persistedLldp.session_id), receipt_sha256: digest },
     }))
     await archiveActions()[1]!.trigger('click'); await flushPromises()
-    await selectDiagnostic(newBackup)
+    await selectHistory(newBackup)
     verifyRequest(replacement.device_id, newBackup, null)
     expect(m.taskRequest).toHaveBeenCalledTimes(3)
     expect(wrapper.find('[data-testid="archive-history-records"]').exists()).toBe(false)
     expect(button(wrapper, '保存完整 Raw')).toBeUndefined()
-    expect(wrapper.text()).not.toContain('原设备诊断证据')
+    expect(wrapper.text()).not.toContain('原设备采集证据')
     expect(m.history).not.toHaveBeenCalled()
     expect(m.raw).not.toHaveBeenCalled()
     assertNoLegacy()

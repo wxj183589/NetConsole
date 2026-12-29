@@ -20,7 +20,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
-import { readPersistedTaskHistory, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
+import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; enrolledHistoryRead?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean;fitApControllerReplaceEnabled?:boolean }>()
 const {
@@ -132,13 +132,18 @@ async function saveMetadata() {
   } finally { if(revision===archiveMetadataRevision&&key===archiveMetadataKey.value) archiveMetadataSaving.value=false }
 }
 const diagnosticHistory = { value: 'DEVICE_DIAGNOSTIC' as const, label: '设备诊断' }
+const configHistory = { value: 'CONFIG_SNAPSHOT' as const, label: taskHistoryOperations.CONFIG_SNAPSHOT }
 const operations: Record<string, { value: V2CollectionHistoryOperation; label: string }[]> = {
-  switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }, diagnosticHistory],
-  ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }, diagnosticHistory],
+  switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }, diagnosticHistory, configHistory],
+  ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }, diagnosticHistory, configHistory],
   fit_ap: [{ value: 'FIT_AP_OPTICAL', label: 'AP 光衰' }],
   mr: [{ value: 'MR_MESH_LINK', label: 'MR Mesh-Link' }, diagnosticHistory],
 }
-const historyChoices = computed(() => [{ value: 'HEARTBEAT' as const, label: 'Heartbeat' }, ...(operations[detail.value?.device.kind ?? ''] || [])])
+const historyChoices = computed(() => {
+  const deviceOperations = operations[detail.value?.device.kind ?? ''] ?? []
+  return [{ value: 'HEARTBEAT' as const, label: 'Heartbeat' },
+    ...deviceOperations.filter(({ value }) => value !== 'CONFIG_SNAPSHOT' || props.enrolledHistoryRead)]
+})
 const historyAddress = ref('')
 const historyOperation = ref<V2CollectionHistoryOperation>('HEARTBEAT')
 const addressChoices = computed(() => (detail.value?.addresses.items || []).filter(a => ['PRIMARY', 'BACKUP'].includes(a.role)))
@@ -241,7 +246,7 @@ function usesPersistedArchiveHistory(operation: V2CollectionHistoryOperation) {
   return operation === 'SWITCH_LLDP' || operation === 'SWITCH_PORT_INVENTORY' || operation === 'DEVICE_DIAGNOSTIC'
     || props.enrolledHistoryRead && (
       operation === 'AC_FIT_AP_RESOURCES' || operation === 'AC_MESH_LINK'
-      || operation === 'MR_MESH_LINK' || operation === 'FIT_AP_OPTICAL'
+      || operation === 'MR_MESH_LINK' || operation === 'FIT_AP_OPTICAL' || operation === 'CONFIG_SNAPSHOT'
     )
 }
 
