@@ -299,32 +299,33 @@ async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortContr
   if (integerHeartbeatIdText(result.run_id) !== integerHeartbeatIdText(nativeStatus.value?.run_id)) throw new Error('Heartbeat 数据与当前运行不匹配')
   const target = nativeStatus.value?.target
   if (nativeRuntimeSelection.value && (!target || result.readback.some(row => String(row.device_id) !== String(target.device_id)
-    || String(row.address_id) !== String(target.address_id) || row.role !== target.role))) throw new Error('Heartbeat 数据与实际接纳目标不匹配')
+    || String(row.address_id) !== String(target.address_id) || row.role !== target.role
+    || String(row.source_id) !== String(target.source_id) || String(row.generation_id) !== String(target.generation_id))))
+    throw new Error('Heartbeat 数据与实际接纳目标不匹配')
   nativeFacts.value = result.readback
-  setNativeCurrent()
-  if (nativeRuntimeSelection.value && result.readback.length) {
-    const targets = new Map(result.readback.map(row => {
-      const target = { device_id: row.device_id, address_id: row.address_id, role: row.role,
-        source_id: row.source_id, generation_id: row.generation_id }
-      return [[target.device_id, target.address_id, target.role, target.source_id, target.generation_id].join(':'), target]
-    }))
-    const requestedAt = performance.now()
-    const current = await getIntegerHeartbeatCurrent(scope, [...targets.values()], request.signal)
-    if (request.signal.aborted || !isCurrentNativeScope(scope)) return
-    const row = current.current[0]
-    const elapsedMs = Math.ceil(performance.now() - requestedAt)
-    setNativeCurrent(row?.fresh_for_ms == null ? row : { ...row, fresh_for_ms: Math.max(0, row.fresh_for_ms - elapsedMs) })
-  }
 }
-async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
+async function readNativeCurrent(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
+  const target = nativeStatus.value?.target
+  if (!nativeRuntimeSelection.value || !target) return
+  const { device_id, address_id, role, source_id, generation_id } = target
+  const requestedAt = performance.now()
+  const current = await getIntegerHeartbeatCurrent(scope, [{ device_id, address_id, role, source_id, generation_id }], request.signal)
+    .catch(cause => {
+      const { status } = apiErrorDetail(cause)
+      if ([401, 403, 409].includes(status) && !request.signal.aborted && isCurrentNativeScope(scope)) setNativeCurrent()
+      throw cause
+    })
+  if (request.signal.aborted || !isCurrentNativeScope(scope)) return
+  const row = current.current[0]
+  const elapsedMs = Math.ceil(performance.now() - requestedAt)
+  setNativeCurrent(row?.fresh_for_ms == null ? row : { ...row, fresh_for_ms: Math.max(0, row.fresh_for_ms - elapsedMs) })
+}
+async function readNativeWindowEvidence(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
   nativeFacts.value = []
-  try { await readNativeFacts(scope, request) }
-  catch (cause) {
-    if (!request.signal.aborted && isCurrentNativeScope(scope)) {
-      // The current Host status already proved terminal drain. Independent
-      // Facts readback may fail; do not turn terminal evidence into unknown.
-      nativeError.value = nativeErrorText(cause, 'readback')
-    }
+  const results = await Promise.allSettled([readNativeFacts(scope, request), readNativeCurrent(scope, request)])
+  const failed = results.find(result => result.status === 'rejected')
+  if (failed && !request.signal.aborted && isCurrentNativeScope(scope)) {
+    nativeError.value = nativeErrorText(failed.reason, 'readback')
   }
 }
 async function loadNativeTargets(append = false): Promise<void> {
@@ -393,7 +394,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
   if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = []; setNativeCurrent() }
   try {
     if (operation === 'readback') {
-      await readNativeCompletionFacts(scope, request)
+      await readNativeWindowEvidence(scope, request)
     } else {
       const result = operation === 'start'
         ? nativeRuntimeSelection.value
@@ -408,8 +409,13 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
         || result.target.role !== nativeSelectedAddress.value?.role || result.target.address !== nativeSelectedAddress.value?.address)) {
         throw new Error('Heartbeat 实际接纳目标与所选地址不匹配')
       }
+      const current = nativeCurrent.value
+      const { target } = result
+      if (current && (!target || current.role !== target.role || (['device_id', 'address_id', 'source_id', 'generation_id'] as const).some(
+        key => String(current[key]) !== String(target[key]),
+      ))) setNativeCurrent()
       nativeStatus.value = result; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !result.drained
-      if (result.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
+      if (result.state === 'COMPLETED' || (result.drained && target)) await readNativeWindowEvidence(scope, request)
       scheduleNativeStatus()
     }
   } catch (cause) {
@@ -462,7 +468,7 @@ async function initializeNative(): Promise<void> {
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     nativeStatus.value = status; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !status.drained
     if (status.runtime_selection_required === true) await loadNativeTargets()
-    if (status.state === 'COMPLETED') await readNativeCompletionFacts(scope, request)
+    if (status.state === 'COMPLETED' || (status.drained && status.target)) await readNativeWindowEvidence(scope, request)
     scheduleNativeStatus()
   } catch (cause) {
     if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {

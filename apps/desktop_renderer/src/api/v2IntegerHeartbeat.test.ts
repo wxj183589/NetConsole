@@ -97,6 +97,17 @@ it('sends exact Current selectors as strings and preserves sample freshness and 
   await expect(getIntegerHeartbeatCurrent(scope, [target])).rejects.toThrow('invalid Heartbeat Current fact')
 })
 
+it('requires the exact source generation on a runtime-selected Heartbeat window', async () => {
+  const { device_id, address_id, source_id, generation_id, role } = fact
+  const target = { device_id, address_id, source_id, generation_id, role, address: '192.0.2.1' }
+  const failedWindow = { ...status, state: 'FAILED', runtime_selection_required: true, runtime_admission: true, target }
+  const fetchMock = vi.fn(async () => json(failedWindow))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHeartbeatStatus(scope)).resolves.toMatchObject({ target })
+  fetchMock.mockResolvedValueOnce(json({ ...failedWindow, target: { ...target, generation_id: undefined } }))
+  await expect(getIntegerHeartbeatStatus(scope)).rejects.toThrow('Heartbeat')
+})
+
 const priorLaunchId = 'b'.repeat(32)
 const priorPage = {
   ...binding, prior_launch_id: priorLaunchId, items: [{ sequence: 1, projection: 'FACT', fact }],

@@ -107,7 +107,9 @@ class _HeartbeatProductOwner:
         selected = self._factory.slots[0] if self._runtime is not None and self._factory is not None else None
         return {
             **({"target": {"device_id": encode_id(selected.device_id), "address_id": encode_id(selected.address_id),
-                           "role": selected.role, "address": selected.target}} if selected is not None else {}),
+                           "role": selected.role, "address": selected.target,
+                           "source_id": encode_id(selected.source_id),
+                           "generation_id": encode_id(selected.generation_id)}} if selected is not None else {}),
             "run_id": encode_id(self._factory.run_id) if self._factory is not None else None, "state": state, "drained": drained,
             "drain_unconfirmed": not drained and state in {"FAILED", "DRAIN_UNCONFIRMED"},
             **({"runtime_selection_required": True, "runtime_admission": drained and self._runtime.local_source_state() == "READY"}

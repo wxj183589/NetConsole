@@ -21,7 +21,7 @@ export interface IntegerHeartbeatStatus extends Omit<IntegerHeartbeatBinding, 'r
   run_id: IntegerWireId | null
   runtime_selection_required?: boolean
   runtime_admission?: boolean
-  target?: { device_id: IntegerWireId; address_id: IntegerWireId; role: "PRIMARY" | "BACKUP"; address: string }
+  target?: IntegerHeartbeatCurrentTarget & { address: string }
   state: IntegerHeartbeatState
   drained: boolean
   drain_unconfirmed: boolean
@@ -230,7 +230,8 @@ async function requestStatus(
     || typeof result.drain_unconfirmed !== 'boolean' || (result.drained && result.drain_unconfirmed)
     || result.runtime_selection_required === true && (
       typeof result.runtime_admission !== 'boolean' || (result.run_id !== null && (!result.target
-        || !integerHeartbeatIdText(result.target.device_id) || !integerHeartbeatIdText(result.target.address_id)
+        || [result.target.device_id, result.target.address_id, result.target.source_id, result.target.generation_id]
+          .some(id => integerHeartbeatIdText(id) === null)
         || !['PRIMARY','BACKUP'].includes(result.target.role) || !result.target.address)))
   ) throw new Error('Host 返回的 Heartbeat 状态无效')
   return result
