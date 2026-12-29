@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
+from netconsole.backend import electron_integer_quick_ping as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_product_child as product
@@ -435,20 +436,30 @@ def test_product_start_discloses_only_exact_task_scope_and_witness_status(
     host, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
     assert host is not None and live is not None and host.quick_ping_history is not None
     expected = host.quick_ping_history.approval
-    cls = owner.IntegerQuickPingDesktopApplication
     calls = []
+    confirmations = iter([drained, True])
+    adapter = SimpleNamespace(
+        raw_records=0,
+        request_stop=lambda: True,
+        release_after_confirmed_exit=lambda: next(confirmations),
+        take_recovered_stop=lambda: None,
+    )
 
-    def fake_native_init(self, approval, *, completion_writer):
-        self._completion_writer = completion_writer
-        self._approval = approval if matching else replace(approval, launch_id="d" * 32)
+    def create_application():
+        application = host.quick_ping_application_factory()
+        if not matching:
+            application._approval = replace(application.approval, launch_id="d" * 32)
+        return application
 
     @contextmanager
     def static_only(_approved):
         yield SimpleNamespace(site_id=_SITE, active=lambda: True)
 
-    monkeypatch.setattr(cls, "__init__", fake_native_init)
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(desktop, "WindowsDesktopQuickPingAdapter", lambda _start, _slots: adapter)
     completion = PublishedQuickPingCompletion(expected.start.approved_admission, _LAUNCH, "a" * 64, 3)
-    monkeypatch.setattr(cls, "run_verified", lambda self: calls.append(self.approval) or completion)
+    monkeypatch.setattr(desktop.IntegerQuickPingDesktopApplication, "run_verified",
+                        lambda self: calls.append(self.approval) or completion)
     persisted = []
     def save(*args, **_kwargs):
         persisted.append(args[-1])
@@ -457,13 +468,11 @@ def test_product_start_discloses_only_exact_task_scope_and_witness_status(
         return witness_status == "PERSISTED"
 
     monkeypatch.setattr(owner, "persist_product_quick_ping_completion", save)
-    confirmations = iter([drained, True])
-    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: next(confirmations))
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
     token = "s" * 32
     with catalog.open_v2_persistent_catalog(
         live.catalog, session_token=token, launch_id=_LAUNCH, live_static_enrollment=live,
-        quick_ping_application_factory=host.quick_ping_application_factory, quick_ping_history=host.quick_ping_history,
+        quick_ping_application_factory=create_application, quick_ping_history=host.quick_ping_history,
     ) as app, TestClient(app) as client:
         result = client.post(
             "/api/v2/integer/quick-ping/start",
