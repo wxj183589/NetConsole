@@ -22,7 +22,8 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_closed_collection_raw, read_closed_collection_task, transition_collection_task,
+    read_closed_collection_raw, read_closed_collection_task, read_collection_history_task, read_collection_task,
+    transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
@@ -205,13 +206,24 @@ def test_stop_before_dispatch_or_failed_connection_never_issues_write(product_sa
     device, address = product_save.diagnose()
     owner = product_save.coordinator()
     exact, _ = _prepare(owner, device, address)
-    sent = product_save.connect()
+    admission = exact._drain_admission()
+    raw = product_save.site.directory / "raw" / "config_save_force" / f"session-{admission.session_id}"
     with open_catalog_collection_scheduler() as scheduler:
-        stopped = owner.cancel_exact_task(scheduler, exact.last_task_id, exact._drain_admission().session_id)
+        monkeypatch.setattr(save, "_open_direct", lambda *_a, **_kw: pytest.fail("undispatched stop opened a transport"))
+        stopped = owner.cancel_exact_task(scheduler, admission.task_id, admission.session_id)
         assert (stopped["state"], stopped["drain"]) == ("CANCELLED", "DRAINED")
+        assert owner.cancel_exact_task(scheduler, admission.task_id, admission.session_id) == stopped
+        with product_save.runtime.hold_site() as (site, _, __):
+            task = read_closed_collection_task(site, admission.task_id)
+            history = read_collection_history_task(site, admission.task_id)
+        assert task.session_id == history.session_id == admission.session_id
+        assert task.outcome == history.outcome == "CANCELLED"
+        assert task.completed_at_ns == history.observed_at_ns and history.raw_locator is None
+        assert {path.name: path.read_bytes() for path in raw.iterdir()} == {
+            "1.raw": b"", "1.receipt": b"", "2.raw": b"", "2.receipt": b"",
+        }
         with pytest.raises(PermissionError):
             owner.run_scheduled(scheduler, device, address, "b" * 32, lambda: True)
-        assert not sent
         _prepare(owner, device, address, request="c" * 32)
 
         def fail(*_a, **_kw):
@@ -220,7 +232,43 @@ def test_stop_before_dispatch_or_failed_connection_never_issues_write(product_sa
         monkeypatch.setattr(save, "_open_direct", fail)
         result = owner.run_scheduled(scheduler, device, address, "c" * 32, lambda: True)
     assert (result["outcome"], result["drain"]) == ("FAILED", "DRAINED")
-    assert result["raw_receipt_sha256"] is None and not sent
+    assert result["raw_receipt_sha256"] is None
+
+
+@pytest.mark.parametrize("filename", ["1.raw", "2.receipt"])
+@pytest.mark.parametrize("replacement", ["nonempty", "changed_id"])
+def test_stop_before_dispatch_preserves_changed_raw(product_save, monkeypatch, filename, replacement):
+    device, address = product_save.diagnose()
+    owner = product_save.coordinator()
+    exact, _ = _prepare(owner, device, address)
+    admission = exact._drain_admission()
+    raw = product_save.site.directory / "raw" / "config_save_force" / f"session-{admission.session_id}"
+    changed = raw / filename
+    if replacement == "nonempty":
+        changed.write_bytes(b"x")
+    else:
+        real_pin = diagnostic._pin_raw_object
+
+        def changed_identity(root, path, held, **options):
+            handle, file_id = real_pin(root, path, held, **options)
+            return handle, "0" * 32 if path == changed else file_id
+
+        monkeypatch.setattr(diagnostic, "_pin_raw_object", changed_identity)
+    original = changed.read_bytes()
+    monkeypatch.setattr(save, "_open_direct", lambda *_a, **_kw: pytest.fail("undispatched stop opened a transport"))
+
+    with open_catalog_collection_scheduler() as scheduler:
+        with pytest.raises(PermissionError, match="undispatched configuration Raw slots changed"):
+            owner.cancel_exact_task(scheduler, admission.task_id, admission.session_id)
+        assert exact.unattended_state == "DRAIN_UNCONFIRMED"
+        with pytest.raises(PermissionError):
+            owner.run_scheduled(scheduler, device, address, "b" * 32, lambda: True)
+    with product_save.runtime.hold_site() as (site, _, __):
+        assert read_collection_task(site, admission.task_id).state == "ADMITTED"
+        assert read_collection_history_task(site, admission.task_id) is None
+    assert changed.read_bytes() == original
+    with pytest.raises(PermissionError, match="earlier configuration save"):
+        owner.preview(device, address)
 
 
 @pytest.mark.parametrize("interrupted_state", ["ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "AFTER_SEND"])

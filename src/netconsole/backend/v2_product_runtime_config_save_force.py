@@ -61,6 +61,13 @@ class _SaveBinding:
     def locator(self, sequence):
         return f"{_RAW_DIRECTORY}/session-{self.admission.session_id}/{sequence}.raw"
 
+    @property
+    def unstarted_raw_slots(self):
+        return tuple(
+            (self.locator(sequence), raw_id, receipt_id)
+            for sequence, (raw_id, receipt_id) in enumerate(self.raw_pairs, 1)
+        )
+
 
 def _device_profile(site, target, kind):
     scope = {"device_id": target.device_id, "address_id": target.address_id}
