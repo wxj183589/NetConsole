@@ -69,6 +69,8 @@ def add_vehicle_device_address_assignment(site, *, vehicle_id: int, device_id: i
               AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
             (device_id, address_id, role, effective_from)).fetchone():
             raise BatchScopeChanged("MR address already has an assignment at this effective time")
+        if db.execute("SELECT 1 FROM vehicle_device_address_assignments LIMIT 1 OFFSET ?", (_MAX - 1,)).fetchone():
+            raise ValueError("rail base-data workspace limit exceeded")
         cursor = db.execute("""INSERT INTO vehicle_device_address_assignments
             (vehicle_id,device_id,address_id,role,effective_from,effective_until) VALUES (?,?,?,?,?,NULL)""",
             (vehicle_id, device_id, address_id, role, effective_from))

@@ -146,6 +146,53 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         assert (new_assignment["device_id"], new_assignment["address_id"]) == (target["device_id"], target["address_id"])
 
 
+def test_vehicle_assignment_capacity_rejects_before_committing(admitted, monkeypatch):  # noqa: F811
+    from netconsole.repositories import v2_persistent_rail_base_data as rail_base
+
+    monkeypatch.setattr(rail_base, "_MAX", 2)
+    owner = admitted.owner
+    def prepare(site):
+        vehicle = site.register_vehicle("Capacity Train")
+        device = site.register_device("Capacity MR", kind="mr")
+        with closing(site._open("static", writable=True)) as db, db:
+            _create_vehicle_assignment_schema(db)
+            address = db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)",
+                                 (device, "PRIMARY", "192.0.2.77")).lastrowid
+        return vehicle, device, address
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        vehicle, device, address = writer.mutate(prepare)
+    path = "/api/v2/integer/catalog/rail-base-data"
+    assignments = path + "/vehicle-assignments"
+    params = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    payload = {"vehicle_id": str(vehicle), "device_id": str(device), "address_id": str(address), "role": "PRIMARY"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        for day in (21, 22):
+            saved = client.post(assignments, params=params, headers=headers, json=payload | {
+                "effective_from": f"2026-12-{day}T00:00:00.000Z",
+            })
+            assert saved.status_code == 200, saved.text
+            closed = client.put(f"{assignments}/{saved.json()['assignment_id']}", params=params, headers=headers, json={
+                "expected_effective_until": None, "effective_until": f"2026-12-{day}T12:00:00.000Z",
+            })
+            assert closed.status_code == 200, closed.text
+        before = closed.json()["vehicle_assignments"]
+        assert len(before) == 2
+        overflow = client.post(assignments, params=params, headers=headers, json=payload | {
+            "effective_from": "2026-12-23T00:00:00.000Z",
+        })
+        current = client.get(path, params=params, headers=headers)
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        persisted = [row[0] for row in db.execute("SELECT assignment_id FROM vehicle_device_address_assignments ORDER BY assignment_id")]
+    assert (overflow.status_code, current.status_code, persisted) == (400, 200, [row["assignment_id"] for row in before])
+    assert "workspace limit exceeded" in overflow.json()["detail"]
+    assert current.json()["vehicle_assignments"] == before
+
+
 def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitted):  # noqa: F811
     owner = admitted.owner
     with owner.metadata_writer().open(runtime=owner) as writer:
