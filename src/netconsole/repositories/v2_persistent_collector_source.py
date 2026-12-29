@@ -320,6 +320,16 @@ def initialize_local_collector_binding(
     )
 
 
+def next_local_source_id(site) -> int:
+    """Read the next ordinary source ID without allocating or reusing one."""
+    with site.transaction_guard(), closing(site._open("static")) as db:
+        high_water, = db.execute(
+            """SELECT max(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='sources'),0),
+                          COALESCE((SELECT max(source_id) FROM sources),0))""",
+        ).fetchone()
+    return require_id(high_water + 1)
+
+
 def read_local_source_identity(site, source_id: int, generation_id: int, name: str) -> bool:
     """Exact local provenance check; no fallback to source count/name matching."""
     with site.transaction_guard(), closing(site._open("static")) as db:

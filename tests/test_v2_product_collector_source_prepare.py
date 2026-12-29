@@ -242,8 +242,8 @@ def test_cli_exact_scope_requires_interactive_register(monkeypatch, source_fixtu
     assert f.guard.exists() and "NETCONSOLE_V2_FIRST_COLLECTOR_SOURCE_REGISTERED" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins on isolated fixture")
-def test_native_operator_first_source_and_exclusive_guard(control_temp, monkeypatch):  # noqa: F811
+@pytest.fixture
+def native_first_source_site(control_temp, monkeypatch):  # noqa: F811
     from netconsole.core import runtime_environment
     from netconsole.core.runtime_mode import RuntimeMode
     from netconsole.storage.v2_persistent_bootstrap import (
@@ -309,13 +309,19 @@ def test_native_operator_first_source_and_exclusive_guard(control_temp, monkeypa
         "ready_marker_sha256": receipt.ready_marker_sha256,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     _acl(enrollment_path)
+    return operator, location, receipt, directory, stage_id, guard_id
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins on isolated fixture")
+def test_native_operator_first_source_and_exclusive_guard(native_first_source_site):
+    operator, _, receipt, _, stage_id, guard_id = native_first_source_site
     result = prepare.prepare_first_product_collector_source(
         operator, _REQUEST, review=lambda *_: None, confirm=lambda: True,
     )
     assert result.site_file_id == stage_id and result.guard_file_id == guard_id
     assert (result.source_id, result.generation_id) == (1, 1)
     enrollment = TrustedV2CatalogEnrollment(
-        root, 12, receipt.ready_marker_sha256, receipt.root_volume_id, receipt.root_file_id,
+        receipt.root, 12, receipt.ready_marker_sha256, receipt.root_volume_id, receipt.root_file_id,
         receipt.static_snapshot_sha256,
     )
     reservation = collector.ApprovedV2CollectorReservation(enrollment, guard_id)
@@ -324,3 +330,40 @@ def test_native_operator_first_source_and_exclusive_guard(control_temp, monkeypa
         with pytest.raises(OSError):
             with collector._reserve_persistent_v2_collector(reservation):
                 pytest.fail("competing collector admitted")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins on isolated fixture")
+def test_native_local_source_recovers_original_protected_intent_after_locked_commit(native_first_source_site, monkeypatch):
+    from netconsole.backend import v2_product_local_source as profile, v2_product_runtime_admission as runtime
+
+    _, location, receipt, directory, _, _ = native_first_source_site
+    selection = controls.ApprovedCatalogSelection(location, receipt.site_id)
+    owned = runtime.ProductRuntimeAdmission(selection, receipt, "a" * 32)
+    static = directory / "static.sqlite3"
+    before = {path: path.read_bytes() for path in directory.glob("*.sqlite3")}
+    begin = runtime.begin_profile
+    with closing(sqlite3.connect(static)) as reader:
+        def block_static_commit(*args):
+            file_id = begin(*args)
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT count(*) FROM sources").fetchone() == (0,)
+            return file_id
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "begin_profile", block_static_commit)
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                owned.register_local_source(11, 13)
+    assert {path: path.read_bytes() for path in before} == before
+    with profile.hold_profile(owned) as (_, __, pending, pending_file_id):
+        assert pending.state == "PENDING"
+        assert pending.expected_endpoint == ("PRIMARY", "192.0.2.1")
+    restarted = runtime.ProductRuntimeAdmission(selection, receipt, "b" * 32)
+    assert restarted.local_source_state() == "SETUP_REQUIRED"
+    restarted.register_local_source(11, 13)
+    assert restarted.local_source_state() == "READY"
+    with profile.hold_profile(restarted) as (_, __, committed, committed_file_id):
+        assert committed.state == "COMMITTED"
+        assert committed_file_id == pending_file_id
+        assert committed.expected_endpoint is None
+        assert (committed.source_id, committed.generation_id, committed.local_device_id) == (1, 1, 1)
+    assert all(path.read_bytes() == snapshot for path, snapshot in before.items() if path != static)

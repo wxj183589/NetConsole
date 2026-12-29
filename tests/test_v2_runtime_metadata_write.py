@@ -669,6 +669,109 @@ def test_primary_writer_uncertain_dependent_postcheck_blocks_exact_successor(adm
         admitted.admission()
 
 
+
+@pytest.mark.parametrize("failure", [
+    "static-locked", "publish-failed", "intent-replaced", "address-changed", "old-rollback", "old-publish",
+])
+def test_local_source_registration_recovers_only_exact_pending_intent(admitted, monkeypatch, failure):
+    import sqlite3
+
+    owner = admitted.owner
+    static = admitted.site.directory / "static.sqlite3"
+    profile = admitted.control / local_source.profile_filename(admitted.site.site_id)
+    with closing(admitted.site._open("static")) as db:
+        address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (admitted.device,)).fetchone()
+    before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+    begin = runtime.begin_profile
+    readers = []
+    payload = {"device_id": str(admitted.device), "address_id": str(address)}
+    url = "/api/v2/integer/runtime/local-source"
+    headers = {"x-netconsole-session": "a" * 32}
+
+    def open_catalog(admission):
+        return catalog.open_v2_persistent_catalog(
+            admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
+            runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment,
+        )
+
+    def register(client, admission, chosen=payload):
+        return client.post(url, params={"site_id": "8", "launch_id": admission.launch_id}, headers=headers, json=chosen)
+
+    def publish_intent_and_hold_reader(*args):
+        file_id = begin(*args)
+        reader = sqlite3.connect(static, check_same_thread=False)
+        readers.append(reader)
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM sources").fetchone() == (0,)
+        return file_id
+
+    def interrupt_publication(*_args):
+        raise PermissionError("synthetic protected intent publication interrupted")
+
+    database_committed = failure in {"publish-failed", "old-publish"}
+
+    monkeypatch.setattr(local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    with monkeypatch.context() as patch, open_catalog(owner) as app, TestClient(app) as client:
+        if database_committed:
+            patch.setattr(runtime, "finish_profile", interrupt_publication)
+        else:
+            patch.setattr(runtime, "begin_profile", publish_intent_and_hold_reader)
+        try:
+            failed = register(client, owner)
+            assert failed.status_code == 409, failed.text
+        finally:
+            for reader in readers:
+                reader.close()
+    pending = json.loads(profile.read_bytes())
+    assert pending["state"] == "PENDING"
+    assert pending["expected_endpoint"] == {"role": "PRIMARY", "address": "192.0.2.1"}
+    if database_committed:
+        assert static.read_bytes() != before[static]
+    else:
+        assert len(readers) == 1
+        assert {path: path.read_bytes() for path in before} == before
+
+    if failure in {"old-rollback", "old-publish"}:
+        pending.pop("expected_endpoint")
+        profile.write_bytes(json.dumps(pending, sort_keys=True, separators=(",", ":")).encode())
+    if failure == "address-changed":
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site: site.save_device(
+                "before", kind="switch", org_id=admitted.line, device_id=admitted.device,
+                primary_address="192.0.2.2", backup_address=None,
+            ))
+    unchanged_static = static.read_bytes()
+    restarted = runtime.ProductRuntimeAdmission(owner._selection, owner.static_receipt, "b" * 32)
+    with open_catalog(restarted) as app, TestClient(app) as client:
+        if failure in {"address-changed", "old-rollback"}:
+            assert restarted.local_source_state() == "BLOCKED"
+            assert register(client, restarted).status_code == 409
+            assert static.read_bytes() == unchanged_static
+            assert json.loads(profile.read_bytes()) == pending
+            return
+        assert restarted.local_source_state() == "SETUP_REQUIRED"
+        assert register(client, restarted, chosen=payload | {"address_id": "999"}).status_code == 409
+        if failure == "intent-replaced":
+            replacement = profile.with_suffix(".replacement")
+            replacement.write_bytes(profile.read_bytes())
+            replacement.replace(profile)
+            assert register(client, restarted).status_code == 409
+            assert restarted.local_source_state() == "BLOCKED"
+            assert static.read_bytes() == before[static]
+            assert json.loads(profile.read_bytes()) == pending
+            return
+        retried = register(client, restarted)
+        assert retried.status_code == 200, retried.text
+    committed = json.loads(profile.read_bytes())
+    assert committed.pop("state") == "COMMITTED"
+    assert committed == {key: value for key, value in pending.items() if key not in {"state", "expected_endpoint"}}
+    assert restarted.local_source_state() == "READY"
+    target = restarted.resolve_target(admitted.device, address)
+    assert (target.source_id, target.generation_id, target.local_device_id) == (
+        pending["source_id"], pending["generation_id"], pending["local_device_id"],
+    )
+    assert all(path.read_bytes() == snapshot for path, snapshot in before.items() if path != static)
+
 def test_ordinary_managed_device_creation_native_writer_receipt_and_registered_secondary(admitted,monkeypatch):
     owner=admitted.owner
     secondary, marker, roster, before=_registered_secondary(admitted,monkeypatch)
