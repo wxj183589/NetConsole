@@ -58,6 +58,56 @@ def active_management_address_filter(db) -> str:
             "WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)")
 
 
+def _require_drained_management_address_tasks(tasks, device_id: int, site_id: int) -> None:
+    from netconsole.repositories.v2_integer_foundation import (
+        DeviceEditConflict, _SCHEMA_VERSION, _verify_collection_schema, _verify_formal_quick_ping_schema,
+    )
+
+    if tasks.execute("PRAGMA main.journal_mode").fetchone() != ("delete",):
+        raise DeviceEditConflict("management address change requires rollback-format Tasks")
+    if tasks.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",) or tasks.execute(
+        "SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2",
+    ).fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
+        raise DeviceEditConflict("management address change requires exact rollback-format History")
+    _verify_collection_schema(tasks, "tasks")
+    _verify_collection_schema(tasks, "history", schema="history_db")
+    pending = tasks.execute(
+        """SELECT 1 FROM collection_admissions AS ca
+           LEFT JOIN tasks AS t ON t.task_id=ca.task_id
+           LEFT JOIN sessions AS s ON s.session_id=ca.session_id
+           LEFT JOIN history_db.collection_history_index AS h ON h.task_id=ca.task_id
+           WHERE ca.device_id=? AND (
+                t.state IS NULL OR t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED')
+                OR s.task_id IS NOT ca.task_id OR s.source_id IS NOT ca.source_id
+                OR s.generation_id IS NOT ca.generation_id OR ca.completed_at_ns IS NULL
+                OR ca.outcome IS NOT CASE t.state WHEN 'COMPLETED' THEN 'OBSERVED' ELSE t.state END
+                OR h.session_id IS NOT ca.session_id OR h.site_id IS NOT ? OR h.operation IS NOT ca.operation
+                OR h.source_id IS NOT ca.source_id OR h.generation_id IS NOT ca.generation_id
+                OR h.device_id IS NOT ca.device_id OR h.address_id IS NOT ca.address_id OR h.role IS NOT ca.role
+                OR h.observed_at_ns IS NOT ca.completed_at_ns OR h.outcome IS NOT ca.outcome
+                OR h.fact_count IS NOT ca.fact_count OR h.raw_locator IS NOT ca.raw_locator
+                OR h.raw_receipt_sha256 IS NOT ca.raw_receipt_sha256
+                OR h.raw_file_id IS NOT ca.raw_file_id OR h.receipt_file_id IS NOT ca.receipt_file_id
+           ) LIMIT 1""",
+        (device_id, site_id),
+    ).fetchone()
+    if pending is not None:
+        raise DeviceEditConflict("management address change requires confirmed collection drain for this device")
+    if tasks.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone() is None:
+        return
+    _verify_formal_quick_ping_schema(tasks, "tasks")
+    pending = tasks.execute(
+        """SELECT 1 FROM quick_ping_admissions AS a
+           LEFT JOIN sessions AS s USING(session_id) LEFT JOIN tasks AS t ON t.task_id=s.task_id
+           WHERE a.device_id=? AND (
+                t.state IS NULL OR t.state NOT IN ('COMPLETED','CANCELLED','PREPARATION_ABANDONED')
+           ) LIMIT 1""",
+        (device_id,),
+    ).fetchone()
+    if pending is not None:
+        raise DeviceEditConflict("management address change requires confirmed Quick Ping drain for this device")
+
+
 def change_switch_primary_address(
     site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
@@ -76,7 +126,12 @@ def change_switch_primary_address(
     if old_address == new_address:
         raise DeviceEditConflict("replacement management address must differ from the current primary")
 
-    with closing(site._open("static", writable=True)) as db, db:
+    with (
+        closing(site._open("tasks")) as tasks,
+        closing(site._open("history")),
+        closing(site._open("static", writable=True)) as db,
+        db,
+    ):
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch", 0):
             raise DeviceEditConflict("management address change requires an active switch")
@@ -87,6 +142,9 @@ def change_switch_primary_address(
             raise DeviceEditConflict("expected exact sole active primary management address")
         if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
             raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
+        tasks.execute("ATTACH DATABASE ? AS history_db", ((site.directory / "history.sqlite3").as_uri() + "?mode=ro",))
+        tasks.execute("BEGIN")
+        _require_drained_management_address_tasks(tasks, device_id, site.site_id)
         if not active_filter:
             if not allow_period_schema:
                 raise ManagementAddressPeriodSchemaRequired("first management address change requires an approved Static backup")
