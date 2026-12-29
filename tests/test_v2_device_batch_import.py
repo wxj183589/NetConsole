@@ -1041,6 +1041,76 @@ def test_native_update_preview_and_static_readback_keep_large_device_id_exact(ad
         ]
 
 
+@pytest.mark.parametrize("initial_fields", [
+    {"project_phase": "phase_1"},
+    {"project_phase": "phase_1", "work_scope_reason": "Unchanged commissioning scope"},
+])
+def test_import_rejects_stale_engineering_preview_without_partial_write(admitted, initial_fields):
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    catalog_path = "/api/v2/integer/catalog"
+    engineering_path = catalog_path + "/device-engineering-attributes/batch"
+    import_path = catalog_path + "/devices/batch-create"
+    payload = {
+        "text": ("名称\t类型\t主地址\t备用地址\t设备ID\t原主用地址\t建设阶段\t当前工作状态\t投运状态\n"
+                 "before\tswitch\t192.0.2.1\t\t\t\t三期\t\t\n"
+                 "New switch\tswitch\t192.0.2.53\t192.0.2.54\t\t\t\t\t\n"),
+        "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+        "write_mode": "UPSERT",
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def save_engineering(fields, revision):
+            reply = client.post(engineering_path, params=scope, headers=headers, json={
+                "items": [{"device_id": str(admitted.device), "expected_updated_at_ns": revision, "fields": fields}],
+            })
+            assert reply.status_code == 200, reply.text
+            item, = reply.json()["items"]
+            assert item["status"] == "SAVED"
+            return item["engineering_attributes"]
+
+        initial = save_engineering(initial_fields, None)
+        preview = client.post(import_path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert preview["errors"] == [] and preview["preview_digest"]
+        assert [row["action"] for row in preview["rows"]] == ["UPDATE", "CREATE"]
+        latest = save_engineering({"project_phase": "phase_2"}, initial["updated_at_ns"])
+        before = {file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")}
+        receipt = owner.static_receipt
+
+        rejected = client.post(import_path, params=scope, headers=headers,
+                               json=payload | {"preview_digest": preview["preview_digest"]})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["code"] == "DEVICE_IMPORT_REJECTED"
+        assert owner.static_receipt == receipt
+        assert all(file.read_bytes() == data for file, data in before.items())
+        inventory = client.get(catalog_path + "/devices", params={"site_id": 8, "inventory": "true"}, headers=headers)
+        device, = inventory.json()["items"]
+        assert device["device_id"] == admitted.device and device["engineering_attributes"] == latest
+
+        refreshed = client.post(import_path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert refreshed["errors"] == [] and refreshed["preview_digest"] != preview["preview_digest"]
+        assert refreshed["rows"] == preview["rows"]
+        applied = client.post(import_path, params=scope, headers=headers,
+                              json=payload | {"preview_digest": refreshed["preview_digest"]})
+        assert applied.status_code == 200, applied.text
+        updated, created = applied.json()["rows"]
+        assert updated["device_id"] == admitted.device
+        assert updated["engineering_attributes"]["project_phase"] == "phase_3"
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT project_phase FROM device_engineering_attributes WHERE device_id=?",
+                          (admitted.device,)).fetchone() == ("phase_3",)
+        assert db.execute("SELECT device_id,address_id,role,address FROM management_addresses ORDER BY address_id").fetchall() == [
+            (admitted.device, 1, "PRIMARY", "192.0.2.1"),
+            (created["device_id"], 2, "PRIMARY", "192.0.2.53"),
+            (created["device_id"], 3, "BACKUP", "192.0.2.54"),
+        ]
+
+
 def test_device_import_readback_rejects_organization_mismatch(admitted):
     from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
     from netconsole.repositories.v2_persistent_device_import import (
