@@ -341,6 +341,89 @@ it.each([
   } finally { wrapper.unmount() }
 })
 
+it.each([
+  ['ac', 'AC_FIT_AP_RESOURCES'], ['ac', 'AC_MESH_LINK'], ['mr', 'MR_MESH_LINK'], ['fit_ap', 'FIT_AP_OPTICAL'],
+])('reads retained %s %s archive evidence from the admitted runtime', async (kind, operation) => {
+  const archived = { ...row, kind, retired: true }
+  m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1,
+    profile: 'persistent-readonly', status: 'ready', enrolled_history_read: true })
+  m.inventory.mockResolvedValue({ ...scope, items: [archived], next_cursor: null, has_more: false })
+  m.detail.mockResolvedValue({ ...scope, device: archived, controller_id: null, controller_name: null,
+    addresses: { items: addresses, next_cursor: null, has_more: false },
+    ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
+  })
+  m.taskRequest.mockResolvedValue({ ...scope, unknown_time_count: 0, next_cursor: null, items: [
+    { ...persistedLldp, task_id: '9007199254740999', session_id: 10, operation,
+      state: 'ADMITTED', outcome: null, completed_at_ns: null, fact_count: null, raw_receipt_sha256: null },
+    { ...persistedLldp, operation },
+  ] })
+  m.persistedRaw.mockResolvedValue(new TextEncoder().encode('经核验的历史采集原文'))
+  m.download.mockResolvedValue({ status: 'saved' })
+  const wrapper = await render()
+  try {
+    await button(wrapper, '查看').trigger('click')
+    await flushPromises()
+    await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+    await wrapper.get('select[aria-label="档案观测类型"]').setValue(operation)
+    await button(wrapper, '读取采集档案').trigger('click')
+    await flushPromises()
+
+    expect(m.taskRequest).toHaveBeenCalledOnce()
+    const [path, options] = m.taskRequest.mock.lastCall!
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/tasks/history')
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
+      device_id: device, address_id: backup, operation, role: 'BACKUP' })
+    expect(options.signal).toBeInstanceOf(AbortSignal)
+    const [unknown, observed] = wrapper.get('[data-testid="archive-history-records"]').findAll('li')
+    expect(unknown!.text()).toContain('已接纳')
+    expect(unknown!.find('button').exists()).toBe(false)
+    expect(observed!.text()).toContain('已发布 · 事实 2 条')
+
+    await button(wrapper, '查看原始证据').trigger('click')
+    await flushPromises()
+    expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: site, launchId: launch }, task,
+      String(persistedLldp.session_id), digest, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('经核验的历史采集原文')
+    await button(wrapper, '保存完整 Raw').trigger('click')
+    await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+      query: { site_id: site, requested_launch_id: launch, session_id: String(persistedLldp.session_id), receipt_sha256: digest },
+    }))
+    expect(m.history).not.toHaveBeenCalled()
+    expect(m.raw).not.toHaveBeenCalled()
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
+})
+
+it('reads AC collection evidence when the archive is opened through a read-only catalog', async () => {
+  const ac = { ...row, kind: 'ac' }
+  const operation = 'AC_FIT_AP_RESOURCES'
+  m.inventory.mockResolvedValue({ ...scope, items: [ac], next_cursor: null, has_more: false })
+  m.detail.mockResolvedValue({ ...scope, device: ac, controller_id: null, controller_name: null,
+    addresses: { items: addresses, next_cursor: null, has_more: false },
+    ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
+  })
+  m.history.mockResolvedValue({ ...scope, device_id: device, address_id: backup, operation,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, operation }] })
+  const wrapper = await render()
+  try {
+    await button(wrapper, '查看').trigger('click')
+    await flushPromises()
+    await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+    await wrapper.get('select[aria-label="档案观测类型"]').setValue(operation)
+    await button(wrapper, '读取采集档案').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="archive-history-records"]').text()).toContain('已发布 · 事实 2 条')
+    await button(wrapper, '查看原始证据').trigger('click')
+    await flushPromises()
+    expect(m.raw).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ siteId: site, launchId: launch }),
+      task, digest, expect.any(AbortSignal))
+    expect(m.taskRequest).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
 it('opens and verifies History with numeric IDs from the product backend', async () => {
   const numericDevice = { ...row, device_id: 15 }
   const numericAddresses = addresses.map((address, index) => ({ ...address, address_id: 16 + index }))

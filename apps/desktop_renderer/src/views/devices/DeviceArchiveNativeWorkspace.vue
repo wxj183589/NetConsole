@@ -22,7 +22,7 @@ import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2Persist
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readPersistedTaskHistory, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean;fitApControllerReplaceEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; enrolledHistoryRead?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean;fitApControllerReplaceEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -222,6 +222,10 @@ async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
 
 function usesPersistedArchiveHistory(operation: V2CollectionHistoryOperation) {
   return operation === 'SWITCH_LLDP' || operation === 'SWITCH_PORT_INVENTORY' || operation === 'DEVICE_DIAGNOSTIC'
+    || props.enrolledHistoryRead && (
+      operation === 'AC_FIT_AP_RESOURCES' || operation === 'AC_MESH_LINK'
+      || operation === 'MR_MESH_LINK' || operation === 'FIT_AP_OPTICAL'
+    )
 }
 
 async function loadHistory(nextPage = false) {
@@ -398,7 +402,7 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
               <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
             </dl></section>
-            <PeerSourceEnrollmentPanel v-if="peerSourceEnabled && !detail.device.retired && !detail.addresses.has_more"
+            <PeerSourceEnrollmentPanel v-if="enrolledHistoryRead && !detail.device.retired && !detail.addresses.has_more"
               :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)"
               :name="detail.device.name" :kind="detail.device.kind" :addresses="detail.addresses.items" />
             <section aria-label="设备档案基础资料"><h3>基础档案资料</h3>
