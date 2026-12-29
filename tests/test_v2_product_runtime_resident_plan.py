@@ -617,7 +617,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
     "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
     "local-revoke-failure", "local-revoke-uncertain",
     "closed-stop-quick-ping", "closed-stop-heartbeat", "closed-stop-mixed", "closed-stop-wrong-owner",
-    "closed-stop-active-mixed", "closed-stop-saved-read-failure",
+    "closed-stop-active-mixed", "closed-stop-saved-read-failure", "closed-stop-journal-read-failure",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
@@ -673,7 +673,8 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     closed_stop = recovery_case.startswith("closed-stop-")
     wrong_owner = recovery_case == "closed-stop-wrong-owner"
     saved_read_failure = recovery_case == "closed-stop-saved-read-failure"
-    active_stop = saved_read_failure or recovery_case == "closed-stop-active-mixed"
+    journal_read_failure = recovery_case == "closed-stop-journal-read-failure"
+    active_stop = saved_read_failure or journal_read_failure or recovery_case == "closed-stop-active-mixed"
     runtime_successor = recovery_case == "closed-stop-mixed"
     owned, leaf, control, _pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True, channel_busy=channel_busy,
@@ -903,6 +904,16 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 return plan_reviewed(*args, **kwargs)
 
             monkeypatch.setattr(plan_review, "reviewed_unattended_plan", reject_first_saved_read)
+        elif journal_read_failure:
+            journal_read = stopped.read_resident_plan_intent
+            journal_unavailable = True
+
+            def reject_unavailable_journal():
+                if journal_unavailable:
+                    raise OSError("isolated resident plan journal read failure")
+                return journal_read()
+
+            monkeypatch.setattr(stopped, "read_resident_plan_intent", reject_unavailable_journal)
         elif active_stop:
             def reject_changed_probe(device_id, address_id):
                 raise PermissionError("synthetic preflight refusal for the saved probe target")
@@ -916,6 +927,29 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             assert observed.status_code == 200, observed.text
             assert observed.json()["cycle"]["rounds_started"] == 0
             stop_path = base + "unattended/stop"
+            if journal_read_failure:
+                assert "RESIDENT_UNATTENDED_RECOVERY_BLOCKED" in caplog.text
+                assert observed.json()["cycle"]["fault"] == "RESIDENT_JOURNAL_READ_UNCONFIRMED"
+                assert observed.json()["aggregate_start_available"] is False
+                for _ in range(2):
+                    pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                    assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                assert journal_read() == first_intent
+                status = stopped_client.get(base + "unattended/status", params=stopped_scope, headers=headers)
+                assert status.status_code == 200 and status.json()["state"] == "DRAIN_PENDING", status.text
+                assert status.json()["terminal_for_launch"] is True
+                assert status.json()["aggregate_start_available"] is False
+                journal_unavailable = False
+                journal_files = sorted(control.glob(f"unattended-resident-plan-{stopped.enrollment.site_id}-*.json"))
+                active_event = journal_files[-1]
+                active_bytes = active_event.read_bytes()
+                active_event.write_bytes(resident._canonical(dict(json.loads(active_bytes), launch_id=refused.launch_id)))
+                try:
+                    pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                    assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                    assert sorted(control.glob(f"unattended-resident-plan-{stopped.enrollment.site_id}-*.json")) == journal_files
+                finally:
+                    active_event.write_bytes(active_bytes)
             if saved_read_failure:
                 assert len(startup_reads) == 1
                 configured = stopped_client.get(plan_route, params=stopped_scope, headers=headers)
@@ -967,6 +1001,28 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 # revoke the original collector without the original close.
                 parked = closed.rename(control / "original-probe-close-parked.proof")
                 try:
+                    if journal_read_failure:
+                        save_event = stopped.append_resident_plan_event
+
+                        def lose_stop_publication_readback(action, **kwargs):
+                            save_event(action, **kwargs)
+                            assert action == "STOP_REQUESTED"
+                            raise OSError("isolated resident stop publication readback failure")
+
+                        with monkeypatch.context() as ambiguous_stop:
+                            ambiguous_stop.setattr(stopped, "append_resident_plan_event", lose_stop_publication_readback)
+                            pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                        assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                        stop_event = sorted(control.glob(f"unattended-resident-plan-{stopped.enrollment.site_id}-*.json"))[-1]
+                        stop_bytes = stop_event.read_bytes()
+                        stop_event.write_bytes(resident._canonical(dict(json.loads(stop_bytes), launch_id=refused.launch_id)))
+                        try:
+                            assert journal_read().launch_id == refused.launch_id
+                            pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                            assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                            assert journal_read().launch_id == refused.launch_id
+                        finally:
+                            stop_event.write_bytes(stop_bytes)
                     pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
                     assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
                     pending_stop = stopped.read_resident_plan_intent()
@@ -978,6 +1034,15 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                     assert stopped.read_resident_plan_intent() == pending_stop
                 finally:
                     parked.rename(closed)
+                if journal_read_failure:
+                    proof = closed.read_bytes()
+                    closed.write_bytes(native._canonical(dict(json.loads(proof), consumed_sha256="0" * 64)))
+                    try:
+                        pending = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                        assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                        assert stopped.read_resident_plan_intent() == pending_stop
+                    finally:
+                        closed.write_bytes(proof)
 
             should_revoke = closed_stop and not wrong_owner
             expected_status, expected_state = (200, "DRAINED") if should_revoke else (202, "DRAIN_PENDING")
@@ -1001,15 +1066,34 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
                 assert events[-1]["launch_id"] == stopped.launch_id
                 assert events[-1]["previous_sha256"] == pending_stop.record_sha256
-        if saved_read_failure:
+        if saved_read_failure or journal_read_failure:
             reopened = ProductRuntimeAdmission(stopped._selection, stopped.static_receipt, "d" * 32)
             reopened_scope = base_scope | {"launch_id": reopened.launch_id}
+            if journal_read_failure:
+                read_empty_journal = reopened.read_resident_plan_intent
+                first_read = True
+
+                def fail_until_empty_read():
+                    nonlocal first_read
+                    if first_read:
+                        first_read = False
+                        raise OSError("isolated revoked resident plan journal read failure")
+                    return read_empty_journal()
+
+                monkeypatch.setattr(reopened, "read_resident_plan_intent", fail_until_empty_read)
             with catalog.open_v2_persistent_catalog(
                 reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
                 runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
             ) as reopened_app, TestClient(reopened_app) as reopened_client:
                 status = reopened_client.get(base + "unattended/status", params=reopened_scope, headers=headers)
                 assert status.status_code == 200, status.text
+                if journal_read_failure:
+                    assert status.json()["cycle"]["fault"] == "RESIDENT_JOURNAL_READ_UNCONFIRMED"
+                    no_intent_stop = reopened_client.post(stop_path, params=reopened_scope, headers=headers)
+                    assert no_intent_stop.status_code == 200 and no_intent_stop.json()["state"] == "DRAINED", no_intent_stop.text
+                    assert reopened_client.post(stop_path, params=reopened_scope, headers=headers).status_code == 200
+                    status = reopened_client.get(base + "unattended/status", params=reopened_scope, headers=headers)
+                    assert sorted(control.glob(f"unattended-resident-plan-{reopened.enrollment.site_id}-*.json")) == event_files
                 assert status.json()["cycle"]["state"] == "IDLE"
                 assert reopened.read_resident_plan_intent() is None
                 assert len(actual_runs) == start_count and probe_evidence() == original_evidence

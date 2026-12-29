@@ -144,7 +144,11 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(admission_module, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(profile, "_protected_profile", protected)
     monkeypatch.setattr(profile, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
-    from netconsole.backend import v2_product_site_ssh_relay as site_relay
+    from netconsole.backend import (
+        v2_product_runtime_resident_plan as resident_plan,
+        v2_product_site_ssh_relay as site_relay,
+    )
+    monkeypatch.setattr(resident_plan, "_protected_profile", protected)
     monkeypatch.setattr(site_relay, "_protected_profile", protected)
     monkeypatch.setattr(site_relay, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(optical, "pin_persistent_windows_root", root_pin)

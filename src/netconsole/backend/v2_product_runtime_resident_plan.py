@@ -58,6 +58,7 @@ class ResidentPlanIntent:
     mr_cycle: dict | None = None
     switch_cycle_id: str | None = None
     switch_syslog_run_id: int | None = None
+    previous_sha256: str | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
@@ -255,7 +256,8 @@ def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
     return ResidentPlanIntent(record["action"], record["sequence"], record["plan"], record["plan_digest"],
                               record["syslog_revision"], record["source_id"], record["generation_id"],
                               record["launch_id"], sha256(_canonical(record)).hexdigest(),
-                              record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), record.get(_SWITCH_SYSLOG_RUN_ID))
+                              record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), record.get(_SWITCH_SYSLOG_RUN_ID),
+                              previous_sha256=record["previous_sha256"])
 
 
 def _require_retired_close(runtime, control, held, launch_id):
@@ -461,4 +463,5 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             if final_id != staged_file_id or actual != raw:
                 raise PermissionError("resident plan event publication readback differs")
     return ResidentPlanIntent(action, event["sequence"], plan, digest, syslog_revision, source_id, generation_id,
-                              runtime.launch_id, sha256(raw).hexdigest(), binding, switch_cycle_id, switch_syslog_run_id)
+                              runtime.launch_id, sha256(raw).hexdigest(), binding, switch_cycle_id, switch_syslog_run_id,
+                              previous_sha256=event["previous_sha256"])
