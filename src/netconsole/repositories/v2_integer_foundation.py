@@ -16,7 +16,8 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
-    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
+    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
@@ -1538,6 +1539,28 @@ _FIT_AP_ASSIGNMENT_PERIOD_DDL = """CREATE TABLE fit_ap_assignment_periods (
 _STATIC_FIT_AP_ASSIGNMENT_PROJECTION = (
     ("fit_ap_assignment_periods", ("fit_ap_id", "assignment_period"), (0, 1)),
 )
+_FIT_AP_SEGMENT_PERIOD_DDL = """CREATE TABLE fit_ap_segment_assignment_periods (
+    period_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(period_id > 0),
+    fit_ap_id INTEGER NOT NULL REFERENCES devices(device_id),
+    segment_id INTEGER NOT NULL REFERENCES rail_segments(segment_id),
+    effective_from TEXT NOT NULL CHECK(length(effective_from)=24 AND substr(effective_from,24,1)='Z'),
+    effective_until TEXT CHECK(effective_until IS NULL OR (length(effective_until)=24
+        AND substr(effective_until,24,1)='Z' AND effective_until>effective_from)),
+    UNIQUE(fit_ap_id,segment_id,effective_from)
+) STRICT"""
+_STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION = (
+    ("fit_ap_segment_assignment_periods", ("period_id", "fit_ap_id", "segment_id", "effective_from", "effective_until"), (0, 1, 2)),
+)
+
+
+def fit_ap_segment_period_schema_present(db: sqlite3.Connection) -> bool:
+    table = "fit_ap_segment_assignment_periods"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone() is None:
+        return False
+    _verify_exact_table(db, table, _FIT_AP_SEGMENT_PERIOD_DDL, "Static FIT-AP segment periods")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (table,)).fetchone():
+        raise ValueError("Static FIT-AP segment period schema contains unexpected indexes")
+    return True
 
 
 def _fit_ap_assignment_schema_present(db: sqlite3.Connection) -> bool:
@@ -1815,6 +1838,11 @@ class IntegerSite:
             if _switch_plan_schema_present(db):
                 schema = SWITCH_UNATTENDED_SNAPSHOT_SCHEMA
                 projections += _STATIC_UNATTENDED_SWITCH_PROJECTION
+            if fit_ap_segment_period_schema_present(db):
+                if not include_rail:
+                    raise ValueError("Static FIT-AP segment periods require the rail snapshot scope")
+                schema = FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA
+                projections += _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2687,6 +2715,8 @@ def _build_integer_site(
                     connection.execute(DEVICE_REPLACEMENTS_DDL)
                 if "fit_ap_assignment_periods" in snapshot.records:
                     connection.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
+                if "fit_ap_segment_assignment_periods" in snapshot.records:
+                    connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
@@ -2711,6 +2741,7 @@ def _build_integer_site(
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                     + DEVICE_REPLACEMENT_PROJECTIONS
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
+                    + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

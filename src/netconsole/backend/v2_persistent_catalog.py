@@ -1326,8 +1326,8 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False):
-            if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement) and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False):
+            if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement or fit_ap_segment_periods) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1336,6 +1336,7 @@ def open_v2_persistent_catalog(
                         return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
                                               unattended_plan=unattended_plan, device_engineering=device_engineering,
                                               device_replacement=device_replacement,
+                                              **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -1382,7 +1383,8 @@ def open_v2_persistent_catalog(
                 raise HTTPException(422,"explicit registered AP and segment required",headers=_NO_STORE)
             try:
                 device_id,segment_id=_optional_id(payload["device_id"]),_optional_id(payload["segment_id"])
-                created=mutate(writer,lambda current:add_rail_placement(current,device_id,segment_id))
+                created=mutate(writer, lambda current, **options: add_rail_placement(current, device_id, segment_id, **options),
+                               fit_ap_segment_periods=True)
                 with runtime_metadata.hold_site() as (current,_,__):
                     data=read_rail_placements(current)
                 if {"device_id":encode_id(device_id),"segment_id":encode_id(segment_id)} not in data["placements"]:
@@ -1405,7 +1407,8 @@ def open_v2_persistent_catalog(
                 old_segment=_optional_id(payload["expected_segment_id"])
                 new_device=_optional_id(payload["replacement_device_id"])
                 new_segment=_optional_id(payload["replacement_segment_id"])
-                mutate(writer,lambda current:replace_rail_placement(current,old_device,old_segment,new_device,new_segment))
+                mutate(writer, lambda current, **options: replace_rail_placement(
+                    current, old_device, old_segment, new_device, new_segment, **options), fit_ap_segment_periods=True)
                 with runtime_metadata.hold_site() as (current,_,__):
                     data=read_rail_placements(current)
                 old_pair={"device_id":encode_id(old_device),"segment_id":encode_id(old_segment)}
@@ -1496,7 +1499,8 @@ def open_v2_persistent_catalog(
                 if preview:
                     with runtime_metadata.hold_site() as (current,_,__):result=preview_rail_import(current,text)
                 else:
-                    rows=mutate(writer,lambda current:create_rail_import(current,text,digest))
+                    rows=mutate(writer, lambda current, **options: create_rail_import(current, text, digest, **options),
+                                fit_ap_segment_periods=True)
                     with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_rail_import(current,rows)}
             except RailImportRejected as exc:
                 raise HTTPException(409,detail={"code":"RAIL_IMPORT_REJECTED","message":"工程关联未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None

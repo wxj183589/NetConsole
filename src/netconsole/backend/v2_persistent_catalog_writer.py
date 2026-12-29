@@ -19,6 +19,8 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment, _ADDITIVE_MARKER, _ready_marker, _no_live_journals, _rollback_header,
 )
 from netconsole.repositories.v2_persistent_device_replacement import replacement_schema_present
+from netconsole.repositories.v2_integer_foundation import fit_ap_segment_period_schema_present
+from netconsole.repositories.v2_persistent_rail_placement import FitApSegmentPeriodSchemaRequired
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _parse, _protected_profile,
 )
@@ -339,9 +341,9 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False):
+    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if (not callable(operation) or any(type(flag) is not bool for flag in (device_metadata, managed_transfer, organization_retirement, unattended_plan, unattended_ac_plan, unattended_switch_plan, device_engineering, device_replacement))
+        if (not callable(operation) or any(type(flag) is not bool for flag in (device_metadata, managed_transfer, organization_retirement, unattended_plan, unattended_ac_plan, unattended_switch_plan, device_engineering, device_replacement, fit_ap_segment_periods))
                 or (unattended_ac_plan or unattended_switch_plan) and not unattended_plan):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
@@ -373,6 +375,7 @@ class PersistentCatalogWriteSession:
                 engineering_before = self._engineering_extension_present()
                 with closing(self.site._open("static")) as db:
                     replacement_before = replacement_schema_present(db)
+                    segment_periods_before = fit_ap_segment_period_schema_present(db)
                 new_extensions = [
                     name for requested, present, name in (
                         (unattended_plan, plan_before[0], "unattended-plan"),
@@ -391,8 +394,16 @@ class PersistentCatalogWriteSession:
                 if device_replacement and not replacement_before:
                     self._backup_before_device_metadata(marker_raw, receipt_raw, extension="device-replacement")
                 committed = False
+                segment_period_schema_approved = False
                 try:
-                    result = operation(self.site)
+                    try:
+                        result = operation(self.site)
+                    except FitApSegmentPeriodSchemaRequired:
+                        if not fit_ap_segment_periods or segment_periods_before:
+                            raise
+                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-segment-periods")
+                        segment_period_schema_approved = True
+                        result = operation(self.site, allow_period_schema=True)
                     committed = True
                     if not metadata_before and self._metadata_extension_present() and not (device_metadata or organization_retirement):
                         raise PermissionError("unapproved Static device metadata extension publication")
@@ -409,15 +420,18 @@ class PersistentCatalogWriteSession:
                         raise PermissionError("unapproved Static device engineering extension publication")
                     with closing(self.site._open("static")) as db:
                         replacement_after = replacement_schema_present(db)
+                        segment_periods_after = fit_ap_segment_period_schema_present(db)
                     if (replacement_before and not replacement_after
                             or not replacement_before and replacement_after and not device_replacement):
                         raise PermissionError("unapproved Static device replacement extension change")
+                    if segment_periods_before != segment_periods_after and (not segment_periods_after or not segment_period_schema_approved):
+                        raise PermissionError("unapproved Static FIT-AP segment period extension change")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
-                    if (device_metadata or managed_transfer or organization_retirement or unattended_plan or device_engineering or device_replacement) and not committed:
+                    if (device_metadata or managed_transfer or organization_retirement or unattended_plan or device_engineering or device_replacement or fit_ap_segment_periods) and not committed:
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:
