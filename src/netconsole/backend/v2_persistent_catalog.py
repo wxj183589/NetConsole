@@ -3923,6 +3923,7 @@ def open_v2_persistent_catalog(
             ac_cycle_owner = object() if ac_targets else None
             ac_cycle_started = False
             switch_cycle = None
+            retained = None
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
@@ -4051,7 +4052,8 @@ def open_v2_persistent_catalog(
                 if syslog_revision is not None:
                     with syslog_lock:
                         if syslog_application is not None and not syslog_application.shutdown_resources_released:
-                            if (not (targets or heartbeat is not None or heartbeat_targets or ac_targets or switch_targets)
+                            if (not (targets or heartbeat is not None or heartbeat_targets
+                                     or mesh_targets or ac_targets or switch_targets)
                                     or verified_live_syslog(syslog_application) is None):
                                 raise HTTPException(409, "Syslog owner is already admitted or unconfirmed", headers=_NO_STORE)
                             retained_instance,retained_scope=syslog_application,syslog_application.current_scope
@@ -4067,6 +4069,22 @@ def open_v2_persistent_catalog(
                         raise HTTPException(403, "unattended selected target unavailable", headers=_NO_STORE) from None
                     except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                         raise HTTPException(409, "unattended selected configuration unavailable", headers=_NO_STORE) from None
+
+                # Bind the verified listener before publishing any cycle admission.
+                with syslog_lock:
+                    cycle_syslog_scope = None
+                    cycle_syslog_external = False
+                    if retained_scope is not None:
+                        if (syslog_application is retained_instance and syslog_application.current_scope == retained_scope
+                                and not syslog_stopping.is_set() and not quick_ping_stopping.is_set()):
+                            retained = verified_live_syslog(syslog_application)
+                        if retained is None:
+                            raise HTTPException(409, "existing Syslog owner changed before resuming selected finite capture", headers=_NO_STORE)
+                        if period is not None and heartbeat is None:
+                            if ground_syslog_scope == (retained_instance, retained_scope):
+                                cycle_syslog_scope = ground_syslog_scope
+                            else:
+                                cycle_syslog_external = True
 
                 with live_targets_lock:
                     if quick_ping_stopping.is_set() or not site.active():
@@ -4122,22 +4140,8 @@ def open_v2_persistent_catalog(
                     except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                         results.append({"owner": name, "status": "UNCONFIRMED"})
 
-                with syslog_lock:
-                    cycle_syslog_scope=None
-                    cycle_syslog_external=False
-
-                if retained_scope is not None:
-                    with syslog_lock:
-                        retained=(verified_live_syslog(syslog_application)
-                                  if syslog_application is retained_instance and syslog_application.current_scope==retained_scope
-                                  and not syslog_stopping.is_set() and not quick_ping_stopping.is_set() else None)
-                        if retained is None:
-                            raise HTTPException(409,"existing Syslog owner changed before resuming selected finite capture",headers=_NO_STORE)
-                        if period is not None and heartbeat is None:
-                            if ground_syslog_scope == (retained_instance,retained_scope):
-                                cycle_syslog_scope=ground_syslog_scope
-                            else:cycle_syslog_external=True
-                        results.append({"owner":"syslog","status":retained})
+                if retained is not None:
+                    results.append({"owner": "syslog", "status": retained})
 
                 def start_saved_syslog():
                     nonlocal ground_syslog_scope,cycle_syslog_scope,ground_syslog_archive_confirmed,ground_syslog_stop_requested
@@ -4556,6 +4560,10 @@ def open_v2_persistent_catalog(
                 return results
             finally:
                 try:
+                    if retained is not None and not unattended_cycles.reserved:
+                        with syslog_lock:
+                            cycle_syslog_scope = None
+                            cycle_syslog_external = False
                     if aggregate_ac_cycle_owner is not None and not ac_cycle_started:
                         with quick_ping_scope_lock:
                             runtime_ac_resources.batch.release_cycle(aggregate_ac_cycle_owner)
