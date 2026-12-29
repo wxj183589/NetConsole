@@ -456,7 +456,10 @@ def read_ac_switch_over_report(site, task_id: int, session_id: int, receipt_sha2
     return {**report, "status": "observed" if complete else "partial", "records": records}, item, payload
 
 
-def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str, address: str) -> dict:
+def read_ac_connection_observation(
+    site, snapshot: dict, *, mac: str, role: str, address: str,
+    verify_raw: Callable[[CollectionHistoryItem, bytes], None] | None = None,
+) -> dict:
     """Project one connection-record observation from its exact immutable AC snapshot."""
     from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
     from netconsole.core.ap_identity.normalizers import normalize_mac_key
@@ -471,6 +474,8 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
 
     try:
         item, payload, capture = verify_ac_resource_history_snapshot(site, snapshot)
+        if verify_raw is not None:
+            verify_raw(item, payload)
     except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
         return unavailable("RAW_EVIDENCE_UNAVAILABLE")
 

@@ -164,6 +164,23 @@ def read_capture_fit_ap_identity_periods(outputs: dict[str, str]) -> dict[str, t
     return evidence
 
 
+def read_observed_fit_ap_assignments(
+    outputs: dict[str, str], inventory: list[dict],
+) -> dict[int, tuple[int, int]]:
+    """Bind the original assignment evidence to unique APIDs and inventory serials."""
+    assignments = read_capture_fit_ap_identity_periods(outputs)
+    if not assignments:
+        return {}
+    apids = [_apid(row.get("apid")) for row in inventory]
+    serials = [fit_ap_serial_fingerprint(row.get("serial_number")) for row in inventory]
+    apid_counts, serial_counts = Counter(apids), Counter(serials)
+    return {
+        apid: assignments[serial]
+        for apid, serial in zip(apids, serials)
+        if apid is not None and apid_counts[apid] == 1 and serial_counts[serial] == 1 and serial in assignments
+    }
+
+
 def derive_unauthenticated_ap_report(payload: bytes) -> dict:
     """Read-only projection of the same exact native Raw. No Static admission."""
     outputs = json.loads(payload)
