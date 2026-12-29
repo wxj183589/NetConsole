@@ -66,23 +66,14 @@ function currentBuildMetadata(appVersion: string): BuildMetadata {
   if (override) {
     const metadata = JSON.parse(override) as BuildMetadata
     if (
-      metadata.app_version !== legacyAppVersion
+      metadata.app_version !== appVersion
       || metadata.frontend_commit !== metadata.git_commit_full
       || metadata.backend_commit !== metadata.git_commit_full
       || metadata.git_commit_short !== metadata.git_commit_full.slice(0, 8)
-      || metadata.product_version !== legacyAppVersion!.replace(/^v/i, '')
+      || metadata.product_version !== appVersion.replace(/^v/i, '')
       || metadata.file_version !== `${metadata.product_version}.${metadata.build_number}`
     ) throw new Error('统一构建元数据不一致')
-    // The backend build invocation still carries its legacy PE/runtime
-    // version. Only the renderer's version identity is selected by mode.
-    // Every commit/time/dirty/published field comes from the same invocation.
-    const productVersion = appVersion.replace(/^v/i, '')
-    return {
-      ...metadata,
-      app_version: appVersion,
-      product_version: productVersion,
-      file_version: `${productVersion}.${metadata.build_number}`,
-    }
+    return metadata
   }
   const revision = gitOutput(['rev-parse', 'HEAD'])
   const dirty = Boolean(gitOutput(['status', '--porcelain', '--untracked-files=normal']))

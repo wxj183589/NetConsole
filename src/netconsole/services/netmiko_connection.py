@@ -12,6 +12,10 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from netconsole.core import app_logger
 from netconsole.core.paths import PathResolver
+from netconsole.models.connection_target import (
+    ConnectionTarget as ConnectionTarget,
+    H3C_DEFAULT_ENCODING as H3C_DEFAULT_ENCODING,
+)
 from netconsole.models.device import Device
 from netconsole.services.connection_manager import ConnectionManager
 from netconsole.services.device_command_profile_service import (
@@ -72,7 +76,6 @@ def _transport_protocol(
     return "ssh"
 
 
-H3C_DEFAULT_ENCODING = "gb2312"
 H3C_FALLBACK_ENCODING = "utf-8"
 PROMPT_RE = re.compile(
     r"(?m)(<[^<>\r\n]+>|\[[^\[\]\r\n]+\]|[A-Za-z0-9_.:/()-]{1,128}[>#])\s*$"
@@ -488,25 +491,6 @@ class ConnectionCheckResult:
     latency_ms: float | None = None
     error_type: str | None = None
     suggestion: str | None = None
-
-
-@dataclass(frozen=True)
-class ConnectionTarget:
-    protocol: str
-    device_type: str
-    host: str
-    port: int
-    username: str
-    password: str
-    encoding: str = H3C_DEFAULT_ENCODING
-    method: str = "primary_direct"
-    via_tunnel: bool = False
-    tunnel: object | None = None
-    target_role: str = "primary"
-    tunnel_label: str = ""
-    host_key_host: str = ""
-    host_key_port: int = 0
-    host_key_fingerprint_sha256: str = ""
 
 
 @dataclass(frozen=True)

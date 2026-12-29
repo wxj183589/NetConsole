@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 from netconsole.models.ap_identity_index import (
     ApIdentityBatchResult,
     ApIdentityRevisionState,
@@ -33,7 +35,9 @@ from .normalizers import (
     same_mac,
 )
 from .resolver import ApIdentityResolver
-from .query_service import ApIdentityMapService, ApIdentityQueryService
+
+if TYPE_CHECKING:
+    from .query_service import ApIdentityMapService, ApIdentityQueryService
 
 __all__ = [
     "ApIdentityCandidate",
@@ -65,3 +69,12 @@ __all__ = [
     "parse_line_direction",
     "same_mac",
 ]
+
+
+def __getattr__(name: str):
+    # Parsers import the normalizers without opening the site's identity service.
+    if name in {"ApIdentityMapService", "ApIdentityQueryService"}:
+        from . import query_service
+
+        return getattr(query_service, name)
+    raise AttributeError(name)

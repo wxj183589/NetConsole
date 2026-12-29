@@ -35,7 +35,7 @@ from netconsole.core.changelog import (
     parse_released_sections,
     render_runtime_changelog,
 )
-from netconsole.core.version import APP_VERSION
+from scripts.build.build_config import backend_build_version, backend_entry_file
 from scripts.build.check_runtime_deps import (
     check_python_environment,
     check_runtime_deps,
@@ -51,10 +51,13 @@ from scripts.build.pyinstaller_artifact_inventory import (
     ArtifactInventoryError,
     collect_pyinstaller_distributions,
     load_approved_distributions,
+    read_final_archive_names,
     write_inventory,
 )
 from scripts.build.web_frontend_meta import (
-    renderer_build_command, renderer_build_version, validate_web_frontend_meta,
+    renderer_build_command,
+    renderer_build_mode,
+    validate_web_frontend_meta,
 )
 from scripts.build.build_metadata import (
     BUILD_METADATA_ENV,
@@ -98,6 +101,27 @@ APPROVED_DISTRIBUTIONS_PATH = (
     ROOT / "config" / "pyinstaller-approved-distributions.json"
 )
 ANALYSIS_TOC = BUILD_ROOT / "NetConsoleBackend" / "Analysis-00.toc"
+V2_REQUIRED_BACKEND_MODULES = frozenset(
+    {
+        "netconsole.backend.v2_persistent_product_child",
+        "netconsole.backend.v2_product_export_worker",
+        "netconsole.backend.v2_product_first_run",
+        "netconsole.backend.v2_product_quick_ping_prepare",
+        "netconsole.backend.v2_product_syslog_prepare",
+    }
+)
+V2_RETIRED_BACKEND_MODULES = (
+    "netconsole.backend.api",
+    "netconsole.backend.electron_runtime",
+    "netconsole.background_worker",
+    "netconsole.entrypoint",
+    "netconsole.export_worker",
+    "netconsole.launcher",
+    "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.ground_unattended.supervisor",
+    "netconsole.services.job_center.local_process_adapter",
+    "netconsole.services.job_center.task_application_service",
+)
 
 ALLOWED_DATA = [
     ("src/netconsole", "netconsole"),
@@ -328,6 +352,8 @@ def build_direct_runtime_hidden_imports() -> list[str]:
     """Keep every declared direct runtime distribution reachable in the artifact."""
 
     direct_distributions = set(runtime_direct_dependency_names(ROOT))
+    if renderer_build_mode() == "v2-product":
+        direct_distributions &= load_packaged_distribution_approval().keys()
     modules: dict[str, set[str]] = {name: set() for name in direct_distributions}
     for module, raw_owners in metadata.packages_distributions().items():
         if (
@@ -355,7 +381,7 @@ def build_direct_runtime_hidden_imports() -> list[str]:
 def build_runtime_module_map() -> dict[str, Path]:
     module_files: dict[str, Path] = {}
     seen_sources: set[Path] = set()
-    pending_sources = [ENTRY_FILE]
+    pending_sources = [backend_entry_file()]
     while pending_sources:
         source = pending_sources.pop()
         source = source.resolve()
@@ -496,7 +522,7 @@ def require_build_metadata() -> dict[str, object]:
     try:
         _BUILD_METADATA = collect_build_metadata(
             ROOT,
-            app_version=APP_VERSION,
+            app_version=backend_build_version(),
             release=False,
         )
         return dict(_BUILD_METADATA)
@@ -650,7 +676,7 @@ def ensure_desktop_renderer() -> None:
     try:
         validate_web_frontend_meta(
             dist_index.parent,
-            expected_version=renderer_build_version(APP_VERSION),
+            expected_version=backend_build_version(),
             expected_commit=str(build_metadata["git_commit_full"]),
             expected_build_time=str(build_metadata["build_time_utc"]),
             expected_dirty=bool(build_metadata["build_dirty"]),
@@ -694,7 +720,7 @@ RUNTIME_EXCLUDES = {runtime_excludes!r}
 VC_RUNTIME_BINARIES = {vc_runtime_binaries!r}
 
 a = Analysis(
-    [{str(ENTRY_FILE)!r}],
+    [{str(backend_entry_file())!r}],
     pathex=[{str(SRC_ROOT)!r}],
     binaries=VC_RUNTIME_BINARIES,
     datas=RUNTIME_DATAS,
@@ -744,12 +770,45 @@ coll = COLLECT(
 
 
 def write_version_info_file() -> Path:
-    from netconsole.core.version import APP_VERSION
-    from scripts.build.version_info import render_version_info
+    from scripts.build.version_info import render_v2_backend_version_info, render_version_info
 
+    app_version = backend_build_version()
+    if renderer_build_mode() == "v2-product":
+        metadata = require_build_metadata()
+        if metadata["app_version"] != app_version:
+            raise CleanBuildLockError("V2 PE version does not match the build metadata")
+        rendered = render_v2_backend_version_info(app_version, int(metadata["build_number"]))
+    else:
+        rendered = render_version_info(app_version)
     VERSION_INFO_FILE.parent.mkdir(parents=True, exist_ok=True)
-    VERSION_INFO_FILE.write_text(render_version_info(APP_VERSION), encoding="utf-8")
+    VERSION_INFO_FILE.write_text(rendered, encoding="utf-8")
     return VERSION_INFO_FILE
+
+
+def validate_v2_backend_archive(app_dir: Path) -> None:
+    archive_names, pyz_names = read_final_archive_names(app_dir)
+    if "v2_product_entrypoint" not in archive_names or "main" in archive_names:
+        raise ArtifactInventoryError("Frozen V2 Backend requires the native product script")
+    missing = V2_REQUIRED_BACKEND_MODULES - pyz_names
+    if missing:
+        raise ArtifactInventoryError(
+            "Frozen V2 Backend is missing modules: " + ", ".join(sorted(missing))
+        )
+
+    internal = app_dir / "_internal"
+    source_modules = set()
+    for source in (internal / "netconsole").glob("**/*.py"):
+        parts = source.relative_to(internal).with_suffix("").parts
+        source_modules.add(".".join(parts[:-1] if parts[-1] == "__init__" else parts))
+    retired = {
+        name
+        for name in pyz_names | source_modules
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in V2_RETIRED_BACKEND_MODULES)
+    }
+    if retired:
+        raise ArtifactInventoryError(
+            "Frozen V2 Backend contains retired runtime modules: " + ", ".join(sorted(retired))
+        )
 
 
 def validate_dist() -> None:
@@ -759,6 +818,8 @@ def validate_dist() -> None:
     check_packaged_tools(app_dist)
     validate_packaged_web_frontend(app_dist)
     try:
+        if renderer_build_mode() == "v2-product":
+            validate_v2_backend_archive(app_dist)
         approved_distributions = load_packaged_distribution_approval()
         actual_distributions = collect_pyinstaller_distributions(
             ANALYSIS_TOC,
@@ -810,7 +871,7 @@ def validate_packaged_runtime_feature_policy(app_dist: Path) -> None:
         try:
             current_source = collect_build_metadata(
                 ROOT,
-                app_version=APP_VERSION,
+                app_version=backend_build_version(),
                 release=str(build_metadata.get("build_source") or "") == "git-release",
                 build_time_utc=str(build_metadata.get("build_time_utc") or ""),
             )
@@ -829,10 +890,15 @@ def validate_packaged_runtime_feature_policy(app_dist: Path) -> None:
 
 
 def load_packaged_distribution_approval() -> dict[str, str]:
+    required = set(runtime_direct_dependency_names(ROOT)) | {
+        canonicalize_name(name) for name in PACKAGED_PYTHON_DISTRIBUTIONS
+    }
     approved = load_approved_distributions(
         APPROVED_DISTRIBUTIONS_PATH,
         platform="windows-x64",
         python_version=f"{sys.version_info.major}.{sys.version_info.minor}",
+        profile=renderer_build_mode(),
+        required=required,
     )
     allowed = required_python_component_versions(ROOT)
     unapproved = sorted(
@@ -843,15 +909,6 @@ def load_packaged_distribution_approval() -> dict[str, str]:
             "Approved artifact contains components outside the locked runtime: "
             + ", ".join(unapproved)
         )
-    required = set(runtime_direct_dependency_names(ROOT)) | {
-        canonicalize_name(name) for name in PACKAGED_PYTHON_DISTRIBUTIONS
-    }
-    missing = sorted(required - set(approved))
-    if missing:
-        raise ArtifactInventoryError(
-            "Approved artifact omits direct or packaged components: "
-            + ", ".join(missing)
-        )
     return approved
 
 
@@ -860,7 +917,7 @@ def validate_packaged_web_frontend(app_dist: Path) -> None:
     try:
         validate_web_frontend_meta(
             app_dist / "_internal" / "netconsole" / "assets" / "desktop_renderer",
-            expected_version=renderer_build_version(APP_VERSION),
+            expected_version=backend_build_version(),
             expected_commit=str(build_metadata["git_commit_full"]),
             expected_build_time=str(build_metadata["build_time_utc"]),
             expected_dirty=bool(build_metadata["build_dirty"]),

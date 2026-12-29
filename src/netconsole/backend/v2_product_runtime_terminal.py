@@ -38,8 +38,11 @@ class NativeTerminalCredential:
 
 
 def _transport(selection: NativeTerminalSelection, credential: NativeTerminalCredential):
-    from netconsole.services.netmiko_connection import ConnectionTarget
-    from netconsole.services.terminal_transports import NativeDirectSshInteractiveTransport, NativeDirectTelnetInteractiveTransport
+    from netconsole.models.connection_target import ConnectionTarget
+    from netconsole.services.terminal_transport_io import (
+        NativeDirectSshInteractiveTransport,
+        NativeDirectTelnetInteractiveTransport,
+    )
     target = ConnectionTarget(
         selection.protocol, "hp_comware", selection.address, credential.port,
         credential.username, credential.password,

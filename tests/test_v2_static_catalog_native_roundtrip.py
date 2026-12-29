@@ -340,6 +340,20 @@ def test_windows_native_static_export_and_additive_import(control_temp, tmp_path
     assert _tree_bytes(root / str(primary_id)) == before
 
 
+def _add_schema9_vehicle_assignment(site, organization, vehicle):
+    from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
+    from netconsole.repositories.v2_persistent_rail_base_data import add_vehicle_device_address_assignment
+
+    device = site.register_device("Synthetic MR", kind="mr", org_id=organization)
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.90")
+    with closing(site._open("static", writable=True)) as db, db:
+        _create_vehicle_assignment_schema(db)
+    return add_vehicle_device_address_assignment(
+        site, vehicle_id=vehicle, device_id=device, address_id=address, role="PRIMARY",
+        expected_address="192.0.2.90", effective_from="2026-12-24T00:00:00.000Z",
+    )
+
+
 def _complete_static_http_export(tmp_path, monkeypatch, schema):
     """Use normal authenticated export route over an isolated source fixture."""
     from fastapi.testclient import TestClient
@@ -373,8 +387,10 @@ def _complete_static_http_export(tmp_path, monkeypatch, schema):
             assert placement.add_rail_placement(source, ap, segment)
     else:
         source.assign_fit_ap_segment(ap, segment)
-    source.register_vehicle("V-001", home_org_id=yard)
+    vehicle = source.register_vehicle("V-001", home_org_id=yard)
     source.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
+    if schema == 9:
+        _add_schema9_vehicle_assignment(source, yard, vehicle)
     before = _tree_bytes(source.directory)
 
     @contextmanager
@@ -437,7 +453,7 @@ def _first_import_receipt(root, pin, kw):
             "candidate_site_id": pin.site_id, "static_snapshot_sha256": pin.static_snapshot_sha256,
             **kw, "inbox": str(kw["inbox"])}
 
-@pytest.mark.parametrize("schema", [4, 16])
+@pytest.mark.parametrize("schema", [4, 9, 16])
 def test_first_site_import_complete_static_with_synthetic_native_seam(tmp_path, monkeypatch, capsys, schema):
     """Actual bootstrap/SQLite/HTTP; only NTFS primitives are synthetic."""
     from netconsole.repositories import v2_persistent_catalog as catalog
@@ -553,6 +569,7 @@ def test_first_site_import_complete_static_with_synthetic_native_seam(tmp_path, 
     write_receipt(record)
     preview = static_import.preview_approved_static_snapshot(root, approval, **kw)
     assert preview.snapshot_schema == schema
+    assert preview.vehicle_device_address_assignments == (1 if schema == 9 else None)
     assert preview.fit_ap_segment_assignment_periods == (2 if schema == 16 else None)
     assert preview.snapshot_sha256 == approval.static_snapshot_sha256
     assert list(root.iterdir()) == []
@@ -616,7 +633,7 @@ def test_first_site_import_complete_static_with_synthetic_native_seam(tmp_path, 
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires actual private NTFS first-site admission")
-@pytest.mark.parametrize("schema", [4, 16])
+@pytest.mark.parametrize("schema", [4, 9, 16])
 def test_windows_native_first_site_import_complete_static(control_temp, tmp_path, monkeypatch, schema):  # noqa: F811
     from netconsole.core import runtime_environment
     from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile, pin_persistent_windows_root
@@ -642,6 +659,7 @@ def test_windows_native_first_site_import_complete_static(control_temp, tmp_path
     ).encode())
     preview = static_import.preview_approved_static_snapshot(root, pin, **kw)
     assert preview.snapshot_schema == schema
+    assert preview.vehicle_device_address_assignments == (1 if schema == 9 else None)
     assert preview.fit_ap_segment_assignment_periods == (2 if schema == 16 else None)
     control_before = _tree_bytes(operator)
     result = import_prepare.import_first_approved_static_catalog(

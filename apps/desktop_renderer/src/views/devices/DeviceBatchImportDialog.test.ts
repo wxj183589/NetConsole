@@ -278,7 +278,7 @@ it('does not upload a cancelled picker or a locally rejected file',async()=>{
   await flushPromises()
   expect(m.workbook).not.toHaveBeenCalled()
   expect(input.element.value).toBe('')
-  expect(w.text()).toContain('请选择 .xlsx 或 V1 .csv 文件')
+  expect(w.text()).toContain('请选择 .xlsx 或 .csv 文件')
   w.unmount()
 })
 
@@ -295,7 +295,7 @@ it.each(['pasted', 'workbook'].flatMap(source => ['format', 'size'].map(rejectio
     const uploaded=m.workbook.mock.calls.length
     const invalid=rejection==='format'?new File([], 'wrong.txt'):new File(['x'.repeat(1024*1024+1)], 'large.xlsx')
     chooseFile(input,invalid);await flushPromises()
-    expect(w.text()).toContain(rejection==='format'?'请选择 .xlsx 或 V1 .csv 文件':'导入文件超过 1 MiB')
+    expect(w.text()).toContain(rejection==='format'?'请选择 .xlsx 或 .csv 文件':'导入文件超过 1 MiB')
     expect(w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element.value).toBe(draft)
     expect(input.element.value).toBe('')
     expect(m.workbook).toHaveBeenCalledTimes(uploaded)
@@ -488,7 +488,7 @@ it('does not retry an Excel creation whose result was lost',async()=>{
   expect(m.create).toHaveBeenCalledTimes(1)
   w.unmount()
 })
-it('accepts a V1 CSV through the existing preview and confirmation flow',async()=>{
+it('accepts a device CSV through the existing preview and confirmation flow',async()=>{
   const w=await open()
   const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')
   const converted={...singleSheet,sheets:['CSV'],sheet_name:'CSV',text:'名称\t类型\t主地址\t备用地址\nV1 switch\tswitch\t192.0.2.8\t\n',source_columns:null}

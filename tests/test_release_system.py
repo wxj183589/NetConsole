@@ -30,13 +30,14 @@ TEST_BUILD_TIME = "2026-07-15T00:00:00Z"
 
 
 def _build_metadata(
-    *, commit: str = TEST_COMMIT, dirty: bool = False
+    *, commit: str = TEST_COMMIT, dirty: bool = False, app_version: str = APP_VERSION,
 ) -> dict[str, object]:
+    product_version = app_version.removeprefix("v")
     return {
-        "app_version": APP_VERSION,
-        "product_version": APP_VERSION.removeprefix("v"),
+        "app_version": app_version,
+        "product_version": product_version,
         "build_number": 0,
-        "file_version": f"{APP_VERSION.removeprefix('v')}.0",
+        "file_version": f"{product_version}.0",
         "git_commit_full": commit,
         "git_commit_short": commit[:8],
         "build_time_utc": TEST_BUILD_TIME,
@@ -51,7 +52,7 @@ def _build_metadata(
 def _web_metadata(
     *, app_version: str = APP_VERSION, commit: str = TEST_COMMIT
 ) -> dict[str, object]:
-    metadata = _build_metadata(commit=commit)
+    metadata = _build_metadata(commit=commit, app_version=app_version)
     return {
         **metadata,
         "app_version": app_version,
@@ -120,6 +121,22 @@ def test_render_version_info_contains_requested_product_version():
     assert "filevers=(1, 0, 7, 0)" in text
     assert "prodvers=(1, 0, 7, 0)" in text
     assert "ProductVersion', '1.0.7.0'" in text
+
+
+def test_v2_backend_version_info_and_release_directory_use_product_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    metadata = _build_metadata(app_version=V2_PRODUCT_VERSION)
+    metadata.update(build_number=7, file_version=f"{V2_PRODUCT_VERSION}.7")
+    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", metadata)
+    monkeypatch.setattr(clean_build_spec, "VERSION_INFO_FILE", tmp_path / "version_info.txt")
+
+    text = clean_build_spec.write_version_info_file().read_text(encoding="utf-8")
+    numbers = V2_PRODUCT_VERSION.partition("-")[0].replace(".", ", ")
+    assert f"filevers=({numbers}, 7)" in text
+    assert f"ProductVersion', '{V2_PRODUCT_VERSION}'" in text
+    assert f"FileVersion', '{V2_PRODUCT_VERSION}.7'" in text
+    assert "OriginalFilename', 'NetConsoleBackend.exe'" in text
+    assert build_release.load_config().release_version_dir.name == V2_PRODUCT_VERSION
 
 
 def test_package_smoke_reads_current_changelog_version_from_product_source():
@@ -242,7 +259,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(
     (renderer_dir / "dist").mkdir()
     (renderer_dir / "dist" / "index.html").write_text("stale", encoding="utf-8")
     calls: list[tuple[list[str], Path]] = []
-    build_metadata = _build_metadata()
+    build_metadata = _build_metadata(app_version=expected_version)
 
     def fake_run(command, *, cwd, check, env):
         assert check is True
@@ -348,10 +365,12 @@ def test_packaged_desktop_renderer_metadata_uses_desktop_renderer_path(
         json.dumps(_web_metadata(app_version=expected_version)),
         encoding="utf-8",
     )
-    monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", _build_metadata())
+    monkeypatch.setattr(
+        clean_build_spec, "_BUILD_METADATA", _build_metadata(app_version=expected_version),
+    )
 
     clean_build_spec.validate_packaged_web_frontend(tmp_path)
-    assert clean_build_spec.require_build_metadata()["app_version"] == APP_VERSION
+    assert clean_build_spec.require_build_metadata()["app_version"] == expected_version
     if profile == "v2-product":
         (renderer_dist / "desktop-renderer-build-meta.json").write_text(
             json.dumps(_web_metadata()), encoding="utf-8",
@@ -414,7 +433,8 @@ def test_dirty_release_build_fails_but_development_is_marked_dirty(tmp_path: Pat
     assert development["build_source"] == "git-development"
 
 
-def test_clean_build_spec_scans_runtime_import_graph():
+def test_clean_build_spec_scans_runtime_import_graph(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     imports = clean_build_spec.scan_import_graph()
 
     assert {
@@ -462,16 +482,46 @@ def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     assert "__pycache__" not in imports
 
 
-def test_clean_build_import_graph_is_entry_file_driven():
+def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     text = (root / "scripts" / "build" / "clean_build_spec.py").read_text(
         encoding="utf-8"
     )
 
-    assert "pending_sources = [ENTRY_FILE]" in text
+    assert "pending_sources = [backend_entry_file()]" in text
     assert ".rglob(" not in text
     assert '(ROOT / "netconsole").rglob' not in text
     assert "(ROOT / 'netconsole').rglob" not in text
+
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    entry = root / "src/netconsole/backend/v2_product_entrypoint.py"
+    assert build_release.load_config().entry_file == entry
+    imports = clean_build_spec.build_runtime_module_map().keys()
+    assert clean_build_spec.V2_REQUIRED_BACKEND_MODULES <= imports
+    assert not any(
+        name == prefix or name.startswith(prefix + ".")
+        for name in imports
+        for prefix in clean_build_spec.V2_RETIRED_BACKEND_MODULES
+    )
+
+
+def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, monkeypatch):
+    pyz = set(clean_build_spec.V2_REQUIRED_BACKEND_MODULES)
+    monkeypatch.setattr(
+        clean_build_spec, "read_final_archive_names", lambda _path: ({"v2_product_entrypoint"}, pyz)
+    )
+    clean_build_spec.validate_v2_backend_archive(tmp_path)
+
+    pyz.add("netconsole.backend.electron_runtime")
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.electron_runtime"):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
+    pyz.remove("netconsole.backend.electron_runtime")
+
+    source = tmp_path / "_internal/netconsole/backend/api/main.py"
+    source.parent.mkdir(parents=True)
+    source.touch()
+    with pytest.raises(clean_build_spec.ArtifactInventoryError, match="backend.api.main"):
+        clean_build_spec.validate_v2_backend_archive(tmp_path)
 
 
 def test_clean_build_runtime_subset_copies_only_imported_modules_and_assets(
@@ -1114,6 +1164,7 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     calls: list[dict[str, str]] = []
     contract_roots: list[Path] = []
 
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v1")
     monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
     monkeypatch.setattr(
         build_release,
@@ -1136,6 +1187,25 @@ def test_packaged_smokes_use_a_unique_isolated_data_root(tmp_path, monkeypatch) 
     assert all(env["NETCONSOLE_STORAGE_MODE"] == "isolated_test" for env in calls)
     assert all(env["NETCONSOLE_PROJECT_ROOT"] == str(build_release.REPOSITORY_ROOT) for env in calls)
     assert all(not root.exists() for root in roots)
+
+
+def test_packaged_v2_smoke_uses_the_native_contract(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    smoke_base = tmp_path / "NetConsoleTestData"
+    monkeypatch.setattr(build_release, "_smoke_data_root_base", lambda: smoke_base)
+    calls = []
+    monkeypatch.setattr(
+        build_release, "run_packaged_v2_smoke", lambda *args: calls.append(args)
+    )
+    exe = tmp_path / "NetConsoleBackend.exe"
+
+    build_release.run_packaged_smoke(exe, tmp_path)
+
+    (called_exe, called_cwd, root), = calls
+    assert called_exe == exe
+    assert called_cwd == tmp_path
+    assert root.is_relative_to(smoke_base) and root != smoke_base
+    assert not root.exists()
 
 
 def test_packaged_release_contract_uses_an_isolated_data_root(tmp_path, monkeypatch) -> None:

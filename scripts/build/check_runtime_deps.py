@@ -23,6 +23,7 @@ from scripts.build.pyinstaller_artifact_inventory import (
     load_approved_distributions,
     load_inventory,
 )
+from scripts.build.web_frontend_meta import renderer_build_mode
 
 
 APP_EXE = "NetConsoleBackend.exe"
@@ -235,6 +236,7 @@ def check_runtime_deps(
                     python_version=(
                         f"{sys.version_info.major}.{sys.version_info.minor}"
                     ),
+                    profile=renderer_build_mode(),
                 )
                 artifact_distributions = load_inventory(
                     compliance_paths[3],

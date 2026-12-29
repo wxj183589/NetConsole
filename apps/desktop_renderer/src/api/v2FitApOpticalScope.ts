@@ -62,12 +62,15 @@ export function assertFitApOpticalPage(scope: FitApOpticalScope, page: FitApOpti
 
 export interface LocalOpticalHistoryCursor { observed_at_ns:string; task_id:IntegerWireId }
 export interface LocalOpticalHistoryRange {fromNs:string;beforeNs:string;cursor?:LocalOpticalHistoryCursor}
+type OpticalObservationLocation =
+  | { status: 'UNKNOWN' | 'AMBIGUOUS' }
+  | { status: 'LOCATED'; segment_id: IntegerWireId; from_station_id: IntegerWireId; to_station_id: IntegerWireId }
 export interface LocalOpticalHistoryPage {
   site_id:IntegerWireId;launch_id:string;fit_ap_id:IntegerWireId;address_id:IntegerWireId
   from_ns:string;before_ns:string;evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX'
   scanned_count:number;next_cursor:LocalOpticalHistoryCursor|null
   items:{task_id:IntegerWireId;session_id?:IntegerWireId;ac_id?:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
-    role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observations:{
+    role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observation_location?:OpticalObservationLocation;observations:{
       interface: string
       rx_dbm: number | null
       tx_dbm: number | null
@@ -124,6 +127,15 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
   const validStatus = (value: unknown) => value == null
     || (typeof value === 'string' && value.length <= 80 && /^[^\s\u0000-\u001f\u007f]+$/u.test(value))
   for(const row of page.items){
+    const location = row.observation_location
+    if (location !== undefined) {
+      if (!location || typeof location !== 'object') fail()
+      if (location.status === 'LOCATED') {
+        if (Object.keys(location).length !== 4
+          || ![location.segment_id, location.from_station_id, location.to_station_id].every(validOpticalHistoryId)
+          || String(location.from_station_id) === String(location.to_station_id)) fail()
+      } else if (!['UNKNOWN', 'AMBIGUOUS'].includes(location.status) || Object.keys(location).length !== 1) fail()
+    }
     if(![row.task_id,row.source_id,row.generation_id,row.captured_at_ns,row.completed_at_ns].every(validOpticalHistoryId)
       ||(row.ac_id!==undefined&&!validOpticalHistoryId(row.ac_id))
       ||(row.session_id!==undefined&&!validOpticalHistoryId(row.session_id))

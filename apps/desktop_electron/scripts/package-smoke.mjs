@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { createServer } from 'node:net'
 import { basename, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { V2_PRODUCT_VERSION } from './build.mjs'
 import { cleanupIsolatedRuntime, createIsolatedRuntime, writeIsolatedRuntimeFailure } from './dev-runtime.mjs'
 import {
   assertProductionApIdentityStartupSmokeLogs,
@@ -375,9 +376,13 @@ let smokeFailed = false
 const smokeUserDataRoot = resolve(smokeDataRoot, 'runtime', 'electron', 'user-data')
 mkdirSync(smokeUserDataRoot, { recursive: true })
 try {
-  validateFrozenWorkerTextProtocol(smokeRoot)
-  await validateFrozenGroundUnattendedStatus(resolve(smokeRoot, 'frozen-ground-status'))
-  validateFrozenDeviceDatabaseMigration(resolve(smokeRoot, 'frozen-device-database'))
+  if (v2ProductPackageSmoke) {
+    validateFrozenV2Backend(smokeRoot)
+  } else {
+    validateFrozenWorkerTextProtocol(smokeRoot)
+    await validateFrozenGroundUnattendedStatus(resolve(smokeRoot, 'frozen-ground-status'))
+    validateFrozenDeviceDatabaseMigration(resolve(smokeRoot, 'frozen-device-database'))
+  }
   const result = spawnSync(
     executable,
     [`--user-data-dir=${smokeUserDataRoot}`],
@@ -407,8 +412,8 @@ try {
     }
   } else {
     validatePackagedRuntimeIdentityLogs(smokeDataRoot)
+    validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
   }
-  validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
 } catch (error) {
   smokeFailed = true
   try {
@@ -426,8 +431,40 @@ try {
   }
 }
 
-const editionSmokeScope = 'ground unattended status HTTP 200'
-console.log(`Electron packaged smoke passed with frozen timezone data, device compatibility profiles, device database migration/list HTTP 200, ${editionSmokeScope}, MESH import context idempotency, four duplicate basenames, duplicate-safe archive naming, frozen Worker Chinese protocol, no Qt residue, and NOTICE/SBOM metadata.`)
+if (v2ProductPackageSmoke) {
+  console.log('Electron V2 package passed first-run entry, frozen Backend admission, and package resource checks.')
+} else {
+  const editionSmokeScope = 'ground unattended status HTTP 200'
+  console.log(`Electron packaged smoke passed with frozen timezone data, device compatibility profiles, device database migration/list HTTP 200, ${editionSmokeScope}, MESH import context idempotency, four duplicate basenames, duplicate-safe archive naming, frozen Worker Chinese protocol, no Qt residue, and NOTICE/SBOM metadata.`)
+}
+
+function validateFrozenV2Backend(dataRoot) {
+  const cwd = resolve(unpackedRoot, 'resources', 'backend')
+  const backend = resolve(cwd, 'NetConsoleBackend.exe')
+  const env = {
+    ...process.env,
+    NETCONSOLE_DATA_ROOT: dataRoot,
+    NETCONSOLE_RUNTIME_MODE: 'desktop-packaged',
+    NETCONSOLE_STORAGE_MODE: 'persistent',
+    NETCONSOLE_DEV_REAL_DATA: '0',
+    NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0',
+  }
+  // The empty object cannot select an enrollment or authorize first-run writes.
+  for (const [command, status, marker] of [
+    ['--v2-product-child', 1, '"event":"startup-blocked"'],
+    ['--v2-product-first-run', 1, '"event":"failed"'],
+    ['--electron-backend', 2, 'NETCONSOLE_V2_BACKEND_REQUIRES_PRODUCT_COMMAND'],
+  ]) {
+    const result = spawnSync(backend, [command], {
+      cwd, env, input: '{}\n', encoding: 'utf8', timeout: 30_000, windowsHide: true,
+    })
+    if (result.error) throw result.error
+    const output = result.stdout + result.stderr
+    if (result.status !== status || !output.includes(marker)) {
+      throw new Error('Frozen V2 Backend probe failed for ' + command + ' with exit ' + result.status + ': ' + output)
+    }
+  }
+}
 
 function validateFrozenWorkerTextProtocol(dataRoot) {
   const backend = resolve(unpackedRoot, 'resources', 'backend', 'NetConsoleBackend.exe')
@@ -1265,6 +1302,15 @@ function validatePackagedBuildMetadata() {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(String(metadata.build_time_utc))) {
     throw new Error('Electron 包构建时间不是秒级 ISO 8601 UTC。')
   }
+  if (v2ProductPackageSmoke && (
+    metadata.app_version !== V2_PRODUCT_VERSION
+    || metadata.product_version !== V2_PRODUCT_VERSION
+    || metadata.file_version !== `${V2_PRODUCT_VERSION}.${metadata.build_number}`
+    || ['app_version', 'product_version', 'file_version', 'build_number']
+      .some((field) => frontend[field] !== metadata[field])
+  )) {
+    throw new Error('Electron 包 Backend 和 Renderer 版本须匹配 V2 产品版本。')
+  }
   console.log(`SOURCE_GIT_HEAD=${sourceHead}`)
   console.log(`PACKAGED_BACKEND_COMMIT=${metadata.backend_commit}`)
   console.log(`PACKAGED_FRONTEND_COMMIT=${metadata.frontend_commit}`)
@@ -1367,12 +1413,13 @@ function validateV2ProductBuildMetadata() {
     metadata.prepared_app_asar_sha256,
   ]
   if (
-    metadata.schema !== 'netconsole.v2-product-build-metadata.v2'
+    metadata.schema !== 'netconsole.v2-product-build-metadata.v3'
     || metadata.source_git_commit !== metadata.backend?.build_git_commit_full
     || metadata.source_git_commit !== metadata.renderer?.build_git_commit_full
     || product?.name !== 'netconsole-v2-product'
     || product?.app_id !== 'com.loveok.netconsole.v2'
-    || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(String(product?.version ?? ''))
+    || product?.version !== V2_PRODUCT_VERSION
+    || metadata.backend?.version !== product.version
     || metadata.renderer?.version !== product.version
     || hashes.some((hash) => !/^[a-f0-9]{64}$/u.test(String(hash ?? '')))
   ) {
@@ -1436,7 +1483,7 @@ function validatePythonArtifactInventory(backendRoot, sbom) {
   ))
   assertExactKeys(
     approval,
-    ['schema', 'platform', 'python_version', 'distributions'],
+    ['schema', 'platform', 'python_version', 'distributions', 'v2_product_excluded_distributions'],
     'PyInstaller distribution 批准锁',
   )
   if (
@@ -1450,6 +1497,15 @@ function validatePythonArtifactInventory(backendRoot, sbom) {
     approval.distributions,
     'PyInstaller distribution 批准锁',
   )
+  const excluded = approval.v2_product_excluded_distributions
+  if (!Array.isArray(excluded) || excluded.some((name, index) =>
+    typeof name !== 'string' || !approved.has(name) || (index > 0 && excluded[index - 1] >= name)
+  )) {
+    throw new Error('PyInstaller V2 排除清单必须是有序且唯一的已批准发行物。')
+  }
+  if (v2ProductPackageSmoke) {
+    for (const name of excluded) approved.delete(name)
+  }
 
   const inventoryPath = resolve(
     backendRoot,

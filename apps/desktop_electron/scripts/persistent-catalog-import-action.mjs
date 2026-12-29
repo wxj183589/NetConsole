@@ -10,6 +10,9 @@ const schemaKeys = value => [...keys,
     ...(Object.hasOwn(value,'device_metadata')?['device_metadata']:[]),
     ...(Object.hasOwn(value,'organization_retirements')?['organization_retirements']:[]),
     ...(Object.hasOwn(value,'unattended_plan_options')?['unattended_plan_options','unattended_plan_targets']:[])] : []),
+  ...(value.snapshot_schema === 9 ? ['vehicle_device_address_assignments',
+    ...['device_metadata', 'organization_retirements', 'device_engineering_attributes'].filter(key => Object.hasOwn(value, key)),
+    ...(Object.hasOwn(value, 'unattended_plan_options') ? ['unattended_plan_options', 'unattended_plan_targets'] : [])] : []),
   ...(value.snapshot_schema === 12 ? ['device_replacements',
     ...['device_metadata', 'organization_retirements', 'device_engineering_attributes',
       'vehicle_device_address_assignments'].filter(key => Object.hasOwn(value, key)),
@@ -46,7 +49,7 @@ export function validateStaticImportPreview(value, siteId) {
       || [...value.display_name].length > 255 || /\p{C}/u.test(value.display_name)
       || typeof value.filename !== 'string' || !/^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-](?:[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff -]{0,94}[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-])?\.json$/u.test(value.filename)
       || /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json$/i.test(value.filename)
-      || ![3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
+      || ![3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
       || !/^[0-9a-f]{64}$/.test(value.snapshot_sha256)
       || typeof value.has_syslog_settings !== 'boolean' || (value.snapshot_schema === 3 && value.has_syslog_settings)
       || !counts.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000)

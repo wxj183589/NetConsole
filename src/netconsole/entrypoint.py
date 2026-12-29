@@ -458,77 +458,11 @@ def _validate_data_root_from_installer(arguments: list[str]) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-catalog-write-prepare":
-        from netconsole.backend.v2_product_catalog_write_prepare import packaged_main
+    from netconsole.backend.v2_product_entrypoint import dispatch_v2_product_command
 
-        return packaged_main()
-
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-heartbeat-history-prepare":
-        from netconsole.backend.v2_product_heartbeat_history_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-quick-ping-completion-stage":
-        from netconsole.backend.v2_product_quick_ping_completion_stage import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-quick-ping-history-approve":
-        from netconsole.backend.v2_product_quick_ping_history_approve import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-mr-mesh-prepare":
-        from netconsole.backend.v2_product_mr_mesh_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-ac-mesh-prepare":
-        from netconsole.backend.v2_product_ac_mesh_prepare import packaged_main
-
-        return packaged_main()
-
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-heartbeat-prepare":
-        from netconsole.backend.v2_product_heartbeat_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-settings-prepare":
-        from netconsole.backend.v2_product_syslog_settings_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-prepare":
-        from netconsole.backend.v2_product_syslog_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-projection":
-        from netconsole.backend.v2_product_syslog_projection import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-collector-source-prepare":
-        from netconsole.backend.v2_product_collector_source_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-native-launch-prepare":
-        from netconsole.backend.v2_product_native_launch_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-quick-ping-prepare":
-        from netconsole.backend.v2_product_quick_ping_prepare import packaged_main
-
-        return packaged_main()
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-machine-return-prepare":
-        from netconsole.backend.v2_product_machine_return_prepare import packaged_main
-
-        return packaged_main()
-
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-static-import-prepare":
-        from netconsole.backend.v2_static_catalog_import_prepare import packaged_main
-
-        return packaged_main()
-    if sys.argv[1:] == ["--v2-product-first-run"]:
-        from netconsole.backend.v2_product_first_run import main
-        return main(packaged=True)
-
-    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-product-child":
-        from netconsole.backend.v2_persistent_product_child import packaged_main
-
-        return packaged_main()
+    v2_result = dispatch_v2_product_command()
+    if v2_result is not None:
+        return v2_result
     if len(sys.argv) >= 2 and sys.argv[1] == "--local-network-service-worker":
         from netconsole.services.local_network_services.worker import main as run_network_service
 

@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
+from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
 from netconsole.backend import v2_product_runtime_admission as admission_module
 from netconsole.backend.desktop_session import (
     DESKTOP_SESSION_HEADER,
@@ -25,6 +26,8 @@ from netconsole.backend.v2_product_runtime_optical import (
     ProductRuntimeOpticalCoordinator,
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_history_index_scope import history_epoch_millis
+from netconsole.repositories import v2_persistent_rail_placement as placement
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 
 
@@ -120,6 +123,87 @@ def test_optical_original_proof_after_profile_replacement(ordinary, profile_stat
         assert history.json()["items"][0]["observations"][0]["rx_dbm"] == -7.55
         with restart.hold_site() as (site, _, __):
             assert read_collection_raw_evidence(site, task_id)[1] == f.payload
+
+
+def test_optical_history_locates_original_ap_at_receipt_time_after_restart(ordinary, monkeypatch):  # noqa: F811
+    f = ordinary
+    line = f.site.register_organization("Optical line", "line")
+    start, middle, end = (f.site.register_organization(name, "station", line) for name in ("A", "B", "C"))
+    first = f.site.register_rail_segment(start, middle, "UP")
+    second = f.site.register_rail_segment(middle, end, "UP")
+    f.site.assign_fit_ap_segment(f.ap, second)  # An older placement with no effective time.
+    open_at = "2026-12-29T10:00:00.001Z"
+    move_at = "2026-12-29T10:00:00.003Z"
+    overlap_at = "2026-12-29T10:00:00.005Z"
+    opened, moved, overlap = (history_epoch_millis(stamp) * 1_000_000 for stamp in (open_at, move_at, overlap_at))
+    placement_time = open_at
+    monkeypatch.setattr(placement, "_assignment_timestamp", lambda: placement_time)
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    target = {"site_id": str(f.site.site_id), "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+
+    def app_for(launch_id, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, launch_id, runtime_owner=owner, scheduler=scheduler)
+        return app
+
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.launch, f.coordinator, scheduler)) as client:
+        def collect(index, captured, completed):
+            ticks = iter((captured, completed))
+            token = str(index) * 32
+            selected = f.coordinator.prepare(f.ap, f.backup, token)
+            f.coordinator.provide(token, selected, 22, "fixture", "synthetic")
+            with monkeypatch.context() as patch:
+                patch.setattr(optical, "time_ns", lambda: next(ticks))
+                result = client.post(path + "/collect", params=target | {"requested_launch_id": f.launch},
+                                     headers=headers | {"x-netconsole-optical-request": token})
+            assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+
+        collect(1, opened - 1, opened - 1)
+        assert placement.replace_rail_placement(f.site, f.ap, second, f.ap, first, allow_period_schema=True)
+        collect(2, opened, opened + 1)
+        collect(3, moved - 1, moved + 1)
+        placement_time = move_at
+        assert placement.replace_rail_placement(f.site, f.ap, first, f.ap, second)
+        collect(4, moved, moved + 2)
+        placement_time = overlap_at
+        assert placement.add_rail_placement(f.site, f.ap, first)
+        collect(5, overlap, overlap + 1)
+
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+    reboot = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+    budget = ResourceBudget()
+    coordinator = ProductRuntimeOpticalCoordinator(reboot, "FIT_AP_OPTICAL", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    scope = target | {"requested_launch_id": reboot.launch_id, "from_ns": str(opened - 2), "before_ns": str(overlap + 2)}
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(reboot.launch_id, coordinator, scheduler)) as client:
+        static = f.site.directory / "static.sqlite3"
+        before = static.read_bytes()
+        page = client.get(path + "/local-history", params=scope, headers=headers)
+        assert page.status_code == 200, page.text
+        body = page.json()
+        assert body["site_id"] == f.site.site_id and body["fit_ap_id"] == f.ap
+        first_location = {"status": "LOCATED", "segment_id": first, "from_station_id": start, "to_station_id": middle}
+        second_location = {"status": "LOCATED", "segment_id": second, "from_station_id": middle, "to_station_id": end}
+        assert [(int(item["captured_at_ns"]), item["observation_location"]) for item in body["items"]] == [
+            (opened - 1, {"status": "UNKNOWN"}), (opened, first_location),
+            (moved - 1, first_location), (moved, second_location), (overlap, {"status": "AMBIGUOUS"}),
+        ]
+        assert int(body["items"][2]["completed_at_ns"]) > moved
+        assert all(item["observations"][0]["rx_dbm"] == -7.55 for item in body["items"])
+        assert static.read_bytes() == before
+
+        # Keep the original Raw and receipt intact. Change only the test site's source-device binding.
+        other = f.site.register_device("Unrelated FIT-AP", kind="fit_ap")
+        row = body["items"][0]
+        binding_scope = (int(row["source_id"]), int(row["generation_id"]))
+        with closing(f.site._open("static", writable=True)) as db, db:
+            assert db.execute("UPDATE source_device_bindings SET device_id=? WHERE source_id=? AND generation_id=? AND device_id=?",
+                              (other, *binding_scope, f.ap)).rowcount == 1
+        assert client.get(path + "/local-history", params=scope, headers=headers).status_code == 503
 
 
 @pytest.mark.parametrize("profile_state", ["ready", "missing", "replaced"])

@@ -110,6 +110,7 @@ class StaticSnapshotPreflight:
 
     site_id: int
     records: dict[str, tuple[dict[str, object], ...]]
+    schema: int
 
     @property
     def total_rows(self) -> int:
@@ -749,7 +750,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(root["records"], root["schema"])
     _validate_relationships(records, site_id)
-    return StaticSnapshotPreflight(site_id=site_id, records=records)
+    return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"])
 
 
 validate_static_snapshot = preflight_static_snapshot

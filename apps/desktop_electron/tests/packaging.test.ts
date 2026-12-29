@@ -68,11 +68,9 @@ describe('Electron-only packaging', () => {
     expect(packageJson.build.win.target[0]).toEqual({ target: 'nsis', arch: ['x64'] })
   })
 
-  it('provides the installer identity still used by Backend preparation', () => {
-    const prepare = readFileSync(resolve(appRoot, 'scripts', 'package.mjs'), 'utf8')
+  it('validates the remaining installer identity verifier contract', () => {
     const builder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_installer.py'), 'utf8')
 
-    expect(prepare).toContain("['-m', 'scripts.build.build_installer', '--prepare-identity']")
     expect(builder).toContain('SubType = NSIS-3 Unicode')
     expect(builder).toContain('InstallerGitCommit')
     expect(builder).toContain('installer_policy_source_sha256')
@@ -306,7 +304,8 @@ describe('Electron-only packaging', () => {
     expect(script).toContain("const workspaceRoot = basename(projectParent).toLowerCase() === 'worktrees'")
     expect(script).toContain("resolve(workspaceRoot, 'NetConsole', ...relative)")
     expect(script).toContain("'--release'")
-    expect(script).toContain('NETCONSOLE_PORTABLE_BUILD')
+    expect(script).toContain("['-m', 'scripts.build.build_metadata', '--package-version', V2_PRODUCT_VERSION]")
+    expect(script).not.toContain('scripts.build.build_installer')
   })
 
   it('uses the independent V2 portable packaging entry', () => {

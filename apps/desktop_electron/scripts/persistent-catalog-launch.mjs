@@ -1606,9 +1606,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } else if (['exists', 'failed'].includes(msg.status) && Object.keys(msg).length === 3) settleAction(msg.status)
             else protocolFailure = true
           } else if (!actionUncertain) protocolFailure = true
-        } else if (msg?.event === 'static-selected-import') {
+        } else if (msg?.event === 'static-selected-import' || msg?.event === 'static-import') {
+          const statuses = msg.event === 'static-selected-import' ? ['imported', 'exists', 'failed', 'unconfirmed']
+            : ['imported', 'exists', 'failed']
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
-              && Object.keys(msg).length === 3 && ['imported', 'exists', 'failed', 'unconfirmed'].includes(msg.status)) {
+              && Object.keys(msg).length === 3 && statuses.includes(msg.status)) {
             settleAction(msg.status)
           } else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'fit-ap-preparation-recovery') {
@@ -1616,12 +1618,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               && Object.keys(msg).length === 3 && ['cancelled', 'unconfirmed', 'failed'].includes(msg.status)) {
             settleAction(actionPending.validate(msg))
           } else if (!actionUncertain) protocolFailure = true
-        } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'machine-transfer-export',
+        } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'mr-channel-busy-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
           'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start', ...configSaveForceEvents].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
-            ? 'saved' : ['static-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
+            ? 'saved' : ['static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = configSaveForceEvents.has(msg.event) ? (msg.event === 'preview-config-save-force' ? ['previewed','failed']
             : msg.event === 'confirm-config-save-force' ? ['prepared','failed']
               : ['cancel-config-save-force','recover-config-save-force'].includes(msg.event) ? ['drained','unconfirmed','failed'] : ['accepted','failed'])
