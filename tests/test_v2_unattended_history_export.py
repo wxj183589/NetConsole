@@ -14,7 +14,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_segment import _en
 from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
 from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
 from netconsole.backend import v2_unattended_history_export as enrolled_export
-from netconsole.core.v2_history_index_scope import history_epoch_millis, history_utc_millis
+from netconsole.core.v2_history_index_scope import history_epoch_millis, history_epoch_nanos, history_utc_millis
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -30,6 +30,33 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
 )
 
 _OBSERVED = 1_800_000_000_000_000_000
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("1970-01-01T08:00:00.000000001+08:00", 1),
+    ("1969-12-31T23:59:59.999999999Z", -1),
+    ("1969-12-31T23:00:00-01:00", 0),
+    ("", None),
+])
+def test_history_epoch_nanos_preserves_explicit_offset_and_precision(value, expected):
+    assert history_epoch_nanos(value) == expected
+
+
+@pytest.mark.parametrize(("invalid_start", "message"), [
+    ("", "导出时间范围必须为非空"),
+    ("2027-01-15T08:00:00-00:00", "请提供带时区的 ISO 时间"),
+    ("2027-01-15T08:00:00", "请提供带时区的 ISO 时间"),
+    ("2027-01-15T08:00:00.0000000001Z", "请提供带时区的 ISO 时间"),
+    ("2027-01-15T08:00:00+01:60", "请提供带时区的 ISO 时间"),
+    ("2027-02-29T08:00:00Z", "请提供带时区的 ISO 时间"),
+])
+def test_stopped_copy_syslog_export_rejects_invalid_window_before_reading(invalid_start, message):
+    with pytest.raises(ValueError, match=message):
+        build_v2_unattended_history_export(
+            None, operation="SYSLOG", from_at=invalid_start, before_at="2027-02-01T08:00:00Z",
+            device_id=None, address_id=None, stopped_copy=True,
+            read_history=None, read_task=None, read_raw=None,
+        )
 
 
 @pytest.fixture

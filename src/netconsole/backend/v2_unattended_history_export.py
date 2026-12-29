@@ -18,7 +18,7 @@ from netconsole.application.rail_transit.v2_persistent_heartbeat import (
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows as _syslog_base_rows
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import PersistentSyslogSeal, _decode as _decode_syslog
-from netconsole.core.v2_history_index_scope import HistoryIndexSelection
+from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_nanos
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_completed_heartbeat_raw_binding, read_completed_syslog_raw_binding,
@@ -28,7 +28,6 @@ from netconsole.repositories.v2_persistent_history_index import read_history_ind
 from netconsole.repositories.v2_persistent_syslog_facts import (
     _read_verified_syslog_facts, read_site_syslog_export_keys, read_syslog_export_segment_keys,
 )
-from netconsole.services.ground_unattended.history_v2_syslog import _utc_ns as _syslog_utc_ns
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 
 
@@ -230,8 +229,13 @@ def build_v2_unattended_history_export(
     if collection_id is not None:
         require_id(collection_id)
     copy_syslog = stopped_copy and operation == "SYSLOG"
-    parse_time = _syslog_utc_ns if copy_syslog else _utc_ns
-    start, end = parse_time(from_at), parse_time(before_at)
+    if copy_syslog:
+        try:
+            start, end = map(history_epoch_nanos, (from_at, before_at))
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("请提供带时区的 ISO 时间") from exc
+    else:
+        start, end = _utc_ns(from_at), _utc_ns(before_at)
     if start is None or end is None or end <= start or end - start > 31 * 86_400 * 1_000_000_000:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
     if collection_id is not None:

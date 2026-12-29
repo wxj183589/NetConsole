@@ -448,6 +448,16 @@ def test_clean_build_spec_scans_runtime_import_graph(monkeypatch):
     assert all(not item.startswith("project") for item in imports)
 
 
+def test_v2_product_freeze_graph_does_not_import_ground_history_preview(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", "v2-product")
+    imports = set(clean_build_spec.scan_import_graph())
+
+    assert "netconsole.backend.v2_unattended_history_export" in imports
+    assert "netconsole.core.v2_history_index_scope" in imports
+    assert "netconsole.services.ground_unattended.history_v2_syslog" not in imports
+    assert "netconsole.services.ground_unattended.history_query" not in imports
+
+
 def test_clean_build_spec_keeps_direct_runtime_distributions_reachable():
     imports = set(clean_build_spec.build_direct_runtime_hidden_imports())
 
