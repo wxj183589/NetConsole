@@ -139,9 +139,22 @@ def install_persistent_fit_ap_resources_route(
                 ).fetchall()
                 if len(rows) != 1:
                     raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
+                ac_name, ap_name, conflicting_ap = rows[0]
                 metadata = read_device_metadata_record(static, ap)
-            archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
-            ac_name, ap_name, conflicting_ap = rows[0]
+                archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
+                retired_peers = static.execute(
+                    "SELECT other.device_id FROM fit_ap_ac peer JOIN devices other ON other.device_id=peer.fit_ap_id "
+                    "WHERE peer.ac_id=? AND other.kind='fit_ap' AND other.retired=1 AND other.name=?",
+                    (ac, ap_name),
+                ).fetchall()
+                serial_claimed_by_retired_ap = False
+                if archive_serial:
+                    for (retired_ap,) in retired_peers:
+                        retired_metadata = read_device_metadata_record(static, retired_ap)
+                        if (retired_metadata is not None
+                            and fit_ap_serial_identity_key(retired_metadata.serial) == archive_serial):
+                            serial_claimed_by_retired_ap = True
+                            break
             current = exact_current(ac, address)
         except HTTPException:
             raise
@@ -172,8 +185,11 @@ def install_persistent_fit_ap_resources_route(
         else:
             reported = matches[0].get("serial_number")
             reported_serial = fit_ap_serial_identity_key(reported) if isinstance(reported, str) else ""
-            if archive_serial and reported_serial and archive_serial != reported_serial:
+            if archive_serial and reported_serial and (archive_serial != reported_serial or serial_claimed_by_retired_ap):
                 status, reason, resource = "unknown", "ap_serial_conflict", None
+            elif retired_peers and not (archive_serial and reported_serial):
+                # The immutable AC snapshot can outlive the FIT-AP using this name.
+                status, reason, resource = "unknown", "ap_serial_unconfirmed", None
             else:
                 status, reason, resource = "observed", None, matches[0]
         if not site.active():
