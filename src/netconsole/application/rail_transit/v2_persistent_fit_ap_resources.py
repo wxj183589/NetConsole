@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,6 +12,8 @@ from threading import Event
 from time import time_ns
 from typing import Callable, Protocol
 
+from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -20,6 +23,7 @@ from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
     is_wlan_ap_connection_record_output_parseable,
 )
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+from netconsole.parsers.h3c.ac.wlan_ap_radio_verbose_parser import iter_wlan_ap_radio_bbssid
 from netconsole.parsers.h3c.ac.wlan_ap_resource_parser import (
     FIT_AP_RESOURCE_REQUIRED_COMMANDS as FIT_AP_RESOURCE_COMMANDS,
     parse_fit_ap_resource_rows,
@@ -33,14 +37,18 @@ _MAX_RAW_BYTES = 4 * 1024 * 1024
 UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
 CONNECTION_RECORD_COMMAND = "display wlan ap all connection-record"
 SWITCH_OVER_RECORD_COMMAND = "display wlan ap statistics switch-over-record"
+BBSSID_COMMAND = "display wlan ap all radio verbose filter bbssid"
 FIT_AP_CAPTURE_IDENTITY = "_fit_ap_capture_identity"
-AC_RESOURCE_CAPTURE_COMMANDS = (
+_AC_RESOURCE_CORE_COMMANDS = (
     *FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND, UNAUTHENTICATED_AP_COMMAND,
 )
+AC_RESOURCE_CAPTURE_COMMANDS = (*_AC_RESOURCE_CORE_COMMANDS, BBSSID_COMMAND)
 _AC_RESOURCE_ENVELOPES = (
     frozenset(FIT_AP_RESOURCE_COMMANDS),
     frozenset((*FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND)),
     frozenset((*FIT_AP_RESOURCE_COMMANDS, UNAUTHENTICATED_AP_COMMAND)),
+    frozenset(_AC_RESOURCE_CORE_COMMANDS),
+    frozenset((*_AC_RESOURCE_CORE_COMMANDS, SWITCH_OVER_RECORD_COMMAND)),
     frozenset(AC_RESOURCE_CAPTURE_COMMANDS),
     frozenset((*AC_RESOURCE_CAPTURE_COMMANDS, SWITCH_OVER_RECORD_COMMAND)),
 )
@@ -172,6 +180,37 @@ def derive_unauthenticated_ap_report(payload: bytes) -> dict:
         "items": [{field: row[field] for field in fields} for row in rows]}
 
 
+def _bbssid_observations(raw: str, inventory: list[dict]) -> dict[str, tuple[int | None, list[dict]]]:
+    if _COMMAND_REJECTION.search(raw):
+        return {}
+    by_radio: dict[tuple[str, int], set[str]] = defaultdict(set)
+    for name, radio_id, reported_mac in iter_wlan_ap_radio_bbssid(raw):
+        mac = normalize_mac_key(reported_mac)
+        if mac is not None:
+            by_radio[name, radio_id].add(mac)
+    mac_claims = Counter(mac for macs in by_radio.values() for mac in macs)
+    names = Counter(row["ap_name"] for row in inventory)
+    apids = Counter(_apid(row.get("apid")) for row in inventory)
+    unique_apids = {
+        row["ap_name"]: apid for row in inventory
+        if names[row["ap_name"]] == 1 and (apid := _apid(row.get("apid"))) is not None and apids[apid] == 1
+    }
+    by_name: dict[str, list[dict]] = defaultdict(list)
+    for (name, radio_id), macs in sorted(by_radio.items()):
+        reported_macs = sorted(macs)
+        mac = reported_macs[0]
+        if len(reported_macs) != 1 or mac_claims[mac] != 1:
+            status = "ambiguous"
+        elif mac == "000000000000" or int(mac[:2], 16) & 1:
+            status = "invalid"
+        elif name not in unique_apids:
+            status = "identity_unproven"
+        else:
+            status = "observed"
+        by_name[name].append({"radio_id": radio_id, "status": status, "reported_macs": reported_macs})
+    return {name: (unique_apids.get(name), observations) for name, observations in by_name.items()}
+
+
 def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> tuple[dict[str, object], ...]:
     if any(type(outputs.get(command)) is not str or not outputs[command] for command in FIT_AP_RESOURCE_COMMANDS):
         raise ValueError("AC resource capture did not return every required command")
@@ -179,7 +218,8 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         raise ValueError("AC resource capture contains a command rejection")
     inventory = outputs["display wlan ap all"]
     reported_totals = {int(value) for value in _REPORTED_TOTAL.findall(inventory)}
-    has_primary_rows = bool(parse_wlan_ap_list(inventory))
+    primary_rows = parse_wlan_ap_list(inventory)
+    has_primary_rows = bool(primary_rows)
     if len(reported_totals) > 1 or (not has_primary_rows and reported_totals != {0}):
         raise ValueError("AC primary FIT-AP inventory is not confirmed")
     observed_utc = datetime.fromtimestamp(
@@ -192,14 +232,17 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         else "observed" if is_wlan_ap_connection_record_output_parseable(connection_output)
         else "unparseable"
     )
+    bbssid = outputs.get(BBSSID_COMMAND)
     rows = parse_fit_ap_resource_rows(
-        outputs, ac_id=ac_id, collected_at=observed_utc,
+        {command: output for command, output in outputs.items() if command != BBSSID_COMMAND},
+        ac_id=ac_id, collected_at=observed_utc,
         include_connection_records=connection_record_status == "observed",
     )
     if reported_totals == {0} and (has_primary_rows or rows):
         raise ValueError("AC reported empty inventory contradicts captured AP rows")
     if reported_totals and len(rows) < next(iter(reported_totals)):
         raise ValueError("AC FIT-AP resources are fewer than the reported inventory total")
+    bbssid_by_name = _bbssid_observations(bbssid, primary_rows) if bbssid is not None else {}
     # The retained observation clock makes Facts identical on cold reparse.
     normalized: list[dict[str, object]] = []
     for row in rows:
@@ -208,6 +251,13 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         item["updated_at"] = observed_utc
         if CONNECTION_RECORD_COMMAND in outputs:
             item["connection_record_status"] = connection_record_status
+        if match := bbssid_by_name.get(item.get("ap_name")):
+            apid, observations = match
+            item["bbssid_observations"] = [
+                {**entry, "status": "identity_unproven"}
+                if entry["status"] == "observed" and apid != _apid(item.get("apid")) else entry
+                for entry in observations
+            ]
         try:
             json.dumps(item, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
@@ -245,7 +295,7 @@ def capture_native_ac_fit_ap_resources(
     payload = b""
     observed_at_ns = 0
     try:
-        for command in AC_RESOURCE_CAPTURE_COMMANDS:
+        for command in _AC_RESOURCE_CORE_COMMANDS:
             if stop.is_set():
                 raise InterruptedError("AC resource capture cancelled")
             try:
@@ -269,22 +319,27 @@ def capture_native_ac_fit_ap_resources(
             payload = bounded
             observed_at_ns = require_id(time_ns())
         else:
-            # This is the last read. An unavailable optional reply must not turn
-            # a complete inventory into a failed collection or erase its Raw.
-            if switch_over_supported and not stop.is_set() and decide_pressure(sample(), budget).may_start_capture:
+            optional_commands = (BBSSID_COMMAND, SWITCH_OVER_RECORD_COMMAND) if switch_over_supported else (BBSSID_COMMAND,)
+            for command in optional_commands:
+                if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
+                    break
                 try:
                     output = session.send_command_timing(
-                        SWITCH_OVER_RECORD_COMMAND, read_timeout=15, last_read=2,
-                        strip_prompt=False, strip_command=False,
+                        command, read_timeout=15, last_read=2, strip_prompt=False, strip_command=False,
                     )
-                    if type(output) is str and len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
-                        candidate = {**outputs, SWITCH_OVER_RECORD_COMMAND: output}
-                        bounded = _raw_payload(candidate)
-                        outputs, payload = candidate, bounded
                 except InterruptedError:
                     raise
                 except Exception:
-                    pass
+                    # Keep the accepted command bytes and do not reuse a failed session.
+                    break
+                if type(output) is not str or len(output) > _MAX_RAW_BYTES:
+                    continue
+                candidate = {**outputs, command: output}
+                try:
+                    bounded = _raw_payload(candidate)
+                except ValueError:
+                    continue
+                outputs, payload = candidate, bounded
     except BaseException:
         if payload and persist_raw is not None:
             persist_raw(payload, observed_at_ns)

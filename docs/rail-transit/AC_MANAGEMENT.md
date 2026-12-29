@@ -1,5 +1,7 @@
 # AC 管理
 
+V2 原生 AC/FIT-AP 资源采集在同一个受控连接中尝试读取 `display wlan ap all radio verbose filter bbssid`。原始回显随资源任务一起保存。快照中的 `bbssid_observations` 按 AP 与 Radio 保留当次报告值。同一 Radio 有多个值或同一值出现在多个 Radio 时标为冲突。没有唯一 AC 原生 APID 时无法核证归属。BBSSID 证据仅适用于该次快照，车辆位置回放仍需要带有效期的 FIT-AP 整数身份及事件字段类型证据。
+
 轨旁端口 PVID 候选发现只使用当前逐站规划的 VLAN 集合；最终核验在 AP 身份解析后，将实际端口 PVID 与该 AP 归属站点的规划 VLAN 比较，不通过交换机所属站点或 VLAN 反推 AP 身份。相同 VLAN 跨站点是合法情况。旧 VLAN 分组数据不参与当前候选或核验。规划和核验细节见 [轨旁 AP 逐站规划](./base-data/TRACKSIDE_AP_PLANNING.md)。
 
 ## 当前状态

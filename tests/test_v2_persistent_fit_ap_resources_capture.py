@@ -84,6 +84,11 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
             "AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n"
         ),
         "display wlan ap unauthenticated": "% Unrecognized command",
+        capture.BBSSID_COMMAND: (
+            "AP name RID bbssid\nAP-01 1 0011-2233-4466\nAP-01 1 0011-2233-4477\n"
+            "AP-01 2 0011-2233-4488\nAP-01 2 0011-2233-4488\n"
+            "AP-01 3 0011-2233-4499\nAP-other 1 0011-2233-4499\n"
+        ),
     }
     class Session:
         host = "192.0.2.10"
@@ -112,6 +117,13 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     assert result.resources[0]["connection_ip"] == "192.0.2.41"
     assert result.resources[0]["connection_time"] == "12-24 10:00:00"
     assert result.resources[0]["resolved_time"].endswith("12-24 10:00:00")
+    assert result.resources[0]["bbssid_observations"] == [
+        {"radio_id": 1, "status": "ambiguous", "reported_macs": ["001122334466", "001122334477"]},
+        {"radio_id": 2, "status": "observed", "reported_macs": ["001122334488"]},
+        {"radio_id": 3, "status": "ambiguous", "reported_macs": ["001122334499"]},
+    ]
+    assert "rid1_bbssid" not in result.resources[0]
+    assert json.loads(result.raw_payload)[capture.BBSSID_COMMAND] == outputs[capture.BBSSID_COMMAND]
     assert [command for command, _ in session.commands] == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
 
     outputs[capture.CONNECTION_RECORD_COMMAND] = ""
@@ -123,6 +135,27 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     )
     assert empty_result.resources[0]["connection_record_status"] == "unparseable"
     assert json.loads(empty_result.raw_payload)[capture.CONNECTION_RECORD_COMMAND] == ""
+
+    del outputs[capture.BBSSID_COMMAND]
+    from netmiko.exceptions import ReadTimeout
+
+    class OptionalTimeout(Session):
+        def send_command_timing(self, command, **kwargs):
+            if command == capture.BBSSID_COMMAND:
+                self.commands.append((command, kwargs))
+                raise ReadTimeout("optional BBSSID read timed out")
+            return super().send_command_timing(command, **kwargs)
+
+    timed_out = OptionalTimeout()
+    result = capture.capture_native_ac_fit_ap_resources(
+        capture.IntegerAcResourceCapture(8, 2, 3, 4, 5, "PRIMARY", timed_out.host),
+        session=timed_out, budget=ResourceBudget(),
+        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1), stop=Event(),
+        switch_over_supported=True,
+    )
+    assert json.loads(result.raw_payload) == outputs
+    assert "bbssid_observations" not in result.resources[0]
+    assert [command for command, _ in timed_out.commands] == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
 
 
 @pytest.mark.parametrize("bad_host", ["192.0.2.11"])

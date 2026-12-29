@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 
 MAC_RE = re.compile(r"\b[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}\b", re.IGNORECASE)
@@ -8,6 +9,14 @@ MAC_RE = re.compile(r"\b[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}\b", re.IGNORECASE)
 
 def parse_wlan_ap_radio_verbose_bbssid(output: str) -> dict[str, dict[str, object | None]]:
     rows: dict[str, dict[str, object | None]] = {}
+    for ap_name, rid, mac in iter_wlan_ap_radio_bbssid(output):
+        row = rows.setdefault(ap_name, {"ap_name": ap_name})
+        row[f"rid{rid}_bbssid"] = mac
+    return rows
+
+
+def iter_wlan_ap_radio_bbssid(output: str) -> Iterator[tuple[str, int, str]]:
+    """Read each reported BBSSID row without coalescing repeated radios."""
     in_table = False
     for line in output.splitlines():
         stripped = line.strip()
@@ -36,8 +45,5 @@ def parse_wlan_ap_radio_verbose_bbssid(output: str) -> dict[str, dict[str, objec
         if rid not in (1, 2, 3):
             continue
         ap_name = " ".join(parts[:-1]).strip()
-        if not ap_name:
-            continue
-        row = rows.setdefault(ap_name, {"ap_name": ap_name})
-        row[f"rid{rid}_bbssid"] = mac_match.group(0)
-    return rows
+        if ap_name:
+            yield ap_name, rid, mac_match.group(0)
