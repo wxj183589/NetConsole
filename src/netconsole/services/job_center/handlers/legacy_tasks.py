@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 from dataclasses import asdict, replace
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,11 +11,6 @@ from netconsole.services.job_center.job_context import BackgroundTaskCancelled a
 
 ProgressCallback = Callable[[str, int, int, str], None]
 CancelCallback = Callable[[], bool]
-
-_CONTENT_TEXT_BUDGET_BYTES = 48 * 1024
-_PAIR_TEXT_BUDGET_BYTES = 18 * 1024
-_PAIR_DIFF_BUDGET_BYTES = 8 * 1024
-
 
 class BackgroundTaskCancelled(JobCenterTaskCancelled):
     pass
@@ -88,20 +81,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_ap_history_page(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "config_compare_latest_running_between_devices":
-        return _config_compare_latest_running_between_devices(params, progress_callback, should_cancel)
-    if job.task_type == "config_compare_latest_snapshots":
-        return _config_compare_latest_snapshots(params, progress_callback, should_cancel)
-    if job.task_type == "config_compare_snapshot_pair":
-        return _config_compare_snapshot_pair(params, progress_callback, should_cancel)
-    if job.task_type == "config_snapshot_load_content":
-        return _config_snapshot_load_content(params, progress_callback, should_cancel)
-    if job.task_type == "config_snapshot_copy":
-        return _config_snapshot_copy(params, progress_callback, should_cancel)
-    if job.task_type == "config_snapshot_pair_load_content":
-        return _config_snapshot_pair_load_content(params, progress_callback, should_cancel)
-    if job.task_type == "config_snapshot_delete_many":
-        return _config_snapshot_delete_many(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_parse":
         return _online_mr_parse(params, progress_callback, should_cancel)
     if job.task_type == "mesh_log_import":
@@ -167,51 +146,6 @@ def _path_resolver_from_params(params: dict[str, Any]):
     return PathResolver(app_root=Path(app_root) if app_root else None, data_root=Path(data_root) if data_root else None)
 
 
-def _site_database_from_params(params: dict[str, Any]):
-    from netconsole.core.database import Database
-
-    resolver = _path_resolver_from_params(params)
-    site_name = str(params.get("site_name") or "demo").strip() or "demo"
-    raw_db_path = str(params.get("db_path") or "").strip()
-    candidates: list[Path] = []
-
-    if raw_db_path:
-        candidate = Path(raw_db_path)
-        if not candidate.is_absolute():
-            candidate = resolver.data_root / candidate
-        candidates.append(candidate.resolve())
-    candidates.append(resolver.site_db_path(site_name).resolve())
-
-    unique_candidates: list[Path] = []
-    for candidate in candidates:
-        if candidate not in unique_candidates:
-            unique_candidates.append(candidate)
-
-    last_error: Exception | None = None
-    for db_path in unique_candidates:
-        try:
-            if not db_path.exists():
-                continue
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            database = Database(db_path)
-            connection = database.connect()
-            try:
-                connection.execute("SELECT 1").fetchone()
-            finally:
-                connection.close()
-            return database
-        except Exception as exc:
-            last_error = exc
-
-    paths_text = "\n".join(str(path) for path in unique_candidates)
-    raise RuntimeError(
-        f"无法打开局点数据库，配置快照后台任务失败。\n"
-        f"site={site_name}\n"
-        f"候选数据库路径：\n{paths_text}\n"
-        f"原始错误：{last_error or 'database file not found'}"
-    )
-
-
 def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.services.online_mr_session_store import OnlineMrSessionStore
 
@@ -219,14 +153,6 @@ def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCal
     site_name = str(params.get("site_name") or "")
     changed = OnlineMrSessionStore(_path_resolver_from_params(params)).mark_stale_sessions_aborted(site_name)
     return {"changed_count": len(changed)}
-
-
-def _write_background_text_artifact(params: dict[str, Any], subdir: str, prefix: str, text: str) -> Path:
-    cache_dir = _path_resolver_from_params(params).runtime_cache_dir / subdir
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    path = cache_dir / f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
-    path.write_text(text, encoding="utf-8")
-    return path
 
 
 def _device_csv_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
@@ -1361,242 +1287,6 @@ def _ac_trackside_business_refresh(params: dict[str, Any], progress: ProgressCal
     return {"rows": rows, "identity_shadow": identity_shadow}
 
 
-def _config_compare_latest_running_between_devices(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
-    from netconsole.services.config_lifecycle_service import ConfigLifecycleService, compare_named_config_text, structure_diff
-
-    _emit(progress, "config_compare", 0, 1, "正在比较两台设备最新 running 配置")
-    _check_cancel(should_cancel)
-    database = _site_database_from_params(params)
-    repository = ConfigSnapshotRepository(database)
-    service = ConfigLifecycleService(str(params.get("site_name") or ""), database, _path_resolver_from_params(params), repository)
-    device_a = _device_by_uuid(database, str(params.get("device_uuid_a") or ""))
-    device_b = _device_by_uuid(database, str(params.get("device_uuid_b") or ""))
-    running_a = service.list_device_snapshots(device_a, "running")
-    running_b = service.list_device_snapshots(device_b, "running")
-    if not running_a or not running_b:
-        raise ValueError("两台设备都需要先采集 running 配置。")
-    text_a = service.snapshot_text(running_a[0])
-    text_b = service.snapshot_text(running_b[0])
-    name_a = str(device_a.name or device_a.system_name or device_a.device_uuid or "device_a")
-    name_b = str(device_b.name or device_b.system_name or device_b.device_uuid or "device_b")
-    diff = compare_named_config_text(text_a, text_b, name_a, name_b)
-    diff_file = _write_background_text_artifact(params, "config_diff", "two_devices_diff", diff.raw_diff)
-    _emit(progress, "config_compare", 1, 1, "配置比较完成")
-    return {
-        "kind": "two_devices",
-        "left_label": name_a,
-        "right_label": name_b,
-        "left_text": text_a,
-        "right_text": text_b,
-        "raw_diff": diff.raw_diff,
-        "diff_file": str(diff_file),
-        "structure_diff": structure_diff(text_a, text_b),
-    }
-
-
-def _config_compare_latest_snapshots(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
-    from netconsole.services.config_lifecycle_service import ConfigLifecycleService
-
-    _emit(progress, "config_compare", 0, 1, "正在比较最新 running/saved 配置")
-    _check_cancel(should_cancel)
-    database = _site_database_from_params(params)
-    repository = ConfigSnapshotRepository(database)
-    service = ConfigLifecycleService(str(params.get("site_name") or ""), database, _path_resolver_from_params(params), repository)
-    device = _device_by_uuid(database, str(params.get("device_uuid") or ""))
-    running = service.list_device_snapshots(device, "running")
-    saved = service.list_device_snapshots(device, "saved")
-    if not running or not saved:
-        raise ValueError("需要先采集 running 和 saved 配置。")
-    result = _compare_snapshot_texts(service, running[0], saved[0])
-    result["kind"] = "latest_snapshots"
-    result["diff_file"] = str(_write_background_text_artifact(params, "config_diff", "latest_snapshots_diff", str(result.get("raw_diff") or "")))
-    _emit(progress, "config_compare", 1, 1, "配置比较完成")
-    return result
-
-
-def _config_compare_snapshot_pair(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
-    from netconsole.services.config_lifecycle_service import ConfigLifecycleService
-
-    _emit(progress, "config_compare", 0, 1, "正在比较配置快照")
-    _check_cancel(should_cancel)
-    database = _site_database_from_params(params)
-    repository = ConfigSnapshotRepository(database)
-    service = ConfigLifecycleService(str(params.get("site_name") or ""), database, _path_resolver_from_params(params), repository)
-    left = repository.get(int(params.get("left_snapshot_id") or 0))
-    right = repository.get(int(params.get("right_snapshot_id") or 0))
-    result = _compare_snapshot_texts(service, left, right)
-    result["kind"] = "snapshot_pair"
-    result["diff_file"] = str(_write_background_text_artifact(params, "config_diff", "snapshot_pair_diff", str(result.get("raw_diff") or "")))
-    _emit(progress, "config_compare", 1, 1, "配置比较完成")
-    return result
-
-
-def _config_snapshot_service(params: dict[str, Any]) -> tuple[Any, Any]:
-    from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
-    from netconsole.services.config_lifecycle_service import ConfigLifecycleService
-
-    database = _site_database_from_params(params)
-    repository = ConfigSnapshotRepository(database)
-    service = ConfigLifecycleService(str(params.get("site_name") or ""), database, _path_resolver_from_params(params), repository)
-    return repository, service
-
-
-def _limited_snapshot_text(
-    text: str,
-    max_chars: int,
-    *,
-    max_json_bytes: int = _CONTENT_TEXT_BUDGET_BYTES,
-) -> tuple[str, bool, int]:
-    return _limited_terminal_text(
-        text,
-        max_chars,
-        max_json_bytes=max_json_bytes,
-    )
-
-
-def _config_snapshot_load_content(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    _emit(progress, "config_snapshot_load_content", 0, 1, "正在后台读取配置快照")
-    _check_cancel(should_cancel)
-    repository, service = _config_snapshot_service(params)
-    snapshot = repository.get(int(params.get("snapshot_id") or 0))
-    full_text = service.snapshot_text(snapshot)
-    text, truncated, original_length = _limited_snapshot_text(
-        full_text,
-        int(params.get("max_chars") or 2_000_000),
-    )
-    _emit(progress, "config_snapshot_load_content", 1, 1, "配置快照读取完成")
-    result = {
-        "snapshot_id": snapshot.id,
-        "snapshot_type": snapshot.type,
-        "text": text,
-        "truncated": truncated,
-        "original_length": original_length,
-    }
-    if snapshot.type == "diff":
-        result["diff_file"] = str(
-            _write_background_text_artifact(
-                params,
-                "config_diff",
-                "snapshot_diff",
-                full_text,
-            )
-        )
-    return result
-
-
-def _config_snapshot_copy(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    repository, service = _config_snapshot_service(params)
-    entries = [entry for entry in params.get("entries") or [] if isinstance(entry, dict)]
-    total = max(len(entries), 1)
-    copied: list[str] = []
-    for index, entry in enumerate(entries, start=1):
-        _check_cancel(should_cancel)
-        snapshot = repository.get(int(entry.get("snapshot_id") or 0))
-        target = Path(str(entry.get("target_path") or ""))
-        _emit(progress, "config_snapshot_copy", index - 1, total, f"正在复制配置快照 {index}/{len(entries)}")
-        service.copy_snapshot(snapshot, target)
-        copied.append(str(target))
-    _emit(progress, "config_snapshot_copy", total, total, "配置快照复制完成")
-    return {"copied_paths": copied}
-
-
-def _config_snapshot_pair_load_content(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    _emit(progress, "config_snapshot_pair_load_content", 0, 2, "正在后台读取配置快照")
-    _check_cancel(should_cancel)
-    repository, service = _config_snapshot_service(params)
-    snapshot_ids = [int(value) for value in params.get("snapshot_ids") or [] if int(value or 0) > 0]
-    snapshots = [repository.get(snapshot_id) for snapshot_id in snapshot_ids]
-    max_chars = int(params.get("max_chars") or 2_000_000)
-    rows: list[dict[str, Any]] = []
-    for snapshot in snapshots:
-        text, truncated, original_length = _limited_snapshot_text(
-            service.snapshot_text(snapshot),
-            max_chars,
-            max_json_bytes=_PAIR_TEXT_BUDGET_BYTES,
-        )
-        rows.append(
-            {
-                "snapshot_id": snapshot.id,
-                "snapshot_type": snapshot.type,
-                "text": text,
-                "truncated": truncated,
-                "original_length": original_length,
-            }
-        )
-    full_raw_diff = str(params.get("raw_diff") or "")
-    raw_diff, raw_diff_truncated, raw_diff_original_length = _limited_terminal_text(
-        full_raw_diff,
-        len(full_raw_diff),
-        max_json_bytes=_PAIR_DIFF_BUDGET_BYTES,
-    )
-    result: dict[str, Any] = {
-        "snapshots": rows,
-        "raw_diff": raw_diff,
-        "raw_diff_truncated": raw_diff_truncated,
-        "raw_diff_original_length": raw_diff_original_length,
-    }
-    if full_raw_diff:
-        result["diff_file"] = str(
-            _write_background_text_artifact(
-                params,
-                "config_diff",
-                "snapshot_pair_content_diff",
-                full_raw_diff,
-            )
-        )
-    _emit(progress, "config_snapshot_pair_load_content", 2, 2, "配置快照读取完成")
-    return result
-
-
-def _config_snapshot_delete_many(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    repository, service = _config_snapshot_service(params)
-    snapshot_ids = [int(value) for value in params.get("snapshot_ids") or [] if int(value or 0) > 0]
-    total = len(snapshot_ids)
-    deleted = 0
-    failed_items: list[dict[str, object]] = []
-    for index, snapshot_id in enumerate(snapshot_ids, start=1):
-        _check_cancel(should_cancel)
-        _emit(progress, "config_snapshot_delete_many", index - 1, max(total, 1), f"正在删除配置快照 {index}/{total}")
-        try:
-            service.delete_snapshot(repository.get(snapshot_id))
-            deleted += 1
-        except Exception as exc:
-            failed_items.append({"snapshot_id": snapshot_id, "error": str(exc)})
-    _emit(progress, "config_snapshot_delete_many", max(total, 1), max(total, 1), "配置快照删除完成")
-    return {
-        "total": total,
-        "deleted": deleted,
-        "failed": len(failed_items),
-        "failed_items": failed_items,
-    }
-
-
-def _compare_snapshot_texts(service: Any, left: Any, right: Any) -> dict[str, Any]:
-    diff = service.compare_snapshots(left, right)
-    return {
-        "left_label": str(getattr(left, "type", "") or "left"),
-        "right_label": str(getattr(right, "type", "") or "right"),
-        "left_text": service.snapshot_text(left),
-        "right_text": service.snapshot_text(right),
-        "raw_diff": diff.raw_diff,
-    }
-
-
-def _device_by_uuid(database: Any, device_uuid: str):
-    from netconsole.models.device import Device
-
-    if not device_uuid:
-        raise ValueError("缺少设备 UUID")
-    with database.connect() as conn:
-        row = conn.execute("SELECT * FROM devices WHERE device_uuid = ?", (device_uuid,)).fetchone()
-    if row is None:
-        raise KeyError(f"未找到设备：{device_uuid}")
-    return Device.from_mapping(dict(row))
-
-
 def _online_mr_parse(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.services.online_mr.parsed_database_upgrade import OnlineMrParsedDatabaseUpgradeService
     from netconsole.services.rail_transit.online_mr_diagnosis_parser import OnlineMrDiagnosisParser
@@ -2214,57 +1904,6 @@ def _read_named_table_file(
 def _emit(progress: ProgressCallback | None, stage: str, current: int, total: int, message: str) -> None:
     if progress:
         progress(stage, current, total, message)
-
-
-def _limited_terminal_text(
-    text: str,
-    max_chars: int,
-    *,
-    max_json_bytes: int,
-) -> tuple[str, bool, int]:
-    original_length = len(text)
-    requested_length = min(original_length, max_chars) if max_chars > 0 else original_length
-    candidate = text[:requested_length]
-    if requested_length == original_length and _json_size(candidate) <= max_json_bytes:
-        return candidate, False, original_length
-
-    low = 0
-    high = requested_length
-    selected = ""
-    while low <= high:
-        current = (low + high) // 2
-        value = (
-            text[:current]
-            + f"\n\n[内容过长，仅显示前 {current} 个字符；完整内容请从原始文件或受管 Artifact 查看。]"
-        )
-        if _json_size(value) <= max_json_bytes:
-            selected = value
-            low = current + 1
-        else:
-            high = current - 1
-    return selected, True, original_length
-
-
-def _bounded_json_items(
-    items: list[dict[str, Any]],
-    max_json_bytes: int,
-) -> tuple[list[dict[str, Any]], int]:
-    selected: list[dict[str, Any]] = []
-    used = 2
-    for item in items:
-        encoded = json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        next_size = used + len(encoded) + (1 if selected else 0)
-        if next_size > max_json_bytes:
-            break
-        selected.append(item)
-        used = next_size
-    return selected, len(items) - len(selected)
-
-
-def _json_size(value: object) -> int:
-    return len(
-        json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    )
 
 
 def _check_cancel(should_cancel: CancelCallback | None) -> None:
