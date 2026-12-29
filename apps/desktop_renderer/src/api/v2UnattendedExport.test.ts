@@ -4,6 +4,15 @@ import { v2UnattendedHistoryDownloadRequest } from './v2UnattendedExport'
 const base = { siteId: '19', launchId: 'a'.repeat(32), from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 
 describe('v2UnattendedHistoryDownloadRequest', () => {
+  it('rejects invalid or reversed time windows before creating an export request', () => {
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', from: 'not-a-date' }))
+      .toThrow('时间范围无效')
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', from: base.before }))
+      .toThrow('时间范围无效')
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', from: base.before, before: base.from }))
+      .toThrow('时间范围无效')
+  })
+
   it('creates an exact FIT-AP optical History JSON scope with role', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', deviceId: '17', addressId: '13', role: 'BACKUP' })
     expect(request.query).toMatchObject({ operation: 'FIT_AP_OPTICAL', device_id: '17', address_id: '13', role: 'BACKUP', format: 'json' })
