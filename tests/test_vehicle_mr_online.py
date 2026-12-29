@@ -1342,7 +1342,8 @@ def test_vehicle_mr_history_export_matches_history_filters_and_limit(tmp_path: P
     request = VehicleMrHistoryExportRequestDTO(train_id="列车06", **filters)
     assert request.model_dump(exclude={"train_id"}) == filters
     history_rows = store.list_history_events(
-        "列车06", **request.model_dump(exclude={"train_id"})
+        "列车06",
+        **request.model_dump(exclude={"train_id", "all_matching"}),
     )
     assert [(row["status"], row["rssi"]) for row in history_rows] == [("在线", 41), ("双端在线", 42)]
 
