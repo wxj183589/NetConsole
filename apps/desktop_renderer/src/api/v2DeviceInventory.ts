@@ -165,6 +165,22 @@ export function changeDevicePrimaryAddress(siteId: string, launchId: string, dev
   )
 }
 
+export interface DeviceBackupAddressChange {
+  expected_backup_address_id: string
+  expected_backup_address: string
+  replacement_backup_address: string
+}
+
+export type DeviceBackupAddressReceipt = Omit<DevicePrimaryAddressReceipt, 'primary_address'> & { backup_address: string }
+
+export function changeDeviceBackupAddress(siteId: string, launchId: string, deviceId: string, payload: DeviceBackupAddressChange) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<DeviceBackupAddressReceipt>(
+    '/api/v2/integer/catalog/devices/' + encodeURIComponent(deviceId) + '/change-backup-address?' + params,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
 export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:string|null }

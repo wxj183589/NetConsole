@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { changeDevicePrimaryAddress } from './v2DeviceInventory'
+import { changeDeviceBackupAddress, changeDevicePrimaryAddress } from './v2DeviceInventory'
 
 import {
   checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
@@ -93,6 +93,23 @@ describe('V2 integer catalog API', () => {
     await expect(changeDevicePrimaryAddress(site, launch, device, request)).resolves.toEqual(response)
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
       '/api/v2/integer/catalog/devices/' + device + '/change-primary-address?site_id=' + site + '&requested_launch_id=' + launch,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }),
+    )
+  })
+
+  it('posts the exact backup identity only through the backup endpoint', async () => {
+    const launch = 'a'.repeat(32), site = '41', device = '9007199254740994'
+    const request = { expected_backup_address_id: '9007199254740995', expected_backup_address: '192.0.2.1',
+      replacement_backup_address: '192.0.2.2' }
+    const response = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: launch,
+      device_id: device, old_address_id: request.expected_backup_address_id, address_id: '9007199254740996',
+      backup_address: request.replacement_backup_address }
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(response)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(changeDeviceBackupAddress(site, launch, device, request)).resolves.toEqual(response)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/api/v2/integer/catalog/devices/' + device + '/change-backup-address?site_id=' + site + '&requested_launch_id=' + launch,
       expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }),
     )
   })

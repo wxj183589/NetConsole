@@ -114,8 +114,8 @@ def read_closed_switch_management_addresses(
     return items, items[-1].address_id if len(entries) > len(items) else None
 
 
-def read_current_primary_successor(
-    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+def read_current_management_address_successor(
+    site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
     replacement_address: str,
 ) -> int | None:
     """Prove this exact requested transition still has its original active successor."""
@@ -130,17 +130,27 @@ def read_current_primary_successor(
                JOIN management_address_periods new ON new.address_id=a.address_id
                JOIN devices d ON d.device_id=a.device_id
                WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND p.device_id=d.device_id
-                 AND p.address_id=? AND p.role='PRIMARY' AND p.address=? AND a.role='PRIMARY' AND a.address=?
+                 AND p.address_id=? AND p.role=? AND p.address=? AND a.role=p.role AND a.address=?
                  AND old.closed_at_ns=new.opened_at_ns AND new.closed_at_ns IS NULL
                  AND NOT EXISTS (
                      SELECT 1 FROM management_addresses candidate
                      LEFT JOIN management_address_periods period USING(address_id)
-                     WHERE candidate.device_id=d.device_id AND candidate.role='PRIMARY'
+                     WHERE candidate.device_id=d.device_id AND candidate.role=a.role
                        AND candidate.address_id<>a.address_id AND period.closed_at_ns IS NULL
                  )""",
-            (device_id, expected_address_id, expected_address, replacement_address),
+            (device_id, expected_address_id, role, expected_address, replacement_address),
         ).fetchall()
         return require_id(rows[0][0]) if len(rows) == 1 else None
+
+
+def read_current_primary_successor(
+    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+    replacement_address: str,
+) -> int | None:
+    return read_current_management_address_successor(
+        site, device_id, role="PRIMARY", expected_address_id=expected_address_id,
+        expected_address=expected_address, replacement_address=replacement_address,
+    )
 
 
 def _require_drained_management_address_tasks(tasks, device_id: int, site_id: int) -> None:
@@ -207,8 +217,8 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
         raise DeviceEditConflict("management address change requires confirmed Quick Ping drain for this device")
 
 
-def change_switch_primary_address(
-    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+def change_switch_management_address(
+    site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
 ) -> int:
     """Write the Static change under the caller's exclusive Native Catalog guard."""
@@ -217,13 +227,15 @@ def change_switch_primary_address(
     )
 
     device_id, expected_address_id = require_id(device_id), require_id(expected_address_id)
+    if role not in {"PRIMARY", "BACKUP"}:
+        raise ValueError("invalid management address role")
     old_address = _management_address(expected_address)
     new_address = _management_address(replacement_address)
     if old_address is None or old_address != expected_address or new_address != replacement_address:
         raise ValueError("management address change requires canonical old and new addresses")
     _validate_managed_device_addresses(new_address, None)
     if old_address == new_address:
-        raise DeviceEditConflict("replacement management address must differ from the current primary")
+        raise DeviceEditConflict(f"replacement management address must differ from the current {role.lower()}")
 
     with (
         closing(site._open("tasks")) as tasks,
@@ -235,10 +247,10 @@ def change_switch_primary_address(
         if db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch", 0):
             raise DeviceEditConflict("management address change requires an active switch")
         active_filter = active_management_address_filter(db)
-        addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role='PRIMARY'"
+        addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?"
                      + active_filter)
-        if db.execute(addresses + " LIMIT 2", (device_id,)).fetchall() != [(expected_address_id, old_address)]:
-            raise DeviceEditConflict("expected exact sole active primary management address")
+        if db.execute(addresses + " LIMIT 2", (device_id, role)).fetchall() != [(expected_address_id, old_address)]:
+            raise DeviceEditConflict(f"expected exact sole active {role.lower()} management address")
         if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
             raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
         tasks.execute("ATTACH DATABASE ? AS history_db", ((site.directory / "history.sqlite3").as_uri() + "?mode=ro",))
@@ -255,7 +267,7 @@ def change_switch_primary_address(
         if opening is not None and (opening[0] is None or opening[0] >= changed_at):
             raise DeviceEditConflict("management address change time must follow the existing opening")
         new_id = require_id(db.execute(
-            "INSERT INTO management_addresses(device_id,role,address) VALUES (?,'PRIMARY',?)", (device_id, new_address),
+            "INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)", (device_id, role, new_address),
         ).lastrowid)
         db.execute(
             """INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)
@@ -266,3 +278,13 @@ def change_switch_primary_address(
         db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (new_id, changed_at))
         preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
         return new_id
+
+
+def change_switch_primary_address(
+    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+    replacement_address: str, allow_period_schema: bool = False,
+) -> int:
+    return change_switch_management_address(
+        site, device_id, role="PRIMARY", expected_address_id=expected_address_id,
+        expected_address=expected_address, replacement_address=replacement_address, allow_period_schema=allow_period_schema,
+    )

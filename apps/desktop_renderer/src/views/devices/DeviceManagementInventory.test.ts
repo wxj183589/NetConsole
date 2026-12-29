@@ -12,7 +12,7 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
-  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), addressHistory: vi.fn(), registerPort: vi.fn(),
+  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), changeBackupAddress: vi.fn(), addressHistory: vi.fn(), registerPort: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -24,7 +24,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory, readExactSwitchHistory: m.switchFacts,
 }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, changeDeviceBackupAddress: m.changeBackupAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -2152,6 +2152,45 @@ describe('mature inventory write authorization', () => {
     expect(wrapper.get('.device-context-body').text()).not.toContain(device.primary_address)
     expect(wrapper.find(changePrimaryInput).exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it.each([false, true])('changes only the backup and verifies the original primary (changed: %s)', async primaryChanged => {
+    const { original } = primaryAddressFixture()
+    const newBackupId = '9007199254741013'
+    const newBackup = '192.0.2.49'
+    m.changeBackupAddress.mockReset().mockResolvedValue({ model: ready.model, schema_version: 1, site_id: 8,
+      launch_id: launch, device_id: highId, address_id: newBackupId, old_address_id: 4, backup_address: newBackup })
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, device_backup_address_change_enabled: true })
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      expect(wrapper.find(changePrimaryButton).exists()).toBe(false)
+      await wrapper.get('[data-testid="inventory-change-backup-address"]').trigger('click')
+      expect(wrapper.get('.primary-address-current').text()).toBe(device.backup_address)
+      await wrapper.get('[data-testid="inventory-new-backup-address"]').setValue(newBackup)
+      const successor = { ...original, device: { ...device, backup_address: newBackup }, addresses: { ...original.addresses,
+        items: original.addresses.items.map(item => item.role === 'BACKUP' ? { ...item, address_id: newBackupId, address: newBackup }
+          : { ...item, address_id: primaryChanged ? successorPrimaryId : item.address_id }),
+      } }
+      m.detail.mockResolvedValueOnce(successor)
+      m.list.mockResolvedValueOnce(page([successor.device]))
+      await wrapper.get('[data-testid="inventory-submit-backup-address"]').trigger('click'); await flushPromises()
+      expect(m.changeBackupAddress).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
+        expected_backup_address_id: '4', expected_backup_address: device.backup_address, replacement_backup_address: newBackup,
+      })
+      expect(m.changePrimaryAddress).not.toHaveBeenCalled()
+      if (primaryChanged) {
+        expect(m.success).not.toHaveBeenCalled()
+        expect(m.warning).toHaveBeenCalledWith('备用管理地址变更结果未确认，请重新打开详情核对。')
+      } else {
+        expect(m.success).toHaveBeenCalledWith('备用管理地址已变更为 ' + newBackup)
+        expect(wrapper.get('.device-context-body').text()).toContain(device.primary_address)
+        expect(wrapper.get('.device-context-body').text()).toContain(newBackup)
+        expect(wrapper.get('.device-context-body').text()).not.toContain(device.backup_address)
+      }
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it.each(['invalid address', 'revoked permission', 'scope change', 'closed detail'])('does not dispatch primary address change after %s', async reason => {

@@ -1,14 +1,14 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCatalogDevice, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { changeDevicePrimaryAddress, getIntegerInventoryDetail, moveDeviceOrganizations, registerDeviceReplacement, retireDeviceSelection, type DeviceBatchDestination, type InventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
+import { changeDeviceBackupAddress, changeDevicePrimaryAddress, getIntegerInventoryDetail, moveDeviceOrganizations, registerDeviceReplacement, retireDeviceSelection, type DeviceBatchDestination, type InventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady,inventoryFitApControllerReplaceReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
-import { inventoryDeviceReplacementReady, inventoryPrimaryAddressChangeReady } from './deviceInventoryIdentity'
+import { inventoryBackupAddressChangeReady, inventoryDeviceReplacementReady, inventoryPrimaryAddressChangeReady } from './deviceInventoryIdentity'
 
 type Permission = 'create' | 'update' | 'retire'
 const disabled = () => ({ create: false, update: false, retire: false })
@@ -21,7 +21,9 @@ function comparableAddress(value: string | null): string | null {
   return value
 }
 
-export function canonicalPrimaryAddress(input: string): string {
+export type SwitchAddressRole = 'PRIMARY' | 'BACKUP'
+
+export function canonicalSwitchAddress(input: string): string {
   const address = input.trim()
   if (address.includes(':') && /^[0-9a-f:.]+$/i.test(address)) {
     try { return new URL('http://[' + address + ']').hostname.slice(1, -1) } catch { return '' }
@@ -30,12 +32,12 @@ export function canonicalPrimaryAddress(input: string): string {
   return octets.length === 4 && octets.every(value => /^(0|[1-9][0-9]{0,2})$/.test(value) && Number(value) <= 255) ? address : ''
 }
 
-export function activeSwitchPrimary(detail: InventoryDetail) {
+export function activeSwitchAddress(detail: InventoryDetail, role: SwitchAddressRole) {
   if (detail.device.kind !== 'switch' || detail.device.retired
     || detail.addresses.has_more !== false || detail.addresses.next_cursor !== null) return
-  const primaries = detail.addresses.items.filter(item => item.role === 'PRIMARY')
-  const primary = primaries[0]
-  if (primaries.length === 1 && primary && primary.address && canonicalPrimaryAddress(primary.address) === primary.address) return primary
+  const matches = detail.addresses.items.filter(item => item.role === role)
+  const address = matches[0]
+  if (matches.length === 1 && address?.address && canonicalSwitchAddress(address.address) === address.address) return address
 }
 
 function canonicalOrg(value: string) {
@@ -72,6 +74,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const ordinaryCreate = ref(false)
   const replacementAllowed = ref(false)
   const primaryAddressChangeAllowed = ref(false)
+  const backupAddressChangeAllowed = ref(false)
+  const addressChangeAllowed = (role: SwitchAddressRole) =>
+    role === 'PRIMARY' ? primaryAddressChangeAllowed.value : backupAddressChangeAllowed.value
   const baselineDevice = ref<{ name: string; kind: string; organization: string }>()
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
   const { confirm } = useConfirm()
@@ -103,6 +108,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     ordinaryCreate.value = false
     replacementAllowed.value = false
     primaryAddressChangeAllowed.value = false
+    backupAddressChangeAllowed.value = false
     batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
@@ -116,6 +122,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const retire = full || inventoryDeviceRetireReady(result, site, launch)
       replacementAllowed.value = inventoryDeviceReplacementReady(result, site, launch)
       primaryAddressChangeAllowed.value = inventoryPrimaryAddressChangeReady(result, site, launch)
+      backupAddressChangeAllowed.value = inventoryBackupAddressChangeReady(result, site, launch)
       batchOrganizationAllowed.value=inventoryDeviceBatchOrganizationReady(result,site,launch)
       batchRetireAtomicAllowed.value=inventoryDeviceBatchRetireReady(result,site,launch)
       batchCreateAllowed.value=inventoryDeviceBatchCreateReady(result,site,launch)
@@ -515,58 +522,66 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     }
   }
 
-  async function changePrimaryAddress(previous: InventoryDetail, replacement: string, isCurrent: () => boolean,
+  async function changeSwitchAddress(previous: InventoryDetail, role: SwitchAddressRole, replacement: string, isCurrent: () => boolean,
     refreshInventory: () => Promise<boolean>): Promise<{ detail?: InventoryDetail } | undefined> {
-    if (!primaryAddressChangeAllowed.value || busy.value || !isCurrent()) return
+    if (!addressChangeAllowed(role) || busy.value || !isCurrent()) return
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
-    const primary = activeSwitchPrimary(previous)
-    if (!primary || canonicalPrimaryAddress(replacement) !== replacement || !replacement || replacement === primary.address) return
+    const current = activeSwitchAddress(previous, role)
+    if (!current || canonicalSwitchAddress(replacement) !== replacement || !replacement || replacement === current.address) return
+    const label = role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 
     busy.value = true
     let dispatched = false
     try {
       verifyBinding(previous, site, launch)
       const deviceId = identity(previous.device.device_id)
-      const oldId = identity(primary.address_id)
-      if (!deviceId || !oldId) throw new Error('设备或主管理地址身份无效')
-      if (!await confirm({ type: 'WARNING', title: '变更主管理地址',
-        message: '将「' + previous.device.name + '」的主管理地址从 ' + primary.address + ' 改为 ' + replacement + '？',
+      const oldId = identity(current.address_id)
+      if (!deviceId || !oldId) throw new Error('设备或' + label + '身份无效')
+      if (!await confirm({ type: 'WARNING', title: '变更' + label,
+        message: '将「' + previous.device.name + '」的' + label + '从 ' + current.address + ' 改为 ' + replacement + '？',
         detail: '请先停止该设备的采集及控制台会话。已有历史仍关联原地址，请用新地址配置后续采集。',
         confirmText: '确认变更' })) return
       if (!active(site, launch, stamp) || !isCurrent()) return
       await refreshCapability()
       if (!active(site, launch, stamp) || !isCurrent()) return
-      if (!primaryAddressChangeAllowed.value) throw new Error('当前局点未授权变更主管理地址')
+      if (!addressChangeAllowed(role)) throw new Error('当前局点未授权变更' + label)
 
       dispatched = true
-      const receipt = await changeDevicePrimaryAddress(site, launch, deviceId, {
-        expected_primary_address_id: oldId,
-        expected_primary_address: primary.address,
-        replacement_primary_address: replacement,
-      })
+      const receipt = await (role === 'PRIMARY'
+        ? changeDevicePrimaryAddress(site, launch, deviceId, { expected_primary_address_id: oldId,
+          expected_primary_address: current.address, replacement_primary_address: replacement })
+        : changeDeviceBackupAddress(site, launch, deviceId, { expected_backup_address_id: oldId,
+          expected_backup_address: current.address, replacement_backup_address: replacement }))
       if (!active(site, launch, stamp)) return
       verifyBinding(receipt, site, launch)
       const newId = identity(receipt.address_id)
+      const receiptAddress = 'primary_address' in receipt ? receipt.primary_address : receipt.backup_address
       if (receipt.model !== 'netconsole-v2-integer' || receipt.schema_version !== 1
+        || (role === 'PRIMARY') !== ('primary_address' in receipt)
         || identity(receipt.device_id) !== deviceId || identity(receipt.old_address_id) !== oldId
         || !newId || previous.addresses.items.some(item => identity(item.address_id) === newId)
-        || receipt.primary_address !== replacement) throw new Error('换址回执不一致')
+        || receiptAddress !== replacement) throw new Error('换址回执不一致')
 
       const request = readbackRequest = new AbortController()
       const result = await getIntegerInventoryDetail(site, deviceId, { signal: request.signal })
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(result, site, launch)
-      const saved = activeSwitchPrimary(result)
+      const saved = activeSwitchAddress(result, role)
       if (identity(result.device.device_id) !== deviceId || !saved
         || identity(saved.address_id) !== newId || saved.address !== replacement
-        || result.addresses.items.some(item => identity(item.address_id) === oldId)) throw new Error('新主管理地址未确认')
+        || result.addresses.items.length !== previous.addresses.items.length
+        || result.addresses.items.some(item => identity(item.address_id) === oldId)
+        || previous.addresses.items.some(old => old !== current && !result.addresses.items.some(item =>
+          identity(item.address_id) === identity(old.address_id) && item.role === old.role && item.address === old.address))) {
+        throw new Error('新' + label + '未确认')
+      }
 
       const reloaded = await refreshInventory().catch(() => false)
       if (!active(site, launch, stamp)) return
       if (isCurrent()) {
-        if (reloaded) ElMessage.success('主管理地址已变更为 ' + saved.address)
-        else ElMessage.warning('新主管理地址已核验，设备列表刷新失败，请手动刷新。')
+        if (reloaded) ElMessage.success(label + '已变更为 ' + saved.address)
+        else ElMessage.warning('新' + label + '已核验，设备列表刷新失败，请手动刷新。')
       }
       return { detail: result }
     } catch (cause) {
@@ -581,8 +596,8 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       } else if (failure.status === 409 && failure.originalMessage.includes('enrolled local collector source endpoint')) {
         ElMessage.warning('原地址是已配置的本机采集源，请先调整采集源。')
       } else {
-        ElMessage.warning(dispatched ? '主管理地址变更结果未确认，请重新打开详情核对。'
-          : cause instanceof Error ? cause.message : '主管理地址变更预检失败。')
+        ElMessage.warning(dispatched ? label + '变更结果未确认，请重新打开详情核对。'
+          : cause instanceof Error ? cause.message : label + '变更预检失败。')
       }
       if (dispatched) return {}
     } finally {
@@ -743,10 +758,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
     capabilityRefreshing.value = false
     replacementAllowed.value = false
     primaryAddressChangeAllowed.value = false
+    backupAddressChangeAllowed.value = false
     capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, replaceRetired, replacementAllowed, changePrimaryAddress, primaryAddressChangeAllowed, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
+  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, replaceRetired, replacementAllowed, changeSwitchAddress, addressChangeAllowed, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }
