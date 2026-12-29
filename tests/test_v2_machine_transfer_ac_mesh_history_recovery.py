@@ -4,6 +4,9 @@ from contextlib import closing
 from dataclasses import asdict
 from hashlib import sha256
 import json
+from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 
 import pytest
@@ -11,24 +14,52 @@ import pytest
 from netconsole.application.rail_transit import v2_machine_transfer as transfer
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import parse_native_ac_mesh_rows
 from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.parsers.h3c.ac.mesh_link_parser import C08_MESH_V9
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, publish_ac_mesh_observations
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
 )
-from netconsole.services.ac.mesh_link_v2 import C08_MESH_V9
 
 
-@pytest.fixture
-def isolated(tmp_path, monkeypatch):
+def test_duplicate_machine_import_recovers_missing_ac_history_but_rejects_partial(tmp_path, monkeypatch):
     run = tmp_path / "_runs" / "machine-transfer-ac-history"
     run.mkdir(parents=True)
-    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
-    return run
+    test_file = Path(__file__).resolve()
+    check = """
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+import runpy
+import sys
+
+legacy = {
+    "netconsole.services.ac.mesh_link_v2",
+    "netconsole.services.vehicle_mr_online",
+}
+
+class RejectLegacyImports(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in legacy:
+            raise AssertionError(f"Unexpected legacy import: {fullname}")
+
+sys.meta_path.insert(0, RejectLegacyImports())
+test_file, run = map(Path, sys.argv[1:])
+sys.path.insert(0, str(test_file.parents[1] / "src"))
+from netconsole.repositories import v2_integer_foundation as foundation
+
+foundation.test_data_root_base = lambda: run.parents[1]
+runpy.run_path(str(test_file))["_check_ac_machine_return_recovery"](run)
+assert not legacy.intersection(sys.modules)
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(test_file), str(run)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 def _site(root, site_id):
@@ -91,7 +122,7 @@ def _native_ac_result(site, source, generation, ac, local_ac, stamp, terminal):
     )
 
 
-def test_duplicate_machine_import_recovers_missing_ac_history_but_rejects_partial(isolated):
+def _check_ac_machine_return_recovery(isolated):
     (isolated / "sender").mkdir()
     (isolated / "receiver").mkdir()
     sender = _site(isolated / "sender", 512)
@@ -150,6 +181,7 @@ def test_duplicate_machine_import_recovers_missing_ac_history_but_rejects_partia
             (local_task,),
         ).fetchone()
     assert len(original) == 1
+    assert original[0][3] == target
 
     with closing(receiver._open("history", writable=True)) as db, db:
         db.execute(
