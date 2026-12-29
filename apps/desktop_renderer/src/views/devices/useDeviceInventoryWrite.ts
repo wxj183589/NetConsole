@@ -489,9 +489,19 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       verifyBinding(receipt, site, launch)
       const newId = identity(receipt.device_id)
       if (!newId || newId === oldId || identity(receipt.old_device_id) !== oldId) throw new Error('替换身份回执不一致')
-      const result = await getIntegerInventoryDetail(site, newId, { signal: request.signal })
+      const readback = { signal: request.signal, includeReplacements: true }
+      const [result, original] = await Promise.all([
+        getIntegerInventoryDetail(site, newId, readback),
+        getIntegerInventoryDetail(site, oldId, readback),
+      ])
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(result, site, launch)
+      verifyBinding(original, site, launch)
+      if (identity(original.device.device_id) !== oldId || !original.device.retired
+        || !original.replacements || identity(original.replacements.successor_id) !== newId
+        || !result.replacements || identity(result.replacements.predecessor_id) !== oldId) {
+        throw new Error('设备替换关系未确认')
+      }
       const newAddresses = result.addresses.items
       const oldAddressIds = new Set(addresses.map(item => identity(item.address_id)))
       if (identity(result.device.device_id) !== newId || result.device.retired || result.device.name !== old.name

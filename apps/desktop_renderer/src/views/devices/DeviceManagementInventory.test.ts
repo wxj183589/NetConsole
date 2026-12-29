@@ -2088,7 +2088,11 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it('registers a replacement only after confirmation and presents the independently read new identity', async () => {
+  it.each([
+    ['verified', highId, '9007199254740994'],
+    ['missing predecessor', null, '9007199254740994'],
+    ['wrong successor', highId, '9007199254740995'],
+  ])('registers a replacement only after confirmation and checks the persisted link (%s)', async (link, predecessor, successor) => {
     m.replaceDevice.mockReset()
     const retired = { ...device, retired: true }
     const newId = '9007199254740994'
@@ -2098,9 +2102,12 @@ describe('mature inventory write authorization', () => {
     ] } }
     m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_replacement_enabled: true })
     m.list.mockResolvedValue(page([retired], null))
-    m.detail.mockImplementation(async (_site, id) => id === highId ? { ...original, device: retired } : {
+    m.detail.mockImplementation(async (_site, id) => id === highId ? {
+      ...original, device: retired, replacements: { predecessor_id: null, successor_id: successor },
+    } : {
       ...original, device: { ...device, device_id: newId },
       addresses: { ...original.addresses, items: original.addresses.items.map((row: { address_id: number }) => ({ ...row, address_id: row.address_id + 10 })) },
+      replacements: { predecessor_id: predecessor, successor_id: null },
     })
     m.replaceDevice.mockResolvedValue({ site_id: 8, launch_id: launch, old_device_id: highId, device_id: newId })
     const wrapper = open(); await flushPromises()
@@ -2113,8 +2120,15 @@ describe('mature inventory write authorization', () => {
       name: device.name, kind: 'switch', org_id: 2, primary_address: device.primary_address,
       backup_address: device.backup_address, expected_primary_address_id: 3,
     })
-    expect(m.detail).toHaveBeenCalledWith('8', newId, expect.objectContaining({ signal: expect.any(AbortSignal) }))
-    expect(m.success).toHaveBeenCalledWith('替换设备已登记，新设备 ID ' + newId)
+    const readback = { includeReplacements: true, signal: expect.any(AbortSignal) }
+    expect(m.detail).toHaveBeenCalledWith('8', highId, readback)
+    expect(m.detail).toHaveBeenCalledWith('8', newId, readback)
+    if (link === 'verified') {
+      expect(m.success).toHaveBeenCalledWith('替换设备已登记，新设备 ID ' + newId)
+    } else {
+      expect(m.success).not.toHaveBeenCalled()
+      expect(m.warning).toHaveBeenCalledWith('登记结果或设备读回未确认，请刷新核对。')
+    }
     wrapper.unmount()
   })
 
