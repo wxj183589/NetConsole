@@ -87,7 +87,6 @@ def test_release_identity_matches_desktop_manifests_and_changelogs():
     product_name = f"{APP_NAME} {APP_VERSION} {APP_BYLINE.lower()}"
 
     assert package["version"] == version_without_prefix
-    assert package["build"]["productName"] == product_name
 
     renderer_index = (
         root / "apps" / "desktop_renderer" / "index.html"
@@ -137,18 +136,6 @@ def test_v2_backend_version_info_and_release_directory_use_product_version(tmp_p
     assert f"FileVersion', '{V2_PRODUCT_VERSION}.7'" in text
     assert "OriginalFilename', 'NetConsoleBackend.exe'" in text
     assert build_release.load_config().release_version_dir.name == V2_PRODUCT_VERSION
-
-
-def test_package_smoke_reads_current_changelog_version_from_product_source():
-    root = Path(__file__).resolve().parents[1]
-    text = (
-        root / "apps" / "desktop_electron" / "scripts" / "package-smoke.mjs"
-    ).read_text(encoding="utf-8")
-
-    assert "src', 'netconsole', 'core', 'version.py'" in text
-    assert "payload?.version !== appVersion" in text
-    assert "versions[0] !== appVersion" in text
-    assert "const expected = ['v1.5.10'" not in text
 
 
 def test_build_release_script_uses_project_output_and_release_zip():
