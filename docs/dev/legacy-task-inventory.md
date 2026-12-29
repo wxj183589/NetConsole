@@ -1,17 +1,19 @@
 # Legacy Task Inventory
 
-复核日期：2026-09-04。本文是 `legacy_tasks.py` 的只读盘点，不拆分文件、不移动函数、不改变 Job Registry dispatch，也不创建新的 handler。
+复核日期：2026-09-04；W033 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
 
 ## 规模与当前入口
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：2322 行、91 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 67 个 `job.task_type` 分支 |
-| Job Registry | `builtin_handlers()` 当前注册 137 个 task type |
-| Legacy 兼容 handler | 当前有 49 个 handler 的 docstring 表明其通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：2272 行、89 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 65 个仍保留的 `job.task_type` 分支 |
+| Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
+| Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 67 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 65 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+
+W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -69,8 +71,6 @@
 | `mesh_log_import` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 原始 MESH 日志导入、解析和映射 shadow | HIGH |
 | `mesh_derived_rebuild` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 派生分析库重建 | HIGH |
 | `online_mr_report_export` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR parsed 数据导出 | HIGH |
-| `wireless_scan_history_refresh` | `wireless_scan_legacy_jobs.py` | `job_registry.dispatch_job` → `handlers/wireless_scan_legacy_jobs.HANDLERS` | 无线扫描历史刷新 | MEDIUM |
-| `wireless_scan_result_load` | `wireless_scan_legacy_jobs.py` | `job_registry.dispatch_job` → `handlers/wireless_scan_legacy_jobs.HANDLERS` | 无线扫描结果读取 | LOW |
 | `ac_devices_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 设备清单刷新 | LOW |
 | `ac_fit_ap_delete_many` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 资料批量删除和索引更新 | MEDIUM |
 | `ac_ap_extension_save` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AP 扩展字段写入 | MEDIUM |
