@@ -58,3 +58,29 @@ it('does not read Raw when the exact History row has another role', async () => 
   expect(api.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
   wrapper.unmount()
 })
+
+it.each(['confirmed', 'pending', 'wrong task', 'wrong receipt', 'missing receipt'] as const)(
+  'uses the original failed batch Raw only after exact drain readback (%s)', async scenario => {
+    const failed = { ...item, state: 'failed' as const, fact_count: null,
+      raw_receipt_sha256: scenario === 'missing receipt' ? null : item.raw_receipt_sha256 }
+    api.getV2CollectionTaskStatus.mockResolvedValue({ ...status, fact_count: null,
+      state: scenario === 'pending' ? 'DRAIN_UNCONFIRMED' : 'FAILED',
+      outcome: scenario === 'pending' ? 'DRAIN_UNCONFIRMED' : 'FAILED' })
+    api.getV2CollectionHistory.mockResolvedValue({ ...history(), items: [{ ...historyItem, outcome: 'FAILED', fact_count: null,
+      task_id: scenario === 'wrong task' ? '72' : item.task_id,
+      raw_receipt_sha256: scenario === 'wrong receipt' ? 'd'.repeat(64) : item.raw_receipt_sha256 }] })
+    api.getV2CollectionHistoryRawEvidence.mockResolvedValue(new TextEncoder().encode('{"display wlan ap all":"original failed Raw"}'))
+    const wrapper = mount(AcResourceBatchEvidence, { props: { ...scope, batchId: 'e'.repeat(32), item: failed, stateLabel: '失败' } })
+    try {
+      await flushPromises()
+      if (scenario === 'confirmed') {
+        expect(api.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(scope, item.task_id, item.raw_receipt_sha256, expect.any(AbortSignal))
+        expect(wrapper.get('[data-testid="native-ac-batch-evidence-output"]').text()).toBe('original failed Raw')
+      } else {
+        expect(api.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)

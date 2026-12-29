@@ -14,8 +14,13 @@ const selectedCommand = ref('')
 const preview = computed(() => commands.value.find(row => row.command === selectedCommand.value))
 const loading = ref(false)
 const error = ref<'taskUnavailable' | 'taskMismatch' | 'rawUnavailable'>()
-const canReadRaw = computed(() => (props.item.state === 'observed' || props.item.state === 'raw_only')
-  && !!props.item.task_id && !!props.item.session_id && !!props.item.raw_receipt_sha256)
+const rawResult = computed(() => {
+  const item = props.item
+  if (!item.task_id || !item.session_id || !item.raw_receipt_sha256) return
+  if (item.state === 'observed') return { state: 'COMPLETED', outcome: 'OBSERVED' }
+  if (item.state === 'raw_only') return { state: 'RAW_ONLY', outcome: 'RAW_ONLY' }
+  if (item.state === 'failed' && item.fact_count === null) return { state: 'FAILED', outcome: 'FAILED' }
+})
 const evidenceKey = computed(() => {
   const item = props.item
   return JSON.stringify([props.siteId, props.launchId, props.batchId, item.ac_id, item.address_id, item.role, item.address,
@@ -28,7 +33,7 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
   const stillCurrent = () => !request.signal.aborted && key === evidenceKey.value
   const scope = { siteId: props.siteId, launchId: props.launchId }
   const item = props.item
-  const canRead = canReadRaw.value
+  const expectedRaw = rawResult.value
   task.value = undefined
   commands.value = []
   selectedCommand.value = ''
@@ -41,14 +46,13 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
     if (!status || String(status.site_id) !== scope.siteId || status.launch_id !== scope.launchId
       || String(status.task_id) !== String(item.task_id) || String(status.session_id) !== String(item.session_id)
       || status.operation !== 'AC_FIT_AP_RESOURCES'
-      || (canRead && (status.fact_count !== item.fact_count
-        || (item.state === 'observed' ? status.state !== 'COMPLETED' || status.outcome !== 'OBSERVED'
-          : status.state !== 'RAW_ONLY' || status.outcome !== 'RAW_ONLY')))) {
+      || (expectedRaw && (status.fact_count !== item.fact_count
+        || status.state !== expectedRaw.state || status.outcome !== expectedRaw.outcome))) {
       error.value = 'taskMismatch'
       return
     }
     task.value = status
-    if (!canRead || !item.raw_receipt_sha256) return
+    if (!expectedRaw || !item.raw_receipt_sha256) return
     const history = await getV2CollectionHistory({
       siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES',
       deviceId: String(item.ac_id), addressId: String(item.address_id), collectionId: String(item.session_id), role: item.role,
@@ -63,7 +67,7 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
         && String(row.task_id) === String(item.task_id)
         && String(row.session_id) === String(item.session_id) && row.device_id === String(item.ac_id)
         && row.address_id === String(item.address_id) && row.role === item.role
-        && row.raw_receipt_sha256 === item.raw_receipt_sha256 && row.outcome === (item.state === 'observed' ? 'OBSERVED' : 'RAW_ONLY')
+        && row.raw_receipt_sha256 === item.raw_receipt_sha256 && row.outcome === expectedRaw.outcome
         && row.fact_count === item.fact_count)
     if (!exact) {
       error.value = 'taskMismatch'
@@ -99,7 +103,7 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
     <p v-if="task">{{ label('taskState') }} · {{ task.state }}</p>
     <p v-if="loading" role="status">{{ label('loading') }}</p>
     <p v-if="error" role="alert">{{ label(error) }}</p>
-    <p v-if="!canReadRaw">{{ label('noReceipt') }}</p>
+    <p v-if="!rawResult">{{ label('noReceipt') }}</p>
     <template v-if="preview">
       <label>{{ label('command') }}
         <select v-model="selectedCommand" data-testid="native-ac-batch-evidence-command">

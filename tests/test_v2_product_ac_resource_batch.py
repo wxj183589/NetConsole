@@ -64,7 +64,8 @@ def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
     batch._dispatch = {}
     observed = []
 
-    def submit(index, target, key, store):
+    def submit(index, target, key, store, origin):
+        assert origin is None
         future = Future()
         batch._change(index, state="queued")
         return object(), future, monotonic() + 10
@@ -78,6 +79,7 @@ def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
     batch._run_waves(
         tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4)),
         (None,) * 4,
+        None,
         None,
     )
 
@@ -129,7 +131,7 @@ def test_ac_resource_batch_reads_terminal_task_after_confirmed_cancel():
     batch._rows = [{"state": "running"}]
     batch._individual_cancelled.add(0)
     batch._credential_key = lambda *_args, **_kwargs: ("scope", "AC-11")
-    result = batch._capture(0, target, "scope", Store())
+    result = batch._capture(0, target, "scope", Store(), origin=None)
 
     assert result is True
     assert batch._rows[0]["state"] == "cancelled"

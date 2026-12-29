@@ -175,13 +175,10 @@ class ProductAcResourceBatch:
             self.scheduler.cancel_owned(
                 catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device_id), token,
             )
-        if parked is not None and self.coordinator.recover_parked_owner(owner, self.scheduler, device_id):
-            with self._lock:
-                if self._parked.get(parked) is owner:
-                    self._parked.pop(parked)
-                    self._rows[parked].update(state="failed", reason="native_exit_confirmed_after_prior_failure")
-                if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
-                    self._status = "partial"
+        if parked is not None:
+            result = self.coordinator.recover_parked_owner(owner, self.scheduler, device_id)
+            if result is not None:
+                self._retain_drained_failure(parked, owner, result)
         return True
 
     def recover(self, group=None):
@@ -195,17 +192,32 @@ class ProductAcResourceBatch:
                 (index, owner, int(self._rows[index]["ac_id"])) for index, owner in self._parked.items()
             )
         for index, owner, device in parked:
-            if self.coordinator.recover_parked_owner(owner, self.scheduler, device):
-                with self._lock:
-                    if self._group == current_group and self._parked.get(index) is owner:
-                        self._parked.pop(index)
-                        self._rows[index].update(state="failed", reason="native_exit_confirmed_after_prior_failure")
+            result = self.coordinator.recover_parked_owner(owner, self.scheduler, device)
+            if result is not None:
+                self._retain_drained_failure(index, owner, result)
         with self._lock:
             if self._group != current_group:
                 raise PermissionError("AC resource batch scope changed")
+            return self._status != "drain_unconfirmed"
+
+    def _retain_drained_failure(self, index, owner, result):
+        with self._lock:
+            if self._parked.get(index) is not owner:
+                return
+            row = self._rows[index]
+            task_id, session_id = str(result.task_id), str(result.session_id)
+            known_task = task_id if row["task_id"] is None else str(row["task_id"])
+            known_session = session_id if row["session_id"] is None else str(row["session_id"])
+            if (result.outcome, result.fact_count) == ("FAILED", None) and (
+                str(result.device_id), str(result.address_id), result.role
+            ) == (row["ac_id"], row["address_id"], row["role"]) and (
+                known_task, known_session
+            ) == (task_id, session_id):
+                row.update(task_id=task_id, session_id=session_id, raw_receipt_sha256=result.raw_receipt_sha256)
+            self._parked.pop(index)
+            row.update(state="failed", reason="native_exit_confirmed_after_prior_failure")
             if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
                 self._status = "partial"
-            return self._status != "drain_unconfirmed"
 
     def _change(self, index, **fields):
         with self._lock:

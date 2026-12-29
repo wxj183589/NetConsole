@@ -116,6 +116,7 @@ class ProductAcResourceOwner:
         session: H3cAcResourceSession | None = None,
         credential_provider: HostAcResourceCredentialProvider | None = None,
         budget: ResourceBudget, sample: Callable[[], ResourceSample],
+        allow_stopped_failed_raw: bool = False,
     ) -> None:
         if (session is None) == (credential_provider is None) or (
             session is not None and (
@@ -133,6 +134,7 @@ class ProductAcResourceOwner:
         self._selection, self._receipt = selection, receipt
         self._session, self._credential_provider = session, credential_provider
         self._budget, self._sample = budget, sample
+        self._stopped_raw_outcomes = {"RAW_ONLY", "FAILED"} if allow_stopped_failed_raw else {"RAW_ONLY"}
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
         self._exit_probe = None
@@ -392,10 +394,9 @@ class ProductAcResourceOwner:
             proof = self._readback
             if (
                 proof is None or proof.admission.task_id != task_id
-                # After a cooperative stop, only immutable RAW_ONLY evidence
-                # may be read back from the exact drained owner. Never publish
-                # Current/Facts or restart a stopped owner from this path.
-                or (self._stop.is_set() and proof.outcome != "RAW_ONLY") or self._close_unconfirmed
+                # A stopped batch can read its immutable failed Raw after
+                # exact terminal Tasks/History and native close are confirmed.
+                or (self._stop.is_set() and proof.outcome not in self._stopped_raw_outcomes) or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
             with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
