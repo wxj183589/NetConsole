@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1734 行、62 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 47 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1722 行、61 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 46 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 47 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 46 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -37,6 +37,8 @@ W046 退役无消费者的 `ac_devices_refresh`：全仓没有 Renderer/API/IPC 
 
 W047 迁移 `fit_ap_metadata_import`：`RailApEngineeringService` 已提供文件校验、AC 作用域、任务投递和暂存清理，原生 `ac_jobs.fit_ap_metadata_import` 直接调用 `FitApImportExportService.import_metadata_file()`，保留更新/跳过/错误结果。
 
+W048 迁移 `fit_ap_metadata_save`：正式 Handler 移入 `ac_jobs`，直接调用 `RailApEngineeringRepository.save()` 和 AP Identity 索引重建；task type、AC/AP 作用域校验、参数和结果契约保持不变。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -47,7 +49,7 @@ W047 迁移 `fit_ap_metadata_import`：`RailApEngineeringService` 已提供文�
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 47 个 Legacy task type
+## 46 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -84,7 +86,6 @@ W047 迁移 `fit_ap_metadata_import`：`RailApEngineeringService` 已提供文�
 | `ac_fit_ap_delete_many` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 资料批量删除和索引更新 | MEDIUM |
 | `device_detail_load_all` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备详情资料本地读取 | LOW |
 | `fit_ap_detail_load` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | FIT-AP 详情读取 | LOW |
-| `fit_ap_metadata_save` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | FIT-AP 元数据写入 | MEDIUM |
 | `online_mr_collection_devices_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线采集设备范围刷新 | HIGH |
 | `online_mr_mark_stale_sessions` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR 会话过期标记 | HIGH |
 | `mesh_mr_profiles_refresh` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | MESH/MR Profile 与设备资料同步 | HIGH |

@@ -7,6 +7,7 @@ from netconsole.models.device import Device
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository
 from netconsole.services.ac.ac_command_service import AcCommandCancelled, AcCommandService
 from netconsole.services.ac.ac_identity_adapter import AcApIdentityAdapter
 from netconsole.services.ac.ac_identity_models import AcApIdentityShadowReport
@@ -71,6 +72,19 @@ def fit_ap_metadata_import(context: JobContext) -> dict[str, object]:
     context.check_cancelled()
     context.progress("fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
     return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
+
+
+def fit_ap_metadata_save(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    params = dict(context.params)
+    database = Database(Path(str(params.get("db_path") or "")))
+    metadata = RailApEngineeringRepository(database).save(
+        dict(params.get("metadata") or {}),
+        ac_uuid=str(params.get("ac_uuid") or params.get("device_uuid") or ""),
+    )
+    ApIdentityQueryService(database).rebuild_index("ac_metadata_saved")
+    context.check_cancelled()
+    return {"metadata": metadata}
 
 
 def _integer(value: object) -> int:
