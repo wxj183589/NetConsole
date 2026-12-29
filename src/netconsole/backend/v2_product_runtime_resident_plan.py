@@ -70,7 +70,9 @@ class ResidentPlanIntent:
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_run_id=None) -> bool:
     if plan.get(SWITCH_PLAN_FIELD):
-        if action != "ACTIVE":
+        if action not in {"ACTIVE", "RECOVERY_CLAIM"}:
+            return False
+        if action == "RECOVERY_CLAIM" and (plan["syslog_enabled"] or plan["mr_mesh_link"]):
             return False
         if plan.get("syslog_enabled") and (
             switch_syslog_run_id is None or not is_unattended_switch_syslog_plan(plan)
@@ -283,14 +285,28 @@ def _require_retired_close(runtime, control, held, launch_id):
     )
 
 
-def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, owner):
-    from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_completed
+def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records):
+    from netconsole.backend.v2_product_runtime_resident_switch import (
+        require_resident_switch_claim_empty, require_resident_switch_completed,
+    )
 
-    if (not owner["plan"].get(SWITCH_PLAN_FIELD) or owner["launch_id"] == runtime.launch_id
-            or not _recoverable_prior(owner["action"], owner["plan"], owner.get(_MR_CYCLE),
-                                      switch_syslog_run_id=owner.get(_SWITCH_SYSLOG_RUN_ID))):
+    latest = records[-1]
+    if (not latest["plan"].get(SWITCH_PLAN_FIELD)
+            or not _recoverable_prior(latest["action"], latest["plan"], latest.get(_MR_CYCLE),
+                                      switch_syslog_run_id=latest.get(_SWITCH_SYSLOG_RUN_ID))):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
-    _require_retired_close(runtime, control, held, owner["launch_id"])
+    # An unactivated claim may be skipped only when every interrupted launch
+    # has its own close and proves it never dispatched the claimed cycle.
+    launches = {runtime.launch_id}
+    for owner in reversed(records):
+        launch_id = owner["launch_id"]
+        if launch_id in launches:
+            raise PermissionError("resident switch recovery requires distinct retired launches")
+        launches.add(launch_id)
+        _require_retired_close(runtime, control, held, launch_id)
+        if owner["action"] == "ACTIVE":
+            break
+        require_resident_switch_claim_empty(site, owner, claim_sha256=sha256(_canonical(owner)).hexdigest())
     completed_round = require_resident_switch_completed(
         runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest(),
     )
@@ -312,7 +328,7 @@ def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
         records = _read_history(runtime, control, held=held)
         if not records or sha256(_canonical(records[-1])).hexdigest() != prior.record_sha256:
             raise PermissionError("resident plan event changed before recovery")
-        _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records[-1])
+        _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
 
 
 def _require_resident_terminal(runtime, site, control, held, owner):
@@ -418,7 +434,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             _validate_mr_cycle(binding, plan)
         if action == "RECOVERY_CLAIM" and latest is not None:
             if has_switches:
-                _require_resident_switch_recovery(runtime, site, root, data_held, control, held, latest)
+                _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
             elif latest["action"] == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(latest["plan"]):
                 # The interrupted launch could already own an active Syslog writer.
                 _require_retired_close(runtime, control, held, latest["launch_id"])

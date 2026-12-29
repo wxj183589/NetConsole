@@ -232,23 +232,26 @@ def test_cold_launch_keeps_zero_round_switch_intent_without_creating_a_successor
     assert cold.read_resident_plan_intent() is None
 
 
-def test_switch_claim_shape_requires_supported_siblings_and_active_predecessors(saved_switch_runtime):
+def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
     f, _, _, _, plan = saved_switch_runtime
     active = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, 1, 1, f.launch, "a" * 64,
                                 switch_cycle_id="b" * 32)
     other_launch = "c" * 32
     assert active.can_recover_in(other_launch)
     assert not active.can_recover_in(f.launch)
-    for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
+    for action in ("START_PENDING", "STOP_REQUESTED"):
         assert not replace(active, action=action).can_recover_in(other_launch)
+    assert replace(active, action="RECOVERY_CLAIM").can_recover_in(other_launch)
     target = {"device_id": 2, "address_id": 3}
     ac_plan = plan | {AC_PLAN_FIELD: [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
     assert replace(active, plan=ac_plan).can_recover_in(other_launch)
+    assert replace(active, plan=ac_plan, action="RECOVERY_CLAIM").can_recover_in(other_launch)
     for switch_plan in (plan, ac_plan):
         syslog_plan = switch_plan | {"syslog_enabled": True}
         assert not replace(active, plan=syslog_plan).can_recover_in(other_launch)
         with_listener = replace(active, plan=syslog_plan, switch_syslog_run_id=1)
         assert with_listener.can_recover_in(other_launch)
+        assert not replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
             assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
             assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
@@ -1120,6 +1123,90 @@ def test_cold_launch_resumes_complete_switch_plan_under_a_new_cycle(saved_switch
     assert closed_origin in _origin_progress(f.site)
     assert switch_cycle.read_ground_switch_round_evidence(cold, launch_id=old.launch_id,
                                                           cycle_id=old.switch_cycle_id, round_number=1) == old_evidence
+
+
+@pytest.mark.parametrize(("fixture", "interrupted_count", "gap"), [
+    ("saved_switch_runtime", 1, None),
+    ("saved_switch_ac_runtime", 2, None),
+    ("saved_switch_ac_runtime", 2, "close_proof"),
+    ("saved_switch_runtime", 1, "unsealed"),
+    ("saved_switch_ac_runtime", 1, "ac_batch"),
+])
+def test_cold_switch_recovers_unactivated_claims(request, cold_switch_launch, monkeypatch, fixture, interrupted_count, gap):
+    f, guard, owners, payload, _, *ac = request.getfixturevalue(fixture)
+    old = _close_observed_switch_launch(f, guard, owners, payload)
+    old_origin, = _origin_progress(f.site)
+    old_evidence = switch_cycle.read_ground_switch_round_evidence(
+        f.runtime, launch_id=old.launch_id, cycle_id=old.switch_cycle_id, round_number=1,
+    )
+    old_ac = _switch_ac_origins(f.site) if ac else None
+    append = ProductRuntimeAdmission.append_resident_plan_event
+
+    def interrupt_activation(runtime, action, **kwargs):
+        if action == "ACTIVE":
+            raise OSError("synthetic exit after the recovery claim is durable")
+        return append(runtime, action, **kwargs)
+
+    predecessor = f.runtime
+    claims = []
+    with monkeypatch.context() as patches:
+        patches.setattr(ProductRuntimeAdmission, "append_resident_plan_event", interrupt_activation)
+        for launch_id in ("c" * 32, "d" * 32)[:interrupted_count]:
+            cold, cold_owners = cold_switch_launch(predecessor=predecessor, launch_id=launch_id)
+            if ac:
+                cold_owners |= ac[0](cold)
+            with _ground_requests(cold, guard, owners=cold_owners) as (app, call):
+                assert call("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+                claim = cold.read_resident_plan_intent()
+                assert claim.action == "RECOVERY_CLAIM" and claim.launch_id == launch_id
+                assert claim.previous_sha256 == (claims[-1] if claims else old).record_sha256
+                _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+            assert len(guard.connections) == 2
+            assert not ac or len(ac[1]) == 2
+            claims.append(claim)
+            predecessor = cold
+
+    recovered, recovered_owners = cold_switch_launch(predecessor=predecessor, launch_id="e" * 32)
+    if ac:
+        recovered_owners |= ac[0](recovered)
+    if gap == "close_proof":
+        directory = recovered._selection.location.directory
+        (directory / f"product-native-launch-{claims[0].launch_id}-consumed.proof").unlink()
+    with closing(f.site._open("tasks", writable=True)) as db, db:
+        if gap == "unsealed":
+            db.execute("UPDATE ground_switch_cycle_origins SET closed_at_ns=NULL WHERE launch_id=?", (claims[-1].launch_id,))
+        if gap == "ac_batch":
+            db.execute("INSERT INTO ground_switch_ac_round_batches VALUES(?,?,?,?,?)",
+                       (claims[-1].launch_id, claims[-1].switch_cycle_id, 1, claims[-1].record_sha256, "8" * 32))
+    before = _origin_progress(f.site)
+    before_ac = _switch_ac_origins(f.site) if ac else None
+    with _ground_requests(recovered, guard, owners=recovered_owners) as (app, call):
+        if gap:
+            assert call("GET", "/status").json()["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            assert call("POST", "/start", json=payload).status_code == 409
+            assert recovered.read_resident_plan_intent() == claims[-1]
+            assert _origin_progress(f.site) == before
+            assert not ac or _switch_ac_origins(f.site) == before_ac
+            assert len(guard.connections) == 2 and (not ac or len(ac[1]) == 2)
+        else:
+            status = _wait(lambda: call("GET", "/status").json(), lambda body: body["cycle"]["rounds_completed"] == 1)
+            current = recovered.read_resident_plan_intent()
+            assert (current.action, current.launch_id, current.plan, current.source_id, current.generation_id) == (
+                "ACTIVE", recovered.launch_id, old.plan, old.source_id, old.generation_id,
+            )
+            assert current.switch_cycle_id not in {old.switch_cycle_id, *(claim.switch_cycle_id for claim in claims)}
+            assert len(guard.connections) == 4 and (not ac or len(ac[1]) == 4)
+            _wait(lambda: call("POST", "/cycle/stop", json={"generation": status["cycle"]["generation"]}),
+                  lambda response: response.status_code == 200)
+            assert recovered.read_resident_plan_intent() is None
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    assert old_origin in _origin_progress(f.site)
+    assert switch_cycle.read_ground_switch_round_evidence(
+        recovered, launch_id=old.launch_id, cycle_id=old.switch_cycle_id, round_number=1,
+    ) == old_evidence
+    if ac:
+        assert tuple(rows[:len(old_rows)] for rows, old_rows in zip(_switch_ac_origins(f.site), old_ac, strict=True)) == old_ac
 
 
 @pytest.mark.parametrize("failure", ["before_write", "after_write", "before_write_read_unavailable", "old_evidence_changes"])

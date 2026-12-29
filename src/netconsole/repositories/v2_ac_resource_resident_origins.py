@@ -118,6 +118,16 @@ def read_resident_ac_batch_origins(site, owner, *, activation_sha256, batch_id):
         return tuple(origins)
 
 
+def require_resident_ac_claim_empty(db, owner, *, claim_sha256):
+    """An unactivated recovery claim cannot hold resident AC Task origins."""
+    if _origin_schema(db) and db.execute(
+        """SELECT 1 FROM ac_resource_resident_origins
+           WHERE launch_id=? OR activation_sequence=? OR activation_sha256=? LIMIT 1""",
+        (owner["launch_id"], owner["sequence"], claim_sha256),
+    ).fetchone():
+        raise PermissionError("resident recovery claim already owns AC Tasks")
+
+
 def cancel_prior_resident_ac_origin(site, admission, origin):
     """Compare the pinned resident origin and settle its untouched admission atomically."""
     task_key = (admission.task_id,)
