@@ -64,6 +64,8 @@ class ResidentPlanIntent:
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
         return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
+                and (self.action != "RECOVERY_CLAIM" or not is_unattended_switch_syslog_plan(self.plan)
+                     or self.switch_syslog_run_id is not None)
                 and _recoverable_prior(self.action, self.plan, self.mr_cycle,
                                        switch_syslog_run_id=self.switch_syslog_run_id))
 
@@ -72,10 +74,8 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
     if plan.get(SWITCH_PLAN_FIELD):
         if action not in {"ACTIVE", "RECOVERY_CLAIM"}:
             return False
-        if action == "RECOVERY_CLAIM" and plan["syslog_enabled"]:
-            return False
         if plan.get("syslog_enabled") and (
-            switch_syslog_run_id is None or not is_unattended_switch_syslog_plan(plan)
+            not is_unattended_switch_syslog_plan(plan) or action == "ACTIVE" and switch_syslog_run_id is None
         ):
             return False
         if plan.get("mr_mesh_link"):
@@ -211,6 +211,60 @@ def _same_intent(left: dict, right: dict) -> bool:
     return all(left[key] == right[key] for key in ("site_id", "source_id", "generation_id", "plan", "plan_digest", "syslog_revision"))
 
 
+def _claim_syslog_path(runtime, owner):
+    digest = sha256(_canonical(owner)).hexdigest()
+    return runtime._selection.location.directory / f"resident-claim-syslog-{owner['site_id']}-{digest}.proof"
+
+
+def _claim_syslog_record(owner, run_id):
+    return {
+        "kind": "netconsole-v2-resident-claim-syslog", "schema": 1,
+        "claim_sha256": sha256(_canonical(owner)).hexdigest(), "run_id": require_id(run_id),
+    }
+
+
+def _claim_syslog_forbidden(runtime, control):
+    pins = runtime.pins
+    return {control.file_id, runtime._receipt.root_file_id, pins.static_file_id,
+            pins.dynamic_file_id, pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id,
+            pins.reservation.guard_file_id}
+
+
+def _read_claim_syslog_run(runtime, control, held, owner):
+    try:
+        handle, file_id = _pin_raw_object(control, _claim_syslog_path(runtime, owner), held)
+    except FileNotFoundError:
+        return None
+    raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    value = json.loads(raw)
+    if (file_id in _claim_syslog_forbidden(runtime, control) or type(value) is not dict
+            or _canonical(_claim_syslog_record(owner, value.get("run_id"))) != raw):
+        raise PermissionError("resident claim Syslog binding differs")
+    return value["run_id"]
+
+
+def bind_resident_claim_syslog(runtime, intent: ResidentPlanIntent, run_id: int) -> None:
+    """Bind a recovery claim to its allocated listener before the native owner can write Raw."""
+    from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_allocation
+
+    location = runtime._selection.location
+    with (runtime.hold_site() as (site, _, __), site.transaction_guard(),
+          _protected_profile(location.directory) as control, ExitStack() as held):
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("resident plan CONTROL identity changed")
+        records = _read_history(runtime, control, held=held)
+        if not records:
+            raise PermissionError("resident Syslog recovery claim is missing")
+        owner = records[-1]
+        record = _claim_syslog_record(owner, run_id)
+        if (record["claim_sha256"] != intent.record_sha256 or owner["launch_id"] != runtime.launch_id
+                or owner["action"] != "RECOVERY_CLAIM" or not is_unattended_switch_syslog_plan(owner["plan"])):
+            raise PermissionError("resident Syslog recovery claim changed before listener admission")
+        require_resident_syslog_allocation(runtime, site, control, held, {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
+        _write_proof(control, _claim_syslog_path(runtime, owner), record, _claim_syslog_forbidden(runtime, control))
+
+
 def _verify_transitions(records: list[dict]) -> None:
     previous = None
     for record in records:
@@ -266,13 +320,16 @@ def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         records = _read_history(runtime, control, held=held)
-    if not records or records[-1]["action"] == "REVOKED":
-        return None
-    record = records[-1]
+        if not records or records[-1]["action"] == "REVOKED":
+            return None
+        record = records[-1]
+        syslog_run_id = record.get(_SWITCH_SYSLOG_RUN_ID)
+        if record["action"] == "RECOVERY_CLAIM" and is_unattended_switch_syslog_plan(record["plan"]):
+            syslog_run_id = _read_claim_syslog_run(runtime, control, held, record)
     return ResidentPlanIntent(record["action"], record["sequence"], record["plan"], record["plan_digest"],
                               record["syslog_revision"], record["source_id"], record["generation_id"],
                               record["launch_id"], sha256(_canonical(record)).hexdigest(),
-                              record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), record.get(_SWITCH_SYSLOG_RUN_ID),
+                              record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), syslog_run_id,
                               previous_sha256=record["previous_sha256"])
 
 
@@ -289,14 +346,15 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
     from netconsole.backend.v2_product_runtime_resident_switch import (
         require_resident_switch_claim_empty, require_resident_switch_completed,
     )
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
     latest = records[-1]
     if (not latest["plan"].get(SWITCH_PLAN_FIELD)
             or not _recoverable_prior(latest["action"], latest["plan"], latest.get(_MR_CYCLE),
                                       switch_syslog_run_id=latest.get(_SWITCH_SYSLOG_RUN_ID))):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
-    # An unactivated claim may be skipped only when every interrupted launch
-    # has its own close and proves it never dispatched the claimed cycle.
+    # Every interrupted launch needs its own close and a zero-dispatch switch
+    # cycle. An already listening Syslog run must also prove its archive.
     launches = {runtime.launch_id}
     for owner in reversed(records):
         launch_id = owner["launch_id"]
@@ -309,6 +367,12 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
         require_resident_switch_claim_empty(site, owner, claim_sha256=sha256(_canonical(owner)).hexdigest())
         if owner["plan"]["mr_mesh_link"]:
             _require_resident_mr_terminal(site, owner, retired=True, require_no_rounds=True)
+        if owner["plan"]["syslog_enabled"]:
+            run_id = _read_claim_syslog_run(runtime, control, held, owner)
+            if run_id is None:
+                raise PermissionError("resident Syslog recovery claim lacks an exact listener binding")
+            require_resident_syslog_closed(runtime, site, root, data_held, control, held,
+                                           {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
     completed_round = require_resident_switch_completed(
         runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest(),
     )
@@ -316,8 +380,6 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
         members = _require_resident_mr_terminal(site, owner, retired=True)
         _require_resident_mr_observations(site, root, members, completed_round)
     if owner["plan"]["syslog_enabled"]:
-        from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
-
         require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner)
 
 
@@ -458,6 +520,11 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 for member, target in zip(members, binding["targets"], strict=True)
             ):
                 raise PermissionError("resident MR activation lacks matching native Sessions")
+        if (action == "ACTIVE" and latest is not None and latest["action"] == "RECOVERY_CLAIM"
+                and is_unattended_switch_syslog_plan(plan)):
+            run_id = _read_claim_syslog_run(runtime, control, held, latest)
+            if run_id is None or run_id != switch_syslog_run_id:
+                raise PermissionError("resident activation differs from the recovery claim listener")
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
@@ -469,10 +536,14 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                     if owner["launch_id"] == runtime.launch_id and latest["launch_id"] != runtime.launch_id:
                         raise PermissionError("resident switch stop differs from its active launch")
                     require_resident_switch_terminal(runtime, site, root, data_held, owner)
-                    if _SWITCH_SYSLOG_RUN_ID in owner:
+                    run_id = owner.get(_SWITCH_SYSLOG_RUN_ID)
+                    if owner["action"] == "RECOVERY_CLAIM" and is_unattended_switch_syslog_plan(owner["plan"]):
+                        run_id = _read_claim_syslog_run(runtime, control, held, owner)
+                    if run_id is not None:
                         from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
-                        require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner)
+                        require_resident_syslog_closed(runtime, site, root, data_held, control, held,
+                                                       {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
             elif owner["plan"]["syslog_enabled"]:
                 if owner["launch_id"] != runtime.launch_id:
                     if prior is None:
