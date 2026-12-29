@@ -130,7 +130,7 @@ def _request_json(request: VehicleQualityExportRequest) -> str:
     return json.dumps(asdict(request), sort_keys=True, separators=(",", ":"))
 
 
-def _schema(db: sqlite3.Connection, *, create: bool = False) -> bool:
+def _check_product_export_tasks_schema(db: sqlite3.Connection, *, create: bool = False) -> bool:
     _verify_exact_table(db, "tasks", _TASKS_DDL, "Product base Tasks")
     objects = db.execute(
         "SELECT type,name FROM sqlite_schema WHERE name='product_export_tasks' "
@@ -151,7 +151,7 @@ def vehicle_quality_export_schema_ready(site: _ReadOnlySite) -> bool:
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
-        ready = _schema(db)
+        ready = _check_product_export_tasks_schema(db)
         if not site.active():
             raise ValueError("Product Tasks lease ended during schema check")
     return ready
@@ -170,7 +170,7 @@ def upgrade_stopped_vehicle_quality_export_schema(
     with _tasks_transaction(site) as db:
         if _digest(path) != _digest(backup):
             raise PermissionError("stopped Product Tasks source changed")
-        _schema(db, create=True)
+        _check_product_export_tasks_schema(db, create=True)
         _integrity(db, "main")
         if recheck_stopped() is not True:
             raise PermissionError("stopped Product Tasks maintenance pin changed before commit")
@@ -238,7 +238,7 @@ def _select_task(db: sqlite3.Connection, site_id: int, task_id: int) -> VehicleQ
 
 
 def _origin_task(db: sqlite3.Connection, site: _ReadOnlySite, task_id: int, launch_id: str) -> VehicleQualityExportTask:
-    if not _schema(db):
+    if not _check_product_export_tasks_schema(db):
         raise LookupError("Product export Task was not admitted")
     task = _select_task(db, site.site_id, task_id)
     if task is None or task.origin_launch_id != launch_id:
@@ -256,7 +256,7 @@ def create_vehicle_quality_export_task(
     if type(request) is not VehicleQualityExportRequest:
         raise ValueError("frozen vehicle quality request required")
     with _tasks_transaction(site) as db:
-        if not _schema(db):
+        if not _check_product_export_tasks_schema(db):
             raise ValueError("Product Export Tasks schema requires explicit maintenance provisioning")
         duplicate = db.execute(
             "SELECT task_id FROM product_export_tasks WHERE origin_launch_id=? AND request_key=?",
@@ -359,7 +359,7 @@ def read_vehicle_quality_export_task(site: _ReadOnlySite, task_id: int) -> Vehic
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
-        task = _select_task(db, site.site_id, task_id) if _schema(db) else None
+        task = _select_task(db, site.site_id, task_id) if _check_product_export_tasks_schema(db) else None
         if not site.active():
             raise ValueError("Product Tasks lease ended during export read")
     return task
@@ -379,7 +379,7 @@ def settle_prior_vehicle_quality_exports(site: _ReadOnlySite, launch_id: str) ->
     _require_collection_domains(site, "tasks")
     _validate_token(launch_id, "launch")
     with _tasks_transaction(site) as db:
-        if not _schema(db):
+        if not _check_product_export_tasks_schema(db):
             return
         rows = db.execute(
             "SELECT task_id FROM product_export_tasks WHERE origin_launch_id<>? "
@@ -403,7 +403,7 @@ def page_vehicle_quality_export_tasks(site: _ReadOnlySite, *, before_task_id: in
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
-        if not _schema(db):
+        if not _check_product_export_tasks_schema(db):
             return (), None
         where = "site_id=?" if before_task_id is None else "site_id=? AND task_id<?"
         args = (site.site_id,) if before_task_id is None else (site.site_id, before_task_id)
