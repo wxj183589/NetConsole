@@ -558,17 +558,22 @@ def read_online_mr_terminal_recovery_candidates(site, *, current_launch_id, sour
         if not _mr_online_session_schema_ready(db):
             return ()
         rows = db.execute(
-            """SELECT r.task_id,r.session_id,r.online_session_id FROM mr_online_session_rounds AS r
+            """SELECT r.task_id,r.session_id,r.online_session_id,m.launch_id,m.address FROM mr_online_session_rounds AS r
                  JOIN mr_online_sessions AS m USING(online_session_id)
                  JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
                 WHERE r.confirmed=0 AND r.task_id>? AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED')
                   AND a.operation=? AND a.source_id=? AND a.generation_id=?
                   AND ((t.state,a.outcome) IN (('COMPLETED','OBSERVED'),('RAW_ONLY','RAW_ONLY'))
                     OR ((t.state,a.outcome)=('FAILED','FAILED') AND a.fact_count IS NULL
-                        AND a.raw_receipt_sha256 IS NOT NULL AND a.error_code GLOB ?))
+                        AND a.raw_receipt_sha256 IS NOT NULL AND a.error_code GLOB ?)
+                    OR ((t.state,a.outcome) IN (('FAILED','FAILED'),('CANCELLED','CANCELLED'))
+                        AND a.started_at_ns BETWEEN a.admitted_at_ns AND a.completed_at_ns
+                        AND a.error_code NOT IN (?,?) AND a.fact_count IS NULL
+                        AND a.raw_receipt_sha256 IS NULL AND a.raw_file_id IS NULL
+                        AND a.receipt_file_id IS NULL AND a.raw_locator IS NULL))
                 ORDER BY r.task_id LIMIT ?""",
             (after_task_id, current_launch_id, _OPERATION, source_id, generation_id,
-             _HOST_CLOSE_CONFIRMED_PREFIX + "*", limit),
+             _HOST_CLOSE_CONFIRMED_PREFIX + "*", *_PRE_DISPATCH_CANCELLATION_REASONS, limit),
         ).fetchall()
     if not site.active():
         raise PermissionError("Online MR recovery page ended with its Tasks lease")
@@ -577,10 +582,10 @@ def read_online_mr_terminal_recovery_candidates(site, *, current_launch_id, sour
 
 def confirm_recovered_online_mr_terminal_round(
     site, online_session_id, history: CollectionHistoryItem, *, current_launch_id, source_id, generation_id,
-    observed_address=None, failed_raw=None,
+    observed_address=None, failed_raw=None, closed_launch_id=None,
 ):
     """Recheck the exact verified proof before changing only the round flag."""
-    if (history.operation != _OPERATION or history.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED"}
+    if (history.operation != _OPERATION or history.outcome not in _TERMINAL
             or (history.site_id, history.source_id, history.generation_id) != (site.site_id, source_id, generation_id)):
         raise PermissionError("Online MR terminal proof is out of recovery scope")
     with _tasks_history_transaction(site) as db:
@@ -588,7 +593,8 @@ def confirm_recovered_online_mr_terminal_round(
         indexed = db.execute(
             """SELECT h.task_id,h.session_id,h.site_id,h.operation,h.source_id,h.generation_id,h.device_id,
                       h.address_id,h.role,h.observed_at_ns,h.outcome,h.fact_count,h.raw_receipt_sha256,
-                      h.raw_file_id,h.receipt_file_id,h.raw_locator,m.address,a.error_code
+                      h.raw_file_id,h.receipt_file_id,h.raw_locator,m.address,a.error_code,m.launch_id,
+                      a.admitted_at_ns,a.started_at_ns
                  FROM mr_online_session_rounds AS r JOIN mr_online_sessions AS m USING(online_session_id)
                  JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
                  JOIN sessions AS s ON s.session_id=r.session_id AND s.task_id=r.task_id
@@ -607,20 +613,32 @@ def confirm_recovered_online_mr_terminal_round(
             (require_id(online_session_id), history.task_id, history.session_id, _launch(current_launch_id),
              _TERMINAL[history.outcome]),
         ).fetchone()
-        if indexed is None or CollectionHistoryItem(*indexed[:-2]) != history:
+        if indexed is None or CollectionHistoryItem(*indexed[:-5]) != history:
             raise PermissionError("Online MR terminal proof or round binding changed during recovery")
-        historical_address, error_code = indexed[-2:]
-        if history.outcome == "FAILED":
+        historical_address, error_code, launch_id, admitted_at, started_at = indexed[-5:]
+        if closed_launch_id is not None:
+            if (closed_launch_id != launch_id or observed_address != historical_address or failed_raw is not None
+                    or history.outcome not in {"FAILED", "CANCELLED"} or not error_code
+                    or error_code in _PRE_DISPATCH_CANCELLATION_REASONS
+                    or started_at is None or not admitted_at <= started_at <= history.observed_at_ns
+                    or any(value is not None for value in (history.fact_count, history.raw_receipt_sha256,
+                                                           history.raw_file_id, history.receipt_file_id, history.raw_locator))
+                    or db.execute("SELECT 1 FROM history_db.mr_mesh_link_observations WHERE session_id=? LIMIT 1",
+                                  (history.session_id,)).fetchone() is not None):
+                raise PermissionError("Online MR closed failed round differs from its exact empty evidence")
+        elif history.outcome == "FAILED":
             if failed_raw is None:
                 raise PermissionError("Online MR failed round recovery requires committed Raw")
             raw, receipt = failed_raw
             _require_failed_online_mr_evidence(history, error_code, historical_address, raw=raw, receipt=receipt)
-        elif observed_address != historical_address:
+        elif history.outcome == "CANCELLED" or observed_address != historical_address:
             raise PermissionError("Online MR terminal proof differs from the original session address")
-        db.execute(
-            "UPDATE mr_online_session_rounds SET confirmed=1 WHERE online_session_id=? AND task_id=? AND session_id=?",
+        if db.execute(
+            "UPDATE mr_online_session_rounds SET confirmed=1 "
+            "WHERE online_session_id=? AND task_id=? AND session_id=? AND confirmed=0",
             (online_session_id, history.task_id, history.session_id),
-        )
+        ).rowcount != 1:
+            raise PermissionError("Online MR terminal recovery round changed before confirmation")
 
 
 def confirm_online_mr_round(site, session: OnlineMrSession, *, launch_id, task_id, session_id,

@@ -1,6 +1,6 @@
 """Recover exact MR/MESH evidence left by an exited product owner."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from itertools import islice
 import json
@@ -39,10 +39,9 @@ _PAGE_SIZE = 64
 _DISPATCH_RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
 
 
-def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
-    admitted = candidate.admission
+def _hold_online_mr_raw_pair(runtime, site, root, held, session_id):
     base = site.directory / "raw" / "mr_mesh_link"
-    directory = base / f"session-{admitted.session_id}"
+    directory = base / f"session-{session_id}"
     pins = runtime.pins
     ids = {root.file_id, pins.reservation.guard_file_id, pins.static_file_id, pins.dynamic_file_id,
            pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id}
@@ -58,6 +57,28 @@ def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
     receipt, receipt_id = _pin_raw_object(root, directory / "1.receipt", held)
     if raw_id == receipt_id or ids & {raw_id, receipt_id}:
         raise PermissionError("dispatched Online MR Raw files alias protected evidence")
+    return raw, raw_id, receipt, receipt_id, directory_id
+
+
+@contextmanager
+def _hold_retired_mr_launch(runtime, launch_id):
+    location = runtime._selection.location
+    with _protected_profile(location.directory) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("Online MR recovery CONTROL identity changed")
+        require_retired_launch_closed(
+            runtime._selection, runtime._receipt, control, held,
+            launch_id=launch_id, static_file_id=runtime.pins.static_file_id,
+        )
+        yield held
+
+
+def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
+    admitted = candidate.admission
+    pins = runtime.pins
+    raw, raw_id, receipt, receipt_id, directory_id = _hold_online_mr_raw_pair(
+        runtime, site, root, held, admitted.session_id,
+    )
     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
     receipt_length = root.api.snapshot_length(receipt, 4096)
     if raw_length == receipt_length == 0:
@@ -102,14 +123,7 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
                                                 source_id=admitted.source_id, generation_id=admitted.generation_id)
                 if (target.kind, target.role) != ("mr", admitted.role):
                     raise PermissionError("dispatched Online MR target differs from the original session")
-                location = runtime._selection.location
-                with _protected_profile(location.directory) as control, ExitStack() as held:
-                    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
-                        raise PermissionError("Online MR recovery CONTROL identity changed")
-                    require_retired_launch_closed(
-                        runtime._selection, runtime._receipt, control, held,
-                        launch_id=candidate.launch_id, static_file_id=runtime.pins.static_file_id,
-                    )
+                with _hold_retired_mr_launch(runtime, candidate.launch_id) as held:
                     projection = _read_dispatched_mr_raw(runtime, site, root, held, candidate, target)
                     finish_retired_online_mr_dispatched_round(
                         site, candidate, current_launch_id=runtime.launch_id, projection=projection,
@@ -125,25 +139,38 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
         _logger.info("Online MR dispatched round recovery recovered=%d unconfirmed=%d", recovered, unconfirmed)
 
 
-def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_id, generation_id):
+def _recover_online_mr_terminal_rounds(runtime, site, root, *, source_id, generation_id):
     from netconsole.backend.v2_product_runtime_mr_history import _read_pinned_command_pair, _verified_command
 
-    scope = dict(current_launch_id=current_launch_id, source_id=source_id, generation_id=generation_id)
+    scope = dict(current_launch_id=runtime.launch_id, source_id=source_id, generation_id=generation_id)
     recovered = unconfirmed = after_task_id = 0
     try:
         while True:
             candidates = read_online_mr_terminal_recovery_candidates(
                 site, after_task_id=after_task_id, limit=_PAGE_SIZE, **scope,
             )
-            for task_id, session_id, online_session_id in candidates:
+            for task_id, session_id, online_session_id, launch_id, address in candidates:
                 after_task_id = task_id
                 try:
                     item = read_collection_history_task(site, task_id)
                     if (item is None or (item.session_id, item.operation, item.source_id, item.generation_id)
                             != (session_id, "MR_MESH_LINK", source_id, generation_id)
-                            or item.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED"}):
+                            or item.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"}):
                         raise PermissionError("Online MR terminal History binding changed")
-                    if item.outcome == "FAILED":
+                    if item.outcome in {"FAILED", "CANCELLED"} and item.raw_locator is None:
+                        with _hold_retired_mr_launch(runtime, launch_id) as held:
+                            target = resolve_runtime_target(site, item.device_id, item.address_id,
+                                                            source_id=source_id, generation_id=generation_id)
+                            if (target.kind, target.role, target.address) != ("mr", item.role, address):
+                                raise PermissionError("closed Online MR endpoint differs from the original session")
+                            raw, _, receipt, _, _ = _hold_online_mr_raw_pair(runtime, site, root, held, session_id)
+                            if root.api.snapshot_length(raw, 1) or root.api.snapshot_length(receipt, 1):
+                                raise PermissionError("closed Online MR terminal task has conflicting Raw evidence")
+                            confirm_recovered_online_mr_terminal_round(
+                                site, online_session_id, item, closed_launch_id=launch_id,
+                                observed_address=address, **scope,
+                            )
+                    elif item.outcome == "FAILED":
                         with ExitStack() as held:
                             _, raw, receipt = _read_pinned_command_pair(
                                 site, root, item, held, domain_name="mr_mesh_link", max_raw=MAX_MR_MESH_RAW,
@@ -179,7 +206,7 @@ def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
     try:
         with runtime.hold_site(exclusive=True) as (site, root, _held), runtime.hold_local_source(site) as identity:
             _recover_online_mr_terminal_rounds(
-                site, root, current_launch_id=runtime.launch_id, source_id=identity.source_id,
+                runtime, site, root, source_id=identity.source_id,
                 generation_id=identity.generation_id,
             )
             _recover_online_mr_dispatched_rounds(runtime, site, root, identity)

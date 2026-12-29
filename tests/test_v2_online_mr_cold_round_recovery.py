@@ -21,10 +21,93 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_online_mr_sessions as online
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
-from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, start_mr_mesh_dispatch
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_persistent_mr_mesh_link import _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
+
+
+@pytest.mark.parametrize(("outcome", "proof", "confirmed"), [
+    ("FAILED", "exact", True),
+    ("CANCELLED", "exact", True),
+    ("FAILED", "same_launch", False),
+    ("FAILED", "other_launch", False),
+    ("FAILED", "damaged_close", False),
+    ("FAILED", "nonempty_pair", False),
+    ("FAILED", "partial_pair", False),
+    ("FAILED", "mismatched_history", False),
+    ("FAILED", "no_started_witness", False),
+    ("CANCELLED", "pre_dispatch_reason", False),
+])
+def test_cold_start_confirms_original_resident_round_after_terminal_commit(
+    monkeypatch, tmp_path, enrolled, outcome, proof, confirmed,  # noqa: F811
+):
+    prior, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
+    monkeypatch.setattr(runtime, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session",
+                        lambda *_args, **_kwargs: pytest.fail("recovery redispatched the original MR target"))
+    with closing(connect(leaf / "static.sqlite3")) as db, db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id=11")
+    prior.register_local_source(11, 21)
+    target = prior.allocate_target(11, 21, "MR_MESH_LINK")
+    source = {"source_id": target.source_id, "generation_id": target.generation_id}
+    endpoint = (11, 21, target.role, target.address)
+    cycle_id = "a" * 32
+    scope = dict(launch_id=prior.launch_id, cycle_id=cycle_id, targets=(endpoint,), period_seconds=30)
+    with prior.hold_site() as (site, root, held):
+        session, = online.create_online_mr_group(site, **scope)
+        admission = online.admit_online_mr_round(site, session, launch_id=prior.launch_id, **source)
+        runtime.provision_finite_raw(root, site, held, operation_directory="mr_mesh_link", session_id=admission.session_id)
+        if proof == "no_started_witness":
+            tasks.transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        else:
+            start_mr_mesh_dispatch(site, admission)
+        error_code = "TimeoutError" if outcome == "FAILED" else "InterruptedError"
+        if proof == "pre_dispatch_reason":
+            error_code = "owner_stopped_before_dispatch"
+        tasks.finish_collection_task(site, admission, outcome=outcome, error_code=error_code)
+        original_task = tasks.read_collection_task(site, admission.task_id)
+        original_history = tasks.read_collection_history_task(site, admission.task_id)
+
+    folder = leaf / "raw" / "mr_mesh_link" / f"session-{admission.session_id}"
+    if proof == "nonempty_pair":
+        (folder / "1.raw").write_bytes(_RESPONSE)
+        (folder / "1.receipt").write_bytes(b"conflicting Raw receipt")
+    elif proof == "partial_pair":
+        (folder / "1.receipt").unlink()
+    elif proof == "mismatched_history":
+        with closing(connect(leaf / "history.sqlite3")) as db, db:
+            db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE task_id=?",
+                       (admission.task_id,))
+        original_history = replace(original_history, observed_at_ns=original_history.observed_at_ns + 1)
+    before_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
+    before_current = (leaf / "dynamic.sqlite3").read_bytes()
+    closed = _write_closed_launch_fixture(prior, "8" * 32 if proof == "other_launch" else prior.launch_id)
+    if proof == "damaged_close":
+        closed.write_bytes(b"invalid old launch evidence")
+
+    launch = prior.launch_id if proof == "same_launch" else "b" * 32
+    for _ in range(2):
+        current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch)
+        with current.hold_site() as (site, _, __):
+            assert tasks.read_collection_task(site, admission.task_id) == original_task
+            assert tasks.read_collection_history_task(site, admission.task_id) == original_history
+            header, rounds, more = online.read_online_mr_session(site, session.online_session_id)
+            assert header == session and not more
+            round_, = rounds
+            assert (round_.task_id, round_.session_id, round_.outcome, round_.confirmed) == (
+                admission.task_id, admission.session_id, outcome, confirmed,
+            )
+            if confirmed:
+                assert online.require_resident_mr_terminal(site, **scope, **source, retired_owner_closed=True) == (session,)
+            else:
+                with pytest.raises(PermissionError, match="unconfirmed"):
+                    online.require_resident_mr_terminal(site, **scope, **source, retired_owner_closed=True)
+            with closing(site._open("tasks")) as db:
+                assert db.execute("SELECT COUNT(*) FROM collection_admissions").fetchone() == (1,)
+        assert {path.name: path.read_bytes() for path in folder.iterdir()} == before_raw
+        assert (leaf / "dynamic.sqlite3").read_bytes() == before_current
 
 
 @pytest.mark.parametrize(("proof", "task_state", "settles"), [
@@ -49,7 +132,7 @@ from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # 
     ("committed_pair_missing_facts", "COMPLETED", False),
 ])
 def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
-    monkeypatch, tmp_path, enrolled, proof, task_state, settles,
+    monkeypatch, tmp_path, enrolled, proof, task_state, settles,  # noqa: F811
 ):
     prior, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
