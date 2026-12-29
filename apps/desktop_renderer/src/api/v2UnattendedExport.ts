@@ -22,6 +22,11 @@ export interface V2UnattendedExportSelection {
 
 export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExportSelection): BackendDownloadRequest {
   if (!selection.siteId || !selection.launchId || !selection.from || !selection.before) throw new Error('V2 导出缺少局点或时间范围')
+  const fromMs = Date.parse(selection.from)
+  const beforeMs = Date.parse(selection.before)
+  if (!Number.isFinite(fromMs) || !Number.isFinite(beforeMs) || fromMs >= beforeMs) {
+    throw new Error('V2 导出时间范围无效')
+  }
   const targets = selection.targets
   if (targets !== undefined) {
     const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
