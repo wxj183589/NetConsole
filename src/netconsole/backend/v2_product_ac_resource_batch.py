@@ -119,7 +119,9 @@ class ProductAcResourceBatch:
         targets = parse_targets([asdict(item) for item in targets])
         if resident is not None and cycle_owner is None:
             raise PermissionError("resident AC resources require an exact Ground cycle owner")
-        origin = (resident, group) if resident is not None else None
+        origin = {"resident": (resident, group)} if resident is not None else {}
+        if cycle_owner is None:
+            origin["ordinary_group"] = (group, len(targets))
         with self._lock:
             if (self._cycle_owner is not cycle_owner or self._active or self._parked
                     or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active()):
@@ -373,7 +375,12 @@ class ProductAcResourceBatch:
             if self._credential_key(store, target)[0] != key or self._stop.is_set():
                 raise PermissionError("AC selected credential changed")
             self._change(index, state="preparing")
-            origin_args = {} if origin is None else {"resident": origin}
+            origin_args = dict(origin or {})
+            if ordinary_group := origin_args.pop("ordinary_group", None):
+                from netconsole.repositories.v2_ac_resource_batch_origins import AcResourceBatchOrigin
+
+                group, count = ordinary_group
+                origin_args["ordinary_origin"] = AcResourceBatchOrigin(group, index + 1, count)
             scope = self.coordinator.prepare_batch_target(device, address, dispatch, target.role, target.address, **origin_args)
             prepared = True
             owner_token = self.coordinator.batch_owner_token(dispatch)
