@@ -57,8 +57,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _vehicle_mr_history_query(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_metadata_import":
         return _fit_ap_metadata_import(params, progress_callback, should_cancel)
-    if job.task_type == "fit_ap_extension_commit":
-        return _fit_ap_extension_commit(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
         return _ac_overview_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_resources_refresh":
@@ -754,22 +752,6 @@ def _fit_ap_metadata_import(params: dict[str, Any], progress: ProgressCallback |
     result = service.import_metadata_file(Path(str(params.get("path") or "")))
     _emit(progress, "fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
     return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
-
-
-def _fit_ap_extension_commit(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.services.fit_ap_import_export import FitApImportExportService
-
-    _emit(progress, "fit_ap_extension_commit", 0, 2, "正在解析 AP 扩展信息")
-    _check_cancel(should_cancel)
-    service = FitApImportExportService(AcRepository(Database(Path(str(params.get("db_path") or "")))))
-    preview = service.preview_ap_extension_import(Path(str(params.get("path") or "")), str(params.get("import_mode") or "standard_template"))
-    _emit(progress, "fit_ap_extension_commit", 1, 2, "正在写入 AP 扩展信息")
-    _check_cancel(should_cancel)
-    stats = service.commit_ap_extension_import(preview, duplicate_strategy=str(params.get("duplicate_strategy") or "update_by_priority"))
-    _emit(progress, "fit_ap_extension_commit", 2, 2, "AP 扩展信息导入完成")
-    return dict(stats)
 
 
 def _ac_overview_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
