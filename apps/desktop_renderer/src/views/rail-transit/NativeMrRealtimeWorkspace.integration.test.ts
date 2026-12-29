@@ -122,7 +122,9 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
   const persisted={...binding,online_session_id:'539',target,period_seconds:30,state:'INTERRUPTED',created_at_ns:savedAt,closed_at_ns:null}
   const completed=Array.from({length:32},(_,index)=>({round_number:index+1,task_id:String(101+index),session_id:String(201+index),
     confirmed:true,state:'COMPLETED',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:proof,completed_at_ns:savedAt}))
-  let mismatched=false,failedRoundConfirmed=false
+  let mismatched=false,failedRoundConfirmed=false,failNextPage=true
+  let deferNextPage=false,latePageSignal:AbortSignal|null|undefined,finishLatePage!:()=>void
+  const requestedPages:string[]=[]
   const payload=new TextEncoder().encode('<MR>\n'+'原始响应\n'.repeat(10000)+'末尾原文')
   const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',payload))
   const digest=Array.from(hash,byte=>byte.toString(16).padStart(2,'0')).join('')
@@ -145,11 +147,19 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
     if(path.includes('/sessions/538?'))return {...persisted,online_session_id:'538',items:[],next_round:null}
     if(path.includes('/sessions/539?')){
       expect(options.method).toBeUndefined();expect(path).toContain('requested_launch_id='+m.launch)
+      requestedPages.push(new URL(path,'http://localhost').searchParams.get('after_round')??'0')
       if(mismatched)return {...persisted,launch_id:'c'.repeat(32),items:completed,next_round:32}
-      if(path.includes('after_round=32'))return {...persisted,state:failedRoundConfirmed?'PARTIAL':'INTERRUPTED',
-        closed_at_ns:failedRoundConfirmed?savedAt:null,items:[{round_number:33,task_id:'133',session_id:'233',
-          confirmed:failedRoundConfirmed,state:'FAILED',outcome:'FAILED',fact_count:null,
-          raw_receipt_sha256:proof,completed_at_ns:savedAt}],next_round:null}
+      if(path.includes('after_round=32')){
+        if(failNextPage){failNextPage=false;throw Error('temporary read failure')}
+        if(deferNextPage){
+          latePageSignal=options.signal
+          await new Promise<void>(resolve=>{finishLatePage=resolve})
+        }
+        return {...persisted,state:failedRoundConfirmed?'PARTIAL':'INTERRUPTED',
+          closed_at_ns:failedRoundConfirmed?savedAt:null,items:[{round_number:33,task_id:'133',session_id:'233',
+            confirmed:failedRoundConfirmed,state:'FAILED',outcome:'FAILED',fact_count:null,
+            raw_receipt_sha256:proof,completed_at_ns:savedAt}],next_round:null}
+      }
       return {...persisted,items:completed,next_round:32}
     }
     throw Error('unexpected '+path)
@@ -178,6 +188,14 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
     await archive.findAll('[data-testid="online-mr-session-round-evidence"]')[0].trigger('click');await flushPromises()
     expect(archive.get('[data-testid="verified-history"]').text()).toBe('21 23 101 OBSERVED '+proof)
     await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
+    expect(archive.text()).toContain('此页之后的 MR 轮次读取失败')
+    expect(archive.findAll('[data-testid="online-mr-session-round"]')).toHaveLength(32)
+    expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
+    await archive.findAll('[data-testid="online-mr-session-round-evidence"]')[0].trigger('click');await flushPromises()
+    expect(archive.get('[data-testid="verified-history"]').text()).toBe('21 23 101 OBSERVED '+proof)
+    await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
+    expect(requestedPages).toEqual(['0','32','32'])
+    expect(archive.text()).not.toContain('此页之后的 MR 轮次读取失败')
     expect(archive.get('[data-testid="online-mr-session-round"]').text()).toContain('终态未核对')
     expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
     expect(archive.findAll('[data-testid="online-mr-session-round-raw"]')).toHaveLength(0)
@@ -237,6 +255,15 @@ it('discovers historical sessions and reads or saves Raw only for the confirmed 
     await archive.get('[data-testid="online-mr-session-query"]').trigger('click');await flushPromises()
     expect(archive.text()).toContain('会话回查失败')
     expect(archive.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
+    mismatched=false
+    await archive.get('[data-testid="online-mr-session-query"]').trigger('click');await flushPromises()
+    deferNextPage=true
+    await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
+    expect(latePageSignal?.aborted).toBe(false)
+    setActiveSiteContext({site_id:'9',revision:'d'.repeat(32)});await flushPromises()
+    expect(latePageSignal?.aborted).toBe(true)
+    finishLatePage();await flushPromises()
+    expect(wrapper.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
     expect(m.start).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })
