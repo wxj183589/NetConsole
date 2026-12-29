@@ -140,6 +140,18 @@ def test_retired_car_network_point_table_load_preserves_neighboring_jobs() -> No
         )
 
 
+def test_retired_trackside_interface_history_preserves_trackside_jobs() -> None:
+    from netconsole.services.job_center.handlers import legacy_tasks
+
+    registered = set(registered_task_types())
+    assert "trackside_interface_history_page" not in registered
+    assert {"trackside_ap_plan_refresh", "trackside_ap_optical_update"} <= registered
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="trackside_interface_history_page", params={})
+        )
+
+
 def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
     from netconsole.services.job_center.handlers import legacy_tasks
 

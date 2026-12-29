@@ -19,8 +19,6 @@ class BackgroundTaskCancelled(JobCenterTaskCancelled):
 def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> dict[str, Any]:
     job.validate()
     params = dict(job.params or {})
-    if job.task_type == "trackside_interface_history_page":
-        return _trackside_interface_history_page(params, progress_callback, should_cancel)
     if job.task_type == "car_network_point_table_import":
         return _car_network_point_table_import(params, progress_callback, should_cancel)
     if job.task_type == "car_network_refresh_all":
@@ -93,70 +91,6 @@ def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCal
     site_name = str(params.get("site_name") or "")
     changed = OnlineMrSessionStore(_path_resolver_from_params(params)).mark_stale_sessions_aborted(site_name)
     return {"changed_count": len(changed)}
-
-
-def _device_object_history_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from math import ceil
-
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_fact_repository import DeviceFactRepository
-
-    _emit(progress, "device_object_history_page", 0, 1, "正在查询设备历史")
-    _check_cancel(should_cancel)
-    repository = DeviceFactRepository(Database(Path(str(params.get("db_path") or ""))))
-    history_kind = str(params.get("history_kind") or "")
-    device_uuid = str(params.get("device_uuid") or "")
-    object_name = str(params.get("object_name") or "")
-    page_size = max(1, min(int(params.get("page_size") or 200), 1000))
-    total = repository.count_object_history(history_kind, device_uuid, object_name)
-    total_pages = max(ceil(total / page_size), 1)
-    current_page = min(max(int(params.get("page") or 1), 1), total_pages)
-    rows = repository.list_object_history_page(
-        history_kind,
-        device_uuid,
-        object_name,
-        limit=page_size,
-        offset=(current_page - 1) * page_size,
-    )
-    _emit(progress, "device_object_history_page", 1, 1, "设备历史查询完成")
-    return {
-        "rows": rows,
-        "total_items": total,
-        "total_pages": total_pages,
-        "current_page": current_page,
-        "page_size": page_size,
-    }
-
-
-def _trackside_interface_history_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    result = _device_object_history_page(
-        {
-            **params,
-            "history_kind": "optical",
-            "object_name": str(params.get("interface_name") or ""),
-        },
-        progress,
-        should_cancel,
-    )
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    device_uuid = str(params.get("device_uuid") or "")
-    device = next((item for item in DeviceRepository(database).list() if str(item.device_uuid or "") == device_uuid), None)
-    result["rows"] = [_trackside_interface_history_row(dict(row), device, device_uuid) for row in result.get("rows") or []]
-    return result
-
-
-def _trackside_interface_history_row(row: dict[str, Any], device: Any, device_uuid: str) -> dict[str, Any]:
-    return {
-        **row,
-        "source_device_name": device.name if device is not None else row.get("device_uuid"),
-        "source_device_id": device_uuid,
-        "host": device.ip_address if device is not None else "",
-        "optical_status": row.get("status"),
-        "session_id": row.get("collect_run_uuid"),
-    }
 
 
 def _car_network_point_table_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

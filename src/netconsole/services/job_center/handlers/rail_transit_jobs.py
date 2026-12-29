@@ -12,7 +12,6 @@ from netconsole.services.rail_transit.trackside_ap_update_job import run_tracksi
 from netconsole.services.rail_transit.vehicle_mr_online_collection_job import run_vehicle_mr_online_collection
 from netconsole.services.wps_trackside_ap_sync import TracksideApWpsSyncService, WPS_SYNC_TASK_TYPE
 
-trackside_interface_history_page = legacy_handler(legacy_tasks._trackside_interface_history_page)
 car_network_point_table_import = legacy_handler(legacy_tasks._car_network_point_table_import)
 car_network_refresh_all = legacy_handler(legacy_tasks._car_network_refresh_all)
 car_network_generate_point_table = legacy_handler(legacy_tasks._car_network_generate_point_table)
@@ -24,7 +23,6 @@ trackside_ap_plan_save = legacy_handler(legacy_tasks._trackside_ap_plan_save)
 HANDLERS = {
     name: globals()[name]
     for name in (
-        "trackside_interface_history_page",
         "car_network_point_table_import",
         "car_network_refresh_all",
         "car_network_generate_point_table",
