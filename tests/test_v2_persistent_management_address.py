@@ -417,3 +417,42 @@ def test_legacy_correctors_preserve_both_addresses_and_replacement_uses_the_last
     assert rows[1]["device_id"] == rows[new_id]["device_id"] == device
     assert (rows[1]["address"], rows[new_id]["address"]) == ("192.0.2.1", current_ip)
     assert snapshot.records["device_replacements"] == ({"old_device_id": device, "new_device_id": replacement_device},)
+
+
+def test_cutover_waits_for_exact_task_and_history_drain_on_the_device(admitted):
+    owner = admitted.owner
+    device = admitted.device
+    with owner.metadata_writer().open(runtime=owner) as session:
+        backup = session.mutate(lambda site: site.register_management_address(device, "BACKUP", "192.0.2.10"))
+        unrelated = session.mutate(lambda site: site.save_device(
+            "other switch", kind="switch", org_id=admitted.line, primary_address="192.0.2.99",
+        ))
+        with closing(admitted.site._open("static")) as db:
+            other_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (unrelated,)).fetchone()
+
+    scope = {"operation": "SWITCH_LLDP", "source_id": 1, "generation_id": 1, "admitted_at_ns": 10}
+    with owner.hold_site() as (site, _, __):
+        admit_collection_task(site, session_id=9002, device_id=unrelated, address_id=other_address, role="PRIMARY", **scope)
+        pending = admit_collection_task(site, session_id=9001, device_id=device, address_id=backup, role="BACKUP", **scope)
+
+    before = owner.static_receipt
+    with pytest.raises(DeviceEditConflict, match="requires confirmed collection drain"):
+        _change(admitted)
+    with owner.hold_site() as (site, _, __):
+        transition_collection_task(site, pending, expected="ADMITTED", state="RUNNING")
+    with pytest.raises(DeviceEditConflict, match="requires confirmed collection drain"):
+        _change(admitted)
+    assert owner.static_receipt == before
+    assert not list(admitted.control.glob("management-address-periods-before-*"))
+
+    completion = {"outcome": "CANCELLED", "observed_at_ns": 11}
+    with owner.hold_site() as (site, _, __):
+        finish_collection_task(site, pending, **completion)
+    with closing(admitted.site._open("history", writable=True)) as db, db:
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (pending.task_id,))
+    with pytest.raises(DeviceEditConflict, match="requires confirmed collection drain"):
+        _change(admitted)
+    with owner.hold_site() as (site, _, __):
+        finish_collection_task(site, pending, **completion)
+    new_id = _change(admitted)
+    assert new_id not in {1, backup, other_address}
