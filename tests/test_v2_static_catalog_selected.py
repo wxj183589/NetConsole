@@ -1,5 +1,5 @@
 """Product Main-owned add-site and export with no per-operation grant files."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from io import StringIO
 import json
@@ -16,24 +16,33 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+from test_v2_static_catalog_native_roundtrip import _add_schema9_vehicle_assignment
 
 
 @pytest.fixture
-def session(tmp_path, monkeypatch):
+def session(tmp_path, monkeypatch, request):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
     primary_id,candidate_id=9007199254740993,9007199254740994
     operator,root,folder=(tmp_path/name for name in ("operator","business","Downloads"))
     for path in (operator,root,folder): path.mkdir()
-    def snapshot(site_id):
+    def snapshot(site_id, schema=3):
         seed=tmp_path/f"seed-{site_id}";seed.mkdir()
         site=initialize_integer_site(seed,site_id)
         line=site.register_organization("Synthetic line","line")
         site.register_site_profile(f"Synthetic site {site_id}",line)
         site.register_device(f"Switch {site_id}")
+        if schema in (9, 10, 11):
+            yard = site.register_organization("Synthetic yard", "parking_yard", parent_id=line)
+            vehicle = site.register_vehicle("Vehicle-001", home_org_id=yard)
+            _add_schema9_vehicle_assignment(site, yard, vehicle)
+            site.set_syslog_settings()
+            body = json.loads(site.export_static_snapshot(include_collection_config=True))
+            body["schema"] = schema
+            return json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         return site.export_static_snapshot(include_site_profile=True)
-    original, incoming=snapshot(primary_id),snapshot(candidate_id)
+    original, incoming=snapshot(primary_id),snapshot(candidate_id, getattr(request, "param", 3))
     volume_id="12"*8
     root_file_id="34"*16
     primary=bootstrap.IntegerPersistentBootstrapPin(volume_id,root_file_id,str(primary_id),sha256(original).hexdigest())
@@ -131,6 +140,33 @@ def test_selected_native_product_export_and_import_no_external_grant(session,fil
     assert all((session.root/path).read_bytes()==data for path,data in session.before.items())
     assert not list(session.operator.iterdir())  # No auto-generated CONTROL grant or enrollment.
     assert incoming.read_bytes()==session.incoming
+
+
+@pytest.mark.parametrize("session", [9, 10, 11], indirect=True)
+def test_selected_static_preview_keeps_declared_vehicle_package_schema(session):
+    incoming = session.folder / "Vehicle.json"
+    incoming.write_bytes(session.incoming)
+    schema = json.loads(session.incoming)["schema"]
+    review = session.command("preview-selected-static", path=str(incoming))
+    assert review["status"] == "preview"
+    assert review["preview"]["snapshot_schema"] == schema
+    assert review["preview"]["vehicle_device_address_assignments"] == 1
+    assert not (session.root / str(session.candidate)).exists()
+    if schema == 9:
+        assert session.command("import-selected-static", preview_id=review["preview_id"], launch_id="3"*32)["status"] == "failed"
+        assert not (session.root / str(session.candidate)).exists()
+        assert session.command("import-selected-static", preview_id=review["preview_id"])["status"] == "failed"
+        confirmed = session.command("preview-selected-static", path=str(incoming), request_id="4"*32)
+        assert confirmed["status"] == "preview"
+        assert session.command("import-selected-static", preview_id=confirmed["preview_id"])["status"] == "imported"
+        assert session.command("import-selected-static", preview_id=confirmed["preview_id"])["status"] == "failed"
+        imported = PersistentIntegerSite(session.root, session.candidate)
+        with closing(imported._open("static")) as db:
+            assert db.execute("SELECT role, effective_from, effective_until FROM vehicle_device_address_assignments").fetchall() == [
+                ("PRIMARY", "2026-12-24T00:00:00.000Z", None),
+            ]
+        assert imported.export_static_snapshot(include_collection_config=True) == session.incoming
+    assert all((session.root/path).read_bytes() == data for path, data in session.before.items())
 
 
 def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(session):

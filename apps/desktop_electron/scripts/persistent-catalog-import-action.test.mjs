@@ -122,6 +122,24 @@ test('schema-8 full Static preview requires bounded device engineering attribute
   assert.throws(()=>validateStaticImportPreview({...complete,snapshot_schema:7},summary.site_id))
 })
 
+test('schema-9 preview preserves vehicle assignments and earlier optional Static extensions only', () => {
+  const preview = { ...summary, snapshot_schema: 9, vehicle_device_address_assignments: 1 }
+  const extended = { ...preview, device_metadata: 2, organization_retirements: 1,
+    device_engineering_attributes: 1, unattended_plan_options: 1, unattended_plan_targets: 0 }
+  for (const valid of [preview, extended, { ...preview, vehicle_device_address_assignments: 0 }]) {
+    assert.deepEqual(validateStaticImportPreview(valid, summary.site_id), valid)
+  }
+  const { vehicle_device_address_assignments, ...missing } = preview
+  for (const bad of [missing, { ...preview, vehicle_device_address_assignments: -1 },
+    { ...preview, vehicle_device_address_assignments: 1.5 }, { ...preview, vehicle_device_address_assignments: 50000 },
+    { ...preview, site_id: '2' }, { ...preview, path: 'unapproved' }, { ...preview, unattended_plan_targets: 1 },
+    { ...preview, unattended_plan_options: 1 }, { ...preview, organization_retirements: 1 },
+    { ...preview, unattended_plan_mesh_targets: 1 }, { ...preview, device_engineering_reasons: 1 },
+    { ...preview, snapshot_schema: 10 }, { ...preview, snapshot_schema: 11 }]) {
+    assert.throws(() => validateStaticImportPreview(bad, summary.site_id), /Invalid/)
+  }
+})
+
 test('schema-12 Static preview preserves the exact replacement count', () => {
   const { device_replacements, ...missing } = { ...summary, snapshot_schema: 12, device_replacements: 2 }
   const full = { ...missing, device_replacements, vehicle_device_address_assignments: 2 }
