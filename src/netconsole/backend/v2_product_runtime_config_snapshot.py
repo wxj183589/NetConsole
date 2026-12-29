@@ -704,7 +704,7 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 require_device_diagnostic_schema(site)
             else:
                 require_config_snapshot_schema(site)
-        allocated=runtime.allocate_target(device_id,address_id,self.operation)
+        allocated=runtime.allocate_target(device_id,address_id,self.operation,expected_target=preview)
         with runtime.hold_site() as (site,root,held), runtime.hold_local_source(site) as identity:
             current=resolve_runtime_target(site,device_id,address_id,source_id=identity.source_id,generation_id=identity.generation_id)
             if current != allocated or (current.kind,current.role,current.address) != (preview.kind,preview.role,preview.address):
