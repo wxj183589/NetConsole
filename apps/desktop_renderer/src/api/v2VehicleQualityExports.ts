@@ -22,6 +22,11 @@ export interface NativeVehicleQualityExportRecord extends NativeVehicleQualityEx
     received_from: string
     received_before: string
   }
+  artifact_evidence?: {
+    received_from: string
+    received_before: string
+    observation_count: number
+  }
 }
 
 const prefix = '/api/v2/integer/vehicle-quality/exports'
@@ -65,8 +70,18 @@ function verifiedHistoryRecord(scope: ExportScope, record: NativeVehicleQualityE
     || (selection.kind !== 'QUICK_PING' && selection.kind !== 'HEARTBEAT')) {
     throw new Error('车辆探测报告范围无效')
   }
-  const duration = canonicalUtcMillis(selection.received_before) - canonicalUtcMillis(selection.received_from)
+  const from = canonicalUtcMillis(selection.received_from)
+  const before = canonicalUtcMillis(selection.received_before)
+  const duration = before - from
   if (!(duration > 0 && duration <= 31 * 86_400_000)) throw new Error('车辆探测报告范围无效')
+  const evidence = record.artifact_evidence
+  if (evidence !== undefined) {
+    const actualFrom = canonicalUtcMillis(evidence?.received_from)
+    const actualBefore = canonicalUtcMillis(evidence?.received_before)
+    if (!record.artifact_download || !(from <= actualFrom && actualFrom < actualBefore && actualBefore <= before)
+      || !Number.isSafeInteger(evidence?.observation_count) || evidence.observation_count < 0
+      || evidence.observation_count > 10_000) throw new Error('车辆探测报告制品的证据范围或条数无效')
+  }
   return record
 }
 
