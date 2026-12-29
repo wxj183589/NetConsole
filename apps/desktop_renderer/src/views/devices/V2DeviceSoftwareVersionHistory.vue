@@ -36,6 +36,7 @@ async function load(next = false): Promise<void> {
   const previousItems = items.value
   const previousCursor = nextCursor.value
   const previousRawPreview = rawPreview.value
+  const previousRawPreviewTask = rawPreviewTask.value
   const previousRawNotice = rawNotice.value
   request?.abort()
   const current = ++generation
@@ -65,6 +66,7 @@ async function load(next = false): Promise<void> {
       items.value = previousItems
       nextCursor.value = previousCursor
       rawPreview.value = previousRawPreview
+      rawPreviewTask.value = previousRawPreviewTask
       rawNotice.value = previousRawNotice
     }
     state.value = 'error'
