@@ -110,7 +110,7 @@ export async function prepareExportDestination(
     extensions: definition.artifactExtensions,
     filters: definition.filters,
     ...(directoryPath ? { directoryPath } : {}),
-    addActiveSitePrefix: true,
+    addActiveSitePrefix: action !== 'rail.native_vehicle_quality_xlsx',
   })
 }
 

@@ -13,6 +13,7 @@ from netconsole.backend import v2_product_native_launch as launch
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite,TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.repositories.v2_product_export_tasks import vehicle_quality_export_schema_ready
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.storage import v2_host_operator_approval as grants
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
@@ -38,6 +39,11 @@ def prior_closed(monkeypatch,request):
                  "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
     online_mr = request.param in {"online-mr-primary", "online-mr-additive"}
     reporter_role = request.param in {"reporter-role-primary", "reporter-role-additive"}
+    vehicle_quality = request.param in {"vehicle-quality-primary", "vehicle-quality-additive"}
+    if vehicle_quality:
+        with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
+            db.execute("DROP TABLE IF EXISTS product_export_tasks")
+            db.execute("INSERT INTO tasks(task_id,state) VALUES(81,'COMPLETED')")
     if reporter_role:
         prior_fact = (11, 12, 1, 13, 1, "UDP", "192.0.2.9", 514, 1797897600000000000,
                       24, "a"*64, "c"*64, "fixture", "PARSED", "RFC5424", 14, "WMESH/MESH_LINKUP",
@@ -50,7 +56,7 @@ def prior_closed(monkeypatch,request):
         with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
             db.execute("DROP TABLE mr_online_session_rounds")
             db.execute("DROP TABLE mr_online_sessions")
-    if request.param is True or request.param in {"online-mr-additive", "reporter-role-additive"}:
+    if request.param is True or request.param in {"online-mr-additive", "reporter-role-additive", "vehicle-quality-additive"}:
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
         (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
@@ -104,10 +110,35 @@ def prior_closed(monkeypatch,request):
                 "QUICK_PING_HISTORY_SCHEMA_V1" if request.param=="quick-ping" else
                 "MR_ONLINE_SESSION_SCHEMA_V1" if online_mr else
                 "SYSLOG_REPORTER_ROLE_SCHEMA_V1" if reporter_role else
+                "VEHICLE_QUALITY_EXPORT_SCHEMA_V1" if vehicle_quality else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
     return env,receipt,action
+
+
+@pytest.mark.parametrize("prior_closed", ["vehicle-quality-primary", "vehicle-quality-additive"], indirect=True)
+def test_vehicle_quality_upgrade_adds_tasks_only_after_closed_backup(prior_closed):
+    env, receipt, action = prior_closed
+    target = action.destination.parent / action.destination.name
+    site = _ReadOnlySite(env.source.directory, receipt.site_id, Event())
+    originals = {name: (env.source.directory / name).read_bytes() for name in (
+        "static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3",
+    )}
+    assert action.capability == "VEHICLE_QUALITY_EXPORT_SCHEMA_V1"
+    assert not vehicle_quality_export_schema_ready(site)
+    assert launch.consume_product_native_launch(env.selection, receipt) == _LAUNCH
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection, receipt, _LAUNCH)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action) == "upgraded"
+    assert all((target / name).read_bytes() == raw for name, raw in originals.items())
+    assert all((env.source.directory / name).read_bytes() == raw for name, raw in originals.items() if name != "tasks.sqlite3")
+    assert vehicle_quality_export_schema_ready(site)
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
+    with sqlite3.connect(env.source.directory / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=81").fetchone() == ("COMPLETED",)
 
 
 def test_ordinary_maintenance_positive_close_actual_copy_and_cold_schema(prior_closed):
