@@ -49,8 +49,6 @@ def _string_list(value: object, fallback: object = None) -> list[str]:
 
 omnipeek_name_table_preview = legacy_handler(legacy_tasks._omnipeek_name_table_preview)
 ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_snapshot)
-ac_station_online_history_page = legacy_handler(legacy_tasks._ac_station_online_history_page)
-ac_ap_history_page = legacy_handler(legacy_tasks._ac_ap_history_page)
 
 
 def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
@@ -682,8 +680,6 @@ HANDLERS = {
         "ac_ap_extensions_refresh",
         "omnipeek_name_table_preview",
         "ac_overview_history_snapshot",
-        "ac_station_online_history_page",
-        "ac_ap_history_page",
         "ac_trackside_business_refresh",
         "ac_fit_ap_delete_many",
         "ac_ap_extension_save",

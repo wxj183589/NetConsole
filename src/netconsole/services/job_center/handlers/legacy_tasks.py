@@ -61,10 +61,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _omnipeek_name_table_preview(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_history_snapshot":
         return _ac_overview_history_snapshot(params, progress_callback, should_cancel)
-    if job.task_type == "ac_station_online_history_page":
-        return _ac_station_online_history_page(params, progress_callback, should_cancel)
-    if job.task_type == "ac_ap_history_page":
-        return _ac_ap_history_page(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_parse":
@@ -903,62 +899,6 @@ def _ac_overview_history_snapshot(params: dict[str, Any], progress: ProgressCall
     count = repository.save_station_online_summary_history([dict(row) for row in payload.get("overview_rows") or [] if isinstance(row, dict)])
     _emit(progress, "ac_overview_history_snapshot", 1, 1, "AP 在线概览历史保存完成")
     return {"count": count}
-
-
-def _ac_station_online_history_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from math import ceil
-
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-
-    _emit(progress, "ac_station_online_history_page", 0, 1, "正在查询 AP 在线历史")
-    _check_cancel(should_cancel)
-    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
-    site_name = str(params.get("site_name") or "").strip() or None
-    page_size = max(1, min(int(params.get("page_size") or 200), 1000))
-    total = repository.count_station_online_summary_history(site_name)
-    total_pages = max(ceil(total / page_size), 1)
-    current_page = min(max(int(params.get("page") or 1), 1), total_pages)
-    rows = repository.list_station_online_summary_history(site_name, page_size, (current_page - 1) * page_size)
-    _emit(progress, "ac_station_online_history_page", 1, 1, "AP 在线历史查询完成")
-    return {
-        "rows": rows,
-        "total_items": total,
-        "total_pages": total_pages,
-        "current_page": current_page,
-        "page_size": page_size,
-    }
-
-
-def _ac_ap_history_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from math import ceil
-
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-
-    _emit(progress, "ac_ap_history_page", 0, 1, "正在查询 FIT-AP 历史")
-    _check_cancel(should_cancel)
-    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
-    history_kind = str(params.get("history_kind") or "")
-    ap_uuid = str(params.get("ap_uuid") or "")
-    page_size = max(1, min(int(params.get("page_size") or 200), 1000))
-    total = repository.count_fit_ap_history(history_kind, ap_uuid)
-    total_pages = max(ceil(total / page_size), 1)
-    current_page = min(max(int(params.get("page") or 1), 1), total_pages)
-    rows = repository.list_fit_ap_history_page(
-        history_kind,
-        ap_uuid,
-        limit=page_size,
-        offset=(current_page - 1) * page_size,
-    )
-    _emit(progress, "ac_ap_history_page", 1, 1, "FIT-AP 历史查询完成")
-    return {
-        "rows": rows,
-        "total_items": total,
-        "total_pages": total_pages,
-        "current_page": current_page,
-        "page_size": page_size,
-    }
 
 
 def _ac_trackside_business_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
