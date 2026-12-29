@@ -240,6 +240,11 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
     site_id: siteA, requested_launch_id: launchA, operation: 'SWITCH_LLDP',
     device_id: '11', address_id: '3', role: 'BACKUP',
   })
+  await click('读取全部地址 LLDP 历史')
+  const allHistory = m.request.mock.calls.filter(([path]) => String(path).startsWith('/api/v2/integer/tasks/history?')).at(-1)
+  expect(Object.fromEntries(new URL(String(allHistory?.[0]), 'http://127.0.0.1:8123').searchParams)).toEqual({
+    site_id: siteA, requested_launch_id: launchA, operation: 'SWITCH_LLDP', device_id: '11', limit: '50',
+  })
   expect(m.request.mock.calls.some(([path]) => String(path).includes('address_id=2'))).toBe(true)
   expect(m.request.mock.calls.some(([path]) => String(path).includes('address_id=3'))).toBe(true)
   resolveOldFacts?.({ site_id: siteA, launch_id: launchA, device_id: '11', address_id: 2,

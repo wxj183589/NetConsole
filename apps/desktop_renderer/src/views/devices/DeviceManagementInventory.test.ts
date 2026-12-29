@@ -12,7 +12,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
   openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(),
-  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
@@ -21,7 +21,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   getV2PersistedTaskRawEvidence: m.persistedRaw,
 }))
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory,
+  ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory, readExactSwitchHistory: m.switchFacts,
 }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
@@ -90,6 +90,7 @@ describe('mature persistent inventory', () => {
     m.rawEvidence.mockReset()
     m.persistedHistory.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, items: [], next_cursor: null, unknown_time_count: 0 })
     m.persistedRaw.mockReset()
+    m.switchFacts.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.createOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -374,6 +375,53 @@ describe('mature persistent inventory', () => {
       expect(wrapper.find('[data-testid="switch-port-history-selected"]').exists()).toBe(false)
       expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(false)
       expect(m.lldp).not.toHaveBeenCalled()
+      expect(m.history).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('reads LLDP Facts and Raw for a removed backup address when retired is %s', async retired => {
+    const record = { ...device, retired, backup_address: '198.51.100.8' }
+    const detail = await m.detail('8', highId, {})
+    m.detail.mockReset().mockResolvedValue({ ...detail, device: record, addresses: { ...detail.addresses,
+      items: retired ? [] : [{ address_id: 9, role: 'BACKUP', address: record.backup_address }],
+    } })
+    m.list.mockResolvedValue(page([record], null))
+    m.lldp.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 9,
+      status: 'absent', observed_at_ns: null, next_cursor: null, items: [] })
+    const history = { site_id: '8', launch_id: launch, unknown_time_count: 0 }
+    const task = { task_id: '42', session_id: '43', operation: 'SWITCH_LLDP', state: 'COMPLETED',
+      device_id: highId, address_id: '4', role: 'BACKUP', current_address: null, captured_address: record.backup_address,
+      completed_at_ns: '1797916600000000000', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }
+    m.persistedHistory.mockResolvedValueOnce({ ...history, items: [], next_cursor: '44' })
+      .mockResolvedValueOnce({ ...history, items: [task], next_cursor: null })
+    m.switchFacts.mockResolvedValue({ ...task, vendor: 'H3C', observed_at_ns: task.completed_at_ns,
+      items: [{ local_interface: 'GE1/0/1', neighbor_sysname: 'Original LLDP neighbor' }] })
+    m.persistedRaw.mockResolvedValue(new TextEncoder().encode('Original LLDP Raw'))
+    const wrapper = open(); await wrapper.setProps({ enrolledHistoryRead: true }); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      if (!retired) { await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises() }
+      await wrapper.get('[data-testid="switch-lldp-history-all"]').trigger('click'); await flushPromises()
+      const scope = { siteId: '8', launchId: launch }
+      expect(m.persistedHistory).toHaveBeenNthCalledWith(1, scope, expect.objectContaining({
+        operation: 'SWITCH_LLDP', target: { deviceId: highId }, cursor: null,
+      }))
+      await wrapper.get('[data-testid="collection-history-next"]').trigger('click'); await flushPromises()
+      expect(m.persistedHistory).toHaveBeenNthCalledWith(2, scope, expect.objectContaining({
+        operation: 'SWITCH_LLDP', target: { deviceId: highId }, cursor: '44',
+      }))
+      expect(wrapper.get('[data-testid="switch-lldp-history-captured-target"]').text()).toBe('4 · 备用')
+      await wrapper.get('[data-testid="collection-history-switch-lldp"]').trigger('click'); await flushPromises()
+      expect(m.switchFacts).toHaveBeenCalledExactlyOnceWith(scope, task, expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="collection-history-switch-lldp-facts"]').text()).toContain('Original LLDP neighbor')
+      await clickText(wrapper, '回放 Raw'); await flushPromises()
+      expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith(scope, '42', '43', task.raw_receipt_sha256, expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('Original LLDP Raw')
+      await clickText(wrapper, '保存 Raw'); await flushPromises()
+      expect(m.download).toHaveBeenCalledWith(expect.objectContaining({ apiPath: '/api/v2/integer/tasks/history/42/raw',
+        query: { site_id: '8', requested_launch_id: launch, session_id: '43', receipt_sha256: task.raw_receipt_sha256 } }))
+      expect(m.lldp).toHaveBeenCalledTimes(retired ? 0 : 1)
+      expect(m.lldpCollect).not.toHaveBeenCalled()
       expect(m.history).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
