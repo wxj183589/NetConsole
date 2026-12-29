@@ -108,6 +108,19 @@ def test_operator_entry_confirms_exact_v2_scope_and_controls_replacement(ordinar
     assert "new-secret" not in capsys.readouterr().out
 
 
+def test_packaged_relay_command_rejects_a_noninteractive_operator(monkeypatch, capsys):
+    import sys
+    from netconsole.backend import v2_persistent_product_child as child, v2_product_site_ssh_relay_prepare as cli
+    from netconsole.backend.v2_product_entrypoint import dispatch_v2_product_command
+
+    monkeypatch.setattr(sys, "argv", ["NetConsoleBackend.exe", "--v2-site-ssh-relay-prepare", "--disable", "8"])
+    monkeypatch.setattr(child, "_packaged_renderer_root", lambda: None)
+    monkeypatch.setattr(cli, "_local_console", lambda *, packaged: False)
+    monkeypatch.setattr(cli, "_windows_operator_directory", lambda: pytest.fail("unapproved console opened Control"))
+    assert dispatch_v2_product_command() == 1
+    assert "REQUIRES_LOCAL_OPERATOR" in capsys.readouterr().err
+
+
 class _JumpServer(paramiko.ServerInterface):
     def __init__(self, endpoint, behavior):
         self.endpoint = endpoint

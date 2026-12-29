@@ -119,6 +119,18 @@ V2 在 H3C WX3820X 的 Comware 9 R1210P01 管理端点采集 AP 主备切换报�
 
 V2 FIT-AP 详情可按登记的主用或备用管理地址查看光衰历史，已退役的 AP 或 AC 也可读取。AP 更换所属 AC 后，本机历史继续按原 AP 和管理地址标识查询，采集时 AC ID 以该次 Raw 收据为准。
 
+V2 普通 FIT-AP 单次和批量光衰采集支持局点 SSH 中继。退出 NetConsole V2 后，用同一 Windows 操作员账号在本机打开控制台，从安装目录运行以下命令。先为各个需要采集的 FIT-AP 管理地址批准已核实的 SSH 主机指纹，再启用该局点的跳板。
+
+```powershell
+$siteId = Read-Host '局点 ID'
+.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --approve-target $siteId
+.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --enable $siteId
+```
+
+配置绑定已登记局点、FIT-AP 管理地址和 SSH 端口。跳板与 FIT-AP 分别验证已批准的 SHA-256 主机指纹，然后各自发送登录凭据。启用后，缺少目标指纹、指纹不匹配或中继失败均会终止本次采集。跳板口令由当前 Windows 用户的 DPAPI 保护。轮换已保存的密钥或凭据时，在确认提示输入 `REPLACE`。
+
+需要恢复直连时，运行 `.\resources\backend\NetConsoleBackend.exe --v2-site-ssh-relay-prepare --disable $siteId` 并确认当前局点。
+
 FIT-AP 刷新将 `ap_uuid`、合法完整的 `ap_mac`、`serial_number`、`ap_name` 和 `model` 视为稳定身份字段。本次采集明确返回的有效值优先；本次值为空时，Repository 按当前 FIT-AP 资源、相同 `ap_uuid` 的 `ap_entities`、资源历史和资源快照顺序恢复最后有效值。恢复会记录 `FIT_AP_STATIC_IDENTITY_PRESERVED`，但不会把历史值伪装成本次 AC 命令的新观测，也不会从外观像 MAC 的 AP 名称推导物理 MAC。
 
 当离线行同时缺少 UUID、序列号和 MAC 时，名称连续性只用于同一 `ac_device_uuid` 的本次 FIT-AP 资源写回：本批次名称和历史候选都必须唯一，双方都有 APID 时还必须一致。同名歧义或 APID 冲突会保留为新身份并记录诊断，不选择第一条候选；该规则不进入 AP Identity 查询或 MESH Peer 匹配。
