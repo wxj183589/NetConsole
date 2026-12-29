@@ -119,6 +119,9 @@ async function loadOnlineGroup(group:OnlineMrGroupRef){
 async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0,expected?:OnlineMrSessionSummary){
   const binding=scope(),epoch=generation
   if(!binding||operation.value!=='mr-mesh-link'||!id||sessionLoading.value)return
+  const previousPage=onlineSession.value
+  const retryPage=afterRound>0&&previousPage?.next_round===afterRound&&previousPage.online_session_id===id&&
+    previousPage.site_id===binding.siteId&&previousPage.launch_id===binding.launchId?previousPage:undefined
   if(!onlineGroup.value?.members.some(member=>member.online_session_id===id))onlineGroup.value=undefined
   onlineSessionId.value=id;onlineSession.value=undefined;sessionEvidence.value=undefined;sessionError.value='';failedRoundSaveNotice.value=''
   const call=sessionRequest=new AbortController();sessionLoading.value=true
@@ -130,7 +133,12 @@ async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0,ex
       page.group?.origin_launch_id!==expected.group?.origin_launch_id||page.group?.cycle_id!==expected.group?.cycle_id||
       page.group?.position!==expected.group?.position))throw Error('MR 会话与所选周期组成员不一致')
     if(epoch===generation&&sessionRequest===call&&!call.signal.aborted)onlineSession.value=page
-  }catch{if(epoch===generation&&sessionRequest===call&&!call.signal.aborted)sessionError.value='会话回查失败，请核对会话 ID 和当前局点'}
+  }catch{
+    if(epoch===generation&&sessionRequest===call&&!call.signal.aborted){
+      onlineSession.value=retryPage
+      sessionError.value=retryPage?'此页之后的 MR 轮次读取失败，请重试下一页。':'会话回查失败，请核对会话 ID 和当前局点'
+    }
+  }
   finally{if(sessionRequest===call){sessionRequest=undefined;sessionLoading.value=false}}
 }
 function selectSessionEvidence(round:OnlineMrSessionRound){
