@@ -3,7 +3,7 @@
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -69,7 +69,7 @@ def _reported_states(items: list[dict]) -> dict[str, int]:
 
 
 def install_persistent_fit_ap_resources_route(
-    app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None, runtime_owner=None,
+    app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None, runtime_owner=None, runtime=None,
 ) -> None:
     if owner is not None and (
         type(owner) is not ProductAcResourceOwner or owner.request.site_id != site.site_id
@@ -410,6 +410,38 @@ def install_persistent_fit_ap_resources_route(
             "next_cursor": ({"observed_at_ns": str(snapshots[-1]["observed_at_ns"]),
                               "task_id": encode_id(snapshots[-1]["task_id"])} if more else None),
         }
+
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/switch-over-report")
+    def ac_fit_ap_switch_over_report(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        task_id: str, session_id: str, receipt_sha256: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "AC switch-over History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {"site_id", "requested_launch_id", "task_id", "session_id", "receipt_sha256"}
+        if len(keys) != len(allowed) or set(keys) != allowed or re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
+            raise HTTPException(400, "invalid AC switch-over History scope", headers=_NO_STORE)
+
+        from netconsole.application.rail_transit.v2_persistent_ac_resources import read_ac_switch_over_report
+        from netconsole.backend.v2_product_tasks_history import _verify_task_raw_file_identity
+
+        try:
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, root, _):
+                report, item, payload = read_ac_switch_over_report(owned, _id(task_id), _id(session_id), receipt_sha256)
+                if root is not None:
+                    _verify_task_raw_file_identity(root, owned, item, payload)
+        except (PermissionError, LookupError):
+            raise HTTPException(404, "AC switch-over History evidence is unavailable", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
+            raise HTTPException(503, "AC switch-over History evidence could not be verified", headers=_NO_STORE) from None
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **report}
 
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/connection-history")
     def ac_fit_ap_connection_history(

@@ -1200,7 +1200,8 @@ def open_v2_persistent_catalog(
             from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
             install_persistent_terminal_routes(app, site, launch_id, owner=runtime_terminal)
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
-        install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner, runtime_owner=runtime_ac_resources)
+        install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner,
+                                                  runtime_owner=runtime_ac_resources, runtime=runtime_admission)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler,
                                              runtime_owner=runtime_switch_lldp,

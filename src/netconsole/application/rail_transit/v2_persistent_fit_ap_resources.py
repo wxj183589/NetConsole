@@ -31,6 +31,7 @@ from netconsole.services.h3c_ac_collect_service import (
 _MAX_RAW_BYTES = 4 * 1024 * 1024
 UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
 CONNECTION_RECORD_COMMAND = "display wlan ap all connection-record"
+SWITCH_OVER_RECORD_COMMAND = "display wlan ap statistics switch-over-record"
 AC_RESOURCE_CAPTURE_COMMANDS = (
     *FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND, UNAUTHENTICATED_AP_COMMAND,
 )
@@ -39,6 +40,7 @@ _AC_RESOURCE_ENVELOPES = (
     frozenset((*FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND)),
     frozenset((*FIT_AP_RESOURCE_COMMANDS, UNAUTHENTICATED_AP_COMMAND)),
     frozenset(AC_RESOURCE_CAPTURE_COMMANDS),
+    frozenset((*AC_RESOURCE_CAPTURE_COMMANDS, SWITCH_OVER_RECORD_COMMAND)),
 )
 _REPORTED_TOTAL = re.compile(
     r"(?im)^[ \t]*total[ \t]+(?:number[ \t]+of[ \t]+)?(?:configured[ \t]+)?aps"
@@ -90,7 +92,8 @@ class AcResourceCaptureProjection:
 def _raw_payload(outputs: dict[str, str]) -> bytes:
     try:
         encoded = json.dumps(
-            {command: outputs[command] for command in AC_RESOURCE_CAPTURE_COMMANDS if command in outputs},
+            {command: outputs[command] for command in (*AC_RESOURCE_CAPTURE_COMMANDS, SWITCH_OVER_RECORD_COMMAND)
+             if command in outputs},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ).encode("utf-8")
     except (KeyError, TypeError, ValueError):
@@ -189,7 +192,7 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
 
 def capture_native_ac_fit_ap_resources(
     capture: IntegerAcResourceCapture, *, session: H3cAcResourceSession,
-    budget: ResourceBudget, sample, stop: Event, persist_raw=None,
+    budget: ResourceBudget, sample, stop: Event, persist_raw=None, switch_over_supported: bool = False,
 ) -> AcResourceCaptureProjection:
     """Collect the full AC resource command set without opening or closing Host I/O."""
     if (
@@ -234,6 +237,23 @@ def capture_native_ac_fit_ap_resources(
             outputs = candidate
             payload = bounded
             observed_at_ns = require_id(time_ns())
+        else:
+            # This is the last read. An unavailable optional reply must not turn
+            # a complete inventory into a failed collection or erase its Raw.
+            if switch_over_supported and not stop.is_set() and decide_pressure(sample(), budget).may_start_capture:
+                try:
+                    output = session.send_command_timing(
+                        SWITCH_OVER_RECORD_COMMAND, read_timeout=15, last_read=2,
+                        strip_prompt=False, strip_command=False,
+                    )
+                    if type(output) is str and len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
+                        candidate = {**outputs, SWITCH_OVER_RECORD_COMMAND: output}
+                        bounded = _raw_payload(candidate)
+                        outputs, payload = candidate, bounded
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
     except BaseException:
         if payload and persist_raw is not None:
             persist_raw(payload, observed_at_ns)
