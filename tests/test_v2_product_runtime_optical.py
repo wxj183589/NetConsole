@@ -813,8 +813,11 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
     assert f.coordinator.shutdown_drained
 
 
-def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch):
+def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch, tmp_path):
+    import sqlite3
     from time import sleep, monotonic
+    from test_v2_config_read_runtime_origin import _upgrade_diagnostic
+    from netconsole.backend import v2_persistent_catalog as product
     from netconsole.backend import v2_product_ssh_credentials as credentials
     from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
     f=ordinary
@@ -845,10 +848,20 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
         f.host.host=slot.target.approved_address
         with original_open(slot,**kwargs) as session: yield session
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",open_current)
-    with open_catalog_collection_scheduler() as scheduler:
-        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
-        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
-        install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    with product.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token="b" * 32, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners={"FIT_AP_OPTICAL": f.coordinator},
+    ) as app:
         scope={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
         path="/api/v2/integer/catalog/fit-ap-optical/batch/status"
@@ -940,6 +953,99 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             assert f.calls==["display transceiver diagnosis interface","closed"]*3
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+    backup = tmp_path / "post-optical-batch-schema-backup"
+    _upgrade_diagnostic(f.site, backup)
+    expected = [(int(row["task_id"]), int(row["session_id"]), int(row["ac_id"])) for row in result["items"]]
+    args = (f.launch, result["batch_id"])
+    query = """SELECT task_id,session_id,ac_id FROM fit_ap_optical_batch_origins
+               WHERE launch_id=? AND batch_id=? ORDER BY position"""
+    with closing(sqlite3.connect(backup / "tasks.sqlite3")) as db:
+        assert db.execute(query, args).fetchall() == expected
+    with closing(f.site._open("tasks")) as db:
+        assert db.execute(query, args).fetchall() == expected
+
+    fresh = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "9" * 32)
+    budget = ResourceBudget()
+    cold = ProductRuntimeOpticalCoordinator(fresh, "FIT_AP_OPTICAL", budget=budget,
+                                            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    cold_scope = scope | {"requested_launch_id": fresh.launch_id}
+    previous = cold_scope | {"batch_launch_id": f.launch, "batch_id": result["batch_id"]}
+    with product.open_v2_persistent_catalog(
+        fresh.enrollment, session_token="b" * 32, launch_id=fresh.launch_id,
+        live_static_enrollment=fresh.live_static_enrollment, runtime_admission=fresh,
+        runtime_finite_owners={"FIT_AP_OPTICAL": cold},
+    ) as app, TestClient(app) as client:
+        assert client.get(path, params=previous).status_code == 401
+        assert client.get(path, params=previous | scope, headers=headers).status_code == 409
+        assert client.get(path, params=cold_scope, headers=headers).json()["status"] == "idle"
+        assert client.get(path, params=previous | {"summary": "1"}, headers=headers).status_code == 400
+        assert client.get(path, params=previous | {"batch_launch_id": fresh.launch_id}, headers=headers).status_code == 400
+        assert client.get(path, params=previous | {"batch_launch_id": "0" * 32}, headers=headers).status_code == 404
+        assert client.get(path, params=previous | {"batch_id": "d" * 32}, headers=headers).status_code == 404
+        replay = client.get(path, params=previous, headers=headers)
+        assert replay.status_code == 200 and replay.headers["cache-control"] == "no-store", replay.text
+        assert replay.json() == result | {
+            "launch_id": fresh.launch_id, "batch_launch_id": f.launch, "selected_count": len(targets),
+            "items": [item | {"name": None} for item in result["items"]],
+        }
+        old_stop = client.post(path.replace("/status", "/stop"),
+                               params=cold_scope | {"batch_id": result["batch_id"]}, headers=headers)
+        assert old_stop.status_code == 409
+        incomplete = client.get(path, params=previous | {"batch_id": before_capture["batch_id"]}, headers=headers)
+        assert incomplete.status_code == 200, incomplete.text
+        assert (incomplete.json()["selected_count"], incomplete.json()["status"]) == (2, "partial")
+        cancelled = before_capture["items"][0]
+        assert incomplete.json()["items"] == [cancelled | {
+            "name": None, "reason": None, "task_id": str(cancelled["task_id"]),
+            "session_id": str(cancelled["session_id"]),
+        }]
+        for row in result["items"]:
+            raw = client.get(
+                f'/api/v2/integer/catalog/fit-ap-optical/local-history/{row["task_id"]}/raw', params=cold_scope | {
+                    "fit_ap_id": row["device_id"], "address_id": row["address_id"], "ac_id": row["ac_id"],
+                    "session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"],
+                }, headers=headers,
+            )
+            assert raw.status_code == 200 and raw.content == f.payload, raw.text
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE fit_ap_optical_batch_origins SET ac_id=? WHERE task_id=?", (999, expected[0][0]))
+        assert client.get(path, params=previous, headers=headers).status_code == 503
+        assert f.calls == ["display transceiver diagnosis interface", "closed"] * 3
+
+def test_optical_batch_origin_insert_failure_rolls_back_exact_admission(ordinary, monkeypatch):
+    import sqlite3
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+    from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+    f = ordinary
+    with f.runtime.hold_site() as (site, _, __):
+        device = IntegerCatalog(site).get_device(f.ap)
+        address = next(item for item in device.addresses.items if item.address_id == f.backup)
+    transaction = tasks._tasks_transaction
+
+    @contextmanager
+    def reject_origin(site):
+        with transaction(site) as db:
+            db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                              if action == sqlite3.SQLITE_INSERT and table == "fit_ap_optical_batch_origins"
+                              else sqlite3.SQLITE_OK)
+            yield db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "_tasks_transaction", reject_origin)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            f.coordinator._make_owner(
+                f.ap, f.backup, expected_scope=(device.controller_id, address.role, address.address),
+                ordinary_origin=FiniteBatchOrigin("d" * 32, 1, 1),
+            )
+    with f.runtime.hold_site() as (site, _, __), closing(site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='fit_ap_optical_batch_origins'").fetchone() is None
+    assert not f.calls
 
 
 def test_optical_batch_stop_does_not_return_or_cancel_a_successor(ordinary, monkeypatch):
@@ -1630,6 +1736,7 @@ def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(or
 @pytest.mark.parametrize("terminal_uncertain",[False,True])
 def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_provisioned(ordinary,monkeypatch,terminal_uncertain):
     from time import monotonic,sleep
+    from netconsole.backend.v2_persistent_fit_ap_optical import _read_prior_batch
     from netconsole.backend import v2_product_ssh_credentials as credentials
     from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -1699,6 +1806,13 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
             endpoint=f'/api/v2/integer/unattended/tasks/{row["task_id"]}/cancel'
             assert client.post(endpoint,params=task_scope|{"session_id":str(row["session_id"]),"operation":"FIT_AP_OPTICAL"},headers=headers).status_code==403
         assert len(provisioned)==1 and not f.calls
+        fresh = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "9" * 32)
+        cold = _read_prior_batch(fresh, f.launch, "d" * 32)
+        original, = cold["items"]
+        assert original == row | {
+            "name": None, "reason": "prior_launch_drain_unconfirmed" if terminal_uncertain else None,
+        }
+        assert cold["status"] == ("drain_unconfirmed" if terminal_uncertain else "partial")
         if terminal_uncertain:
             assert state["status"]=="drain_unconfirmed" and row["state"]=="drain_unconfirmed"
             assert row["reason"]=="admission_terminal_unconfirmed"
@@ -1720,6 +1834,8 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
                 tasks=client.get("/api/v2/integer/unattended/tasks",params=task_scope,headers=headers).json()["optical_tasks"]
                 shown=next(task for task in tasks if str(task["task_id"])==str(row["task_id"]))
                 assert shown["state"]=="FAILED" and shown["outcome"]=="FAILED" and not shown["preparation"]["recovery_available"]
+        cold = _read_prior_batch(fresh, f.launch, "d" * 32)
+        assert cold["status"] == "partial" and cold["items"] == [row | {"name": None, "reason": None}]
         assert state["status"]=="partial" and row["state"]=="failed" and row["reason"]=="native_preparation_failed"
         assert str(row["session_id"])==str(provisioned[0]) and row["task_id"] is not None
         with f.runtime.hold_site() as (site,_,__):

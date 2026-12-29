@@ -15,6 +15,7 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged, OpticalBatchPreparationFailed
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import require_id, encode_id
+from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task, read_collection_history_task
 
@@ -436,7 +437,11 @@ class ProductOpticalBatch:
             if self._credential_key(store,target)[0] != key or self._stop.is_set():
                 raise PermissionError("optical selected credential changed")
             self._change(index,state="preparing")
-            scope = self.coordinator.prepare_batch_target(device,address,dispatch,int(target.ac_id),target.role,target.address)
+            with self._lock:
+                origin = FiniteBatchOrigin(self._group, index + 1, len(self._rows))
+            scope = self.coordinator.prepare_batch_target(
+                device, address, dispatch, int(target.ac_id), target.role, target.address, ordinary_origin=origin,
+            )
             prepared = True
             owner_token = self.coordinator.batch_owner_token(dispatch)
             with self._lock:
