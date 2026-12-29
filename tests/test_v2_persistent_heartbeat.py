@@ -69,7 +69,8 @@ def test_heartbeat_dispatch_does_not_park_native_drained_owner():
     )
     application = SimpleNamespace(drained=True)
 
-    def start_native(_selection):
+    def start_native(_selection, *, scheduled_stop):
+        assert not scheduled_stop.is_set()
         owner._application = application
         return {"state": "STOPPED"}
 
