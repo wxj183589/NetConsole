@@ -110,9 +110,10 @@ function historyPage(query: NativeVehicleHistoryQuery, taskId: string, more = fa
   }
 }
 
-function mountTimeline(stubNavigator = true) {
+function mountTimeline(stubNavigator = true, catalog?: RailBaseData) {
   const [assignment] = assignmentCatalog.vehicle_assignments
-  requests.catalog.mockResolvedValue({ ...assignmentCatalog, vehicle_assignments: [assignment,
+  requests.catalog.mockImplementation(async (scope: typeof binding) => catalog ?? { ...assignmentCatalog,
+    site_id: scope.siteId, launch_id: scope.launchId, vehicle_assignments: [assignment,
     { ...assignment, assignment_id: '82', address_id: '24', role: 'BACKUP' },
     { ...assignment, assignment_id: '83', vehicle_id: '72', fleet_code: 'T-072' }] })
   return mount(NativeVehicleHistoryTimeline, {
@@ -149,6 +150,39 @@ function mountTimeline(stubNavigator = true) {
     } },
   })
 }
+
+it('distinguishes a historical MR assignment from an identically named replacement', async () => {
+  const [replacement] = assignmentCatalog.vehicle_assignments
+  const old = { ...replacement, assignment_id: '80', device_id: '20', address_id: '22',
+    address: '192.0.2.1', effective_from: '2026-12-21T00:00:00.000Z', effective_until: replacement.effective_from }
+  const wrapper = mountTimeline(true, { ...assignmentCatalog, vehicle_assignments: [replacement, old] })
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '1'))
+  await flushPromises()
+
+  const assignmentPicker = wrapper.get('select[aria-label="车辆与 MR 地址"]')
+  const [currentOption, oldOption] = assignmentPicker.findAll('option')
+  expect(currentOption.text()).toContain('192.0.2.2')
+  expect(oldOption.text()).toContain('192.0.2.1')
+  expect(oldOption.text()).toContain(old.effective_from)
+  expect(oldOption.text()).toContain(old.effective_until)
+  expect(oldOption.text()).toContain('#80')
+  await assignmentPicker.setValue('80')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(requests.history).toHaveBeenCalledWith(expect.objectContaining({ vehicleId: '71', assignmentId: '80' }), expect.any(AbortSignal))
+  wrapper.unmount()
+})
+
+it.each([{ site_id: '42' }, { launch_id: 'b'.repeat(32) }])('rejects the assignment catalog for another scope %j', async scope => {
+  const wrapper = mountTimeline(true, { ...assignmentCatalog, ...scope })
+  await flushPromises()
+
+  expect(wrapper.get('select[aria-label="车辆与 MR 地址"]').findAll('option')).toHaveLength(0)
+  expect(wrapper.get('[role="alert"]').text()).toContain('车辆地址目录与当前局点运行身份不一致')
+  await wrapper.get('form').trigger('submit')
+  expect(requests.history).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
 
 it('keeps every loaded MR switch page navigable beyond the shared marker limit', async () => {
   let rejectContinuation = true

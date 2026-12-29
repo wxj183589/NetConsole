@@ -76,8 +76,12 @@ const viewport = computed<HistoryV2Viewport | null>(() => {
   return start && end ? { start_time: start.toISOString(), end_time: end.toISOString() } : null
 })
 
-function assignmentLabel(item: NonNullable<RailBaseData['vehicle_assignments']>[number]): string {
-  return [item.fleet_code, item.device_name, item.role].join(' · ')
+function assignmentLabel(item: RailBaseData['vehicle_assignments'][number]): string {
+  const endpoint = item.role === 'PRIMARY' ? '主用' : '备用'
+  const effectivePeriod = item.effective_until
+    ? item.effective_from + ' 至 ' + item.effective_until
+    : item.effective_from + ' 起'
+  return [item.fleet_code, item.device_name, item.address, endpoint, effectivePeriod, '#' + item.assignment_id].join(' · ')
 }
 
 async function loadCatalog(): Promise<void> {
@@ -88,9 +92,13 @@ async function loadCatalog(): Promise<void> {
   catalog.value = null
   assignmentId.value = ''
   catalogError.value = ''
+  const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
-    const result = await getRailBaseData({ siteId: props.siteId, launchId: props.launchId }, controller.signal)
+    const result = await getRailBaseData(scope, controller.signal)
     if (controller.signal.aborted) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId) {
+      throw new Error('车辆地址目录与当前局点运行身份不一致。')
+    }
     catalog.value = result
     assignmentId.value = result.vehicle_assignments[0] ? String(result.vehicle_assignments[0].assignment_id) : ''
   } catch (cause) {
