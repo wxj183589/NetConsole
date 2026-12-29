@@ -15,7 +15,9 @@ import sqlite3
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.ap_optical_capability import is_ap_optical_applicable
+from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
+from netconsole.repositories.v2_persistent_fit_ap_optical import optical_current_period_projection
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
     _CURRENT_COLUMNS as _SWITCH_PORT_COLUMNS, _qualify as _qualify_ports, _read_ports,
@@ -350,12 +352,17 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
     elif matching is None:
         matching=[]
     if zero is None:zero=_zero_switch_rows(dynamic)
-    optical = _bounded(dynamic.execute(
-        f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
-                     module_status,optical_status,evidence
-            FROM fit_ap_optical_current WHERE fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
-        (*ids, _MAX_EVIDENCE + 1),
-    ), _MAX_EVIDENCE) if ids and include_optical else []
+    optical = []
+    if ids and include_optical:
+        periods = read_fit_ap_assignment_periods(static, ids)
+        period_columns, period_join = optical_current_period_projection(dynamic)
+        observed = _bounded(dynamic.execute(
+            f"""SELECT o.fit_ap_id,o.address_id,o.interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                       module_status,optical_status,o.evidence,{period_columns}
+                FROM fit_ap_optical_current AS o {period_join} WHERE o.fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
+            (*ids, _MAX_EVIDENCE + 1),
+        ), _MAX_EVIDENCE)
+        optical = [row[:12] for row in observed if row[12:] == (periods.get(row[0], 0), row[11])]
 
     switch_ids = {r[0] for r in matching + zero}
     ac_ids = {row[3] for row in optical}

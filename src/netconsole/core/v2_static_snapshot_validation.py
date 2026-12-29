@@ -32,6 +32,7 @@ _MESH_UNATTENDED_SCHEMA = 10
 _DEVICE_ENGINEERING_REASON_SCHEMA = 11
 _DEVICE_REPLACEMENT_SCHEMA = 12
 AC_UNATTENDED_SNAPSHOT_SCHEMA = 13
+FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA = 14
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -64,7 +65,9 @@ _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id
 _DEVICE_ENGINEERING_REASON_TABLE_FIELDS = {"device_engineering_reasons": ("device_id","work_scope_reason","updated_at_ns")}
 _DEVICE_REPLACEMENT_TABLE_FIELDS = {"device_replacements": ("old_device_id", "new_device_id")}
 _VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
+_FIT_AP_ASSIGNMENT_TABLE_FIELDS = {"fit_ap_assignment_periods": ("fit_ap_id", "assignment_period")}
 _TABLE_ID_FIELD = {
+    "fit_ap_assignment_periods": "fit_ap_id",
     "device_replacements": "old_device_id",
     "organization_retirements": "org_id",
     "unattended_plan_options": "site_id",
@@ -321,6 +324,11 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_segments.fit_ap_id"),
             "segment_id": _id(row["segment_id"], "fit_ap_segments.segment_id"),
         }
+    if table == "fit_ap_assignment_periods":
+        return {
+            "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_assignment_periods.fit_ap_id"),
+            "assignment_period": _id(row["assignment_period"], "fit_ap_assignment_periods.assignment_period"),
+        }
     return {
         "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_ac.fit_ap_id"),
         "ac_id": _id(row["ac_id"], "fit_ap_ac.ac_id"),
@@ -332,11 +340,15 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
     mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
     tables = dict(_TABLE_FIELDS)
-    has_independent_extensions = schema in (_DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA)
+    has_independent_extensions = schema in (
+        _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
+    )
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
     if schema == AC_UNATTENDED_SNAPSHOT_SCHEMA:
         tables.update(_UNATTENDED_AC_TABLE_FIELDS)
+    if schema == FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA:
+        tables.update(_FIT_AP_ASSIGNMENT_TABLE_FIELDS)
     if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
@@ -344,8 +356,10 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             _UNATTENDED_MESH_TABLE_FIELDS, _DEVICE_ENGINEERING_TABLE_FIELDS,
             _DEVICE_ENGINEERING_REASON_TABLE_FIELDS, _VEHICLE_ASSIGNMENT_TABLE_FIELDS,
         )
-        if schema == AC_UNATTENDED_SNAPSHOT_SCHEMA:
+        if schema in (AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA):
             extensions += (_DEVICE_REPLACEMENT_TABLE_FIELDS,)
+        if schema == FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA:
+            extensions += (_UNATTENDED_AC_TABLE_FIELDS,)
         for extension in extensions:
             present = set(extension) & records.keys()
             if present and present != set(extension):
@@ -514,6 +528,11 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             raise ValueError("FIT-AP relationship cannot self-attach")
         if devices[fit_ap_id]["kind"] != "fit_ap" or devices[ac_id]["kind"] != "ac":
             raise ValueError("FIT-AP relationship has incompatible device kinds")
+    if "fit_ap_assignment_periods" in records:
+        periods = records["fit_ap_assignment_periods"]
+        assigned_aps = {row["fit_ap_id"] for row in records["fit_ap_ac"]}
+        if not periods or any(row["fit_ap_id"] not in assigned_aps for row in periods):
+            raise ValueError("FIT-AP assignment period requires an existing controller relationship")
 
     segment_ids = set()
     segment_keys = set()
@@ -653,7 +672,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

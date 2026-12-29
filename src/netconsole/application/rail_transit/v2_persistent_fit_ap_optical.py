@@ -20,6 +20,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
 from netconsole.repositories.v2_persistent_fit_ap_optical import (
@@ -109,7 +110,10 @@ def capture_native_fit_ap_optical(
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
-        address = _read_current_fit_ap_address(site, approval.capture.target)
+        with site.transaction_guard(), closing(site._open("static")) as static:
+            request = approval.capture.target
+            address = _read_current_fit_ap_address(site, request)
+            period = read_fit_ap_assignment_periods(static, (request.fit_ap_id,)).get(request.fit_ap_id, 0)
         if address != approval.target.approved_address or (
             root.volume_id, root.file_id
         ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
@@ -131,7 +135,7 @@ def capture_native_fit_ap_optical(
         if stop.is_set():
             raise InterruptedError("FIT-AP optical cancelled before capture")
         payload = collect(address)
-        receipt = _fit_ap_optical_receipt(approval.capture, address, payload, time_ns())
+        receipt = _fit_ap_optical_receipt(approval.capture, address, payload, time_ns(), assignment_period=period)
         publish(payload, receipt)
         return ApprovedFitApOpticalProjection(
             approval.target, approval.capture, approval.dynamic_file_id, approval.raw_directory_id,
@@ -180,13 +184,26 @@ def analyze_captured_fit_ap_optical(
 
 
 def _fit_ap_optical_receipt(
-    capture: FitApOpticalCapture, address: str, payload: bytes, observed_at_ns: int,
+    capture: FitApOpticalCapture, address: str, payload: bytes, observed_at_ns: int, *, assignment_period: int = 0,
 ) -> bytes:
-    return json.dumps({
+    metadata = {
         "kind": "fit-ap-optical", "schema": 1, "capture": asdict(capture),
         "address": address, "observed_at_ns": require_id(observed_at_ns),
         "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
-    }, sort_keys=True, separators=(",", ":")).encode("ascii")
+    }
+    if assignment_period:
+        metadata.update(schema=2, assignment_period=require_id(assignment_period))
+    return json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _verify_fit_ap_optical_receipt(receipt, capture, address, payload, observed_at_ns):
+    metadata = json.loads(receipt)
+    if type(metadata) is not dict:
+        raise ValueError("invalid FIT-AP optical receipt")
+    period = require_id(metadata.get("assignment_period")) if metadata.get("schema") == 2 else 0
+    if receipt != _fit_ap_optical_receipt(capture, address, payload, observed_at_ns, assignment_period=period):
+        raise ValueError("FIT-AP optical Raw bytes, timestamp or integer scope do not match receipt")
+    return period
 
 
 def publish_native_fit_ap_optical(
@@ -237,8 +254,7 @@ def publish_native_fit_ap_optical(
             raise ValueError("FIT-AP optical native Raw receipt is empty or unapproved")
         metadata = json.loads(receipt)
         stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
-        if receipt != _fit_ap_optical_receipt(capture, address, payload, stamp):
-            raise ValueError("FIT-AP optical Raw bytes, timestamp or integer scope do not match receipt")
+        period = _verify_fit_ap_optical_receipt(receipt, capture, address, payload, stamp)
         if stop is not None and stop.is_set():
             raise NativeFitApOpticalDeferred(approval)
         rows = _fit_ap_optical_rows(payload)
@@ -261,14 +277,14 @@ def publish_native_fit_ap_optical(
                 row.get("optical_status") or "unknown", approval.receipt_sha256,
             ) for row in rows)
             if admission is None:
-                if not _publish_verified_fit_ap_optical(site, values, stop=stop):
+                if not _publish_verified_fit_ap_optical(site, values, assignment_period=period, stop=stop):
                     raise NativeFitApOpticalDeferred(approval)
             else:
                 try:
                     commit_terminal_fit_ap_optical(
                         site, admission, values, sequence=capture.sequence,
                         raw_receipt_sha256=approval.receipt_sha256, raw_file_id=raw_id,
-                        receipt_file_id=index_id, completed_at_ns=time_ns(), stop=stop,
+                        receipt_file_id=index_id, completed_at_ns=time_ns(), assignment_period=period, stop=stop,
                     )
                 except InterruptedError as cause:
                     raise NativeFitApOpticalDeferred(approval) from cause
@@ -332,9 +348,9 @@ def _read_verified_native_optical_record(site, root, item):
             raise ValueError("native optical History receipt invalid") from exc
         if ((request.site_id,request.fit_ap_id,request.address_id,request.role,
              request.target.source_id,request.target.generation_id,capture.session_id,capture.sequence)
-            !=(site.site_id,item.device_id,item.address_id,item.role,item.source_id,item.generation_id,item.session_id,int(found.group(2)))
-            or receipt!=_fit_ap_optical_receipt(capture,address,payload,stamp)):
+            !=(site.site_id,item.device_id,item.address_id,item.role,item.source_id,item.generation_id,item.session_id,int(found.group(2)))):
             raise PermissionError("native optical History original receipt scope differs")
+        _verify_fit_ap_optical_receipt(receipt, capture, address, payload, stamp)
         # History checks original stable source bindings, never today's AC parent.
         with site.transaction_guard(),closing(site._open("static")) as static:
             for source_key,device in ((request.target,request.fit_ap_id),(request.controller,request.ac_id)):

@@ -16,7 +16,8 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
-    AC_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
+    preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
@@ -818,6 +819,16 @@ _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
 ) STRICT"""
 
 
+_FIT_AP_OPTICAL_PERIOD_DDL = """CREATE TABLE fit_ap_optical_current_periods (
+    fit_ap_id INTEGER NOT NULL,
+    address_id INTEGER NOT NULL,
+    interface TEXT NOT NULL,
+    assignment_period INTEGER NOT NULL CHECK(assignment_period > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    PRIMARY KEY(fit_ap_id,address_id,interface),
+    FOREIGN KEY(fit_ap_id,address_id,interface) REFERENCES fit_ap_optical_current(fit_ap_id,address_id,interface)
+) STRICT"""
+
 _FIT_AP_OPTICAL_CURRENT_V1_DDL = """CREATE TABLE fit_ap_optical_current (
     observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
     fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
@@ -1209,6 +1220,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "heartbeat_current": "SELECT 1 FROM heartbeat_current LIMIT 1",
         "mr_mesh_link_current": "SELECT 1 FROM mr_mesh_link_current LIMIT 1",
         "fit_ap_optical_current": "SELECT 1 FROM fit_ap_optical_current LIMIT 1",
+        "fit_ap_optical_current_periods": "SELECT 1 FROM fit_ap_optical_current_periods LIMIT 1",
         "fit_ap_resource_current": "SELECT 1 FROM fit_ap_resource_current LIMIT 1",
         "switch_lldp_current": "SELECT 1 FROM switch_lldp_current LIMIT 1",
         "switch_port_current": "SELECT 1 FROM switch_port_current LIMIT 1",
@@ -1351,6 +1363,31 @@ _STATIC_EXPORT_PROJECTIONS = (
     ("ports", ("port_id", "device_id", "name"), (0, 1)),
     ("fit_ap_ac", ("fit_ap_id", "ac_id"), (0, 1)),
 )
+_FIT_AP_ASSIGNMENT_PERIOD_DDL = """CREATE TABLE fit_ap_assignment_periods (
+    fit_ap_id INTEGER PRIMARY KEY REFERENCES fit_ap_ac(fit_ap_id),
+    assignment_period INTEGER NOT NULL CHECK(assignment_period > 0)
+) STRICT"""
+_STATIC_FIT_AP_ASSIGNMENT_PROJECTION = (
+    ("fit_ap_assignment_periods", ("fit_ap_id", "assignment_period"), (0, 1)),
+)
+
+
+def _fit_ap_assignment_schema_present(db: sqlite3.Connection) -> bool:
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='fit_ap_assignment_periods'").fetchone() is None:
+        return False
+    _verify_exact_table(db, "fit_ap_assignment_periods", _FIT_AP_ASSIGNMENT_PERIOD_DDL, "Static FIT-AP assignment")
+    return True
+
+
+def read_fit_ap_assignment_periods(db: sqlite3.Connection, fit_ap_ids: tuple[int, ...]) -> dict[int, int]:
+    """Read explicit replacement periods in the caller's Static snapshot."""
+    if not fit_ap_ids or not _fit_ap_assignment_schema_present(db):
+        return {}
+    placeholders = ",".join("?" for _ in fit_ap_ids)
+    return {ap_id: require_id(period) for ap_id, period in db.execute(
+        f"SELECT fit_ap_id,assignment_period FROM fit_ap_assignment_periods WHERE fit_ap_id IN ({placeholders})",
+        fit_ap_ids,
+    )}
 
 _STATIC_RAIL_PROJECTIONS = (
     ("rail_segments", ("segment_id", "from_org_id", "to_org_id", "direction"), (0, 1, 2)),
@@ -1604,6 +1641,9 @@ class IntegerSite:
             if _ac_plan_schema_present(db):
                 schema = AC_UNATTENDED_SNAPSHOT_SCHEMA
                 projections += _STATIC_UNATTENDED_AC_PROJECTION
+            if _fit_ap_assignment_schema_present(db):
+                schema = FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA
+                projections += _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2470,6 +2510,8 @@ def _build_integer_site(
                     connection.execute(_DEVICE_METADATA_DDL)
                 if "device_replacements" in snapshot.records:
                     connection.execute(DEVICE_REPLACEMENTS_DDL)
+                if "fit_ap_assignment_periods" in snapshot.records:
+                    connection.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
@@ -2491,6 +2533,7 @@ def _build_integer_site(
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                     + DEVICE_REPLACEMENT_PROJECTIONS
+                    + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

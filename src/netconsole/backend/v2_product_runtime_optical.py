@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval, _fit_ap_optical_rows, _MAX_OPTICAL_BYTES
-from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, _fit_ap_optical_receipt, _power, _RECEIPT_LIMIT
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
+    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, _verify_fit_ap_optical_receipt, _power, _RECEIPT_LIMIT,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
@@ -19,6 +21,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
+from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 
 
 class OpticalBatchScopeChanged(PermissionError):
@@ -319,6 +322,8 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
         return
     if local is not None and any(row[2] == local.source_id and row[3] != local.generation_id for row in proof_rows):
         raise ValueError("optical Current local generation differs")
+    with closing(site._open("static")) as static:
+        period = read_fit_ap_assignment_periods(static, (fit_ap_id,)).get(fit_ap_id, 0)
     interfaces=[row[0] for row in proof_rows]
     with closing(site._open("dynamic")) as db:
         _qualify(db,site.site_id)
@@ -344,6 +349,8 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
             raise ValueError("optical Current terminal History unconfirmed")
         if (item.raw_locator or "").startswith("machine-transfer/"):
             # The locator selects the verifier only. No fallback on failed peer proof.
+            if period:
+                raise ValueError("peer optical receipt does not establish the local assignment period")
             _verify_peer_optical_group(site, root, item, ac_id=ac_id, stamp=stamp, selected=selected)
             continue
         match=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator or "")
@@ -378,7 +385,7 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
                 raise ValueError("optical Current native Raw identities differ")
             payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_MAX_OPTICAL_BYTES))
             body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
-            if sha256(body).hexdigest()!=digest or body!=_fit_ap_optical_receipt(capture,target.address,payload,stamp):
+            if sha256(body).hexdigest()!=digest or _verify_fit_ap_optical_receipt(body,capture,target.address,payload,stamp)!=period:
                 raise ValueError("optical Current native receipt/Raw scope differs")
             parsed=_fit_ap_optical_rows(payload)
             expected={row["optical_interface_normalized"]:(
@@ -565,12 +572,14 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             owner = self._get(dispatch).owner
         proof = owner.read_collection_evidence(owner.last_task_id)
         if proof.item.outcome == "OBSERVED":
-            request=owner._runtime_binding.slot.capture.target
+            slot = owner._runtime_binding.slot
+            request = slot.capture.target
             with self._admission.hold_site() as (site,_,__):
                 item,payload,receipt=read_collection_raw_evidence(site,owner.last_task_id)
                 if (item,payload)!=(proof.item,proof.payload):
                     raise PermissionError("optical batch Raw evidence changed")
                 stamp=json.loads(receipt)["observed_at_ns"]
+                period = _verify_fit_ap_optical_receipt(receipt, slot.capture, slot.target.approved_address, payload, stamp)
                 rows=tuple((request.fit_ap_id,request.address_id,row["optical_interface_normalized"],
                             request.ac_id,request.target.source_id,request.target.generation_id,stamp,
                             _power(row["rx_power"]),_power(row["tx_power"]),
@@ -579,7 +588,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                            for row in _fit_ap_optical_rows(payload))
                 if len(rows) != item.fact_count:
                     raise PermissionError("optical batch Current count differs")
-                verify_optical_current_rows(site,rows)
+                verify_optical_current_rows(site, rows, assignment_period=period)
         return proof
 
     def recover_parked_owner(self, owner, scheduler, device_id):

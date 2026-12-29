@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapResult,
 )
 from netconsole.core.v2_static_snapshot_validation import (
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
     MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
@@ -58,6 +59,7 @@ class StaticCatalogImportPreview:
     vehicle_device_address_assignments: int | None = None
     device_replacements: int | None = None
     unattended_plan_ac_targets: int | None = None
+    fit_ap_assignment_periods: int | None = None
 
 
 def _read_approved_snapshot(
@@ -120,14 +122,25 @@ def preview_approved_static_snapshot(
 
 
 def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: str) -> StaticCatalogImportPreview:
-    from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA
     records = snapshot.records
+    schemas_by_extension = (
+        ("fit_ap_assignment_periods", FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA),
+        ("unattended_plan_ac_targets", AC_UNATTENDED_SNAPSHOT_SCHEMA),
+        ("device_replacements", 12),
+        ("vehicle_device_address_assignments", 9),
+        ("device_engineering_attributes", 8),
+        ("unattended_plan_options", 7),
+        ("organization_retirements", 6),
+        ("device_metadata", 5),
+        ("syslog_settings", 4),
+    )
+    schema = next((version for extension, version in schemas_by_extension if extension in records), 3)
     # Snapshot labels are operator data, not UI markup or instructions. Strip
     # control/format characters (including bidi controls) in display only.
     name = str(records["site_profile"][0]["display_name"])
     safe_name = "".join("�" if unicodedata.category(char).startswith("C") else char for char in name)
     return StaticCatalogImportPreview(
-        snapshot.site_id, safe_name, filename, AC_UNATTENDED_SNAPSHOT_SCHEMA if "unattended_plan_ac_targets" in records else 12 if "device_replacements" in records else 9 if "vehicle_device_address_assignments" in records else 8 if "device_engineering_attributes" in records else 7 if "unattended_plan_options" in records else 6 if "organization_retirements" in records else 5 if "device_metadata" in records else (4 if "syslog_settings" in records else 3),
+        snapshot.site_id, safe_name, filename, schema,
         *(len(records[key]) for key in ("organizations", "devices", "management_addresses", "ports",
                                        "fit_ap_ac", "rail_segments", "fit_ap_segments", "vehicles")),
         bool(records.get("syslog_settings")), sha256(raw).hexdigest(),
@@ -139,6 +152,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         len(records["vehicle_device_address_assignments"]) if "vehicle_device_address_assignments" in records else None,
         len(records["device_replacements"]) if "device_replacements" in records else None,
         len(records["unattended_plan_ac_targets"]) if "unattended_plan_ac_targets" in records else None,
+        len(records["fit_ap_assignment_periods"]) if "fit_ap_assignment_periods" in records else None,
     )
 
 

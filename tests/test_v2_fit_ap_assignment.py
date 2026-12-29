@@ -1,17 +1,29 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
+import json
+from threading import Event
 from time import time_ns
 
+import pytest
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade, create_static_upgrade
 from netconsole.backend import v2_product_fit_ap_optical_approval as native_optical
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_runtime_admission as runtime_admission
 from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site, initialize_integer_site_from_snapshot
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical, _READ
+from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+from test_v2_integer_foundation import isolated  # noqa:F401
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
 def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
@@ -56,7 +68,12 @@ def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
     assert all(f.read_bytes()==raw for f,raw in other.items())
 
 
-def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypatch):
+@pytest.mark.parametrize(
+    ("return_to_original", "check_late_publish"),
+    [(False, False), (True, False), (True, True)],
+    ids=["new-controller", "return-to-original-controller", "late-publish-after-new-capture"],
+)
+def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypatch, return_to_original, check_late_publish):
     owner = admitted.owner
     with owner.metadata_writer().open(runtime=owner) as writer:
         old_ac = writer.mutate(lambda site: site.save_device("Old AC", kind="ac", primary_address="192.0.2.10"))
@@ -65,6 +82,9 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         address = writer.mutate(lambda site: site.register_management_address(ap, "PRIMARY", "192.0.2.30"))
         backup = writer.mutate(lambda site: site.register_management_address(ap, "BACKUP", "192.0.2.31"))
         writer.mutate(lambda site: site.enroll_fit_ap(ap, old_ac))
+        other_ap = writer.mutate(lambda site: site.save_device("Other AP", kind="fit_ap"))
+        other_address = writer.mutate(lambda site: site.register_management_address(other_ap, "PRIMARY", "192.0.2.32"))
+        writer.mutate(lambda site: site.enroll_fit_ap(other_ap, old_ac))
     update_file = lambda path, data: path.write_bytes(data)
     monkeypatch.setattr(local_source, "_write_marker_handle", update_file)
     monkeypatch.setattr(runtime_admission, "_write_marker_handle", update_file)
@@ -80,22 +100,24 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
     calls = []
 
     class Host:
-        host = "192.0.2.30"
+        def __init__(self, address):
+            self.host = address
 
         def send_command_timing(self, command, **_kwargs):
             assert command == "display transceiver diagnosis interface"
-            calls.append(command)
+            calls.append(self.host)
+            rx_dbm = -8.75 if calls.count(self.host) > 1 else -7.55
             return (
                 "GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
                 "Current diagnostic parameters:\r\n"
                 "Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
-                "43       3.31       6.10     -7.55         -6.09\r\n"
+                f"43       3.31       6.10     {rx_dbm}         -6.09\r\n"
             )
 
     @contextmanager
     def open_session(slot, *, credential_provider, **_kwargs):
         assert credential_provider(slot.target).target == slot.target
-        yield Host()
+        yield Host(slot.target.approved_address)
 
     monkeypatch.setattr(native_optical, "open_native_fit_ap_ssh_session", open_session)
     owner.register_local_source(ap, address)
@@ -109,6 +131,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
     scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
     headers = {"x-netconsole-session": token}
     optical_query = {**scope, "fit_ap_id": str(ap), "address_id": str(address)}
+    other_query = {**scope, "fit_ap_id": str(other_ap), "address_id": str(other_address)}
     optical_path = "/api/v2/integer/catalog/fit-ap-optical"
     relation_path = f"/api/v2/integer/catalog/devices/{ap}/fit-ap-controller"
     replacement = {
@@ -127,9 +150,23 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
                               headers={**headers, "x-netconsole-optical-request": dispatch})
         assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
         task_id = capture.json()["task_id"]
+        initial = client.get(optical_path, params=optical_query, headers=headers)
+        assert initial.status_code == 200, initial.text
+        first, = initial.json()["items"]
+        with owner.hold_site() as (site, _, __), closing(site._open("dynamic")) as db:
+            old_current = db.execute(_READ, (ap, address, first["interface"])).fetchone()
+        assert old_current is not None
         raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
         before_raw = client.get(raw_path, params=scope, headers=headers)
         assert before_raw.status_code == 200
+        other_dispatch = "a" * 32
+        prepared = coordinator.prepare(other_ap, other_address, other_dispatch)
+        coordinator.provide(other_dispatch, prepared, 22, "fixture", "fixture")
+        capture = client.post(optical_path + "/collect", params=other_query,
+                              headers={**headers, "x-netconsole-optical-request": other_dispatch})
+        assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
+        unaffected = client.get(optical_path, params=other_query, headers=headers)
+        assert unaffected.status_code == 200 and len(unaffected.json()["items"]) == 1, unaffected.text
         other_domains = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name != "static.sqlite3"}
         changed = client.put(relation_path, params=scope, headers=headers, json=replacement)
         assert changed.status_code == 200 and changed.json()["ac_id"] == new_ac, changed.text
@@ -138,7 +175,14 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         after_raw = client.get(raw_path, params=scope, headers=headers)
         assert after_raw.status_code == 200 and after_raw.content == before_raw.content
         assert after_raw.headers["X-NetConsole-Raw-Receipt-SHA256"] == before_raw.headers["X-NetConsole-Raw-Receipt-SHA256"]
+        if return_to_original:
+            restored = client.put(relation_path, params=scope, headers=headers, json=replacement | {
+                "ac_id": str(old_ac), "ac_name": "Old AC", "ac_primary_address": "192.0.2.10",
+                "expected_ac_id": str(new_ac),
+            })
+            assert restored.status_code == 200 and restored.json()["ac_id"] == old_ac, restored.text
 
+    expected_controller = old_ac if return_to_original else new_ac
     reopened = admitted.admission()
     restarted = runtime_admission.ProductRuntimeAdmission(admitted.selection, reopened._receipt, "e" * 32)
     cold_scope = scope | {"requested_launch_id": restarted.launch_id}
@@ -152,7 +196,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
     ) as app, TestClient(app) as client:
         detail = client.get(relation_path.removesuffix("/fit-ap-controller"),
                             params={"site_id": "8", "inventory": "true"}, headers=headers)
-        assert detail.status_code == 200 and detail.json()["controller_id"] == new_ac, detail.text
+        assert detail.status_code == 200 and detail.json()["controller_id"] == expected_controller, detail.text
         history = client.get(optical_path + "/local-history", params={
             **cold_optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
         }, headers=headers)
@@ -181,11 +225,21 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         with restarted.hold_site() as (site, _, __):
             item = read_collection_history_task(site, int(task_id))
         stored_raw = admitted.site.directory / "raw" / item.raw_locator
+        stored_receipt = stored_raw.with_suffix(".receipt").read_bytes()
+        legacy_receipt = json.loads(stored_receipt)
+        assert legacy_receipt["schema"] == 1 and sha256(stored_receipt).hexdigest() == row["raw_receipt_sha256"]
         try:
             stored_raw.write_bytes(raw_replay.content + b"tampered")
             assert client.get(raw, params=raw_query, headers=headers).status_code == 503
         finally:
             stored_raw.write_bytes(raw_replay.content)
+        if not check_late_publish:
+            before_fresh_capture = client.get(optical_path, params=cold_optical_query, headers=headers)
+            assert before_fresh_capture.status_code == 200, before_fresh_capture.text
+            assert before_fresh_capture.json()["items"] == []
+        other_current = client.get(optical_path, params=other_query | cold_scope, headers=headers)
+        assert other_current.status_code == 200, other_current.text
+        assert other_current.json()["items"] == unaffected.json()["items"]
         next_dispatch = "d" * 32
         prepared = cold_coordinator.prepare(ap, address, next_dispatch)
         cold_coordinator.provide(next_dispatch, prepared, 22, "fixture", "fixture")
@@ -193,5 +247,77 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
                               headers={**headers, "x-netconsole-optical-request": next_dispatch})
         assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
         current = client.get(optical_path, params=cold_optical_query, headers=headers)
-        assert current.status_code == 200 and current.json()["items"][0]["ac_id"] == new_ac
-    assert calls == ["display transceiver diagnosis interface"] * 2
+        assert current.status_code == 200 and current.json()["items"][0]["ac_id"] == expected_controller
+        assert current.json()["items"][0]["rx_dbm"] == -8.75
+        with restarted.hold_site() as (site, _, __):
+            fresh_task_id = capture.json()["task_id"]
+            fresh_item = read_collection_history_task(site, int(fresh_task_id))
+        fresh_receipt = (admitted.site.directory / "raw" / fresh_item.raw_locator).with_suffix(".receipt").read_bytes()
+        assert json.loads(fresh_receipt)["assignment_period"] == (2 if return_to_original else 1)
+        assert sha256(fresh_receipt).hexdigest() == fresh_item.raw_receipt_sha256
+        fresh_replay = client.get(optical_path + f"/local-history/{fresh_task_id}/raw", headers=headers, params={
+            **cold_optical_query, "session_id": str(fresh_item.session_id), "ac_id": str(expected_controller),
+            "receipt_sha256": fresh_item.raw_receipt_sha256,
+        })
+        assert fresh_replay.status_code == 200 and b"-8.75" in fresh_replay.content, fresh_replay.text
+        if check_late_publish:
+            # Exercise the publication boundary with a prior-period witness
+            # whose time would otherwise let it replace the fresh interface.
+            late = old_current[:6] + (time_ns(),) + old_current[7:]
+            with restarted.hold_site() as (site, _, __):
+                try:
+                    _publish_verified_fit_ap_optical(site, (late,))
+                except PermissionError:
+                    pass
+            after_late = client.get(optical_path, params=cold_optical_query, headers=headers)
+            assert after_late.status_code == 200 and after_late.json() == current.json(), after_late.text
+    assert calls == ["192.0.2.30", "192.0.2.32", "192.0.2.30"]
+
+
+def test_trackside_hides_prior_fit_ap_optical_after_assignment_cycle(isolated):
+    site = initialize_integer_site(isolated, 8)
+    line = site.register_organization("Example line", "line")
+    site.register_site_profile("Example site", line)
+    ac_a = site.save_device("AC A", kind="ac", primary_address="192.0.2.10")
+    ac_b = site.save_device("AC B", kind="ac", primary_address="192.0.2.20")
+    ap = site.save_device("AP", kind="fit_ap")
+    address = site.register_management_address(ap, "PRIMARY", "192.0.2.30")
+    site.enroll_fit_ap(ap, ac_a)
+    source = site.register_source("Collector")
+    generation = site.enroll_source_generation(source)
+    site.bind_source_device(SourceDeviceKey(source, generation, 1), ap)
+    site.bind_source_device(SourceDeviceKey(source, generation, 2), ac_a)
+    original = _ReadOnlySite(site.directory, site.site_id, Event())
+    legacy = export_static_catalog(original, site_id=site.site_id)
+    assert legacy == site.export_static_snapshot(include_site_profile=True)
+    assert _publish_verified_fit_ap_optical(original, ((
+        ap, address, "ge1/0/2", ac_a, source, generation, 100, -7.55, -6.09, "unknown", "unknown", "c" * 64,
+    ),))
+    observed, = read_trackside_ap_business(original)["items"]
+    assert observed["ap_optical_state"] == "observed" and observed["ap_rx_power"] == -7.55
+
+    replace_fit_ap_controller(site, ap, "AP", None, ac_b, "AC B", None, "192.0.2.20", None, expected_ac_id=ac_a)
+    replace_fit_ap_controller(site, ap, "AP", None, ac_a, "AC A", None, "192.0.2.10", None, expected_ac_id=ac_b)
+    reopened = _ReadOnlySite(site.directory, site.site_id, Event())
+    row, = read_trackside_ap_business(reopened)["items"]
+    assert row["ap_optical_state"] == "not_observed" and row["ap_rx_power"] is None
+    versioned = export_static_catalog(reopened, site_id=site.site_id)
+    assert versioned == site.export_static_snapshot(include_site_profile=True)
+    legacy_records = json.loads(legacy)["records"]
+    versioned_records = json.loads(versioned)["records"]
+    assert versioned_records.pop("fit_ap_assignment_periods") == [{"fit_ap_id": ap, "assignment_period": 2}]
+    assert versioned_records == legacy_records
+
+    with pytest.raises(ValueError, match="cannot change an existing FIT-AP assignment period"):
+        compare_static_upgrade(versioned, legacy, site_id=site.site_id, allow_existing=True)
+    reconstruction = isolated / "reconstruction"
+    reconstruction.mkdir()
+    rebuilt = initialize_integer_site_from_snapshot(reconstruction, site.site_id, versioned)
+    assert rebuilt.export_static_snapshot(include_site_profile=True) == versioned
+    new_device = rebuilt.save_device("Independent switch", kind="switch")
+    expanded = rebuilt.export_static_snapshot(include_site_profile=True)
+    _, following, delta = compare_static_upgrade(versioned, expanded, site_id=site.site_id, allow_existing=False)
+    assert following.records["fit_ap_assignment_periods"] == ({"fit_ap_id": ap, "assignment_period": 2},)
+    assert {table for table, records in delta.items() if records} == {"devices"}
+    assert delta["devices"][0]["device_id"] == new_device
+    assert create_static_upgrade(versioned, expanded, site_id=site.site_id)

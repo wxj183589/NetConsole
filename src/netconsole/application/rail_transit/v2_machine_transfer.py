@@ -351,7 +351,7 @@ def _decode_return_optical_receipt(fact):
 
 
 def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id):
-    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _verify_fit_ap_optical_receipt
 
     receipt, request, capture = _decode_return_optical_receipt(fact)
     if (
@@ -359,29 +359,43 @@ def _verified_return_optical(fact, payload, *, site_id, source_id, generation_id
         or request.fit_ap_id != fact["device_local_id"] or request.role != fact["role"]
         or capture.session_id != fact["remote_session_id"]
         or sha256(payload).hexdigest() != fact["raw_sha256"]
-        or receipt != _fit_ap_optical_receipt(capture, fact["address"], payload, fact["observed_at_ns"])
     ):
         raise ValueError("returned optical receipt does not bind exact Raw and integer scope")
+    _verify_fit_ap_optical_receipt(receipt, capture, fact["address"], payload, fact["observed_at_ns"])
     rows = _optical_return_rows(payload)
     if rows != fact["items"]:
         raise ValueError("returned optical facts differ from verified Raw")
     return request, rows
 
 
-def _publish_return_optical(site, *, target, controller, address_id, source_id, generation_id, stamp, receipt_sha, items):
-    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical, _qualify, _READ
+def _return_optical_current_allowed(site, *, target, controller, source_id, generation_id, source_receipt):
+    from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 
     with closing(site._open("static")) as db:
+        db.execute("BEGIN")
         identity = db.execute(
             "SELECT kind,retired FROM devices WHERE device_id=?", (target,),
         ).fetchone()
         ac = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (controller,)).fetchone()
         relation = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (target,)).fetchone()
         generation = db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,)).fetchone()
+        period = read_fit_ap_assignment_periods(db, (target,)).get(target, 0)
     if identity is None or identity[0] != "fit_ap" or ac is None or ac[0] != "ac":
         raise ValueError("returned optical host AP/controller identities differ")
-    if identity[1] or ac[1] or relation != (controller,) or generation != (generation_id,):
-        return len(items)  # History remains valid after retirement or parent/generation change.
+    # A sender's period cannot establish the corresponding local Static assignment.
+    return (not period and json.loads(source_receipt)["schema"] == 1 and not identity[1] and not ac[1]
+            and relation == (controller,) and generation == (generation_id,))
+
+
+def _publish_return_optical(site, *, target, controller, address_id, source_id, generation_id, stamp, receipt_sha,
+                            source_receipt, items, reject_same_stamp_conflict=False):
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical, _qualify, _READ
+
+    if not _return_optical_current_allowed(
+        site, target=target, controller=controller, source_id=source_id, generation_id=generation_id,
+        source_receipt=source_receipt,
+    ):
+        return len(items)
     current = []
     with closing(site._open("dynamic")) as db:
         _qualify(db, site.site_id)
@@ -390,6 +404,8 @@ def _publish_return_optical(site, *, target, controller, address_id, source_id, 
                    stamp, item["rx_dbm"], item["tx_dbm"], item["module_status"],
                    item["optical_status"], receipt_sha)
             prior = db.execute(_READ, row[:3]).fetchone()
+            if reject_same_stamp_conflict and prior is not None and prior[6] == stamp and prior != row:
+                raise ValueError("unfinished optical same-time Current evidence conflicts")
             if prior is not None and (prior[6] >= stamp or (prior[4] == source_id and prior[5] > generation_id)):
                 if not _HEX64.fullmatch(prior[11] or ""):
                     raise ValueError("existing optical Current evidence is invalid")
@@ -2519,7 +2535,9 @@ def verify_imported_resource_history(site,root,held,item,*,_expected_optical_con
                 # AP re-parenting; do not substitute the current controller.
                 controller=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
                     (bound.source_id,bound.generation_id,request.ac_id)).fetchone()
-                if controller is None or (_expected_optical_controller is not None and controller != (_expected_optical_controller,)):
+                if controller is None or (_expected_optical_controller is not None and (
+                    controller != (_expected_optical_controller,) or original_fields["schema"] != 1
+                )):
                     raise PermissionError("imported optical original AC mapping differs")
         evidence="ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX"
     if type(items) is not list or len(items)!=bound.fact_count:
@@ -3462,16 +3480,9 @@ def _ensure_completed_fit_ap_optical_current(
     controller = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, request.ac_id))
     if controller is None:
         raise ValueError("machine transfer completed optical controller mapping is missing")
-    with closing(site._open("static")) as db:
-        identity = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (target,)).fetchone()
-        ac = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (controller,)).fetchone()
-        relation = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (target,)).fetchone()
-        generation = db.execute(
-            "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,),
-        ).fetchone()
-    if (
-        identity is None or identity[0] != "fit_ap" or ac is None or ac[0] != "ac"
-        or identity[1] or ac[1] or relation != (controller,) or generation != (generation_id,)
+    if not _return_optical_current_allowed(
+        site, target=target, controller=controller, source_id=source_id, generation_id=generation_id,
+        source_receipt=fact["source_receipt"],
     ):
         return
 
@@ -3499,7 +3510,7 @@ def _ensure_completed_fit_ap_optical_current(
         _publish_return_optical(
             _IntegerPublicationSite(site), target=target, controller=controller,
             address_id=address_id, source_id=source_id, generation_id=generation_id,
-            stamp=stamp, receipt_sha=receipt_sha, items=rows,
+            stamp=stamp, receipt_sha=receipt_sha, source_receipt=fact["source_receipt"], items=rows,
         )
     if restore:
         with closing(site._open("dynamic")) as db:
@@ -3704,21 +3715,15 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
             raise ValueError("unfinished LLDP same-time Current evidence conflicts")
         count=_publish_return_lldp(publication,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,stamp=fact["observed_at_ns"],receipt_sha=receipt_sha,items=fact["items"])
     elif fact["operation"]=="FIT_AP_OPTICAL":
-        from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify,_READ
         request,_=_verified_return_optical(fact,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
         controller=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,request.ac_id))
         if controller is None:
             raise ValueError("unfinished optical original controller mapping absent")
-        with closing(publication._open("dynamic")) as db:
-            _qualify(db,site.site_id)
-            for item in fact["items"]:
-                expected=(target,address_id,item["interface"],controller,source_id,generation_id,
-                          fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],
-                          item["module_status"],item["optical_status"],receipt_sha)
-                prior=db.execute(_READ,expected[:3]).fetchone()
-                if prior is not None and prior[6]==fact["observed_at_ns"] and prior!=expected:
-                    raise ValueError("unfinished optical same-time Current evidence conflicts")
-        count=_publish_return_optical(publication,target=target,controller=controller,address_id=address_id,source_id=source_id,generation_id=generation_id,stamp=fact["observed_at_ns"],receipt_sha=receipt_sha,items=fact["items"])
+        count = _publish_return_optical(
+            publication, target=target, controller=controller, address_id=address_id, source_id=source_id,
+            generation_id=generation_id, stamp=fact["observed_at_ns"], receipt_sha=receipt_sha,
+            source_receipt=fact["source_receipt"], items=fact["items"], reject_same_stamp_conflict=True,
+        )
     else:
         count=publish_switch_port_snapshot(publication,task_id=task,session_id=session,device_id=target,address_id=address_id,
             source_id=source_id,generation_id=generation_id,observed_at_ns=fact["observed_at_ns"],evidence=fact["raw_sha256"],ports=fact["items"])
@@ -4017,6 +4022,7 @@ def import_machine_return(
                 count = _publish_return_optical(
                     publication, target=target, controller=controller, address_id=address_id, source_id=source_id,
                     generation_id=generation_id, stamp=fact["observed_at_ns"], receipt_sha=receipt_sha, items=fact["items"],
+                    source_receipt=fact["source_receipt"],
                 )
             else:
                 count = publish_switch_port_snapshot(
