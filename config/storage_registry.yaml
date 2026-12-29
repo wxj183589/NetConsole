@@ -713,20 +713,6 @@
       "database_name_patterns": ["index.sqlite"]
     },
     {
-      "path": "src/netconsole/repositories/legacy_mesh_v1_reader.py",
-      "classification": "READ_ONLY_DATA_GATEWAY",
-      "reason": "opens legacy schema v1 in explicit historical and current-layout MESH roots for read-only replay",
-      "storage_ids": ["site.mesh.legacy_v1", "site.mesh.aggregate"],
-      "database_name_patterns": ["mesh.sqlite"]
-    },
-    {
-      "path": "src/netconsole/services/rail_transit/legacy_mesh_v1_application_service.py",
-      "classification": "READ_ONLY_DATA_GATEWAY",
-      "reason": "locates v1 replay sources under the requested site through the legacy reader",
-      "storage_ids": ["site.mesh.legacy_v1", "site.mesh.aggregate"],
-      "database_name_patterns": ["mesh.sqlite"]
-    },
-    {
       "path": "scripts/maintenance/audit_rail_engineering_baseline.py",
       "classification": "MIGRATION_TOOL",
       "reason": "read-only audit of an isolated devices.db candidate",
@@ -1583,26 +1569,6 @@
         }
       ],
       "source_locations": ["src/netconsole/repositories/mesh_mr_repository.py", "src/netconsole/services/mesh_analysis_report.py", "src/netconsole/services/mesh_derived_data_maintenance_service.py", "src/netconsole/services/mesh_parsed_rebuild_service.py", "src/netconsole/services/mesh_report_process.py", "src/netconsole/services/mesh_source_rebuild_service.py", "src/netconsole/services/mesh_bundle_import_service.py", "src/netconsole/services/rail_transit/mesh_analysis_query_service.py", "src/netconsole/services/mesh_business_statistics.py", "src/netconsole/export_worker.py", "scripts/maintenance/remap_mesh_identity.py", "scripts/maintenance/analyze_task_payloads_dev.py", "scripts/maintenance/audit_mesh_database_cleanup.py"]
-    },
-    {
-      "id": "site.mesh.legacy_v1",
-      "relative_path": "sites/{site_id}/rail_transit/mesh/**/mesh.sqlite",
-      "owner": "UNKNOWN_PROTECT",
-      "code_owners": ["mesh"],
-      "data_type": "UNKNOWN",
-      "authority": "UNKNOWN_PROTECT",
-      "producer": ["historical Mesh v1 producer; source lineage unverified"],
-      "consumers": ["LegacyMeshV1ApplicationService and LegacyMeshV1Reader for read-only historical replay"],
-      "retention_owner": "UNKNOWN_PROTECT",
-      "rebuildable": false,
-      "site_package_policy": "protect on discovery pending source provenance and package verification",
-      "backup_policy": "preserve historical database and any sidecars pending consistency verification",
-      "migration_policy": "read-only replay; fail closed on migration until source identity, recovery and query parity are verified",
-      "schema_version": "Mesh v1",
-      "active_producer": false,
-      "allowed_data_classes": ["UNKNOWN"],
-      "forbidden_data_classes": [],
-      "source_locations": ["src/netconsole/repositories/legacy_mesh_v1_reader.py", "src/netconsole/services/rail_transit/legacy_mesh_v1_application_service.py"]
     },
     {
       "id": "site.mesh.legacy_analysis",

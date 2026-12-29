@@ -24,7 +24,6 @@ import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
 import MeshChannelBusyChart from '../../components/mesh-analysis/MeshChannelBusyChart.vue'
 import MeshRssiChart from '../../components/mesh-analysis/MeshRssiChart.vue'
 import MeshTracksideSignalChart from '../../components/mesh-analysis/MeshTracksideSignalChart.vue'
-import LegacyMeshReplayPanel from '../../components/mesh-analysis/LegacyMeshReplayPanel.vue'
 import RailRssiComparison from '../../components/rail-timeline/RailRssiComparison.vue'
 import { useRailTimelineController } from '../../components/rail-timeline/railTimeline'
 import {
@@ -4566,7 +4565,6 @@ function exportTimestamp(now = new Date()): string {
       <div class="jump-actions page-actions--compact"><el-button :loading="importContextLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="openImportDialog">导入原始 MESH 日志</el-button><el-button :loading="localScanLoading" :disabled="!isFeatureEnabled('capability.mesh.import')" @click="scanLocalLogs">扫描本地日志</el-button><el-button :icon="Document" type="primary" :loading="taskLoading" :disabled="!selected || ['missing','unreadable'].includes(selected.session.parsed_status) || !isFeatureEnabled('capability.mesh.report_export')" @click="openReportDialog">生成分析报告</el-button><el-button :loading="loading || detailLoading" @click="refreshAnalysisResults()">刷新结果</el-button><el-dropdown trigger="click"><el-button :icon="MoreFilled">更多</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item v-if="localScanResult" @click="localScanVisible = true">查看扫描结果</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="openLinkExportDialog">导出链路明细</el-dropdown-item><el-dropdown-item :disabled="!selected || !selectedSource || selected.session.parsed_status !== 'ready' || !isFeatureEnabled('capability.mesh.report_export')" @click="exportRawLinks">导出原始链路</el-dropdown-item></el-dropdown-menu></template></el-dropdown></div>
     </header>
     <V2StatusStrip :items="meshStatusItems" aria-label="MESH 分析状态" />
-    <LegacyMeshReplayPanel />
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <el-dialog v-model="parseIssuesVisible" title="解析异常明细" width="min(1100px, 94vw)" :close-on-click-modal="false">
       <NcDataTable v-loading="parseIssuesLoading" table-id="mesh-analysis-parse-issues:v1" route-key="/rail-transit/mesh-analysis" :data="parseIssues" :columns="parseIssueColumns" border height="520" empty-text="暂无解析异常" />
