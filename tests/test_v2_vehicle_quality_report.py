@@ -322,6 +322,12 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
     with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
             runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
         local_scope = {"site_id": scope["site_id"], "launch_id": launch}
+        tasks_path = leaf / "tasks.sqlite3"
+        before = tasks_path.read_bytes()
+        premature = client.post(route, params=scope, headers=headers, json=request)
+        assert premature.status_code == 409 and "登记本机采集来源" in premature.json()["detail"]
+        assert tasks_path.read_bytes() == before
+        assert client.get(route, params=scope, headers=headers).json()["items"] == []
         assert client.post("/api/v2/integer/runtime/local-source", params=local_scope, headers=headers,
                            json={"device_id": "11", "address_id": "22"}).status_code == 200
         assert client.post(route, params=scope, json=request).status_code == 401
@@ -392,6 +398,9 @@ def test_native_vehicle_export_cancel_persists_before_worker_drains(monkeypatch,
     }
     with catalog.open_v2_persistent_catalog(runtime.enrollment, session_token=token, launch_id=runtime.launch_id,
             runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        local_scope = {"site_id": scope["site_id"], "launch_id": scope["requested_launch_id"]}
+        assert client.post("/api/v2/integer/runtime/local-source", params=local_scope, headers=headers,
+                           json={"device_id": "11", "address_id": "22"}).status_code == 200
         admitted = client.post(route, params=scope, headers=headers, json=request)
         assert admitted.status_code == 202, admitted.text
         task_id = admitted.json()["task_id"]
