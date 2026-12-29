@@ -19,13 +19,13 @@ from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
     is_wlan_ap_connection_record_output_parseable,
 )
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+from netconsole.parsers.h3c.ac.wlan_ap_resource_parser import (
+    FIT_AP_RESOURCE_REQUIRED_COMMANDS as FIT_AP_RESOURCE_COMMANDS,
+    parse_fit_ap_resource_rows,
+)
 from netconsole.parsers.h3c.ac.wlan_ap_unauthenticated_parser import (
     classify_wlan_ap_unauthenticated_snapshot,
     parse_wlan_ap_unauthenticated_rows,
-)
-from netconsole.services.h3c_ac_collect_service import (
-    FIT_AP_RESOURCE_COMMANDS,
-    parse_ac_resource_outputs,
 )
 
 _MAX_RAW_BYTES = 4 * 1024 * 1024
@@ -157,25 +157,20 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         else "observed" if is_wlan_ap_connection_record_output_parseable(connection_output)
         else "unparseable"
     )
-    _summary, rows = parse_ac_resource_outputs(
-        outputs, str(ac_id), f"v2-{observed_at_ns}", "",
-        collected_at=observed_utc,
-        connection_record_success=connection_record_status == "observed",
+    rows = parse_fit_ap_resource_rows(
+        outputs, ac_id=ac_id, collected_at=observed_utc,
+        include_connection_records=connection_record_status == "observed",
     )
     if reported_totals == {0} and (has_primary_rows or rows):
         raise ValueError("AC reported empty inventory contradicts captured AP rows")
     if reported_totals and len(rows) < next(iter(reported_totals)):
         raise ValueError("AC FIT-AP resources are fewer than the reported inventory total")
-    # Legacy parser metadata uses its wall clock for updated_at. A V2
-    # immutable Fact must reparse identically after restart or delayed
-    # concurrent capture. Use the exact retained observation clock instead.
+    # The retained observation clock makes Facts identical on cold reparse.
     normalized: list[dict[str, object]] = []
     for row in rows:
-        item = {
-            key: value for key, value in row.items()
-            if key not in {"ac_device_uuid", "collect_run_uuid", "raw_log_path"} and value is not None
-        }
-        item["updated_at"]=observed_utc
+        item = {key: value for key, value in row.items() if value is not None}
+        item["collected_at"] = observed_utc
+        item["updated_at"] = observed_utc
         if CONNECTION_RECORD_COMMAND in outputs:
             item["connection_record_status"] = connection_record_status
         try:

@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -6,6 +9,63 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "netconsole.application.rail_transit.v2_persistent_fit_ap_resources",
+    "netconsole.application.rail_transit.v2_persistent_ac_resources",
+])
+def test_native_ac_resources_import_does_not_load_legacy_collector(entrypoint):
+    src = Path(__file__).resolve().parents[1] / "src"
+    check = """
+import importlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+importlib.import_module(sys.argv[2])
+legacy = {
+    'netconsole.services.h3c_ac_collect_service',
+    'netconsole.core.database',
+    'netconsole.repositories.ac_repository',
+    'netconsole.repositories.device_repository',
+}
+assert not legacy.intersection(sys.modules), sorted(legacy.intersection(sys.modules))
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(src), entrypoint],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+def test_native_ac_resource_projection_preserves_historical_h3c_fixture():
+    fixture_dir = Path(__file__).parent / "fixtures" / "h3c" / "ac"
+    outputs = {
+        command: (fixture_dir / name).read_text(encoding="utf-8")
+        for command, name in zip(capture.FIT_AP_RESOURCE_COMMANDS, (
+            "real_display_wlan_ap_all.txt",
+            "real_display_wlan_ap_all_address.txt",
+            "real_display_wlan_ap_all_radio.txt",
+        ), strict=True)
+    }
+    observed_at_ns = 1_767_225_600_000_000_000
+    payload = capture._raw_payload(outputs)
+    historical_outputs = json.loads(payload)
+    assert capture.complete_ac_resource_envelope(historical_outputs)
+    assert historical_outputs == outputs
+
+    rows = capture._resource_rows(historical_outputs, 4, observed_at_ns)
+    assert len(rows) == 599
+    row = next(row for row in rows if row["ap_name"] == "AP-CLD_01")
+    assert row["serial_number"] == "219801A4588249E00063"
+    assert row["group_name"] == "cld-tcc-dcc"
+    assert row["online_time"] == "27:02:49:39"
+    assert row["ap_ip"] == "10.62.113.177"
+    assert row["ap_mac"] == "10b6-5e92-d3e0"
+    assert row["rid1_channel"] == "149"
+    assert row["rid1_status"] == "Up"
+    assert row["collected_at"] == row["updated_at"] == "2026-01-01T00:00:00+00:00"
+    assert "connection_record_status" not in row
 
 
 def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
@@ -46,6 +106,8 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     assert result.raw_payload.endswith(b'}')
     assert b'% Unrecognized command' in result.raw_payload
     assert result.resources[0]["connection_record_status"] == "observed"
+    assert result.resources[0]["connection_record_observed"] is True
+    assert result.resources[0]["ap_mac"] == "0011-2233-4455"
     assert result.resources[0]["connection_state"] == "Run"
     assert result.resources[0]["connection_ip"] == "192.0.2.41"
     assert result.resources[0]["connection_time"] == "12-24 10:00:00"
