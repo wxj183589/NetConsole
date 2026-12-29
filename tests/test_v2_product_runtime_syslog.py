@@ -271,7 +271,10 @@ def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_su
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
     import sqlite3
     from contextlib import closing
+    from datetime import UTC, datetime, timedelta
+    from functools import partial
     from pathlib import Path
+    import test_v2_product_runtime_heartbeat as heartbeat_fixture
     from netconsole.services.ground_unattended import integer_syslog_ingress
     monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", 0.075)
     if additive:
@@ -288,6 +291,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     streams=(fixtures[2],b"<34>Dec 22 12:00:00 host TCP-1")
     expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
     first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    monkeypatch.setattr(heartbeat_fixture, "seed_runtime_heartbeat_catalog",
+                        partial(heartbeat_fixture.seed_runtime_heartbeat_catalog, first_kind="mr"))
     owned, leaf, control, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, additive=additive, writable_receipt=not additive,
         initial_syslog_config=first if additive else None,
@@ -438,6 +443,33 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert all(task["outcome"]=="OBSERVED" and task["fact_count"]==2 for task in current["tasks"])
         assert run_ids[1]>run_ids[0]
         assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
+    if not additive:
+        from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
+        from netconsole.repositories.v2_persistent_rail_base_data import (
+            add_vehicle_device_address_assignment, close_vehicle_device_address_assignment,
+        )
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            cutover_ns, = db.execute("SELECT MIN(received_ns) FROM syslog_facts WHERE run_id=?", (run_ids[1],)).fetchone()
+        cutover_ns -= cutover_ns % 1_000_000
+        cutover = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=cutover_ns // 1_000_000))
+        cutover = cutover.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def record_assignments(site):
+            with closing(site._open("static", writable=True)) as db, db:
+                _create_vehicle_assignment_schema(db)
+            previous = site.register_vehicle("WMESH-Previous")
+            current = site.register_vehicle("WMESH-Current")
+            target = dict(device_id=11, address_id=22, role="BACKUP", expected_address="127.0.0.1")
+            interval = add_vehicle_device_address_assignment(
+                site, vehicle_id=previous, **target, effective_from="1970-01-01T00:00:00.000Z",
+            )
+            close_vehicle_device_address_assignment(site, assignment_id=interval, expected_effective_until=None,
+                                                     effective_until=cutover)
+            add_vehicle_device_address_assignment(site, vehicle_id=current, **target, effective_from=cutover)
+            return previous, current
+
+        with owned.metadata_writer().open(runtime=owned) as writer:
+            previous_vehicle, current_vehicle = writer.mutate(record_assignments)
     assert_runtime_syslog_counts(leaf)
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
     if additive:
@@ -490,7 +522,6 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"]=="0200-0000-00a1"
         assert events[None]["state"]=="UNSUPPORTED"
         assert all(item["origin"]=="NATIVE_CAPTURE" for item in items)
-        from datetime import UTC, datetime
         import base64
         from hashlib import sha256
         export_scope={"site_id":params["site_id"],"requested_launch_id":params["requested_launch_id"],
@@ -576,6 +607,15 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
             assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
             assert item["reporter_role_evidence"]=="BACKUP"
+            if additive:
+                assert item["reporter_vehicle_location"] == {"status": "UNLOCATED", "vehicle_id": None, "fleet_code": None}
+            else:
+                is_previous = int(item["run_id"]) == run_ids[0]
+                assert is_previous == (int(item["received_ns"]) < cutover_ns)
+                assert item["reporter_vehicle_location"] == {
+                    "status": "MATCHED", "vehicle_id": previous_vehicle if is_previous else current_vehicle,
+                    "fleet_code": "WMESH-Previous" if is_previous else "WMESH-Current",
+                }
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
             from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
             from threading import Event

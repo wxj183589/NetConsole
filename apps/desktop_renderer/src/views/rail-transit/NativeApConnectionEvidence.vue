@@ -226,6 +226,7 @@ onBeforeUnmount(reset)
       <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址 ·
         {{ row.reporter_role_evidence ? '采集时报告地址：' + (row.reporter_role_evidence==='PRIMARY'?'主用':'备用') : '采集时地址角色未核证' }} ·
         实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
+      <p v-if="row.reporter_vehicle_location">接收时车辆归属：{{row.reporter_vehicle_location.fleet_code ?? '未确认'}}</p>
       <p v-if="row.reported_event_type.startsWith('APMGR_')">设备报告 AP 名称：{{row.ap_name||'未记录'}}；设备报告状态：{{row.ap_reported_state||'未记录'}}。历史 AP 整数身份未确认。</p>
       <p v-else>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
       <p v-if="!row.reported_event_type.startsWith('APMGR_')">报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>

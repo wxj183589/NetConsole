@@ -1,6 +1,7 @@
 import {apiRequest} from './client'
 import {integerQuickPingIdText,validIntegerId,type IntegerWireId} from './v2IntegerCatalog'
 import {syslogHistoryDateNs,syslogHistoryNs} from './v2CopySyslogHistory'
+import type {VehicleHistoryLocation} from './v2IntegerHistoryIndex'
 import {getRuntimeConfig,resolveApiUrl} from '../platform/runtime'
 import type {MrHistoryTarget} from './v2NativeMrHistory'
 import type {BackendDownloadRequest} from '../../../desktop_electron/src/shared/bridge'
@@ -15,6 +16,7 @@ export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
   reporter_role_evidence?:'PRIMARY'|'BACKUP'
+  reporter_vehicle_location?:VehicleHistoryLocation
   raw_session_id:IntegerWireId;raw_stream_id:IntegerWireId;run_id:IntegerWireId;segment_id:IntegerWireId;sequence:IntegerWireId
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
   raw_locator:string;raw_sha256:string;segment_receipt_sha256:string;raw_bytes:number;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN'
@@ -63,6 +65,7 @@ function query(target:MrHistoryTarget,after?:ApConnectionCursor){
 }
 function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,before:bigint){
   const kind=events[row?.reported_event_type]
+  const vehicle=row?.reporter_vehicle_location
   const expectedApReportedState=kind==='AP_ONLINE'?'RUN':kind==='AP_OFFLINE'?'IDLE':null
   if(!row||integerQuickPingIdText(row.site_id)!==target.siteId||integerQuickPingIdText(row.device_id)!==target.deviceId||
     integerQuickPingIdText(row.address_id)!==target.addressId||row.current_catalog_role!==target.role||row.historical_role!==null||
@@ -72,6 +75,9 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
     row.event_kind!==(row.evidence_state==='PARSED'?events[row.reported_event_type]:null)||
     (row.reporter_role_evidence!==undefined&&(row.origin!=='NATIVE_CAPTURE'||row.evidence_state!=='PARSED'||
       !row.reported_event_type.startsWith('MESH_')||!['PRIMARY','BACKUP'].includes(row.reporter_role_evidence)))||
+    (vehicle!==undefined&&(!row.reporter_role_evidence||!vehicle||(vehicle.status==='MATCHED'
+      ? !id(vehicle.vehicle_id)||typeof vehicle.fleet_code!=='string'||!vehicle.fleet_code.trim()
+      : vehicle.status!=='UNLOCATED'||vehicle.vehicle_id!==null||vehicle.fleet_code!==null)))||
     !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
     (row.evidence_state==='PARSED'&&expectedApReportedState!==null&&row.ap_reported_state!==expectedApReportedState)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||

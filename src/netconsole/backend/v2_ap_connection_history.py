@@ -5,19 +5,23 @@ estimator. Neither native Mesh-Link command samples nor a later Static AP
 association may be substituted for an actual reported WMESH transition.
 """
 import re
+from datetime import UTC, datetime, timedelta
 from sqlite3 import DatabaseError
 
 from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
+from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collector_source import read_registered_source_names
+from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_device_address_assignments
 from netconsole.repositories.v2_persistent_syslog_facts import read_verified_native_syslog_reporter_roles
 
 _PATH = "/api/v2/integer/history-index/ap-connection-events"
 _NO_STORE = {"Cache-Control": "no-store"}
 _MAX_SCAN = 32
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _FIELDS = {
     "site_id", "requested_launch_id", "device_id", "address_id", "role", "source_id",
     "generation_id", "received_from_ns", "received_before_ns", "after_received_ns",
@@ -42,6 +46,29 @@ def _cursor(row):
         "raw_stream_id": encode_id(row[1]),
         "sequence": encode_id(row[2]),
     }
+
+
+def _attach_reporter_vehicle_locations(site, reporter_items):
+    reporter_roles = read_verified_native_syslog_reporter_roles(site, tuple(row for _, row in reporter_items))
+    by_endpoint = {}
+    for item, row in reporter_items:
+        role = reporter_roles.get(row[:3])
+        if role is None:
+            continue
+        item["reporter_role_evidence"] = role
+        # Static validity boundaries are whole milliseconds; truncate the original receipt clock.
+        received = _EPOCH + timedelta(milliseconds=row[8] // 1_000_000)
+        received_utc = received.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        by_endpoint.setdefault((row[18], row[19], role), []).append((item, received_utc))
+    for (device_id, address_id, role), events in by_endpoint.items():
+        endpoint = dict(device_id=device_id, address_id=address_id, role=role)
+        assignments = read_vehicle_device_address_assignments(
+            site, **endpoint, first_received_utc=events[0][1], last_received_utc=events[-1][1],
+        )
+        for item, received_utc in events:
+            item["reporter_vehicle_location"] = resolve_vehicle_history_location(
+                assignments, **endpoint, received_at=received_utc,
+            )
 
 
 def install_ap_connection_history(app, runtime, *, lease_active):
@@ -140,10 +167,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 if raw_selection is not None and selected_payload is None:
                     raise PermissionError("selected Raw event is not in the verified page for the requested origin")
 
-                reporter_roles = read_verified_native_syslog_reporter_roles(site, tuple(row for _, row in reporter_items))
-                for item, row in reporter_items:
-                    if (reported_role := reporter_roles.get(row[:3])) is not None:
-                        item["reporter_role_evidence"] = reported_role
+                _attach_reporter_vehicle_locations(site, reporter_items)
                 labels = read_registered_source_names(site, tuple(item_sources))
                 for item, key in zip(items, item_sources, strict=True):
                     label = labels.get(key)
