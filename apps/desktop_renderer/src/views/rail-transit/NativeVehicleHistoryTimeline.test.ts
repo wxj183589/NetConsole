@@ -48,11 +48,14 @@ const button = defineComponent({
 
 const table = defineComponent({
   props: { data: { type: Array, default: () => [] } },
-  setup(props, { slots }) {
-    return () => h('div', props.data.flatMap(row => (slots.default?.() ?? []).map(column => {
+  emits: ['row-click'],
+  setup(props, { emit, slots }) {
+    return () => h('div', props.data.map(row => h('div', {
+      'data-testid': 'vehicle-history-row', onClick: () => emit('row-click', row),
+    }, (slots.default?.() ?? []).map(column => {
       const children = column.children as { default?: (scope: { row: unknown }) => VNode } | null
       return h('div', children?.default?.({ row }))
-    })))
+    }))))
   },
 })
 
@@ -106,7 +109,7 @@ function historyPage(query: NativeVehicleHistoryQuery, taskId: string, more = fa
   }
 }
 
-function mountTimeline() {
+function mountTimeline(stubNavigator = true) {
   const [assignment] = assignmentCatalog.vehicle_assignments
   requests.catalog.mockResolvedValue({ ...assignmentCatalog, vehicle_assignments: [assignment,
     { ...assignment, assignment_id: '82', address_id: '24', role: 'BACKUP' },
@@ -129,7 +132,7 @@ function mountTimeline() {
           ...(slots.default?.() ?? []),
           ...(slots.footer?.() ?? []),
         ]) : null } },
-      HistoryV2TimeNavigator: true, NcDataTable: {
+      HistoryV2TimeNavigator: stubNavigator, NcDataTable: {
         props: ['data', 'columns'],
         setup(props) {
           return () => {
@@ -145,6 +148,77 @@ function mountTimeline() {
     } },
   })
 }
+
+it('keeps every loaded MR switch page navigable beyond the shared marker limit', async () => {
+  let rejectContinuation = true
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
+    const cursor = query.cursor
+    const lastTask = cursor && 'task_id' in cursor ? Number(cursor.task_id) : 0
+    if (lastTask === 320 && rejectContinuation) throw new Error('History proof unavailable')
+    const count = lastTask === 320 ? 1 : 32
+    const page = historyPage(query, String(lastTask + 1))
+    page.items = Array.from({ length: count }, (_, index) => {
+      const id = String(lastTask + index + 1)
+      const row = historyPage(query, id).items[0]
+      if (!('observations' in row.fact)) throw new Error('expected MR switch proof')
+      const peerSuffix = Number(id).toString(16).padStart(4, '0')
+      row.fact = { ...row.fact, outcome: 'OBSERVED', observation_semantics: 'DEVICE_REPORTED_SWITCH_HISTORY',
+        observations: [{ ordinal: 1, peer_mac: '02:00:00:00:' + peerSuffix.slice(0, 2) + ':' + peerSuffix.slice(2),
+          reported_switched_at: '12-22 00:00:01' }] }
+      return row
+    })
+    if (lastTask < 320) {
+      const last = page.items.at(-1)!
+      page.has_more = true
+      page.next_cursor = { task_id: last.fact.task_id,
+        received_ns: (BigInt(Date.parse(last.received_utc)) * 1_000_000n).toString() }
+    }
+    return page
+  })
+  const wrapper = mountTimeline(false)
+  const markers = () => wrapper.findAll('button.navigator-event')
+  const rows = () => wrapper.findAll('[data-testid="vehicle-history-row"]')
+  const loadMore = async () => {
+    await wrapper.get('.more button').trigger('click')
+    await flushPromises()
+  }
+  try {
+    await flushPromises()
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('MR_MESH_SWITCH_HISTORY')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    for (let page = 1; page < 10; page++) await loadMore()
+    expect(rows()).toHaveLength(320)
+    expect(markers()).toHaveLength(32)
+    expect(markers()[31].attributes('title')).toContain('02:00:00:00:01:40')
+
+    await loadMore()
+    expect(wrapper.get('[role="alert"]').text()).toBe('History proof unavailable')
+    expect(markers()).toHaveLength(32)
+    expect(markers()[31].attributes('title')).toContain('02:00:00:00:01:40')
+    rejectContinuation = false
+    await loadMore()
+    expect(rows()).toHaveLength(321)
+    expect(markers()).toHaveLength(1)
+    expect(markers()[0].attributes('title')).toContain('02:00:00:00:01:41')
+    expect(wrapper.get('[data-testid="vehicle-history-marker-page"]').text()).toContain('11 / 11')
+
+    await wrapper.get('[data-testid="vehicle-history-marker-previous"]').trigger('click')
+    expect(markers()).toHaveLength(32)
+    await wrapper.get('[data-testid="vehicle-history-marker-next"]').trigger('click')
+    expect(markers()).toHaveLength(1)
+    await rows()[0].trigger('click')
+    expect(wrapper.get('[data-testid="vehicle-history-marker-page"]').text()).toContain('1 / 11')
+    expect(wrapper.find('.navigator-cursor').exists()).toBe(true)
+
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('HEARTBEAT')
+    expect(markers()).toHaveLength(0)
+    expect(wrapper.find('[data-testid="vehicle-history-marker-page"]').exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})
 
 it('shows failed and interrupted Online MR rounds and opens Raw only for the exact confirmed round', async () => {
   const receipt = 'a'.repeat(64)

@@ -23,7 +23,8 @@ const catalog = ref<RailBaseData | null>(null)
 const assignmentId = ref('')
 const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS'>('QUICK_PING')
 const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
-const events = ref<VehicleTimelineEvent[]>([])
+const eventPages = ref<VehicleTimelineEvent[][]>([])
+const markerPageIndex = ref(0)
 const cursor = ref<VehicleTimelineCursor | null>(null)
 const selectedEventId = ref('')
 const switchDetailsOpen = ref(false)
@@ -46,6 +47,9 @@ let rawRequest: AbortController | null = null
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const roundMode = computed(() => kind.value === 'ONLINE_MR_ROUNDS')
 const selectedAssignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
+const events = computed(() => eventPages.value.flat())
+const markerEvents = computed(() => eventPages.value[markerPageIndex.value] ?? [])
+const markerTime = computed(() => markerEvents.value.find(row => row.event_id === selectedEventId.value)?.timestamp)
 const selectedEvent = computed(() => events.value.find(row => row.event_id === selectedEventId.value) ?? null)
 const selectedReference = computed(() => selectedEvent.value?.raw_reference)
 const roundOutcomes = { OBSERVED: '已观察', RAW_ONLY: '仅 Raw', FAILED: '失败', CANCELLED: '已取消' }
@@ -142,6 +146,8 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
   }
   try {
     const selectedKind = kind.value
+    let rows: VehicleTimelineEvent[]
+    let nextCursor: VehicleTimelineCursor | null
     if (selectedKind === 'ONLINE_MR_ROUNDS') {
       const page = await getVehicleOnlineMrRounds({
         ...query, deviceId: String(assignment.device_id), addressId: String(assignment.address_id), role: assignment.role,
@@ -149,9 +155,8 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
         cursor: after && 'admitted_ns' in after ? after : undefined,
       }, controller.signal)
       if (controller.signal.aborted) return
-      const rows = page.items.map(row => onlineMrRoundEvent(row, page))
-      events.value = after ? [...events.value, ...rows] : rows
-      cursor.value = page.next_cursor
+      rows = page.items.map(row => onlineMrRoundEvent(row, page))
+      nextCursor = page.next_cursor
     } else {
       const factsQuery = {
         ...query, kind: selectedKind, receivedFrom: queryViewport.start_time, receivedBefore: queryViewport.end_time,
@@ -160,9 +165,14 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
       const page = await getNativeVehicleHistory(factsQuery, controller.signal)
       if (controller.signal.aborted) return
       const result = nativeVehicleHistoryTimelineResult(page, factsQuery)
-      events.value = after ? [...events.value, ...result.events] : result.events
-      cursor.value = page.next_cursor
+      rows = result.events
+      nextCursor = page.next_cursor
     }
+    if (rows.length) {
+      eventPages.value.push(rows)
+      markerPageIndex.value = eventPages.value.length - 1
+    }
+    cursor.value = nextCursor
   } catch (cause) {
     if (!controller.signal.aborted) pageError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -180,6 +190,8 @@ function selectEvent(eventId: string): void {
     switchDetailsOpen.value = false
   }
   selectedEventId.value = eventId
+  const pageIndex = eventPages.value.findIndex(page => page.some(row => row.event_id === eventId))
+  if (pageIndex >= 0) markerPageIndex.value = pageIndex
 }
 
 function toggleSwitchDetails(event: VehicleTimelineEvent): void {
@@ -214,7 +226,8 @@ function resetQuery(): void {
   loading.value = false
   loadingMore.value = false
   pageError.value = ''
-  events.value = []
+  eventPages.value = []
+  markerPageIndex.value = 0
   cursor.value = null
   selectedEventId.value = ''
   switchDetailsOpen.value = false
@@ -322,8 +335,15 @@ onBeforeUnmount(() => {
     </form>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-else-if="!assignments.length" role="status">当前没有可查询的车辆 MR 地址分配。</p>
-    <HistoryV2TimeNavigator v-else-if="!roundMode" :full-start="viewport?.start_time || ''" :full-end="viewport?.end_time || ''"
-      :viewport="viewport" :events="events" markers-only select-marker-by-id @select-event="selectEvent" />
+    <HistoryV2TimeNavigator v-if="!roundMode && eventPages.length" :full-start="viewport?.start_time || ''" :full-end="viewport?.end_time || ''"
+      :viewport="viewport" :events="markerEvents" :selected-time="markerTime" markers-only select-marker-by-id @select-event="selectEvent" />
+    <div v-if="!roundMode && eventPages.length > 1" class="marker-pages" aria-label="已读取的时间标记页">
+      <el-button data-testid="vehicle-history-marker-previous" :disabled="markerPageIndex === 0"
+        @click="markerPageIndex--">上一标记页</el-button>
+      <span data-testid="vehicle-history-marker-page">{{ markerPageIndex + 1 }} / {{ eventPages.length }}</span>
+      <el-button data-testid="vehicle-history-marker-next" :disabled="markerPageIndex >= eventPages.length - 1"
+        @click="markerPageIndex++">下一标记页</el-button>
+    </div>
     <el-table v-if="events.length" :data="events" size="small" max-height="360" @row-click="selectRow">
       <el-table-column prop="timestamp" :label="roundMode ? '轮次准入时间 UTC' : '接收时间 UTC'" min-width="240" />
       <el-table-column v-if="!roundMode" prop="time_semantic" label="时间语义" width="120" />
@@ -374,4 +394,5 @@ onBeforeUnmount(() => {
 <style scoped>
 .native-vehicle-history-timeline{display:flex;min-width:0;flex-direction:column;gap:10px}.query{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.query .el-date-editor{min-width:330px}.more{display:flex;justify-content:center}.muted,.raw-context{margin-left:8px;color:var(--el-text-color-secondary);font-size:12px}.raw-payload{max-height:60vh;overflow:auto;margin:0;padding:10px;border:1px solid var(--el-border-color-light);border-radius:4px;background:var(--el-fill-color-lighter);font:12px/1.5 var(--el-font-family);white-space:pre-wrap;overflow-wrap:anywhere}
 .switch-details{min-width:0;border:1px solid var(--el-border-color-light);border-radius:4px;padding:10px}.switch-context{margin:0 0 8px;color:var(--el-text-color-secondary);font-size:12px;overflow-wrap:anywhere}
+.marker-pages{display:flex;align-items:center;justify-content:center;gap:8px}
 </style>
