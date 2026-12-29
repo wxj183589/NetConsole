@@ -161,11 +161,20 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
     ids=tuple(sorted({row.address_id for row in (*parsed.quick_ping_targets,*parsed.heartbeat_targets,*parsed.mr_mesh_targets)}
                      | {int(row.address_id) for row in parsed.ac_resource_targets}
                      | {row["address_id"] for row in parsed.switch_targets}))
-    evidence={}
+    from netconsole.repositories.v2_persistent_management_address import management_address_period_schema_present
+
+    evidence = {}
+    closed_addresses = set()
     if ids:
         # The caller owns its native lease/transaction guard or the ordinary
         # Static writer's exclusive pinned gate. No second owner is acquired.
         with closing(site._open("static")) as db:
+            db.execute("BEGIN")
+            if management_address_period_schema_present(db):
+                closed_addresses = {row[0] for row in db.execute(
+                    "SELECT address_id FROM management_address_periods WHERE closed_at_ns IS NOT NULL AND address_id IN ("
+                    + ",".join("?" for _ in ids) + ")", ids,
+                )}
             rows=db.execute(
                 """SELECT d.device_id,a.address_id,d.name,d.retired,a.role,a.address,d.kind
                    FROM management_addresses a JOIN devices d USING(device_id)
@@ -185,6 +194,8 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
                     reason="TARGET_KIND_MISMATCH"
                 elif retired:
                     reason="TARGET_RETIRED"
+                elif target.address_id in closed_addresses:
+                    address, role, reason = raw_address, raw_role, "ADDRESS_CLOSED"
                 else:
                     reason="ADDRESS_UNUSABLE"
                     try:
@@ -218,6 +229,8 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
                     reason = "TARGET_RETIRED"
                 elif (role, address) != (selected["role"], selected["address"]):
                     reason = "ADDRESS_CHANGED"
+                elif selected["address_id"] in closed_addresses:
+                    reason = "ADDRESS_CLOSED"
                 elif name is not None and not (ip := ip_address(address)).is_unspecified and not ip.is_multicast:
                     reason = None
                 else:

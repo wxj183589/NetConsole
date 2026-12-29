@@ -245,9 +245,15 @@ def _verify_transitions(records: list[dict]) -> None:
 def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
     # The current runtime may already own the physical collector guard while
     # STOP_REQUESTED is being recorded. Serialize journal transitions under it.
-    with (runtime.hold_site() as (site, _root, _data_held), site.transaction_guard(),
-          _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
-        if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
+    with runtime.hold_site() as (site, _root, _data_held), site.transaction_guard():
+        return _read_pinned_resident_plan_intent(runtime)
+
+
+def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
+    """Read under the caller's exact collector transaction or exclusive Static writer guard."""
+    location = runtime._selection.location
+    with _protected_profile(location.directory) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         records = _read_history(runtime, control, held=held)
     if not records or records[-1]["action"] == "REVOKED":

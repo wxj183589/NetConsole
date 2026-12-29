@@ -13,6 +13,8 @@ from netconsole.repositories.v2_integer_foundation import (
     _SCHEMA_VERSION,
 )
 
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _FACT_COLUMNS = frozenset({
     "task_id", "session_id", "site_id", "device_id", "address_id", "source_id",
@@ -43,6 +45,9 @@ def _qualify(db: sqlite3.Connection, site_id: int, table: str, domain: str) -> N
 
 def _target_current(site, admission) -> None:
     with closing(site._open("static")) as static:
+        static.execute("BEGIN")
+        if management_address_is_closed(static, admission.address_id):
+            raise PermissionError("device software version target is no longer current")
         target = static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind IN ('switch','ac','mr') AND d.retired=0
@@ -144,6 +149,9 @@ def read_device_software_version_current(site, *, device_id: int, address_id: in
         raise ValueError("device software version read lease ended")
     device_id, address_id = require_id(device_id), require_id(address_id)
     with site.transaction_guard(), closing(site._open("static")) as static:
+        static.execute("BEGIN")
+        if management_address_is_closed(static, address_id):
+            raise LookupError("device software version target is no longer current")
         target = static.execute(
             """SELECT a.role FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind IN ('switch','ac','mr') AND d.retired=0 AND a.address_id=?""",

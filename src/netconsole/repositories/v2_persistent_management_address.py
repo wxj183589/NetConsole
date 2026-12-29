@@ -58,6 +58,35 @@ def active_management_address_filter(db) -> str:
             "WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)")
 
 
+def read_current_primary_successor(
+    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+    replacement_address: str,
+) -> int | None:
+    """Prove this exact requested transition still has its original active successor."""
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if not management_address_period_schema_present(db):
+            return None
+        rows = db.execute(
+            """SELECT a.address_id FROM management_address_periods old
+               JOIN management_addresses p ON p.address_id=old.address_id
+               JOIN management_addresses a ON a.address_id=old.successor_address_id
+               JOIN management_address_periods new ON new.address_id=a.address_id
+               JOIN devices d ON d.device_id=a.device_id
+               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND p.device_id=d.device_id
+                 AND p.address_id=? AND p.role='PRIMARY' AND p.address=? AND a.role='PRIMARY' AND a.address=?
+                 AND old.closed_at_ns=new.opened_at_ns AND new.closed_at_ns IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM management_addresses candidate
+                     LEFT JOIN management_address_periods period USING(address_id)
+                     WHERE candidate.device_id=d.device_id AND candidate.role='PRIMARY'
+                       AND candidate.address_id<>a.address_id AND period.closed_at_ns IS NULL
+                 )""",
+            (device_id, expected_address_id, expected_address, replacement_address),
+        ).fetchall()
+        return require_id(rows[0][0]) if len(rows) == 1 else None
+
+
 def _require_drained_management_address_tasks(tasks, device_id: int, site_id: int) -> None:
     from netconsole.repositories.v2_integer_foundation import (
         DeviceEditConflict, _SCHEMA_VERSION, _verify_collection_schema, _verify_formal_quick_ping_schema,
@@ -71,6 +100,21 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
         raise DeviceEditConflict("management address change requires exact rollback-format History")
     _verify_collection_schema(tasks, "tasks")
     _verify_collection_schema(tasks, "history", schema="history_db")
+    quick_ping = tasks.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone() is not None
+    if quick_ping:
+        _verify_formal_quick_ping_schema(tasks, "tasks")
+    # The dedicated preparation owner may abandon before dispatch. It leaves
+    # the shared admission untouched and has no terminal History row to settle.
+    skip_abandoned = """ AND NOT (
+        t.state IS 'PREPARATION_ABANDONED' AND ca.operation='QUICK_PING'
+        AND t.parent_task_id IS NULL AND h.task_id IS NULL
+        AND ca.started_at_ns IS NULL AND ca.completed_at_ns IS NULL AND ca.outcome IS NULL
+        AND ca.fact_count IS NULL AND ca.error_code IS NULL AND ca.raw_locator IS NULL
+        AND ca.raw_receipt_sha256 IS NULL AND ca.raw_file_id IS NULL AND ca.receipt_file_id IS NULL
+        AND s.task_id IS ca.task_id AND s.source_id IS ca.source_id AND s.generation_id IS ca.generation_id
+        AND EXISTS (SELECT 1 FROM quick_ping_admissions a WHERE a.session_id=ca.session_id
+                    AND a.device_id=ca.device_id AND a.address_id=ca.address_id AND a.role=ca.role)
+    )""" if quick_ping else ""
     pending = tasks.execute(
         """SELECT 1 FROM collection_admissions AS ca
            LEFT JOIN tasks AS t ON t.task_id=ca.task_id
@@ -88,14 +132,13 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
                 OR h.fact_count IS NOT ca.fact_count OR h.raw_locator IS NOT ca.raw_locator
                 OR h.raw_receipt_sha256 IS NOT ca.raw_receipt_sha256
                 OR h.raw_file_id IS NOT ca.raw_file_id OR h.receipt_file_id IS NOT ca.receipt_file_id
-           ) LIMIT 1""",
+           )""" + skip_abandoned + " LIMIT 1",
         (device_id, site_id),
     ).fetchone()
     if pending is not None:
         raise DeviceEditConflict("management address change requires confirmed collection drain for this device")
-    if tasks.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_admissions'").fetchone() is None:
+    if not quick_ping:
         return
-    _verify_formal_quick_ping_schema(tasks, "tasks")
     pending = tasks.execute(
         """SELECT 1 FROM quick_ping_admissions AS a
            LEFT JOIN sessions AS s USING(session_id) LEFT JOIN tasks AS t ON t.task_id=s.task_id

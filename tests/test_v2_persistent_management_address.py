@@ -6,11 +6,13 @@ from hashlib import sha256
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit.v2_integer_trackside_switch import (
     IntegerTracksideSwitchRequest, _read_current_switch_address,
 )
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade
+from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.core.v2_static_snapshot_validation import (
@@ -157,6 +159,12 @@ def test_snapshot_round_trip_preserves_periods_and_upgrade_does_not_replace_them
 
 
 def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remain(admitted):
+    from types import SimpleNamespace
+
+    from netconsole.repositories.v2_persistent_config_snapshots import preview_config_batch_targets
+    from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_current
+    from netconsole.repositories.v2_persistent_heartbeat_facts import require_current_heartbeat_target
+
     owner = admitted.owner
     device = admitted.device
 
@@ -194,7 +202,16 @@ def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remai
         )
         original = read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id, digest)
 
-    new_id = _change(admitted)
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        switched = client.post(f"/api/v2/integer/catalog/devices/{device}/change-primary-address",
+            params={"site_id": "8", "requested_launch_id": owner.launch_id}, headers={"x-netconsole-session": "a" * 32},
+            json={"expected_primary_address_id": "1", "expected_primary_address": "192.0.2.1",
+                  "replacement_primary_address": "192.0.2.2"})
+        assert switched.status_code == 200, switched.text
+        new_id = switched.json()["address_id"]
     reopened = admitted.admission()
     with reopened.hold_site() as (site, _, __):
         with pytest.raises(PermissionError, match="selected management address is not current"):
@@ -209,11 +226,237 @@ def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remai
         assert preview_runtime_target(site, device, new_id).address == "192.0.2.2"
         assert resolve_runtime_target(site, device, new_id, **source_scope).address == "192.0.2.2"
         assert resolve_runtime_target(site, device, backup_id, **source_scope).role == "BACKUP"
+        assert preview_config_batch_targets(site, (device,), "PRIMARY")[0]["address_id"] == str(new_id)
+        with pytest.raises(LookupError, match="software version target is no longer current"):
+            read_device_software_version_current(site, device_id=device, address_id=1)
+        with pytest.raises(PermissionError, match="current independently approved integer target"):
+            require_current_heartbeat_target(site, SimpleNamespace(
+                device_id=device, address_id=1, role="PRIMARY", target="192.0.2.1", **source_scope,
+            ))
+        require_current_heartbeat_target(site, SimpleNamespace(
+            device_id=device, address_id=new_id, role="PRIMARY", target="192.0.2.2", **source_scope,
+        ))
         assert read_collection_history(site, operation="SWITCH_LLDP", device_id=device, address_id=new_id) == ()
         assert read_collection_history(site, operation="SWITCH_LLDP", device_id=device, address_id=1) == (original[0],)
         assert read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id, digest) == original
         with pytest.raises(PermissionError, match="task/receipt scope changed"):
             read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id + 1, digest)
+
+
+def test_native_catalog_cutover_keeps_stopped_plan_and_reconciles_exact_retry(admitted):
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    plan_scope = {"site_id": "8", "launch_id": owner.launch_id}
+    path = f"/api/v2/integer/catalog/devices/{admitted.device}/change-primary-address"
+    plan_path = "/api/v2/integer/unattended/plan"
+    cutover = {"expected_primary_address_id": "1", "expected_primary_address": "192.0.2.1",
+               "replacement_primary_address": "192.0.2.2"}
+    endpoint = {"operation": "SWITCH_LLDP", "device_id": str(admitted.device), "address_id": "1",
+                "role": "PRIMARY", "address": "192.0.2.1"}
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": False, "period_seconds": 17,
+            "switch_targets": [endpoint]}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        body = {"plan": plan, "expected_revision": None, "syslog_revision": None}
+        saved = client.put(plan_path, params=plan_scope, headers=headers, json=body)
+        assert saved.status_code == 200, saved.text
+        saved = saved.json()
+        assert saved["plan"]["switch_targets"][0]["state"] == "READY"
+        old_receipt = owner.static_receipt
+        assert client.post(path, params=scope, json=cutover).status_code == 401
+        assert client.post(path, params=scope | {"site_id": "9"}, headers=headers, json=cutover).status_code == 409
+        assert client.post(path, params=scope | {"requested_launch_id": "stale"}, headers=headers, json=cutover).status_code == 409
+        assert client.post(path, params=scope | {"other": ""}, headers=headers, json=cutover).status_code == 409
+        assert client.post(path, params=scope, headers=headers, json=cutover | {"expected_primary_address_id": 1}).status_code == 422
+        assert client.post(path, params=scope, headers=headers, json=cutover | {"expected_primary_address": "192.0.2.16"}).status_code == 409
+        assert owner.static_receipt == old_receipt
+        changed = client.post(path, params=scope, headers=headers, json=cutover)
+        assert changed.status_code == 200, changed.text
+        result = changed.json()
+        assert result["site_id"] == 8 and result["launch_id"] == owner.launch_id
+        assert (result["device_id"], result["old_address_id"], result["primary_address"]) == (admitted.device, 1, "192.0.2.2")
+        assert result["address_id"] != 1
+        current_receipt = owner.static_receipt
+        assert current_receipt != old_receipt
+        repeated = client.post(path, params=scope, headers=headers, json=cutover)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json() == result and owner.static_receipt == current_receipt
+        readback = client.get(plan_path, params=plan_scope, headers=headers).json()
+        assert readback["revision"] == saved["revision"]
+        assert readback["plan"]["switch_targets"] == [saved["plan"]["switch_targets"][0] | {
+            "state": "UNAVAILABLE", "reason": "ADDRESS_CLOSED",
+        }]
+        assert client.put(plan_path, params=plan_scope, headers=headers,
+                          json=body | {"expected_revision": saved["revision"]}).status_code == 409
+        newer = client.post(path, params=scope, headers=headers, json={
+            "expected_primary_address_id": str(result["address_id"]), "expected_primary_address": "192.0.2.2",
+            "replacement_primary_address": "192.0.2.3",
+        })
+        assert newer.status_code == 200, newer.text
+        assert client.post(path, params=scope, headers=headers, json=cutover).status_code == 409
+
+
+def test_native_catalog_cutover_waits_for_terminal_and_resident_plan(admitted, monkeypatch):
+    from netconsole.backend import v2_product_local_source, v2_product_runtime_resident_plan
+    from netconsole.backend.v2_product_runtime_terminal import NativeTerminalCredential, ProductRuntimeTerminal
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_product_runtime_terminal import Transport
+
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        backup = session.mutate(lambda site: site.register_management_address(admitted.device, "BACKUP", "192.0.2.10"))
+    for module in (v2_product_local_source, v2_product_runtime_resident_plan):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, backup)
+    with owner.hold_site() as (site, _, __), owner.hold_local_source(site) as source:
+        plan = {"site_id": site.site_id, "syslog_enabled": False, "period_seconds": 17,
+                "quick_ping": [{"device_id": admitted.device, "address_id": 1}], "heartbeat": [], "mr_mesh_link": []}
+        claims = {"plan": plan, "source_id": source.source_id, "generation_id": source.generation_id, "syslog_revision": None}
+
+    budget = ResourceBudget()
+    terminal = ProductRuntimeTerminal(
+        owner, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), factory=Transport,
+    )
+    selection = terminal.selection(admitted.device, 1, "SSH")
+    credential = NativeTerminalCredential(22, "fixture", "synthetic")
+    handle = terminal.open(selection, credential)["session_handle"]
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = f"/api/v2/integer/catalog/devices/{admitted.device}/change-primary-address"
+    cutover = {"expected_primary_address_id": "1", "expected_primary_address": "192.0.2.1",
+               "replacement_primary_address": "192.0.2.2"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment, runtime_terminal=terminal,
+    ) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready", headers=headers).json()["device_primary_address_change_enabled"]
+        before = owner.static_receipt
+        denied = client.post(path, params=scope, headers=headers, json=cutover)
+        assert denied.status_code == 409 and "terminal and SFTP" in denied.text
+        assert terminal.close(handle)
+        started = owner.append_resident_plan_event("START_PENDING", **claims)
+        active = owner.append_resident_plan_event("ACTIVE", **claims, prior=started)
+        denied = client.post(path, params=scope, headers=headers, json=cutover)
+        assert denied.status_code == 409 and "resident plan" in denied.text
+        stopping = owner.append_resident_plan_event("STOP_REQUESTED", **claims, prior=active)
+        denied = client.post(path, params=scope, headers=headers, json=cutover)
+        assert denied.status_code == 409 and "resident plan" in denied.text
+        assert owner.static_receipt == before
+        owner.append_resident_plan_event("REVOKED", **claims, prior=stopping)
+        changed = client.post(path, params=scope, headers=headers, json=cutover)
+        assert changed.status_code == 200, changed.text
+        with pytest.raises(PermissionError, match="selected management address is not current"):
+            terminal.open(selection, credential)
+        successor = terminal.selection(admitted.device, changed.json()["address_id"], "SSH")
+        assert successor.address == "192.0.2.2"
+        assert terminal.close(terminal.open(successor, credential)["session_handle"])
+        assert owner.local_source_state() == "READY"
+        # Resubmitting the old exact identity must stop before any new admission.
+        refused = client.post("/api/v2/integer/unattended/start",
+            params={"site_id": "8", "launch_id": owner.launch_id}, headers=headers, json={
+                "quick_ping_targets": [{"device_id": str(admitted.device), "address_id": "1"}],
+                "heartbeat_targets": [], "syslog": False, "syslog_revision": None, "period_seconds": 17,
+            })
+        assert refused.status_code == 403 and "selected target unavailable" in refused.text
+        with owner.hold_site() as (site, _, __), closing(site._open("tasks")) as db:
+            assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_native_catalog_rejects_cutover_of_local_source_endpoint(admitted, monkeypatch, pending):
+    from netconsole.backend import v2_product_local_source, v2_product_runtime_admission
+
+    owner = admitted.owner
+    monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    if pending:
+        def stop_pending(*_args):
+            raise PermissionError("synthetic profile publication interruption")
+
+        monkeypatch.setattr(v2_product_runtime_admission, "finish_profile", stop_pending)
+        with pytest.raises(PermissionError, match="publication interruption"):
+            owner.register_local_source(admitted.device, 1)
+    else:
+        owner.register_local_source(admitted.device, 1)
+    receipt = owner.static_receipt
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.post(f"/api/v2/integer/catalog/devices/{admitted.device}/change-primary-address",
+            params={"site_id": "8", "requested_launch_id": owner.launch_id}, headers={"x-netconsole-session": "a" * 32},
+            json={"expected_primary_address_id": "1", "expected_primary_address": "192.0.2.1",
+                  "replacement_primary_address": "192.0.2.2"})
+        assert response.status_code == 409 and "local collector source endpoint" in response.text
+    assert owner.static_receipt == receipt
+
+
+def test_quick_ping_cutover_requires_confirmed_abandonment_of_unclaimed_preparation(admitted):
+    from netconsole.repositories.v2_integer_foundation import _FORMAL_QUICK_PING_SCHEMA
+    from netconsole.repositories.v2_persistent_quick_ping_admission import _abandon_preparation_under_held_pins
+
+    owner = admitted.owner
+
+    def register_peer(site):
+        source = site.register_source("simulated collector")
+        generation = site.enroll_source_generation(source)
+        site.bind_source_device(SourceDeviceKey(source, generation, 41), admitted.device)
+        return source, generation
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        source, generation = session.mutate(register_peer)
+    with closing(admitted.site._open("tasks", writable=True)) as db, db:
+        db.execute(_FORMAL_QUICK_PING_SCHEMA["tasks"][1])
+    request = QuickPingAdmission(8, 41, source, generation, admitted.device, 1, "PRIMARY")
+    with owner.hold_site() as (site, _, __):
+        preparation = _admit_under_held_pins(site, request, approved_address="192.0.2.1")
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?", (preparation.task_id,)).fetchone() == ("QUICK_PING",)
+    with pytest.raises(DeviceEditConflict, match="requires confirmed collection drain"):
+        _change(admitted)
+    with owner.hold_site() as (site, _, __):
+        assert _abandon_preparation_under_held_pins(site, request, preparation)
+    assert _change(admitted) != 1
+    with owner.hold_site() as (site, _, __), closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (preparation.task_id,)).fetchone() == ("PREPARATION_ABANDONED",)
+
+
+def test_machine_transfer_preflight_preserves_history_but_refuses_closed_address(admitted, tmp_path):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.backend.v2_persistent_catalog_child import _machine_resources
+    from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer, _resource_rows
+    from test_v2_machine_transfer import _fact
+
+    owner = admitted.owner
+
+    def register_peer(site):
+        source = site.register_source("simulated collector")
+        generation = site.enroll_source_generation(source)
+        site.bind_source_device(SourceDeviceKey(source, generation, 41), admitted.device)
+        return source, generation
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        source, generation = session.mutate(register_peer)
+    _change(admitted)
+    with pytest.raises(UnsupportedStaticMetadataTransfer, match="management address periods"):
+        _resource_rows(_static_state(admitted), site_id=8)
+    with pytest.raises(UnsupportedStaticMetadataTransfer, match="management address periods"):
+        _machine_resources(admitted.site)
+    package = tmp_path / "returned-ports.zip"
+    payload = b"synthetic ports"
+    member = "raw/71.bin"
+    transfer.export_machine_return(package, site_id=8, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[],
+        facts=[_fact(71, 41, "SWITCH_PORT_INVENTORY", "192.0.2.1", [], member, payload, 10)], raw={member: payload})
+    with pytest.raises(ValueError, match="cannot publish a closed management address period"):
+        transfer.import_machine_return(admitted.site, package, source_id=source, generation_id=generation)
+    assert not transfer._ledger_path(admitted.site).exists()
+    assert not (transfer._ledger_path(admitted.site).parent / "import-pending.json").exists()
+    with owner.hold_site() as (site, _, __), closing(site._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+        assert transfer._address_id(site, admitted.device, "PRIMARY", "192.0.2.1") == 1
 
 
 def test_snapshot_validation_rejects_rebinding_a_successor(admitted):

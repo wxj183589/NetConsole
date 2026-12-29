@@ -26,6 +26,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, _qualify as _qualify_lldp
 
@@ -704,6 +705,8 @@ def capture_machine_return_facts(
         finally:
             rows.close()
         for item in pending:
+            if management_address_is_closed(static, item.address_id):
+                raise ValueError("machine return cannot convey a closed management address period")
             if len(seen) + len(selected) == _MAX_EXPORT_TASK_LEDGER:
                 if not facts:
                     raise ValueError("machine return exported task ledger is full")
@@ -1021,6 +1024,9 @@ def capture_machine_return_quick_ping(site,root,*,source_id,generation_id,export
             if origin!="NATIVE_CAPTURE":
                 continue
             target,_probes,address,rows,proof,originals=result
+        with closing(site._open("static")) as static:
+            if management_address_is_closed(static, target.address_id):
+                raise ValueError("machine return cannot convey a closed management address period")
         member=f"raw/{task}.bin"
         payload=_canonical({"completion_proof":base64.b64encode(proof).decode("ascii"),
                             "raw_pairs":[[seq,stamp,base64.b64encode(body).decode("ascii"),base64.b64encode(receipt).decode("ascii")] for seq,stamp,body,receipt in originals]})
@@ -1960,15 +1966,19 @@ def _validate_resource_revisions(resources, prior, base_revision):
             raise ValueError("machine transfer resource revision is stale or mismatched")
 
 
-def _address_id(site, device_id: int, role: str, address: str) -> int:
+def _address_id(site, device_id: int, role: str, address: str, *, active=False) -> int:
     with closing(site._open("static")) as db:
+        db.execute("BEGIN")
         row = db.execute(
             "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
             (device_id, role, address),
         ).fetchone()
-    if row is None:
-        raise ValueError("returned fact address has no exact host Static match")
-    return _positive(row[0], "host address_id")
+        if row is None:
+            raise ValueError("returned fact address has no exact host Static match")
+        address_id = _positive(row[0], "host address_id")
+        if active and management_address_is_closed(db, address_id):
+            raise ValueError("machine return cannot publish a closed management address period")
+        return address_id
 
 
 def _device_address_conflict(site, address: str, local_id: int | None = None) -> None:
@@ -2170,6 +2180,8 @@ def _preflight_return_fact_targets(site, source_id, generation_id, resources, fa
             ).fetchone()
             if address is None:
                 raise ValueError("returned fact address has no exact host Static match")
+            if management_address_is_closed(db, address[0]):
+                raise ValueError("machine return cannot publish a closed management address period")
 
 
 
@@ -3306,6 +3318,8 @@ def _ensure_completed_lldp_current(
     Static binding and its row is absent or older.
     """
     with closing(site._open("static")) as db:
+        if management_address_is_closed(db, address_id):
+            return
         identity = db.execute(
             "SELECT d.kind,d.retired FROM devices d JOIN management_addresses a USING(device_id) "
             "WHERE d.device_id=? AND a.address_id=? AND EXISTS "
@@ -3385,6 +3399,8 @@ def _ensure_completed_switch_port_current(
     )
 
     with closing(site._open("static")) as db:
+        if management_address_is_closed(db, address_id):
+            return
         enrolled = db.execute(
             "SELECT 1 FROM devices d JOIN management_addresses a USING(device_id) "
             "WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?",
@@ -3669,7 +3685,7 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
     if target is None:
         raise ValueError("unfinished resource return source mapping differs")
-    address_id=_address_id(site,target,fact["role"],fact["address"])
+    address_id = _address_id(site, target, fact["role"], fact["address"], active=True)
     with closing(host._open("static")) as static:
         if static.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source_id,)).fetchone()!=(generation_id,):
             raise ValueError("unfinished resource return source generation differs")
@@ -3971,7 +3987,7 @@ def import_machine_return(
             address = fact["address"]
             if address is None:
                 raise ValueError("returned fact requires an exact management address")
-            address_id = _address_id(site, target, fact["role"], address)
+            address_id = _address_id(site, target, fact["role"], address, active=True)
             controller = None
             if fact["operation"] == "FIT_AP_OPTICAL":
                 request, _ = _verified_return_optical(fact, raw[fact["raw_member"]], site_id=site.site_id, source_id=source_id, generation_id=generation_id)
