@@ -19,8 +19,6 @@ class BackgroundTaskCancelled(JobCenterTaskCancelled):
 def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> dict[str, Any]:
     job.validate()
     params = dict(job.params or {})
-    if job.task_type == "device_csv_import":
-        return _device_csv_import(params, progress_callback, should_cancel)
     if job.task_type == "device_list_page":
         return _device_list_page(params, progress_callback, should_cancel)
     if job.task_type == "device_object_history_page":
@@ -153,28 +151,6 @@ def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCal
     site_name = str(params.get("site_name") or "")
     changed = OnlineMrSessionStore(_path_resolver_from_params(params)).mark_stale_sessions_aborted(site_name)
     return {"changed_count": len(changed)}
-
-
-def _device_csv_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.device_import_export import DeviceImportExportService
-
-    _emit(progress, "device_csv_import", 0, 1, "正在导入设备 CSV")
-    _check_cancel(should_cancel)
-    db_path = Path(str(params.get("db_path") or ""))
-    site_name = str(params.get("site_name") or "")
-    database = Database(db_path)
-    service = DeviceImportExportService(DeviceRepository(database), DeviceGroupRepository(database, site_name) if site_name else None)
-    result = service.import_csv(Path(str(params.get("path") or "")))
-    _emit(progress, "device_csv_import", 1, 1, "设备 CSV 导入完成")
-    return {
-        "created": result.created,
-        "skipped": result.skipped,
-        "groups_created": result.groups_created,
-        "errors": list(result.errors),
-    }
 
 
 def _device_list_page(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
