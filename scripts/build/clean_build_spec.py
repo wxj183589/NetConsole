@@ -122,6 +122,8 @@ V2_RETIRED_BACKEND_MODULES = (
     "netconsole.backend.api",
     "netconsole.backend.electron_runtime",
     "netconsole.background_worker",
+    "netconsole.core.legacy_device_schema_version",
+    "netconsole.core.legacy_startup_environment",
     "netconsole.core.mr_collect.engine",
     "netconsole.core.mr_collect.scheduler",
     "netconsole.core.mr_collect.session",

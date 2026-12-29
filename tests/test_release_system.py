@@ -458,6 +458,23 @@ def test_v2_product_freeze_graph_does_not_import_ground_history_preview(monkeypa
     assert "netconsole.services.ground_unattended.history_query" not in imports
 
 
+def test_v2_product_startup_cold_import_leaves_legacy_devices_schema_unloaded():
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from netconsole.backend import v2_persistent_product_child, v2_product_first_run
+assert "netconsole.core.runtime_environment" in sys.modules
+assert {
+    "netconsole.core.legacy_device_schema_version",
+    "netconsole.core.legacy_startup_environment",
+}.isdisjoint(sys.modules)
+""", str(clean_build_spec.SRC_ROOT)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_v2_export_cold_import_leaves_old_site_import_authority_unloaded():
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", """

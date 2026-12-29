@@ -354,6 +354,7 @@
       "patterns": [
         "src/netconsole/core/paths.py",
         "src/netconsole/core/runtime_environment.py",
+        "src/netconsole/core/legacy_startup_environment.py",
         "src/netconsole/core/data_root_configuration.py",
         "src/netconsole/core/storage_manifest.py",
         "src/netconsole/core/database.py",

@@ -36,11 +36,11 @@ from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatTestAp
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
 from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
 from netconsole.core.backend_instance_lock import BackendInstanceLock
+from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import begin_request_profile, end_request_profile
 from netconsole.core.runtime_environment import (
     is_packaged_runtime,
-    prepare_startup_environment,
     reject_legacy_desktop_on_v2_root,
     repository_workspace_root,
     validate_data_root,

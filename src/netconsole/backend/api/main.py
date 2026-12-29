@@ -65,11 +65,11 @@ from netconsole.core.performance_profiling import (
 )
 from netconsole.core.feature_flags import FeatureGate
 from netconsole.core.resources import package_resource_path
+from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.runtime_environment import (
     data_environment,
     desktop_storage_mode,
     is_packaged_runtime,
-    prepare_startup_environment,
     reject_legacy_desktop_on_v2_root,
 )
 from netconsole.core.runtime_mode import DataEnvironmentInfo, DataEnvironmentMode, RuntimeMode
