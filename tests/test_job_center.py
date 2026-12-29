@@ -220,6 +220,18 @@ def test_fit_ap_metadata_save_uses_native_ac_handler_not_legacy_dispatch() -> No
         )
 
 
+def test_ac_fit_ap_refreshes_use_native_handlers_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+
+    for task_type, handler in (
+        ("ac_fit_ap_resources_refresh", ac_jobs.ac_fit_ap_resources_refresh),
+        ("ac_fit_ap_optical_refresh", ac_jobs.ac_fit_ap_optical_refresh),
+    ):
+        assert ac_jobs.HANDLERS[task_type] is handler
+        with pytest.raises(ValueError, match="不支持的后台任务类型"):
+            legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

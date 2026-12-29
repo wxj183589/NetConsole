@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1722 行、61 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 46 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1598 行、59 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 44 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 40 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 46 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 44 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -39,6 +39,8 @@ W047 迁移 `fit_ap_metadata_import`：`RailApEngineeringService` 已提供文�
 
 W048 迁移 `fit_ap_metadata_save`：正式 Handler 移入 `ac_jobs`，直接调用 `RailApEngineeringRepository.save()` 和 AP Identity 索引重建；task type、AC/AP 作用域校验、参数和结果契约保持不变。
 
+W048 继续迁移 `ac_fit_ap_resources_refresh` 与 `ac_fit_ap_optical_refresh`：正式 Handler 已分别由 `AcResourceService` 与 `AcOpticalService` 接管，保留原 task type、JobContext 取消语义、AC/FIT-AP 身份校验和资源/光衰结果契约；旧分支及重复读取/光衰拼装 helper 已删除。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -49,7 +51,7 @@ W048 迁移 `fit_ap_metadata_save`：正式 Handler 移入 `ac_jobs`，直接调
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 46 个 Legacy task type
+## 44 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -72,8 +74,6 @@ W048 迁移 `fit_ap_metadata_save`：正式 Handler 移入 `ac_jobs`，直接调
 | `vehicle_mr_event_page` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件历史查询 | LOW |
 | `vehicle_mr_history_query` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线历史筛选查询 | LOW |
 | `ac_overview_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览领域刷新 | MEDIUM |
-| `ac_fit_ap_resources_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC/FIT-AP 资源采集和持久化 | MEDIUM |
-| `ac_fit_ap_optical_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 光衰采集和状态更新 | MEDIUM |
 | `omnipeek_name_table_preview` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | 本地名称表预览 | LOW |
 | `ac_overview_history_snapshot` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览历史读取 | LOW |
 | `ac_station_online_history_page` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | 站点在线历史查询 | LOW |
