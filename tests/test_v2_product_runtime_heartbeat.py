@@ -455,7 +455,10 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     monkeypatch.setattr("netconsole.application.rail_transit.v2_integer_heartbeat_desktop.runtime_mode", lambda: RuntimeMode.DESKTOP)
     monkeypatch.setattr(adapter, "_pin_tools", lambda held: tmp_path / "synthetic-fping.exe")
 
-    from netconsole.backend import v2_product_local_source as source_profile
+    from netconsole.backend import (
+        v2_product_local_source as source_profile,
+        v2_product_runtime_resident_plan as resident_plan,
+    )
     from netconsole.storage import v2_catalog_operator_receipt as controls
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
     control = tmp_path / "synthetic-operator-control"
@@ -467,6 +470,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
         yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
                               volume_id=enrollment.approved_root_volume_id, file_id="c"*32, canonical_root=control)
     monkeypatch.setattr(source_profile, "_protected_profile", protected)
+    monkeypatch.setattr(resident_plan, "_protected_profile", protected)
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,

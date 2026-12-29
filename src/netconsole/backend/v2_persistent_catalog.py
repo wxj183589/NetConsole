@@ -104,6 +104,7 @@ from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslo
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_RESIDENT_JOURNAL_READ_UNCONFIRMED = "RESIDENT_JOURNAL_READ_UNCONFIRMED"
 
 
 def _select_enrolled_quick_ping_raw(probes, raw_pairs, *, origin, probe_sequence, receipt_sha256):
@@ -4000,6 +4001,8 @@ def open_v2_persistent_catalog(
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
+                if resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED:
+                    raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE)
                 try:
                     selected_resident = resident_plan_selection(
                         targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, ac_targets,
@@ -5070,7 +5073,9 @@ def open_v2_persistent_catalog(
                 if switch_rows:
                     resident_recovery_fault = None
             except (HTTPException, OSError, PermissionError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
-                if intent is not None and intent.plan["mr_mesh_link"] and resident_uncertain_prior is None:
+                if intent is None:
+                    resident_recovery_fault = _RESIDENT_JOURNAL_READ_UNCONFIRMED
+                elif intent.plan["mr_mesh_link"] and resident_uncertain_prior is None:
                     resident_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                 _logger.error(
                     "RESIDENT_UNATTENDED_RECOVERY_BLOCKED site=%s error=%s",
@@ -5108,15 +5113,34 @@ def open_v2_persistent_catalog(
 
         def request_resident_stop_locked(*, switch_syslog_run_id=None) -> bool:
             nonlocal resident_cycle_launch_id, resident_stop_pending, resident_uncertain_prior
+            nonlocal resident_recovery_fault
+            retry_unknown_journal = (switch_syslog_run_id is None
+                                     and resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED)
             if (resident_stop_pending is None and runtime_admission is not None
-                    and resident_cycle_launch_id is not None):
+                    and (resident_cycle_launch_id is not None or retry_unknown_journal)):
                 try:
                     resident = runtime_admission.read_resident_plan_intent()
                     if switch_syslog_run_id is not None and (
                         resident is None or resident.switch_syslog_run_id != switch_syslog_run_id
                     ):
                         return True
-                    if resident is not None and (resident.launch_id == resident_cycle_launch_id or resident == resident_uncertain_prior):
+                    confirmed_stop_retry = False
+                    if retry_unknown_journal:
+                        if resident_uncertain_prior is None:
+                            if resident is None:
+                                resident_recovery_fault = None
+                                return True
+                            resident_uncertain_prior = resident
+                        elif resident != resident_uncertain_prior:
+                            # A failed append may already have published the fence.
+                            # Accept only this launch's fence for the exact record read.
+                            confirmed_stop_retry = (resident is not None and resident.action == "STOP_REQUESTED"
+                                and resident.launch_id == runtime_admission.launch_id
+                                and resident.previous_sha256 == resident_uncertain_prior.record_sha256)
+                            if not confirmed_stop_retry:
+                                return False
+                    if resident is not None and (resident.launch_id == resident_cycle_launch_id
+                            or resident == resident_uncertain_prior or confirmed_stop_retry):
                         prior = resident_uncertain_prior
                         if prior is not None and resident != prior and resident_recovery_fault in {
                             "RESIDENT_ADMISSION_UNCONFIRMED", "RESIDENT_MR_RECOVERY_UNCONFIRMED",
@@ -5145,6 +5169,9 @@ def open_v2_persistent_catalog(
             nonlocal resident_stop_retry
             with shutdown_lock:
                 if not request_resident_stop_locked():
+                    if resident_recovery_fault == _RESIDENT_JOURNAL_READ_UNCONFIRMED:
+                        resident_stop_retry = True
+                        request_shutdown()
                     return "pending"
                 result = _probe_shutdown_locked()
                 if result == "closed":
