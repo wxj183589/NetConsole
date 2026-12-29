@@ -91,6 +91,76 @@ def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
     assert all(p.read_bytes()==raw for p,raw in before.items())
 
 
+def test_single_exact_retirement_rechecks_addresses_and_fit_ap_and_preserves_replacement(admitted):
+    from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    owner = admitted.owner
+    name, primary, backup = "AC", "192.0.2.10", "198.51.100.10"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        original = session.mutate(lambda site: site.create_managed_device(
+            name, kind="ac", org_id=admitted.line, primary_address=primary, backup_address=None))
+        primary_id = session.mutate(lambda site: site.register_management_address(original, "PRIMARY", primary))
+        session.mutate(lambda site: site.retire_managed_device(original))
+        ac = session.mutate(lambda site: register_device_replacement(
+            site, original, expected_primary_address_id=primary_id, name=name,
+            kind="ac", org_id=admitted.line, primary_address=primary, backup_address=None), device_replacement=True)
+        spare = session.mutate(lambda site: site.create_managed_device(
+            "Spare", kind="ac", org_id=admitted.line, primary_address="192.0.2.11", backup_address=None))
+        ap = session.mutate(lambda site: site.save_device("AP", kind="fit_ap", org_id=admitted.line))
+        session.mutate(lambda site: site.register_port(ac, "GE1"))
+
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    retire_path = "/api/v2/integer/catalog/devices/batch-retire"
+    target = {"device_id": str(ac), "name": name, "kind": "ac", "org_id": str(admitted.line),
+              "primary_address": primary, "backup_address": None}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=token, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.get(f"/api/v2/integer/catalog/devices/{ac}", params={"site_id": "8"}, headers=headers).status_code == 200
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site: site.add_managed_device_backup(
+                ac, name, kind="ac", org_id=admitted.line, primary_address=primary, backup_address=backup))
+        stale = client.post(retire_path, params=scope, headers=headers, json={"targets": [target]})
+        assert stale.status_code == 409 and stale.json()["detail"] == "selected device metadata changed or retired"
+
+        target["backup_address"] = backup
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site: site.enroll_fit_ap(ap, ac))
+        dependent = client.post(retire_path, params=scope, headers=headers, json={"targets": [target]})
+        assert dependent.status_code == 409 and dependent.json()["detail"] == "current FIT-AP dependents must be explicitly selected"
+        wrong_launch = client.post(retire_path, params=scope | {"requested_launch_id": "b" * 32},
+                                   headers=headers, json={"targets": [target]})
+        assert wrong_launch.status_code == 409 and wrong_launch.json()["detail"] == "device batch scope changed"
+        with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+            assert db.execute("SELECT name,retired FROM devices WHERE device_id=?", (ac,)).fetchone() == (name, 0)
+
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda site: replace_fit_ap_controller(
+                site, ap, "AP", admitted.line, spare, "Spare", admitted.line, "192.0.2.11", None, expected_ac_id=ac))
+        with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+            preserved = {table: db.execute(f"SELECT * FROM {table}").fetchall()
+                         for table in ("management_addresses", "ports", "fit_ap_ac", "device_replacements")}
+        other_databases = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")
+                           if path.name != "static.sqlite3"}
+
+        result = client.post(retire_path, params=scope, headers=headers, json={"targets": [target]})
+        assert result.status_code == 200, result.text
+        assert result.json()["device_ids"] == [ac] and result.json()["retired"] is True
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,retired FROM devices ORDER BY device_id").fetchall() == [
+            (admitted.device, 0), (original, 1), (ac, 1), (spare, 0), (ap, 0),
+        ]
+        for table, rows in preserved.items():
+            assert db.execute(f"SELECT * FROM {table}").fetchall() == rows
+    assert all(path.read_bytes() == data for path, data in other_databases.items())
+
+
 @pytest.mark.parametrize("collision", ["existing", "retired", "same_batch"])
 def test_atomic_move_rejects_identity_collisions_without_moving_other_targets(admitted, collision):
     owner = admitted.owner

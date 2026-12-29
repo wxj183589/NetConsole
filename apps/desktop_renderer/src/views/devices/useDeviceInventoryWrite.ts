@@ -354,33 +354,44 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     if (!capability.value.retire || row.retired || busy.value) return
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     const id = identity(row.device_id)
+    const selected = { device_id: id, name: row.name, kind: row.kind, org_id: identity(row.org_id) || null,
+      primary_address: row.primary_address, backup_address: row.backup_address }
+    const requiresExactRetirement = metadataOnly.value || batchRetireAtomicAllowed.value
+    let exactRetirement = false
     busy.value = true
     let confirmed = false
     let wrote = false
     let dispatched = false
     try {
-      if (!await confirm({ type: 'WARNING', title: '退役设备', message: `确定退役设备「${row.name}」？`,
+      if (!await confirm({ type: 'WARNING', title: '退役设备', message: `确定退役设备「${selected.name}」？`,
         detail: '退役保留设备整数身份及历史引用，不永久删除业务数据。',
         confirmText: '确认退役', width: 'min(720px, calc(100vw - 32px))' })) return
       confirmed = true
       if (!active(site, launch, stamp)) return
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) throw new Error('当前运行范围未授权退役')
+      exactRetirement = batchRetireAtomicAllowed.value
+      if ((requiresExactRetirement || metadataOnly.value) && !exactRetirement) throw new Error('当前运行范围未授权退役')
       const beforeRequest = readbackRequest = new AbortController()
       const before = await getIntegerInventoryDetail(site, id, { signal: beforeRequest.signal })
       if (!active(site, launch, stamp) || beforeRequest.signal.aborted) return
       verifyBinding(before, site, launch)
-      if (identity(before.device.device_id) !== id || before.device.retired || before.device.name !== row.name
-        || before.device.kind !== row.kind || identity(before.device.org_id) !== identity(row.org_id)
-        || comparableAddress(before.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(row.primary_address)
-        || comparableAddress(before.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(row.backup_address)) {
+      if (identity(before.device.device_id) !== id || before.device.retired || before.device.name !== selected.name
+        || before.device.kind !== selected.kind || identity(before.device.org_id) !== (selected.org_id ?? '')
+        || comparableAddress(before.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(selected.primary_address)
+        || comparableAddress(before.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(selected.backup_address)) {
         throw new Error('所选设备已变更，请核对当前资料')
       }
       dispatched = true
-      const result = await retireIntegerCatalogDevice(site, id)
+      const result = exactRetirement
+        ? await retireDeviceSelection(site, launch, [selected])
+        : await retireIntegerCatalogDevice(site, id)
       wrote = true
       if (!active(site, launch, stamp)) return
       verifyBinding(result, site, launch)
-      if (identity(result.device_id) !== id || result.retired !== true) throw new Error('设备退役回执未确认')
+      const receiptMatches = exactRetirement
+        ? 'device_ids' in result && result.device_ids.length === 1 && identity(result.device_ids[0]) === id
+        : 'device_id' in result && identity(result.device_id) === id
+      if (!receiptMatches || result.retired !== true) throw new Error('设备退役回执未确认')
       const request = readbackRequest = new AbortController()
       const actual = await getIntegerInventoryDetail(site, id, { signal: request.signal })
       if (!active(site, launch, stamp) || request.signal.aborted) return
@@ -393,7 +404,18 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
-      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 422].includes(apiErrorDetail(cause).status ?? 0))
+      const detail = apiErrorDetail(cause)
+      if (exactRetirement && dispatched && !wrote && detail.status === 409) {
+        if (detail.originalMessage === 'selected device metadata changed or retired') {
+          ElMessage.warning('所选设备资料已变化，未退役。请刷新后核对。')
+          return
+        }
+        if (detail.originalMessage === 'current FIT-AP dependents must be explicitly selected') {
+          ElMessage.warning('所选 AC 仍有在役 FIT-AP，未退役。')
+          return
+        }
+      }
+      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 422].includes(detail.status))
       ElMessage.warning(uncertain ? '退役结果或真实读回未确认；请刷新核对，不要重复提交。'
         : cause instanceof Error ? cause.message : '设备退役失败')
       if (uncertain) await reload()
