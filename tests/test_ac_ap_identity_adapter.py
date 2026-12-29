@@ -309,16 +309,16 @@ def test_shadow_failure_does_not_block_existing_commit_path(monkeypatch, tmp_pat
     assert "shadow failed" in result["identity_shadow"]["warnings"][0]
 
 
-def test_save_job_calls_legacy_writer_and_shadow_does_not_replace_result(monkeypatch, tmp_path):
+def test_save_job_uses_native_writer_and_shadow_does_not_replace_result(monkeypatch, tmp_path):
     repository = make_repository(tmp_path)
     repository.replace_fit_ap_resources("ac-1", [fit_ap_row("ap-1", "AA-BB-CC-DD-EE-FF", "AP-01")])
     calls: list[dict[str, object]] = []
 
-    def fake_legacy(params, _progress, _cancel):
-        calls.append(dict(params))
-        return {"row": {"id": 9, **dict(params.get("row") or {})}}
+    def fake_native(_repository, row):
+        calls.append(dict(row))
+        return {"id": 9, **dict(row)}
 
-    monkeypatch.setattr(legacy_tasks, "_ac_ap_extension_save", fake_legacy)
+    monkeypatch.setattr(AcRepository, "upsert_ap_extension_point", fake_native)
     params = {
         "db_path": str(repository.database.path),
         "row": {"ap_name": "AP-01", "ap_mac_display": "AA-BB-CC-DD-EE-FF"},
@@ -326,7 +326,7 @@ def test_save_job_calls_legacy_writer_and_shadow_does_not_replace_result(monkeyp
 
     result = ac_jobs.ac_ap_extension_save(make_context(tmp_path, "ac_ap_extension_save", params))
 
-    assert calls == [params]
+    assert calls == [params["row"]]
     assert result["row"]["id"] == 9
     assert result["identity_shadow"]["matched"] == 1
 

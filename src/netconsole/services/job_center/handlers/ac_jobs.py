@@ -227,8 +227,10 @@ def ac_ap_extension_save(context: JobContext) -> dict[str, object]:
     row = dict(context.params.get("row") or {})
     repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
     identity_shadow = _identity_shadow_payload(repository, [row], context.params)
-    result = legacy_tasks._ac_ap_extension_save(context.params, context.progress_callback, context.should_cancel)
-    return {**result, "identity_shadow": identity_shadow}
+    saved_row = repository.upsert_ap_extension_point(row)
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_saved")
+    context.check_cancelled()
+    return {"row": saved_row, "identity_shadow": identity_shadow}
 
 
 def _identity_shadow_payload(
