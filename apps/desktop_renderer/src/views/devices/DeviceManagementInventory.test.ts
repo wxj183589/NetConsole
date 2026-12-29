@@ -1855,17 +1855,90 @@ describe('mature inventory write authorization', () => {
   })
 
 
-  it('ordinary enrolled retirement uses its own capability and confirms historical identity', async () => {
+  it('refuses ordinary retirement when the runtime does not grant the exact transaction', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true })
+    m.retireSelection.mockReset()
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
-    const previous = await m.detail.mock.results[0].value
-    m.retire.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId,retired:true})
-    m.detail.mockResolvedValueOnce({...previous,addresses:{...previous.addresses,items:[...previous.addresses.items, {address_id:4,role:"BACKUP",address:device.backup_address}]}}).mockResolvedValueOnce({...previous,device:{...device,retired:true}})
     await clickText(wrapper, '退役'); await flushPromises()
     expect(m.confirm).toHaveBeenCalled()
-    expect(m.retire).toHaveBeenCalledWith('8',highId)
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(m.warning).toHaveBeenCalledWith('当前运行范围未授权退役')
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses the exact ordinary transaction for a single selected device and confirms readback', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true,
+      device_batch_retire_enabled: true })
+    m.list.mockResolvedValue(page([device], null))
+    m.retireSelection.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_ids: [highId], retired: true })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    const previous = await m.detail('8', highId)
+    m.detail.mockResolvedValueOnce({ ...previous, addresses: { ...previous.addresses, items: [
+      ...previous.addresses.items, { address_id: 4, role: 'BACKUP', address: device.backup_address },
+    ] } }).mockResolvedValueOnce({ ...previous, device: { ...device, retired: true } })
+
+    await clickText(wrapper, '退役'); await flushPromises()
+
+    expect(m.retireSelection).toHaveBeenCalledExactlyOnceWith('8', launch, [{
+      device_id: highId, name: device.name, kind: device.kind, org_id: '2',
+      primary_address: device.primary_address, backup_address: device.backup_address,
+    }])
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['selected device metadata changed or retired', '所选设备资料已变化，未退役。请刷新后核对。'],
+    ['current FIT-AP dependents must be explicitly selected', '所选 AC 仍有在役 FIT-AP，未退役。'],
+  ])('keeps selection after an exact retirement conflict (%s)', async (message, warning) => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true,
+      device_batch_retire_enabled: true })
+    const selected = { ...device, kind: message.startsWith('current FIT-AP') ? 'ac' : 'switch', backup_address: null }
+    m.list.mockResolvedValue({ ...page([], null), items: [selected] })
+    const previous = await m.detail('8', highId)
+    m.detail.mockReset().mockResolvedValue({ ...previous, device: selected })
+    m.retireSelection.mockReset().mockRejectedValue(new ApiRequestError(message, 409))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+
+    await clickText(wrapper, '退役'); await flushPromises()
+
+    expect(m.retireSelection).toHaveBeenCalledTimes(1)
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.detail).toHaveBeenCalledTimes(1)
+    expect(m.warning).toHaveBeenCalledWith(warning)
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('已选 1 台')
+    wrapper.unmount()
+  })
+
+  it('does not dispatch an ID-only retirement after exact permission is revoked during confirmation', async () => {
+    const enrollment = { ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true }
+    m.ready.mockResolvedValue({ ...enrollment, device_batch_retire_enabled: true })
+    m.list.mockResolvedValue({ ...page([], null), items: [{ ...device, backup_address: null }] })
+    m.retireSelection.mockReset()
+    m.confirm.mockImplementationOnce(async () => {
+      m.ready.mockResolvedValue(enrollment)
+      return true
+    })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await clickText(wrapper, '退役'); await flushPromises()
+    }
+
+    expect(m.confirm).toHaveBeenCalledTimes(2)
+    expect(m.retireSelection).not.toHaveBeenCalled()
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('已选 1 台')
     wrapper.unmount()
   })
 
