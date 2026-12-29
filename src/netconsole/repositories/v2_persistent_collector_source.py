@@ -17,6 +17,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _ac_resource_batch_origin_schema_ready, _optical_batch_origin_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
     _ground_switch_ac_round_schema_ready,
+    _mr_runtime_dispatch_origin_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL,
     _organization_retirement_triggers, _syslog_reporter_role_schema_present,
 )
@@ -113,6 +114,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ac_resource_batch_origins")
             if _optical_batch_origin_schema_ready(db):
                 expected.add("fit_ap_optical_batch_origins")
+            if _mr_runtime_dispatch_origin_schema_ready(db):
+                expected.add("mr_runtime_dispatch_origins")
             if _ground_switch_dispatch_origin_schema_ready(db):
                 expected.add("ground_switch_dispatch_origins")
             if _ground_switch_cycle_origin_schema_ready(db):

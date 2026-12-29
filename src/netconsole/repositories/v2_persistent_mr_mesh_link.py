@@ -115,7 +115,7 @@ def require_mr_device_dispatch_clear(site: _ReadOnlySite, *, source_id, generati
         _require_mr_device_dispatch_clear(db, source_id=source_id, generation_id=generation_id, device_id=device_id)
 
 
-def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission) -> None:
+def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission, *, record_origin=None) -> None:
     """Commit the one-use MR dispatch claim and start together before opening SSH."""
     _require_admission_identity(site, admission)
     if admission.operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
@@ -125,6 +125,8 @@ def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission) 
                                           generation_id=admission.generation_id, device_id=admission.device_id)
         _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
         _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
+        if record_origin is not None:
+            record_origin(db)
 
 
 _SWITCH_COLUMNS = ("session_id,sequence,ordinal,device_id,address_id,source_id,generation_id,received_ns,"
