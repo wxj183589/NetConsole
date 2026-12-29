@@ -17,8 +17,6 @@ CancelCallback = Callable[[], bool]
 _CONTENT_TEXT_BUDGET_BYTES = 48 * 1024
 _PAIR_TEXT_BUDGET_BYTES = 18 * 1024
 _PAIR_DIFF_BUDGET_BYTES = 8 * 1024
-_WIRELESS_ROWS_BUDGET_BYTES = 28 * 1024
-_WIRELESS_RAW_TEXT_BUDGET_BYTES = 16 * 1024
 
 
 class BackgroundTaskCancelled(JobCenterTaskCancelled):
@@ -112,10 +110,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _mesh_derived_rebuild(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_report_export":
         return _online_mr_report_export(params, progress_callback, should_cancel)
-    if job.task_type == "wireless_scan_history_refresh":
-        return _wireless_scan_history_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "wireless_scan_result_load":
-        return _wireless_scan_result_load(params, progress_callback, should_cancel)
     if job.task_type == "ac_devices_refresh":
         return _ac_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_delete_many":
@@ -233,67 +227,6 @@ def _write_background_text_artifact(params: dict[str, Any], subdir: str, prefix:
     path = cache_dir / f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def _wireless_scan_history_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.wireless_scan_repository import WirelessScanRepository
-
-    repository = WirelessScanRepository(Path(str(params.get("db_path") or "")))
-    runs = repository.list_runs(limit=max(1, min(int(params.get("limit") or 200), 500)))
-    rows: list[dict[str, Any]] = []
-    total = max(len(runs), 1)
-    for index, run in enumerate(runs, start=1):
-        _check_cancel(should_cancel)
-        results = repository.list_results(str(run.get("scan_id") or ""))
-        matched = [row for row in results if row.get("matched_trackside_ap")]
-        strongest = max(matched, key=lambda row: row.get("rssi_dbm") or -999, default={})
-        rows.append(
-            {
-                "run": run,
-                "band24_count": sum(1 for row in results if row.get("band") == "2.4G"),
-                "band5_count": sum(1 for row in results if row.get("band") == "5G"),
-                "strongest_ap": strongest.get("matched_ap_name") or "-",
-                "strongest_rssi": strongest.get("rssi_dbm") or "-",
-            }
-        )
-        if index == len(runs) or index % 20 == 0:
-            _emit(progress, "wireless_scan_history_refresh", index, total, f"正在加载扫描历史 {index}/{len(runs)}")
-    return {"rows": rows}
-
-
-def _wireless_scan_result_load(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.wireless_scan_repository import WirelessScanRepository
-    from netconsole.services.network_tools.wireless_scan_service import repository_row_to_display_row
-    from netconsole.utils.text_encoding import read_text_with_fallback
-
-    _emit(progress, "wireless_scan_result_load", 0, 2, "正在后台读取无线扫描结果")
-    _check_cancel(should_cancel)
-    repository = WirelessScanRepository(Path(str(params.get("db_path") or "")))
-    all_rows = repository.list_results(str(params.get("scan_id") or ""))
-    limit = max(1, min(int(params.get("limit") or 500), 2000))
-    all_display_rows = [repository_row_to_display_row(row) for row in all_rows[:limit]]
-    rows, rows_omitted = _bounded_json_items(
-        all_display_rows,
-        _WIRELESS_ROWS_BUDGET_BYTES,
-    )
-    raw_file = Path(str(params.get("raw_file") or ""))
-    full_raw_text = read_text_with_fallback(raw_file) if raw_file.is_file() else ""
-    raw_text, raw_text_truncated, raw_text_original_length = _limited_terminal_text(
-        full_raw_text,
-        int(params.get("raw_max_chars") or len(full_raw_text)),
-        max_json_bytes=_WIRELESS_RAW_TEXT_BUDGET_BYTES,
-    )
-    _emit(progress, "wireless_scan_result_load", 2, 2, "无线扫描结果加载完成")
-    return {
-        "rows": rows,
-        "total_items": len(all_rows),
-        "returned_items": len(rows),
-        "rows_omitted": rows_omitted,
-        "raw_text": raw_text,
-        "raw_text_truncated": raw_text_truncated,
-        "raw_text_original_length": raw_text_original_length,
-        "scan_id": str(params.get("scan_id") or ""),
-    }
 
 
 def _device_csv_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
