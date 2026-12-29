@@ -23,8 +23,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _trackside_interface_history_page(params, progress_callback, should_cancel)
     if job.task_type == "car_network_point_table_import":
         return _car_network_point_table_import(params, progress_callback, should_cancel)
-    if job.task_type == "car_network_point_table_load":
-        return _car_network_point_table_load(params, progress_callback, should_cancel)
     if job.task_type == "car_network_refresh_all":
         return _car_network_refresh_all(params, progress_callback, should_cancel)
     if job.task_type == "car_network_generate_point_table":
@@ -172,19 +170,6 @@ def _car_network_point_table_import(params: dict[str, Any], progress: ProgressCa
     nodes = store.load()
     _emit(progress, "car_network_point_table_import", 1, 1, "车内通信点表导入完成")
     return {"count": count, "nodes": [asdict(node) for node in nodes]}
-
-
-def _car_network_point_table_load(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.rail_transit.car_network_diagnostic import CarNetworkGlobalConfigStore, CarNetworkPointTableStore, merge_global_config
-
-    _emit(progress, "car_network_point_table_load", 0, 1, "正在加载车内通信点表")
-    _check_cancel(should_cancel)
-    site_name = str(params.get("site_name") or "")
-    paths = _path_resolver_from_params(params)
-    global_config = merge_global_config(CarNetworkGlobalConfigStore(paths, site_name).load())
-    nodes = CarNetworkPointTableStore(paths, site_name).load()
-    _emit(progress, "car_network_point_table_load", 1, 1, "车内通信点表加载完成")
-    return {"global_config": global_config, "nodes": [asdict(node) for node in nodes], "count": len(nodes)}
 
 
 def _car_network_refresh_all(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
