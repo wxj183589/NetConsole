@@ -627,6 +627,8 @@ def test_native_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
     output.write("#NETCONSOLE_META,type=device_template_csv,app_version=v1.4.3\r\n")
     writer = csv.writer(output, lineterminator="\r\n")
     writer.writerow(columns)
+    writer.writerow([])
+    writer.writerow([" "] * len(columns))
     writer.writerow(row)
     v1_csv = output.getvalue().encode("gb18030")
     before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
@@ -640,13 +642,20 @@ def test_native_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
         )
         assert uploaded.status_code == 200, uploaded.text
         converted = uploaded.json()["text"]
-        assert converted.splitlines()[2].startswith("V1 switch\tswitch\t192.0.2.71")
+        assert converted.splitlines()[-1].startswith("V1 switch\tswitch\t192.0.2.71")
         assert all(p.read_bytes() == raw for p, raw in before.items())
         payload = {"text": converted, "destination": destination}
         preview = client.post(path + "/preview", params=scope, headers=headers, json=payload).json()
         assert preview["errors"] == [] and preview["rows"][0]["name"] == "V1 switch"
+        assert preview["rows"][0]["line"] == 5
+        invalid = client.post(
+            path + "/preview", params=scope, headers=headers,
+            json=payload | {"text": converted.replace("192.0.2.71", "invalid IP")},
+        ).json()
+        assert invalid["errors"][0]["line"] == 5
         created = client.post(path, params=scope, headers=headers, json=payload | {"preview_digest": preview["preview_digest"]})
         assert created.status_code == 200, created.text
+        assert created.json()["rows"][0]["line"] == 5
         assert created.json()["rows"][0]["primary_address"] == "192.0.2.71"
         assert created.json()["rows"][0]["backup_address"] == "192.0.2.72"
     assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
