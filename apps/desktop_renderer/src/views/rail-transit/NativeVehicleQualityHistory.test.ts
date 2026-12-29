@@ -101,7 +101,7 @@ function mountPage() {
 }
 afterEach(() => vi.resetAllMocks())
 
-it('summarizes one verified page and replaces its statistics after cursor pagination', async () => {
+it('keeps full-window statistics stable across cursor pagination', async () => {
   api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => query.cursor
     ? page(query, [probe(query, { taskId: '61', outcome: 'REPLY', rtt: 33 })])
     : page(query, [
@@ -109,7 +109,7 @@ it('summarizes one verified page and replaces its statistics after cursor pagina
       probe(query, { taskId: '32', outcome: 'NO_REPLY', rtt: null, origin: 'MACHINE_RETURN' }),
       probe(query, { taskId: '33', outcome: 'NO_REPLY', rtt: null, assignment: 'AMBIGUOUS' }),
       probe(query, { taskId: '34', outcome: 'REPLY', rtt: 99, assignment: 'UNASSIGNED' }),
-    ], { received_utc: '2026-12-22T12:00:00.000Z', collection_id: '33', sequence: 0 }))
+    ], { received_utc: new Date(Date.parse(query.receivedFrom) + 1000).toISOString(), collection_id: '35', sequence: 0 }))
   const wrapper = mountPage()
   try {
     await flushPromises()
@@ -117,17 +117,19 @@ it('summarizes one verified page and replaces its statistics after cursor pagina
     await flushPromises()
     const summary = wrapper.get('[data-testid="quality-summary"]')
     expect(summary.findAll('tr').map(row => row.findAll('td').map(cell => cell.text()))).toEqual([
-      ['本机采集 · Source 5 · Generation 6', '1', '0', '0.0%', '1', '0.0 ms', '0.0 ms'],
-      ['其他电脑回传 · Source 5 · Generation 6', '1', '1', '100.0%', '0', '—', '—'],
+      ['本机采集 · Source 5 · Generation 6', '2', '2', '0', '0.0%', '2', '16.5 ms', '33.0 ms'],
+      ['其他电脑回传 · Source 5 · Generation 6', '1', '0', '1', '100.0%', '0', '—', '—'],
     ])
     expect(wrapper.text()).toContain('本页核验证据 4 条 · 归属冲突 1 条 · 未归属 1 条')
     expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.text()).toContain('完整窗口核验证据 5 条')
+    const summaryBefore = summary.text()
     await wrapper.get('.pages button:last-child').trigger('click')
     await flushPromises()
-    expect(api.history).toHaveBeenCalledTimes(2)
-    expect(api.history.mock.calls[1]?.[0].cursor).toEqual({ received_utc: '2026-12-22T12:00:00.000Z', collection_id: '33', sequence: 0 })
+    expect(api.history).toHaveBeenCalledTimes(3)
+    expect(api.history.mock.calls[1]?.[0].cursor).toEqual({ received_utc: new Date(Date.parse(api.history.mock.calls[0]![0].receivedFrom) + 1000).toISOString(), collection_id: '35', sequence: 0 })
     expect(wrapper.text()).toContain('第 2 页 · 本页核验证据 1 条')
-    expect(wrapper.get('[data-testid="quality-summary"]').text()).not.toContain('其他电脑回传')
+    expect(wrapper.get('[data-testid="quality-summary"]').text()).toBe(summaryBefore)
   } finally { wrapper.unmount() }
 })
 
@@ -144,7 +146,7 @@ it('uses Heartbeat reply outcomes and counts only its valid nonnegative RTT samp
     await flushPromises()
     expect(api.history.mock.calls[0]?.[0]).toMatchObject({ kind: 'HEARTBEAT', limit: 32 })
     expect(wrapper.get('[data-testid="quality-summary"]').findAll('tr')[0]?.findAll('td').map(cell => cell.text()))
-      .toEqual(['本机采集 · Source 5 · Generation 6', '2', '1', '50.0%', '1', '14.5 ms', '14.5 ms'])
+      .toEqual(['本机采集 · Source 5 · Generation 6', '2', '1', '1', '50.0%', '1', '14.5 ms', '14.5 ms'])
   } finally { wrapper.unmount() }
 })
 
@@ -170,5 +172,22 @@ it('invalidates stale pages and refuses a requested window longer than 31 days',
     await wrapper.get('form').trigger('submit')
     expect(wrapper.get('[role="alert"]').text()).toContain('不超过 31 天')
     expect(api.history).toHaveBeenCalledTimes(2)
+  } finally { wrapper.unmount() }
+})
+
+
+it('never publishes partial statistics when the continuation repeats', async () => {
+  api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => {
+    const sample = probe(query, { taskId: '31', outcome: 'REPLY', rtt: 1 })
+    return page(query, [sample], { received_utc: sample.received_utc, collection_id: '32', sequence: 0 })
+  })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.history).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[role="alert"]').text()).toContain('重复样本')
+    expect(wrapper.find('[data-testid="quality-summary"]').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })
