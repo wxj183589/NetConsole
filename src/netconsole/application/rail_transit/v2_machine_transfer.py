@@ -559,7 +559,7 @@ _AC_MESH_RETURN_FIELDS=("device_clock","local_ap_name","peer_name","peer_mac","l
 def _verified_return_ac_mesh(fact,payload,*,site_id,source_id,generation_id):
     from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget
     from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import parse_native_ac_mesh_rows,_MAX_RAW
-    from netconsole.services.ac.mesh_link_v2 import C08_MESH_V9
+    from netconsole.parsers.h3c.ac.mesh_link_parser import C08_MESH_V9
     receipt=fact["source_receipt"].encode("ascii")
     try:
         metadata=json.loads(receipt)
