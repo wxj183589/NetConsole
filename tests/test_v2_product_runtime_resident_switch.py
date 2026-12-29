@@ -157,7 +157,10 @@ def test_saved_switch_plan_activates_before_dispatch_and_revokes_on_exact_stop(s
     assert origin.closed_at_ns is not None and (origin.rounds_started, origin.rounds_completed) == (1, 1)
 
 
-@pytest.mark.parametrize("gap", ["close_proof", "cycle_scope", "last_round", "task_origin", "raw", "saved_static", "credential"])
+@pytest.mark.parametrize("gap", [
+    "close_proof", "cycle_scope", "last_round", "task_origin", "raw",
+    "lldp_fact_count", "port_facts", "saved_static", "credential",
+])
 def test_cold_launch_keeps_exact_intent_when_recovery_evidence_is_incomplete(
     saved_switch_runtime, cold_switch_launch, gap,
 ):
@@ -171,6 +174,14 @@ def test_cold_launch_keeps_exact_intent_when_recovery_evidence_is_incomplete(
             db.execute("UPDATE ground_switch_cycle_origins SET rounds_started=rounds_started+1")
         elif gap == "task_origin":
             db.execute("DELETE FROM ground_switch_dispatch_origins WHERE position=2")
+        elif gap == "lldp_fact_count":
+            assert db.execute("UPDATE collection_admissions SET fact_count=fact_count+1 WHERE operation='SWITCH_LLDP'").rowcount == 1
+    if gap in {"lldp_fact_count", "port_facts"}:
+        with closing(f.site._open("history", writable=True)) as db, db:
+            if gap == "lldp_fact_count":
+                assert db.execute("UPDATE collection_history_index SET fact_count=fact_count+1 WHERE operation='SWITCH_LLDP'").rowcount == 1
+            else:
+                assert db.execute("UPDATE switch_port_facts SET ports_json='[]'").rowcount == 1
     if gap == "saved_static":
         save_unattended_plan(f.site, plan | {"period_seconds": plan["period_seconds"] - 1}, plan_digest(plan))
     if gap == "raw":
@@ -188,7 +199,7 @@ def test_cold_launch_keeps_exact_intent_when_recovery_evidence_is_incomplete(
         assert cold.read_resident_plan_intent() == active and _events(cold) == initial
         assert _origin_progress(f.site) == old_origins
         assert len(guard.connections) == 2
-        revocable = gap in {"last_round", "saved_static", "credential"}
+        revocable = gap in {"last_round", "lldp_fact_count", "port_facts", "saved_static", "credential"}
         if revocable:
             stopped = _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
         else:

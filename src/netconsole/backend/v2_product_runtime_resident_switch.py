@@ -68,13 +68,12 @@ def require_resident_switch_completed(runtime, site, owner, *, activation_sha256
             raise PermissionError("resident switch recovery lacks a complete round of original observations")
         if is_unattended_switch_ac_plan(owner["plan"]):
             _require_resident_switch_ac_completed(site, origin, owner, activation_sha256)
-        if owner["plan"].get("mr_mesh_link"):
-            for dispatch, evidence in members:
-                read_history = (read_exact_switch_lldp_history if evidence.operation == "SWITCH_LLDP"
-                                else read_exact_switch_port_history)
-                observation = read_history(runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256)
-                if observation["captured_address"] != dispatch.address:
-                    raise PermissionError("resident switch observation differs from its original endpoint")
+        for dispatch, evidence in members:
+            read_history = (read_exact_switch_lldp_history if evidence.operation == "SWITCH_LLDP"
+                            else read_exact_switch_port_history)
+            observation = read_history(runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256)
+            if observation["captured_address"] != dispatch.address:
+                raise PermissionError("resident switch observation differs from its original endpoint")
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch recovery lacks original round evidence") from exc
     return origin.rounds_completed
