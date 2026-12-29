@@ -54,6 +54,7 @@ export interface IntegerUnattendedStatus {
   ground_syslog_terminal_recovery?: {
     run_id: IntegerWireId; session_id: IntegerWireId
     state: 'RETRY_AVAILABLE' | 'RECOVERED'; previous_drain: 'FINALIZATION_FAILED'
+    origin?: 'INDEPENDENT'
   }
   aggregate_reserved_owners?: IntegerUnattendedReservedOwner[]
   switch_cycle_operations?: IntegerUnattendedSwitchTarget['operation'][]
@@ -159,13 +160,16 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   const recovery = result.ground_syslog_terminal_recovery
   if (recovery !== undefined && (!recovery || !integerQuickPingIdText(recovery.run_id) || !integerQuickPingIdText(recovery.session_id)
     || recovery.previous_drain !== 'FINALIZATION_FAILED' || !result.owners.syslog.configured
+    || (recovery.origin !== undefined && recovery.origin !== 'INDEPENDENT')
     || result.cycle?.active || result.cycle?.local_stop_pending
     || UNATTENDED_OWNERS.some(name => name !== 'syslog' && result.owners[name].configured && result.owners[name].drain !== 'DRAINED')
     || !(recovery.state === 'RETRY_AVAILABLE' && result.state === 'DRAIN_FAILED' && result.owners.syslog.drain === 'FINALIZATION_FAILED'
-      || recovery.state === 'RECOVERED' && result.state === 'DRAINED' && groundSyslog?.state === 'ARCHIVED'
-        && integerQuickPingIdText(groundSyslog.run_id) === integerQuickPingIdText(recovery.run_id)
-        && integerQuickPingIdText(groundSyslog.session_id) === integerQuickPingIdText(recovery.session_id)))) {
-    throw new Error('本计划 Syslog 终态恢复证据未确认')
+      || recovery.state === 'RECOVERED' && result.state === 'DRAINED' && (recovery.origin === 'INDEPENDENT'
+        ? groundSyslog === undefined
+        : groundSyslog?.state === 'ARCHIVED'
+          && integerQuickPingIdText(groundSyslog.run_id) === integerQuickPingIdText(recovery.run_id)
+          && integerQuickPingIdText(groundSyslog.session_id) === integerQuickPingIdText(recovery.session_id))))) {
+    throw new Error('Syslog 终态恢复证据未确认')
   }
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
@@ -255,6 +259,7 @@ export function isExactGroundSyslogTerminalRecovery(previous: IntegerUnattendedS
     && current.state === 'DRAINED' && current.terminal_for_launch
     && String(previous.site_id) === String(current.site_id) && previous.launch_id === current.launch_id
     && before?.state === 'RETRY_AVAILABLE' && after?.state === 'RECOVERED'
+    && before.origin === after.origin
     && String(before.run_id) === String(after.run_id) && String(before.session_id) === String(after.session_id)
 }
 

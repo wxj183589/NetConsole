@@ -2984,7 +2984,7 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
                 lifecycle.close()
             except RuntimeError as error:
                 shutdown_error = str(error)
-        assert shutdown_error == ("Syslog owner drain remains unconfirmed" if fails_early or independent else None)
+        assert shutdown_error == ("Syslog owner drain remains unconfirmed" if fails_early else None)
 
     with open_catalog() as app, TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
@@ -3036,11 +3036,15 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
             if aggregate_recovery:
                 assert failed_stop.json()["state"] == "DRAIN_FAILED" and failed_stop.json()["terminal_for_launch"]
                 assert failed_stop.json()["owners"]["syslog"]["drain"] == "FINALIZATION_FAILED"
-                if fails_early or independent:
+                if fails_early:
                     assert "ground_syslog_terminal_recovery" not in failed_stop.json()
                 else:
                     retry_receipt = {"run_id": ground_run["run_id"], "session_id": ground_run["session_id"],
                                      "state": "RETRY_AVAILABLE", "previous_drain": "FINALIZATION_FAILED"}
+                    if independent:
+                        retry_receipt["origin"] = "INDEPENDENT"
+                        assert "ground_syslog_run" not in failed_stop.json()
+                    assert failed_stop.json()["ground_syslog_terminal_recovery"] == retry_receipt
                     assert client.post(retry_endpoint, params={**retry_scope, "session_id": str(int(ground_run["session_id"]) + 1)},
                                        headers=headers).status_code == 403
                     assert client.post(retry_endpoint, params={**retry_scope, "launch_id": "b" * 32}, headers=headers).status_code == 409
@@ -3090,22 +3094,18 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
             assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 200
             assert runtime_syslog_finalization_rows(leaf) == (rows, after)
             if aggregate_recovery:
-                if independent:
-                    refused = client.post(first_stop_endpoint, params=scope, headers=headers)
-                    assert refused.status_code == 503 and refused.json()["state"] == "DRAIN_FAILED"
-                    assert "ground_syslog_terminal_recovery" not in refused.json()
-                    assert app.state.probe_owned_shutdown() == "failed"
-                else:
-                    for aggregate in (client.get(aggregate_endpoint + "/status", params=scope, headers=headers),
-                                      client.post(first_stop_endpoint, params=scope, headers=headers)):
-                        assert aggregate.status_code == 200, aggregate.text
-                        assert aggregate.json()["state"] == "DRAINED" and aggregate.json()["terminal_for_launch"]
-                        assert not aggregate.json()["aggregate_start_available"]
-                        assert all(owner["drain"] == "DRAINED" for owner in aggregate.json()["owners"].values() if owner["configured"])
+                for aggregate in (client.get(aggregate_endpoint + "/status", params=scope, headers=headers),
+                                  client.post(first_stop_endpoint, params=scope, headers=headers)):
+                    assert aggregate.status_code == 200, aggregate.text
+                    assert aggregate.json()["state"] == "DRAINED" and aggregate.json()["terminal_for_launch"]
+                    assert not aggregate.json()["aggregate_start_available"]
+                    assert all(owner["drain"] == "DRAINED" for owner in aggregate.json()["owners"].values() if owner["configured"])
+                    if independent:
+                        assert "ground_syslog_run" not in aggregate.json()
+                    else:
                         assert aggregate.json()["ground_syslog_run"] == {**ground_run, "state": "ARCHIVED"}
-                        assert aggregate.json()["ground_syslog_terminal_recovery"] == {**retry_receipt, "state": "RECOVERED"}
-                    assert failed_stop.json()["ground_syslog_terminal_recovery"] == retry_receipt
-                    assert app.state.probe_owned_shutdown() == "closed"
+                    assert aggregate.json()["ground_syslog_terminal_recovery"] == {**retry_receipt, "state": "RECOVERED"}
+                assert app.state.probe_owned_shutdown() == "closed"
                 assert client.post(aggregate_endpoint + "/start", params=scope, headers=headers, json=selection).status_code == 409
                 assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 503
         assert list((leaf / "raw" / "syslog").glob("run-*")) == [run]

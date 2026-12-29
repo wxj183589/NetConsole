@@ -3352,12 +3352,12 @@ def open_v2_persistent_catalog(
         resident_uncertain_prior = None
         # (original application, original scope, exact archive confirmed).
         # Keep the initial terminal failure as the diagnostic record.
-        ground_syslog_terminal_recovery = None
+        syslog_terminal_recovery = None
         drain_observations: dict[str, str] = {}
         shutdown_error = "Collector owner exit remains unconfirmed"
 
         def terminal_result():
-            recovery = ground_syslog_terminal_recovery
+            recovery = syslog_terminal_recovery
             return "closed" if recovery is not None and recovery[2] else shutdown_result
 
         def drain_confirmed(probe):
@@ -3372,7 +3372,7 @@ def open_v2_persistent_catalog(
             """Shared terminal drain; never restart or release an unconfirmed owner."""
             nonlocal shutdown_result, shutdown_error
             nonlocal ground_syslog_archive_confirmed
-            nonlocal ground_syslog_terminal_recovery, aggregate_switch_cycle
+            nonlocal syslog_terminal_recovery, aggregate_switch_cycle
             if shutdown_result is not None:
                 return terminal_result()
             signal_failures = request_shutdown()
@@ -3392,16 +3392,16 @@ def open_v2_persistent_catalog(
 
             syslog_closed = False
             syslog_released = False
-            retryable_ground_syslog = None
+            retryable_syslog = None
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
                         syslog_closed = True
                     else:
-                        ground_run = (
-                            type(syslog_application) is ProductRuntimeSyslog
-                            and ground_syslog_scope == (syslog_application, syslog_application.current_scope)
+                        current_run = (
+                            syslog_application.current_scope if type(syslog_application) is ProductRuntimeSyslog else None
                         )
+                        ground_run = current_run is not None and ground_syslog_scope == (syslog_application, current_run)
                         try:
                             syslog_closed = syslog_application.stop() is True
                         except Exception:
@@ -3413,8 +3413,9 @@ def open_v2_persistent_catalog(
                             syslog_released = syslog_application.shutdown_resources_released
                         if ground_run and syslog_closed and syslog_released:
                             ground_syslog_archive_confirmed = ground_syslog_scope
-                        if ground_run and not syslog_closed and syslog_released and syslog_application.exact_finalization_retry_available:
-                            retryable_ground_syslog = (*ground_syslog_scope, False)
+                        if (current_run is not None and not syslog_closed and syslog_released
+                                and syslog_application.exact_finalization_retry_available):
+                            retryable_syslog = (syslog_application, current_run, False)
                 finally:
                     syslog_lock.release()
             heartbeat_closed = (drain_confirmed(heartbeat_owner.close) and not runtime_heartbeat_request.locked()
@@ -3520,7 +3521,7 @@ def open_v2_persistent_catalog(
                     unattended_cycles.retain_drained_result(result, pending_fault=SWITCH_ROUND_UNCONFIRMED, fault=fault)
                 aggregate_switch_cycle = None
                 unattended_cycles.confirm_local_stop()
-            ground_syslog_terminal_recovery = retryable_ground_syslog
+            syslog_terminal_recovery = retryable_syslog
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
 
@@ -3659,21 +3660,24 @@ def open_v2_persistent_catalog(
                 # Keep the launch terminal and retryable until that transition
                 # is confirmed by the journal.
                 result = "pending"
-            recovery = ground_syslog_terminal_recovery if result == "failed" else None
+            recovery = syslog_terminal_recovery if result == "failed" else None
             if recovery is not None and recovery[2]:
                 result = "closed"
             stopping = result is not None or quick_ping_stopping.is_set()
             observations = dict(drain_observations)
             recovery_receipt = None
             if recovery is not None:
-                _, run, recovered = recovery
+                application, run, recovered = recovery
+                ground_run = ground_syslog_scope == (application, run)
                 recovery_receipt = {"run_id": encode_id(run.run_id), "session_id": encode_id(run.session_id),
                                     "state": "RECOVERED" if recovered else "RETRY_AVAILABLE",
                                     "previous_drain": "FINALIZATION_FAILED"}
+                if not ground_run:
+                    recovery_receipt["origin"] = "INDEPENDENT"
                 if recovered:
                     observations["syslog"] = "DRAINED"
-                    ground_listener = {"run_id": encode_id(run.run_id), "session_id": encode_id(run.session_id),
-                                       "state": "ARCHIVED"}
+                    ground_listener = ({"run_id": encode_id(run.run_id), "session_id": encode_id(run.session_id),
+                                        "state": "ARCHIVED"} if ground_run else None)
             if not stopping and syslog_drain is not None:
                 observations["syslog"] = syslog_drain
             configured_count = sum(configured.values())
@@ -3804,7 +3808,7 @@ def open_v2_persistent_catalog(
         @app.post("/api/v2/integer/unattended/syslog-runs/{run_id}/stop")
         def stop_unattended_syslog_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str,session_id: str):
             nonlocal ground_syslog_archive_confirmed,ground_syslog_stop_requested
-            nonlocal ground_syslog_terminal_recovery
+            nonlocal syslog_terminal_recovery
             response.headers.update(_NO_STORE)
             if getattr(request.state,"desktop_session_authenticated",False) is not True:
                 raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -3859,9 +3863,11 @@ def open_v2_persistent_catalog(
                         drain = "DRAIN_PENDING"
                     else:
                         ground_syslog_archive_confirmed=ground_syslog_scope
-                        if (ground_syslog_terminal_recovery == (application, raw_scope, False)
-                                and confirm_resident_revoke_locked()):
-                            ground_syslog_terminal_recovery = (application, raw_scope, True)
+                if drain == "DRAINED" and syslog_terminal_recovery == (application, raw_scope, False):
+                    if confirm_resident_revoke_locked():
+                        syslog_terminal_recovery = (application, raw_scope, True)
+                    else:
+                        drain = "DRAIN_PENDING"
                 result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
                         "session_id":encode_id(session),"drain":drain,"archive_confirmed":drain=="DRAINED"}
             response.status_code=200 if drain=="DRAINED" else 202 if drain=="DRAIN_PENDING" else 503
