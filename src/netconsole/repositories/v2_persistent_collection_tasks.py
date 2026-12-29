@@ -978,7 +978,7 @@ def read_collection_task_summary(site: _ReadOnlySite, task_id: int) -> Collectio
     return None if status is None else replace(status, raw_receipt_sha256=None)
 
 
-def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHistoryItem) -> None:
+def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHistoryItem) -> str | None:
     """Check the persisted Tasks and session owner of one closed History row."""
     _require_collection_read_domains(site, "tasks")
     with site.transaction_guard(), closing(site._open("tasks")) as db:
@@ -987,7 +987,7 @@ def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHist
         task = db.execute(
             """SELECT ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,ca.role,
                s.task_id,s.source_id,s.generation_id,t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,
-               ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator
+               ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.error_code
                FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)
                JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
             (item.task_id,),
@@ -1000,12 +1000,13 @@ def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHist
         "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
         "UNCONFIRMED": "UNCONFIRMED",
     }.get(item.outcome)
-    if not site.active() or expected_state is None or task != (
+    if not site.active() or expected_state is None or task is None or task[:-1] != (
         item.session_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id, item.role,
         item.task_id, item.source_id, item.generation_id, expected_state, item.observed_at_ns, item.outcome,
         item.fact_count, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
     ):
         raise PermissionError("collection Raw Tasks/History terminal binding differs")
+    return task[-1]
 
 
 def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
@@ -1410,6 +1411,11 @@ def _is_confirmed_native_close(observed_at_ns, error_code):
     return bool(re.fullmatch(r"[1-9][0-9]{0,18}", confirmed_at)) and observed_at_ns <= int(confirmed_at) <= SQLITE_MAX_ID
 
 
+def _is_confirmed_failed_ac_raw(session_id, locator, fact_count, observed_at_ns, error_code):
+    return (fact_count is None and locator == f"ac_fit_ap_resources/session-{session_id}/1.raw"
+            and _is_confirmed_native_close(observed_at_ns, error_code))
+
+
 def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at_ns, error_code):
     return (fact_count is None and locator == f"config_snapshot/session-{session_id}/1.raw"
             and _is_confirmed_native_close(observed_at_ns, error_code))
@@ -1788,6 +1794,12 @@ def read_exact_persisted_task_raw_evidence(
     if item.outcome == "FAILED" and item.operation in _NATIVE_SWITCH_RAW_DOMAINS:
         _require_confirmed_failed_switch_raw(site, item, payload, receipt)
         return item, payload, receipt
+    if (item.operation, item.outcome) == ("AC_FIT_AP_RESOURCES", "FAILED"):
+        error_code = _require_raw_tasks_history_binding(site, item)
+        if (item.role not in _ROLES or item.raw_file_id == item.receipt_file_id or not _is_confirmed_failed_ac_raw(
+                item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, error_code)):
+            raise PermissionError("failed AC resource Raw requires the original native close confirmation")
+        return item, payload, receipt
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
         return item, payload, receipt
@@ -1940,6 +1952,8 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             failed_raw = (persisted, outcome) == ("FAILED", "FAILED") and (
                 op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
                 and _is_confirmed_failed_config_raw(sid, locator, facts, completed, error_code)
+                or op == "AC_FIT_AP_RESOURCES" and role in _ROLES and raw_file != receipt_file
+                and _is_confirmed_failed_ac_raw(sid, locator, facts, completed, error_code)
                 or op in _FINITE_MR_RAW_OPERATIONS and facts is None and role in _ROLES
                 and raw_file != receipt_file and locator == f"{op.lower()}/session-{sid}/1.raw"
                 and _is_confirmed_native_close(completed, error_code)

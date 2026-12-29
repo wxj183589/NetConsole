@@ -1285,6 +1285,10 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
         exact_history = scope | {"operation": "AC_FIT_AP_RESOURCES", "device_id": target["ac_id"],
             "address_id": target["address_id"], "role": target["role"], "task_id": str(task_id), "collection_id": str(session_id)}
+        task_history_path = "/api/v2/integer/tasks/history"
+        task_raw_path = f"{task_history_path}/{task_id}/raw"
+        task_history_scope = {"operation": "AC_FIT_AP_RESOURCES", "device_id": target["ac_id"],
+                              "address_id": target["address_id"], "role": target["role"]}
         try:
             assert scheduler.owns_parked_device(device_key, parked)
             assert scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
@@ -1296,6 +1300,14 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
             assert task.raw_receipt_sha256
             assert row["raw_receipt_sha256"] is None
             assert client.get(raw_path, params=scope, headers=headers).status_code == 403
+            task_raw_scope = {"session_id": str(session_id), "receipt_sha256": task.raw_receipt_sha256}
+            pending_page = client.get(task_history_path, params=scope | task_history_scope | {
+                "state": "DRAIN_UNCONFIRMED",
+            }, headers=headers)
+            assert pending_page.status_code == 200, pending_page.text
+            pending_task, = pending_page.json()["items"]
+            assert (int(pending_task["task_id"]), pending_task["raw_receipt_sha256"]) == (task_id, None)
+            assert client.get(task_raw_path, params=scope | task_raw_scope, headers=headers).status_code == 409
             assert client.post(path + "/batch/stop", params=batch_stop | {"batch_id": "0" * 32}, headers=headers).status_code == 409
             assert client.post(path + "/batch/stop", params=batch_stop, headers=headers).json() == pending | {
                 "site_id": scope["site_id"], "launch_id": scope["requested_launch_id"],
@@ -1393,6 +1405,29 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         failed_batch = client.get(status_path, params=original_scope | {"batch_id": batch_id}, headers=headers)
         assert failed_batch.json()["items"] == [closed_row | {"name": None, "reason": None}], failed_batch.text
         assert client.post(path + "/batch/stop", params=cold_scope | {"batch_id": batch_id}, headers=headers).status_code == 409
+        failed_scope = cold_scope | task_history_scope | {"state": "FAILED"}
+        failed_page = client.get(task_history_path, params=failed_scope, headers=headers)
+        assert failed_page.status_code == 200, failed_page.text
+        failed_task, = [row for row in failed_page.json()["items"] if int(row["task_id"]) == task_id]
+        assert int(failed_task["session_id"]) == session_id
+        failed_raw_scope = cold_scope | task_raw_scope
+        failed_raw = client.get(task_raw_path, params=failed_raw_scope, headers=headers)
+        assert (failed_task["raw_receipt_sha256"], failed_raw.status_code) == (task.raw_receipt_sha256, 200), failed_raw.text
+        assert failed_raw.content == original_raw.content
+        assert client.get(task_raw_path, params=failed_raw_scope | {"receipt_sha256": "0" * 64}, headers=headers).status_code == 409
+        assert client.get(task_raw_path, params=failed_raw_scope | {"session_id": str(session_id + 1)}, headers=headers).status_code == 409
+        with closing(site._open("tasks", writable=True)) as db, db:
+            proof, = db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone()
+            db.execute("UPDATE collection_admissions SET error_code='HOST_CLOSE_UNCONFIRMED' WHERE task_id=?", (task_id,))
+        try:
+            page = client.get(task_history_path, params=failed_scope, headers=headers)
+            assert page.status_code == 200, page.text
+            row, = [row for row in page.json()["items"] if int(row["task_id"]) == task_id]
+            assert row["raw_receipt_sha256"] is None
+            assert client.get(task_raw_path, params=failed_raw_scope, headers=headers).status_code == 409
+        finally:
+            with closing(site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (proof, task_id))
         for row in result["items"]:
             stored_task = client.get(f'/api/v2/integer/tasks/{row["task_id"]}', params=cold_scope, headers=headers)
             assert stored_task.status_code == 200, stored_task.text
