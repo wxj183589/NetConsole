@@ -14,7 +14,8 @@ from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,_MR_SWITCH_HISTORY_FACTS_DDL,
     _DEVICE_ENGINEERING_DDL,
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
-    _ground_switch_dispatch_origin_schema_ready,
+    _ground_switch_dispatch_origin_schema_ready, _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL,
+    _organization_retirement_triggers,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
@@ -64,10 +65,15 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         or db.execute("PRAGMA journal_mode").fetchone() != ("delete",)
         or db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
         or db.execute("PRAGMA foreign_key_check").fetchone() is not None
-        or db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view') LIMIT 1").fetchone()
+        or db.execute("SELECT 1 FROM sqlite_schema WHERE type='view' LIMIT 1").fetchone()
     ):
         raise ValueError("collector source registration requires a verified closed V2 store")
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    expected_triggers = (
+        dict(_organization_retirement_triggers()) if domain == "static" and "organization_retirements" in tables else {}
+    )
+    if dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'")) != expected_triggers:
+        raise ValueError("collector source registration requires verified native V2 store triggers")
     optional = {}
     if domain == "history":
         optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL,
@@ -76,11 +82,13 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         optional = {
             "heartbeat_current": _HEARTBEAT_CURRENT_DDL,
             "mr_mesh_link_current": _MR_MESH_LINK_CURRENT_DDL,
+            "fit_ap_optical_current_periods": _FIT_AP_OPTICAL_PERIOD_DDL,
         }
     elif domain=="static":
         optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL,
                   "device_engineering_attributes":_DEVICE_ENGINEERING_DDL,
-                  "device_replacements": DEVICE_REPLACEMENTS_DDL}
+                  "device_replacements": DEVICE_REPLACEMENTS_DDL,
+                  "fit_ap_assignment_periods": _FIT_AP_ASSIGNMENT_PERIOD_DDL}
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         from netconsole.repositories.v2_persistent_unattended_plan import _AC_TARGETS_DDL, _MESH_TARGETS_DDL

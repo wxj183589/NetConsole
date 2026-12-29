@@ -41,7 +41,9 @@ def _projections(records):
             +_STATIC_UNATTENDED_PLAN_PROJECTIONS+_STATIC_UNATTENDED_MESH_PROJECTION+_STATIC_UNATTENDED_AC_PROJECTION
             +foundation._STATIC_ENGINEERING_PROJECTIONS
             +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS+DEVICE_REPLACEMENT_PROJECTIONS
-            +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS if "device_replacements" in records or _AC_PLAN_TABLE in records else ()))
+            +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
+            +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
+              if {"device_replacements", _AC_PLAN_TABLE, "fit_ap_assignment_periods"} & records.keys() else ()))
 
 
 def _row_key(table,row,columns):
@@ -51,6 +53,8 @@ def _row_key(table,row,columns):
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
+    if previous.records.get("fit_ap_assignment_periods") != following.records.get("fit_ap_assignment_periods"):
+        raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
     previous_tables,following_tables=set(previous.records),set(following.records)
     assignment_tables={"vehicle_device_address_assignments"}
     new_plan_extension = (_PLAN_TABLES.isdisjoint(previous_tables) and (

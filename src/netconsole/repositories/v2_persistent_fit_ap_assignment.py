@@ -1,6 +1,9 @@
 """Explicit association changes for existing native AP and AC identities."""
 from contextlib import closing
 from netconsole.core.v2_integer_identity import require_id,encode_id
+from netconsole.repositories.v2_integer_foundation import (
+    _FIT_AP_ASSIGNMENT_PERIOD_DDL, _fit_ap_assignment_schema_present, read_fit_ap_assignment_periods,
+)
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 
 
@@ -26,6 +29,14 @@ def replace_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac_
             (ac_id, ap_id, expected_ac_id),
         ).rowcount != 1:
             raise BatchScopeChanged("registered FIT-AP controller changed or is missing")
+        if not _fit_ap_assignment_schema_present(db):
+            db.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
+        period = require_id(read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) + 1)
+        db.execute(
+            """INSERT INTO fit_ap_assignment_periods(fit_ap_id,assignment_period) VALUES (?,?)
+               ON CONFLICT(fit_ap_id) DO UPDATE SET assignment_period=excluded.assignment_period""",
+            (ap_id, period),
+        )
     return ac_id
 
 

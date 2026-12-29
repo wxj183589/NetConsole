@@ -17,7 +17,7 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION,
     _ac_plan_schema_present, _unattended_schema_present, _read_plan,
 )
-from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA
+from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA
 from netconsole.repositories.v2_integer_foundation import (
     _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS,
     _STATIC_ENGINEERING_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
@@ -26,6 +26,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _STATIC_EXPORT_BYTES,
     _STATIC_EXPORT_LIMIT,
     _STATIC_EXPORT_PROJECTIONS,
+    _STATIC_FIT_AP_ASSIGNMENT_PROJECTION, _fit_ap_assignment_schema_present,
     _STATIC_RAIL_PROJECTIONS,
     _STATIC_SITE_PROJECTIONS,
     _SCHEMA_VERSION,
@@ -118,7 +119,8 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             if include_vehicle_assignments:
                 _verify_vehicle_assignment_schema(connection)
             include_replacements = replacement_schema_present(connection)
-            include_engineering_reasons = (include_replacements or include_unattended_ac) and connection.execute(
+            include_fit_ap_assignment = _fit_ap_assignment_schema_present(connection)
+            include_engineering_reasons = (include_replacements or include_unattended_ac or include_fit_ap_assignment) and connection.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'"
             ).fetchone() is not None
             if include_engineering_reasons:
@@ -136,6 +138,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS if include_vehicle_assignments else ())
                 + (_STATIC_ENGINEERING_REASON_PROJECTIONS if include_engineering_reasons else ())
                 + (DEVICE_REPLACEMENT_PROJECTIONS if include_replacements else ())
+                + (_STATIC_FIT_AP_ASSIGNMENT_PROJECTION if include_fit_ap_assignment else ())
             )
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
@@ -171,7 +174,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    append(str(AC_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_ac else 12 if include_replacements else 10 if include_unattended_mesh else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
+    append(str(FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA if include_fit_ap_assignment else AC_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_ac else 12 if include_replacements else 10 if include_unattended_mesh else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
     append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))
     append(b"}")

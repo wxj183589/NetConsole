@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { normalizeStaticImportResult, runStaticCatalogImport, validateStaticImportPreview } from './persistent-catalog-import-action.mjs'
+import { normalizeStaticImportResult, runSelectedStaticImport, runStaticCatalogImport, validateStaticImportPreview } from './persistent-catalog-import-action.mjs'
 
 const summary = {
   site_id: '9007199254740993', display_name: '合成新线路', filename: 'NetConsole V2.json', snapshot_schema: 4,
@@ -63,7 +63,6 @@ test('does not promote an untyped child result into a successful import', async 
 })
 
 test('ordinary chooser preview requires exact confirmation and current session; sends only one-use token', async () => {
-  const { runSelectedStaticImport } = await import('./persistent-catalog-import-action.mjs')
   const calls = []
   const path = 'D:\\Downloads\\Static.json'
   const previewId = 'b'.repeat(32)
@@ -142,4 +141,26 @@ test('schema-13 Static preview reports exact AC resource counts and prior extens
     {...preview, snapshot_schema:12}]) {
     assert.throws(() => validateStaticImportPreview(bad, summary.site_id))
   }
+})
+
+test('schema-14 Static preview validates assignment periods before confirmed selected import', async () => {
+  const previewId = 'b'.repeat(32)
+  const preview = { ...summary, snapshot_schema: 14, fit_ap_assignment_periods: 1,
+    device_metadata: 1, organization_retirements: 1 }
+  const withPlan = { ...preview, unattended_plan_options: 1, unattended_plan_targets: 0,
+    unattended_plan_ac_targets: 1 }
+  assert.deepEqual(validateStaticImportPreview(withPlan, summary.site_id), withPlan)
+  const { fit_ap_assignment_periods, ...missing } = preview
+  for (const bad of [missing, { ...preview, fit_ap_assignment_periods: 0 },
+    { ...preview, fit_ap_assignment_periods: preview.fit_ap_ac + 1 },
+    { ...preview, unattended_plan_ac_targets: 0 }]) {
+    assert.throws(() => validateStaticImportPreview(bad, summary.site_id), /Invalid/)
+  }
+  assert.equal(await runSelectedStaticImport({
+    owned: { siteChoices: ['1'], previewSelectedStatic: async () => ({ previewId, preview }),
+      importSelectedStatic: async id => { assert.equal(id, previewId); return 'imported' } },
+    choose: async () => ({ canceled: false, filePaths: ['C:\\Fixture\\Static.json'] }),
+    isCurrent: () => true,
+    confirm: async value => { assert.deepEqual(value, preview); return true },
+  }), 'imported')
 })

@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -1429,7 +1430,7 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         identity=path.stat().st_ino.to_bytes(16,"little").hex()
         yield SimpleNamespace(canonical_root=path,volume_id=owner.static_receipt.root_volume_id,
                               file_id=identity,api=admitted.Native(),acl=admitted.Acl())
-    for module in (creation,controls,primary_anchor,writer,local_source):
+    for module in (creation,controls,primary_anchor,writer,local_source,resident_plan):
         monkeypatch.setattr(module,"_protected_profile",profile)
     monkeypatch.setattr(creation,"_create_native_directory",lambda path,owner:path.mkdir())
     monkeypatch.setattr(creation,"_write_marker_handle",lambda path,data:path.write_bytes(data))
@@ -1458,7 +1459,10 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         duplicate=client.post(path,params=params,headers=headers,json={"display_name":"New line","confirmed":True})
         assert duplicate.status_code==400
         from netconsole.application.rail_transit import v2_static_catalog_selected as selected_files
+        from netconsole.application.rail_transit import v2_static_catalog_publish as static_publish
         from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
+        from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+        from netconsole.repositories.v2_static_catalog_export import export_static_catalog
         from io import StringIO
         source_root=admitted.root.parent/"source-static"
         source_root.mkdir()
@@ -1476,20 +1480,27 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         source.register_port(device,"GE1/0/1")
         ac=source.save_device("AC",kind="ac",org_id=station,primary_address="192.0.2.23")
         fit=source.save_device("AP",kind="fit_ap",org_id=station)
+        fit_address=source.register_management_address(fit,"PRIMARY","192.0.2.24")
+        replacement=source.save_device("New AC",kind="ac",org_id=station,primary_address="192.0.2.25")
         source.enroll_fit_ap(fit,ac)
+        replace_fit_ap_controller(source,fit,"AP",station,replacement,"New AC",station,"192.0.2.25",None,expected_ac_id=ac)
         source.retire_unused_organization(blank,expected_name="Unused",expected_kind="other",expected_parent_id=line)
         with closing(source._open("static",writable=True)) as db,db:
             db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(device,"Vendor","Model","Serial","USER_CONFIRMED",101))
-        incoming=writer._static_snapshot(foundation.PersistentIntegerSite(source_root,20))
-        assert json.loads(incoming)["schema"]==6
+        export_scope=repo_catalog._ReadOnlySite(source.directory,20,Event())
+        incoming=export_static_catalog(export_scope,site_id=20)
+        assert json.loads(incoming)["schema"]==14
         download=admitted.root.parent/"Downloads";download.mkdir()
-        incoming_path=download/"site-import.json";incoming_path.write_bytes(incoming)
+        incoming_path=download/"site-import.json"
         @contextmanager
         def file_parent(path):
             assert path==incoming_path.parent
             yield SimpleNamespace(canonical_root=path,volume_id=owner.static_receipt.root_volume_id,
                 file_id=path.stat().st_ino.to_bytes(16,"little").hex(),api=admitted.Native(),acl=admitted.Acl())
         monkeypatch.setattr(selected_files,"pin_selected_windows_directory",file_parent)
+        monkeypatch.setattr(static_publish,"_rename_no_replace",bootstrap._rename_no_replace)
+        with file_parent(download) as parent:
+            static_publish.publish_static_catalog_export(parent,incoming_path.name,incoming,site_id=20)
         actions=_SelectedStaticActions(operator=operator,receipt=owner.static_receipt,capture=lambda:incoming,
             verify_owner=lambda:True,runtime=owner)
         def action(command,**fields):
@@ -1498,7 +1509,8 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
             assert actions.command(message,site_id=8,launch_id=owner.launch_id,output=output)
             return json.loads(output.getvalue())
         preview=action("preview-selected-static",path=str(incoming_path))
-        assert preview["status"]=="preview" and preview["preview"]["snapshot_schema"]==6
+        assert preview["status"]=="preview" and preview["preview"]["snapshot_schema"]==14
+        assert preview["preview"]["fit_ap_assignment_periods"]==1
         assert preview["preview"]["device_metadata"]==1 and preview["preview"]["organization_retirements"]==1
         assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="imported"
         assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="failed"
@@ -1585,11 +1597,84 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         with reopened.hold_site() as (site,_,__):
             with closing(site._open("static")) as db:
                 assert db.execute("SELECT display_name,line_org_id FROM site_profile").fetchone()==(name,1)
-                assert db.execute("SELECT count(*) FROM devices").fetchone()==((3,) if key==20 else (0,))
+                assert db.execute("SELECT count(*) FROM devices").fetchone()==((4,) if key==20 else (0,))
             for domain in ("dynamic","tasks","history"):
                 with closing(site._open(domain)): pass
         assert all((admitted.root/str(key)/layer).is_dir() for layer in ("raw","facts","archive","derived"))
         assert json.loads((operator/f"site-create-pending-{key}.json").read_bytes())["state"]=="COMMITTED"
+        if key==20:
+            _assert_imported_fit_ap_first_collection(admitted,monkeypatch,reopened,fit,fit_address,replacement)
+
+
+def _assert_imported_fit_ap_first_collection(admitted, monkeypatch, owner, fit, address, controller):
+    from netconsole.application.rail_transit import v2_persistent_fit_ap as fit_ap
+    from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
+    from netconsole.backend import v2_product_fit_ap_optical_approval as native_optical
+    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
+    def write_marker(path, data):
+        path.write_bytes(data)
+
+    for module in (native_optical, optical):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", runtime.pin_persistent_windows_root)
+    monkeypatch.setattr(runtime, "_write_marker_handle", write_marker)
+    monkeypatch.setattr(local_source, "_write_marker_handle", write_marker)
+    monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(fit_ap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = optical._publish_approved_empty_pair
+    monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=write_marker,
+    ))
+
+    def send(command, **_kwargs):
+        assert command == "display transceiver diagnosis interface"
+        return (
+            "GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+            "Current diagnostic parameters:\r\n"
+            "Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+            "43       3.31       6.10     -7.55         -6.09\r\n"
+        )
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, **_kwargs):
+        assert slot.target.approved_address == "192.0.2.24"
+        assert credential_provider(slot.target).target == slot.target
+        yield SimpleNamespace(host=slot.target.approved_address, send_command_timing=send)
+
+    monkeypatch.setattr(native_optical, "open_native_fit_ap_ssh_session", open_session)
+    owner.register_local_source(fit, address)
+    budget = ResourceBudget()
+    coordinator = ProductRuntimeOpticalCoordinator(
+        owner, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    request_id, token = "c" * 32, "a" * 32
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    params = {"site_id": "20", "requested_launch_id": owner.launch_id,
+              "fit_ap_id": str(fit), "address_id": str(address)}
+    headers = {"x-netconsole-session": token}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=token, launch_id=owner.launch_id, runtime_admission=owner,
+        live_static_enrollment=owner.live_static_enrollment, runtime_finite_owners={"FIT_AP_OPTICAL": coordinator},
+    ) as app, TestClient(app) as client:
+        empty = client.get(path, params=params, headers=headers)
+        assert empty.status_code == 200 and empty.json()["items"] == [], empty.text
+        prepared = coordinator.prepare(fit, address, request_id)
+        coordinator.provide(request_id, prepared, 22, "fixture", "fixture")
+        capture = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": request_id})
+        assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
+        current = client.get(path, params=params, headers=headers)
+        assert current.status_code == 200, current.text
+        row, = current.json()["items"]
+        assert row["ac_id"] == controller and row["rx_dbm"] == -7.55
+    with owner.hold_site() as (site, _, __):
+        history = read_collection_history_task(site, int(capture.json()["task_id"]))
+    raw = (admitted.root / "20" / "raw" / history.raw_locator).with_suffix(".receipt").read_bytes()
+    receipt = json.loads(raw)
+    assert (receipt["schema"], receipt["assignment_period"]) == (2, 1)
+    assert sha256(raw).hexdigest() == history.raw_receipt_sha256
 
 
 def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history(admitted,monkeypatch):
