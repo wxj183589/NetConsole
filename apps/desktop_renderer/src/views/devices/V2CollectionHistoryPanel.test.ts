@@ -215,7 +215,7 @@ it('uses device-wide persisted switch history without depending on a current Sta
   wrapper.unmount()
 })
 
-it('retains verified switch Raw and cursor when the next persisted page fails', async () => {
+it.each(['refresh', 'next'] as const)('retains verified switch Raw and cursor when a persisted %s fails', async action => {
   const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true, addressRole: 'PRIMARY' as const }
   const first = {
     task_id: '49', session_id: '50', operation: target.operation, state: 'COMPLETED' as const,
@@ -227,14 +227,17 @@ it('retains verified switch Raw and cursor when the next persisted page fails', 
     items: [first], next_cursor: '45', unknown_time_count: 0 })
     .mockRejectedValueOnce(new Error('temporary page failure'))
     .mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
-      items: [second], next_cursor: null, unknown_time_count: 0 })
+      items: [second], next_cursor: '43', unknown_time_count: 0 })
   mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified switch raw'))
   const wrapper = mount(Panel, { props: target })
   try {
     await wrapper.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
     await wrapper.find('tbody tr').findAll('button')[0]!.trigger('click'); await flushPromises()
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified switch raw')
-    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
+    const actionButton = action === 'refresh' ? 'switch-port-history-selected' : 'switch-port-history-next'
+    await wrapper.get(`[data-testid="${actionButton}"]`).trigger('click'); await flushPromises()
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: action === 'refresh' ? null : '45' })
+    expect(wrapper.get('[role="alert"]').text()).toContain('temporary page failure')
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified switch raw')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
     expect(wrapper.get('[data-testid="switch-port-history-next"]').attributes('disabled')).toBeUndefined()
@@ -242,6 +245,13 @@ it('retains verified switch Raw and cursor when the next persisted page fails', 
     expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '45', target: { deviceId: target.deviceId, addressId: target.addressId } })
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
     expect(wrapper.text()).toContain('47')
+    expect(wrapper.find('[data-testid="switch-port-history-next"]').exists()).toBe(true)
+    persistedTaskHistoryMock.mockRejectedValueOnce(new Error('all-address history unavailable'))
+    await wrapper.get('[data-testid="switch-port-history-all"]').trigger('click'); await flushPromises()
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]?.target).toEqual({ deviceId: target.deviceId })
+    expect(wrapper.get('[role="alert"]').text()).toContain('all-address history unavailable')
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="switch-port-history-next"]').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })
 
