@@ -1320,24 +1320,34 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
         assert f.coordinator.shutdown_drained is bool(recover)
 
 
-def test_single_optical_recovery_requires_original_private_dispatch_and_closed_native_handle(ordinary,monkeypatch):
+@pytest.mark.parametrize("close_index_failure", [None, "locked", "lost_ack"])
+def test_single_optical_recovery_requires_original_private_dispatch_and_closed_native_handle(
+    ordinary, monkeypatch, close_index_failure,
+):
+    from sqlite3 import OperationalError, connect
+
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
     f=ordinary
     closed=Event()
+    close_failure = Event()
     original=fixed.open_native_fit_ap_ssh_session
     @contextmanager
     def close_unconfirmed(slot,**kwargs):
         with original(slot,**kwargs) as session:yield session
-        raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",closed.is_set)
+        if close_failure.is_set():
+            raise HostFitApSshCloseUnconfirmed("synthetic native close not confirmed",closed.is_set)
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",close_unconfirmed)
     def prepare(dispatch):
         return f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":dispatch,
                           "site_id":str(f.site.site_id),"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
-    dispatch="c"*32
-    prepared=prepare(dispatch)
-    assert prepared["status"]=="prepared"
-    assert f.private({"command":"provide-fit-ap-credential","request_id":dispatch,"scope":prepared["scope"],
-                     "port":22,"username":"fixture","password":"synthetic-secret"})["status"]=="accepted"
+    def authorize(dispatch):
+        prepared = prepare(dispatch)
+        assert prepared["status"] == "prepared"
+        assert f.private({"command":"provide-fit-ap-credential","request_id":dispatch,"scope":prepared["scope"],
+                         "port":22,"username":"fixture","password":"synthetic-secret"})["status"] == "accepted"
+
     with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
         app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
         view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
@@ -1345,20 +1355,82 @@ def test_single_optical_recovery_requires_original_private_dispatch_and_closed_n
         query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
         path="/api/v2/integer/catalog/fit-ap-optical"
+        task_view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("tasks", "history"))
+        finish = fixed.finish_collection_task
+        failures = []
+
+        def write_close_index(site, exact_admission, **kwargs):
+            assert exact_admission == admission and kwargs["outcome"] == "DRAIN_UNCONFIRMED"
+            failures.append(kwargs["observed_at_ns"])
+            if close_index_failure == "lost_ack":
+                finish(site, exact_admission, **kwargs)
+            raise OperationalError("database is locked")
+
         with TestClient(app) as client:
-            assert client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).status_code==503
+            previous = "b" * 32
+            authorize(previous)
+            assert client.post(path + "/collect", params=query, headers=headers | {
+                "x-netconsole-optical-request": previous,
+            }).status_code == 200
+            with closing(f.site._open("dynamic")) as db:
+                current = db.execute("SELECT * FROM fit_ap_optical_current").fetchall()
+            assert current
+            f.calls.clear()
+
+            close_failure.set()
+            dispatch = "c" * 32
+            authorize(dispatch)
+            owner = f.coordinator.batch_owner_token(dispatch)
+            admission = owner._runtime_binding.admission
+            exact_headers = headers | {"x-netconsole-optical-request": dispatch}
+            with monkeypatch.context() as write:
+                if close_index_failure is not None:
+                    write.setattr(fixed, "finish_collection_task", write_close_index)
+                assert client.post(path + "/collect", params=query, headers=exact_headers).status_code == 503
             assert scheduler.budget_snapshot()["parked_native_slots"]==1
             assert client.post(path+"/recover",params=query,headers=headers).status_code==403
             assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":"f"*32}).status_code==403
-            assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="unconfirmed"
+            assert client.post(path + "/recover", params=query, headers=exact_headers).json()["status"] == "unconfirmed"
+            index = tasks.read_collection_history_task(task_view, admission.task_id)
+            expected_state = "RUNNING" if close_index_failure == "locked" else "DRAIN_UNCONFIRMED"
+            assert tasks.read_collection_task(task_view, admission.task_id).state == expected_state
+            assert (index is None) == (close_index_failure == "locked")
             with closing(f.site._open("dynamic")) as db:
-                assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+                assert db.execute("SELECT * FROM fit_ap_optical_current").fetchall() == current
             closed.set()
-            assert client.post(path+"/recover",params=query,headers=headers|{"x-netconsole-optical-request":dispatch}).json()["status"]=="drained"
+            raw_path = f.site.directory / "raw" / "fit_ap_optical" / f"session-{admission.session_id}" / "1.raw"
+            if close_index_failure == "locked":
+                with closing(connect(f.site.directory / "tasks.sqlite3", timeout=0)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    assert client.post(path + "/recover", params=query, headers=exact_headers).json()["status"] == "unconfirmed"
+                    assert scheduler.budget_snapshot()["parked_native_slots"] == 1
+                    blocker.rollback()
+                raw_path.write_bytes(f.payload + b"changed")
+                try:
+                    assert client.post(path + "/recover", params=query, headers=exact_headers).json()["status"] == "unconfirmed"
+                    assert scheduler.budget_snapshot()["parked_native_slots"] == 1
+                    assert tasks.read_collection_history_task(task_view, admission.task_id) is None
+                finally:
+                    raw_path.write_bytes(f.payload)
+            result = client.post(path + "/recover", params=query, headers=exact_headers)
+            assert result.status_code == 200 and result.json()["status"] == "drained", result.text
+            assert client.post(path + "/recover", params=query, headers=exact_headers).json() == result.json()
+            item, raw, _ = tasks.read_collection_raw_evidence(task_view, admission.task_id)
+            assert (item.session_id, item.device_id, item.address_id, item.role, item.outcome, item.fact_count) == (
+                admission.session_id, admission.device_id, admission.address_id, admission.role, "FAILED", None,
+            )
+            assert raw == f.payload
+            if close_index_failure is not None:
+                assert failures == [item.observed_at_ns]
+            with closing(f.site._open("dynamic")) as db:
+                assert db.execute("SELECT * FROM fit_ap_optical_current").fetchall() == current
             assert f.calls==["display transceiver diagnosis interface","closed"]
             assert scheduler.budget_snapshot()["parked_native_slots"]==0
+            assert prepare("e" * 32)["status"] == "prepared"
+            successor = f.coordinator.batch_owner_token("e" * 32)._runtime_binding.admission
+            assert client.post(path + "/recover", params=query, headers=exact_headers).json() == result.json()
+            assert tasks.read_collection_task(task_view, successor.task_id).state == "ADMITTED"
         assert f.runtime.collector_guard_drained
-        assert prepare("e"*32)["status"]=="prepared"
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
 

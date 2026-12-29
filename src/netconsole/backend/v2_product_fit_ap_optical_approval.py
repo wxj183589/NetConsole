@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from threading import Event, Lock
@@ -17,10 +17,11 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap import (
-    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval,
+    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval, _MAX_OPTICAL_BYTES,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
     ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred,
+    _RECEIPT_LIMIT, _pin_fit_ap_optical_folder, _verify_fit_ap_optical_receipt,
     analyze_captured_fit_ap_optical, capture_native_fit_ap_optical,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -35,7 +36,9 @@ from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatal
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, finish_collection_task, read_failed_optical_raw_binding, transition_collection_task,
+    CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, confirm_collection_drain,
+    finish_collection_task, read_collection_history_task, read_collection_task,
+    read_failed_optical_raw_binding, transition_collection_task,
 )
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
@@ -153,6 +156,7 @@ class ProductFitApOpticalOwner:
         self._drain_site = None
         self._drain_admission = None
         self._drain_index_ids = None
+        self._drain_expected = None
         self._drain_readback = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
@@ -214,13 +218,10 @@ class ProductFitApOpticalOwner:
             if not self._close_unconfirmed:
                 return self._stop.is_set()
             if (not callable(self._drain_probe) or self._drain_stack is None or self._drain_site is None
-                or self._drain_admission is None or not self._drain_site.active()):
+                or self._drain_admission is None or self._drain_expected is None or not self._drain_site.active()):
                 return False
             if not self._drain_probe():
                 return False
-            from netconsole.repositories.v2_persistent_collection_tasks import (
-                confirm_collection_drain, read_collection_task, read_collection_history_task,
-            )
             with self._hold_grant(self._selection,self._receipt,self._grant.launch) as grant, ExitStack() as held:
                 if grant != self._grant:
                     return False
@@ -230,17 +231,35 @@ class ProductFitApOpticalOwner:
                 if (root.volume_id,root.file_id)!=(enrollment.approved_root_volume_id,enrollment.approved_root_file_id):
                     return False
                 pin_collection_indexes(root,site,held,forbidden_ids=grant.data_ids,expected=self._drain_index_ids)
-                admission=self._drain_admission
-                confirm_collection_drain(site,admission,confirmed_at_ns=time_ns())
-                task=read_collection_task(site,admission.task_id)
-                history=read_collection_history_task(site,admission.task_id)
-                if task is None or history is None or (task.state,task.outcome,history.outcome,history.session_id) != (
-                    "FAILED","FAILED","FAILED",admission.session_id):
-                    return False
-                if self._drain_readback is not None:
-                    verified=read_exact_finite_collection(root,site,held,proof=self._drain_readback,forbidden_ids=grant.data_ids)
-                    if verified.task!=task or verified.item!=history:
+                admission = self._drain_admission
+                expected = self._drain_expected
+                failed = replace(expected, outcome="FAILED")
+                task_scope = (admission.task_id, admission.session_id, admission.operation)
+                with site.transaction_guard():
+                    history = read_collection_history_task(site, admission.task_id)
+                    if history is None:
+                        if read_collection_task(site, admission.task_id) != CollectionTaskStatus(
+                            *task_scope, "RUNNING", None, None, None,
+                        ):
+                            return False
+                        self._verify_drain_raw(root, site, grant.slot, held)
+                        self._write_close_index(site)
+                    elif history not in (expected, failed):
                         return False
+                    elif self._drain_readback is not None:
+                        self._verify_drain_raw(root, site, grant.slot, held)
+                    confirm_collection_drain(site, admission, confirmed_at_ns=time_ns())
+                    task = read_collection_task(site, admission.task_id)
+                    if task != CollectionTaskStatus(
+                        *task_scope, "FAILED", "FAILED", None, expected.observed_at_ns, expected.raw_receipt_sha256,
+                    ) or read_collection_history_task(site, admission.task_id) != failed:
+                        return False
+                    if self._drain_readback is not None:
+                        verified = read_exact_finite_collection(
+                            root, site, held, proof=self._drain_readback, forbidden_ids=grant.data_ids,
+                        )
+                        if (verified.task, verified.item) != (task, failed):
+                            return False
             # Releasing the exact retained native hold itself must succeed.
             self._drain_stack.close()
             self._drain_stack=self._drain_site=self._drain_probe=None
@@ -252,6 +271,34 @@ class ProductFitApOpticalOwner:
             return False
         finally:
             self._lock.release()
+
+    def _write_close_index(self, site):
+        expected = self._drain_expected
+        finish_collection_task(
+            site, self._drain_admission, outcome=expected.outcome, error_code="HOST_CLOSE_UNCONFIRMED",
+            observed_at_ns=expected.observed_at_ns, raw_receipt_sha256=expected.raw_receipt_sha256,
+            raw_file_id=expected.raw_file_id, receipt_file_id=expected.receipt_file_id,
+            raw_locator=expected.raw_locator,
+        )
+
+    def _verify_drain_raw(self, root, site, slot, held):
+        folder = _pin_fit_ap_optical_folder(root, site, slot, held)
+        sequence = slot.capture.sequence
+        raw, raw_id = _pin_raw_object(root, folder / f"{sequence}.raw", held)
+        receipt, receipt_id = _pin_raw_object(root, folder / f"{sequence}.receipt", held)
+        if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
+            raise PermissionError("optical close recovery Raw identities changed")
+        proof = self._drain_readback
+        if proof is None:
+            if root.api.snapshot_length(raw, 0) or root.api.snapshot_length(receipt, 0):
+                raise PermissionError("optical close recovery lacks a witness for nonempty Raw")
+            return
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_OPTICAL_BYTES))
+        body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _RECEIPT_LIMIT))
+        if not payload or sha256(body).hexdigest() != proof.receipt_sha256:
+            raise PermissionError("optical close recovery Raw receipt differs from the original capture")
+        stamp = json.loads(body)["observed_at_ns"]
+        _verify_fit_ap_optical_receipt(body, slot.capture, slot.target.approved_address, payload, stamp)
 
     @staticmethod
     def _hold_grant(selection, receipt, launch_id):
@@ -395,17 +442,20 @@ class ProductFitApOpticalOwner:
                             grant.slot.target.reservation,approved_static_file_id=grant.slot.static_file_id))
                         self._drain_stack=recovery_stack
                         self._drain_site=task_site
-                        raw={} if drain_witness is None else {
-                            "raw_receipt_sha256":drain_witness.receipt_sha256,
-                            "raw_file_id":grant.slot.raw_file_id,"receipt_file_id":grant.slot.receipt_file_id,
-                            "raw_locator":f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
-                        }
-                        finish_collection_task(task_site,admission,outcome="DRAIN_UNCONFIRMED",
-                            error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns(),**raw)
+                        raw = (None, None, None, None)
                         if drain_witness is not None:
-                            self._drain_readback=ExactFiniteCollectionReadback(admission,index_ids,"FAILED",None,
-                                drain_witness.receipt_sha256,grant.slot.raw_directory_id,grant.slot.raw_file_id,
-                                grant.slot.receipt_file_id,raw["raw_locator"])
+                            slot = grant.slot
+                            locator = f"fit_ap_optical/session-{slot.capture.session_id}/{slot.capture.sequence}.raw"
+                            raw = drain_witness.receipt_sha256, slot.raw_file_id, slot.receipt_file_id, locator
+                            self._drain_readback = ExactFiniteCollectionReadback(
+                                admission, index_ids, "FAILED", None, raw[0], slot.raw_directory_id, *raw[1:],
+                            )
+                        self._drain_expected = CollectionHistoryItem(
+                            admission.task_id, admission.session_id, admission.site_id, admission.operation,
+                            admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
+                            admission.role, time_ns(), "DRAIN_UNCONFIRMED", None, *raw,
+                        )
+                        self._write_close_index(task_site)
                     except BaseException:
                         if self._drain_stack is None:
                             recovery_stack.close()
