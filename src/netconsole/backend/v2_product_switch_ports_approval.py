@@ -250,6 +250,12 @@ class ProductSwitchPortOwner:
             finish_collection_task(site, admission, outcome="DRAIN_UNCONFIRMED",
                 error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=observed_at_ns)
 
+    def _record_closed_no_raw(self, grant, admission, index_ids, outcome, *, error_code, observed_at_ns):
+        with _reserve_persistent_v2_collector(
+            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+        ) as site:
+            finish_collection_task(site, admission, outcome=outcome, error_code=error_code, observed_at_ns=observed_at_ns)
+
     def _collection_result(self, grant, admission, index_ids, outcome, receipt_sha256, count):
         self._readback = ExactFiniteCollectionReadback(
             admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, receipt_sha256,
@@ -337,11 +343,11 @@ class ProductSwitchPortOwner:
                                                   error_code=type(exc).__name__)
                         self._close_unconfirmed = False
                         return result
-                    with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
-                            error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
-                        )
+                    cancelled = self._stop.is_set()
+                    self._record_closed_no_raw(
+                        grant, admission, index_ids, "CANCELLED" if cancelled else "FAILED",
+                        error_code="cancelled" if cancelled else type(exc).__name__, observed_at_ns=time_ns(),
+                    )
                     self._close_unconfirmed = False
                     raise
                 result = self._collection_result(grant, admission, index_ids, "OBSERVED", projection.receipt_sha256, count)

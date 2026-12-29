@@ -765,7 +765,8 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
 
 
 @pytest.mark.parametrize("fallback_committed", [False, True])
-def test_switch_port_recovers_original_closed_raw_only_task(ordinary, monkeypatch, fallback_committed):
+@pytest.mark.parametrize("outcome", ["RAW_ONLY", "FAILED", "CANCELLED"])
+def test_switch_port_recovers_original_closed_task(ordinary, monkeypatch, fallback_committed, outcome):
     site = ordinary.site
     device = site.register_device("Switch terminal retry", kind="switch")
     address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
@@ -782,20 +783,27 @@ def test_switch_port_recovers_original_closed_raw_only_task(ordinary, monkeypatc
     ))
     outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
     ssh = []
+    inject_read_failure = False
 
     class Host:
         host = "192.0.2.81"
 
         def send_command_timing(self, command, **kwargs):
             ssh.append(command)
+            if inject_read_failure and outcome != "RAW_ONLY":
+                if outcome == "CANCELLED":
+                    self.stop.set()
+                raise OSError("injected failure before a command reply")
             return outputs[command]
 
     @contextmanager
-    def session(slot, *, credential_provider, **kwargs):
+    def session(slot, *, credential_provider, stop, **kwargs):
         assert credential_provider(slot).slot == slot
         ssh.append(("open", slot.session_id))
         try:
-            yield Host()
+            host = Host()
+            host.stop = stop
+            yield host
         finally:
             ssh.append(("closed", slot.session_id))
 
@@ -834,31 +842,33 @@ def test_switch_port_recovers_original_closed_raw_only_task(ordinary, monkeypatc
         commit = collection_tasks._commit_collection_finish
         original_finish = fixed.finish_collection_task
         fault_active = True
-        raw_writes = []
+        terminal_writes = []
 
         def interrupt(db, task_site, task, **terminal):
             commit(db, task_site, task, **terminal)
-            if terminal["outcome"] == "RAW_ONLY":
-                raw_writes.append(task.task_id)
+            if terminal["outcome"] == outcome:
+                terminal_writes.append((task.task_id, terminal["completed"]))
             if terminal["outcome"] == "OBSERVED" or (
-                terminal["outcome"] == "RAW_ONLY" and fault_active and not fallback_committed
+                terminal["outcome"] == outcome and fault_active and not fallback_committed
             ):
                 raise sqlite3.OperationalError("injected interruption before terminal commit")
 
         def interrupt_ack(*args, **kwargs):
             result = original_finish(*args, **kwargs)
-            if kwargs["outcome"] == "RAW_ONLY" and fault_active and fallback_committed:
+            if kwargs["outcome"] == outcome and fault_active and fallback_committed:
                 raise OSError("injected interruption after terminal commit")
             return result
 
         monkeypatch.setattr(collection_tasks, "_commit_collection_finish", interrupt)
         monkeypatch.setattr(fixed, "finish_collection_task", interrupt_ack)
+        inject_read_failure = True
         exact_headers = prepare("c" * 32)
         failed = client.post(path + "/collect", params=params, headers=exact_headers)
         assert failed.status_code == 503, failed.text
         exact_owner = owner.exact_dispatch_owner(device, address, "c" * 32)
         item = exact_owner._drain_admission()
-        assert ssh[-(len(outputs) + 2):] == [("open", item.session_id), *outputs, ("closed", item.session_id)]
+        commands = list(outputs) if outcome == "RAW_ONLY" else [next(iter(outputs))]
+        assert ssh[-(len(commands) + 2):] == [("open", item.session_id), *commands, ("closed", item.session_id)]
         ssh_before = ssh.copy()
         assert not ordinary.runtime.collector_guard_drained
         scheduler, lease_key = exact_owner._parked_scheduler
@@ -872,36 +882,46 @@ def test_switch_port_recovers_original_closed_raw_only_task(ordinary, monkeypatc
         assert client.get(path, params=params, headers=headers).status_code == 503
         with ordinary.runtime.hold_site() as (active_site, _, __):
             task = collection_tasks.read_collection_task(active_site, item.task_id)
-        assert task.state == ("RAW_ONLY" if fallback_committed else "RUNNING")
-        assert raw_writes == [item.task_id]
+        assert task.state == (outcome if fallback_committed else "RUNNING")
+        [(written_task, attempted_at_ns)] = terminal_writes
+        assert written_task == item.task_id
         fault_active = False
         raw_path = site.directory / "raw" / "switch_port_inventory" / f"session-{item.session_id}" / "1.raw"
         original_raw = raw_path.read_bytes()
         original_receipt = raw_path.with_suffix(".receipt").read_bytes()
+        assert bool(original_raw) == bool(original_receipt) == (outcome == "RAW_ONLY")
         raw_path.write_bytes(original_raw + b"tampered fixture")
         try:
             denied = client.post(recover, params=params, headers=exact_headers)
             assert denied.json()["status"] == "unconfirmed", denied.text
-            assert raw_writes == [item.task_id]
+            assert terminal_writes == [(item.task_id, attempted_at_ns)]
             assert scheduler.owns_parked_device(lease_key, exact_owner)
         finally:
             raw_path.write_bytes(original_raw)
         for _ in range(2):
             recovered = client.post(recover, params=params, headers=exact_headers)
             assert recovered.json()["status"] == "drained", recovered.text
-        assert raw_writes == [item.task_id] * (1 if fallback_committed else 2)
+        assert [task_id for task_id, _ in terminal_writes] == [item.task_id] * (1 if fallback_committed else 2)
         assert ssh == ssh_before
         assert not scheduler.owns_parked_device(lease_key, exact_owner)
         assert ordinary.runtime.collector_guard_drained
         assert client.get(path, params=params, headers=headers).json() == previous
         with ordinary.runtime.hold_site() as (active_site, _, __):
             task = collection_tasks.read_collection_task(active_site, item.task_id)
-            history, payload, receipt = collection_tasks.read_collection_raw_evidence(active_site, item.task_id)
-        assert (task.state, task.session_id, task.outcome, task.fact_count) == ("RAW_ONLY", item.session_id, "RAW_ONLY", None)
+            history = collection_tasks.read_collection_history_task(active_site, item.task_id)
+            if outcome == "RAW_ONLY":
+                _, payload, receipt = collection_tasks.read_collection_raw_evidence(active_site, item.task_id)
+                assert (payload, receipt) == (original_raw, original_receipt)
+            else:
+                error_code = collection_tasks._require_raw_tasks_history_binding(active_site, history)
+                assert error_code == ("OSError" if outcome == "FAILED" else "cancelled")
+                assert history.observed_at_ns == attempted_at_ns
+                assert (history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id, history.raw_locator) == (None,) * 4
+        assert (task.state, task.session_id, task.outcome, task.fact_count) == (outcome, item.session_id, outcome, None)
         assert (history.task_id, history.session_id, history.device_id, history.address_id, history.outcome) == (
-            item.task_id, item.session_id, device, address, "RAW_ONLY",
+            item.task_id, item.session_id, device, address, outcome,
         )
-        assert (payload, receipt) == (original_raw, original_receipt)
+        assert (history.source_id, history.generation_id, history.role) == (item.source_id, item.generation_id, item.role)
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?", (item.task_id,)).fetchone() == (0,)
 
