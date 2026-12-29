@@ -1075,20 +1075,32 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
     from openpyxl import load_workbook
     from netconsole.backend import v2_persistent_trackside_ap as routes
     from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 
     monkeypatch.setattr(collection_tasks, "read_latest_collection_history",
         lambda *_args, **_kwargs: SimpleNamespace(outcome="OBSERVED", observed_at_ns=101))
 
     site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
     publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
     live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
     calls = []
     optical_calls = []
     active_verifiers = set()
+    root_path = site.directory.parent
+
+    def open_checked(path, _held, *, directory, read_control):
+        assert path == root_path / "config" and directory and read_control
+        if not path.is_dir():
+            raise FileNotFoundError(path)
+        return 1, SimpleNamespace(volume=1)
+
+    root = SimpleNamespace(canonical_root=root_path, api=SimpleNamespace(open_checked=open_checked),
+                           acl=SimpleNamespace(check=lambda *_, **__: None), volume_id="0000000000000001")
 
     @contextmanager
     def hold_site(**kwargs):
-        yield scope, None, None
+        yield scope, root, None
 
     @contextmanager
     def port_verifier(*args):
@@ -1129,18 +1141,64 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
     params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
     headers = {DESKTOP_SESSION_HEADER: _TOKEN}
     with TestClient(app) as client:
+        settings_endpoint = _PATH + "/optical-settings"
+        denied = client.get(settings_endpoint, params=params)
+        assert denied.status_code == 401
+        wrong_launch = client.get(settings_endpoint, params=params | {"requested_launch_id": "c"*32}, headers=headers)
+        assert wrong_launch.status_code == 409
+        repeated = client.get(settings_endpoint, params=[*params.items(), ("site_id", str(site.site_id))], headers=headers)
+        assert repeated.status_code == 400
+        wrong_root = site.directory
+        with monkeypatch.context() as patch:
+            patch.setattr(root, "canonical_root", wrong_root)
+            assert client.get(settings_endpoint, params=params, headers=headers).status_code == 503
+        initial = client.get(settings_endpoint, params=params, headers=headers)
+        assert initial.status_code == 200 and initial.headers["cache-control"] == "no-store"
+        assert initial.json() == {"threshold_dbm": None, "version": None, "default_threshold_dbm": -13.99}
+        invalid = client.put(settings_endpoint, params=params, headers=headers,
+                             json={"threshold_dbm": True, "expected_version": None})
+        assert invalid.status_code == 400
+        nonfinite = client.put(settings_endpoint, params=params, headers=headers | {"Content-Type": "application/json"},
+                               content='{"threshold_dbm": 1e400, "expected_version": null}')
+        assert nonfinite.status_code == 400
+        assert not (root_path / "config").exists()
+
+        first_body = {"threshold_dbm": -7.5, "expected_version": None}
+        first = client.put(settings_endpoint, params=params, headers=headers, json=first_body)
+        assert first.status_code == 200, first.text
+        first_version = first.json()["version"]
+        stale_write = client.put(settings_endpoint, params=params, headers=headers, json=first_body)
+        assert stale_write.status_code == 409
         page = client.get(_PATH, params=params, headers=headers)
         assert page.status_code == 200 and page.json()["items"][0]["switch_rx_power"] is None
         assert page.json()["items"][0]["ap_rx_power"] == -7.5
+        assert page.json()["items"][0]["ap_business_optical_status"] == "normal"
+        assert page.json()["optical_settings_version"] == first_version
+
+        updated = client.put(settings_endpoint, params=params, headers=headers,
+                             json={"threshold_dbm": -7, "expected_version": first_version})
+        assert updated.status_code == 200, updated.text
+        updated_version = updated.json()["version"]
+        assert updated_version != first_version
         searched = client.get(_PATH, params=params | {"query": "ge1/0/1"}, headers=headers)
         assert searched.status_code == 200
         assert [row["fit_ap_id"] for row in searched.json()["items"]] == [ap]
-        workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "ap_name": "unplanned"}, headers=headers)
+        assert searched.json()["optical_threshold_dbm"] == -7
+        assert searched.json()["optical_settings_version"] == updated_version
+        assert searched.json()["items"][0]["ap_business_optical_status"] == "abnormal"
+        export_params = params | {"mode": "filtered", "ap_name": "unplanned", "optical_anomaly_only": "1"}
+        stale_export = client.get(_PATH + "/export", params=export_params | {"expected_optical_settings_version": first_version}, headers=headers)
+        assert stale_export.status_code == 409
+        workbook = client.get(_PATH + "/export", params=export_params | {"expected_optical_settings_version": updated_version}, headers=headers)
         assert workbook.status_code == 200
         loaded = load_workbook(BytesIO(workbook.content))
         try:
             assert loaded["轨旁AP业务"].cell(2, 8).value is None
             assert loaded["轨旁AP业务"].cell(2, 11).value == -7.5
+            assert loaded["观测证据"].cell(2, 12).value == "abnormal"
+            notes = dict(loaded["证据范围"].values)
+            assert notes["Optical threshold dBm"] == -7
+            assert notes["Optical settings version"] == updated_version
         finally:
             loaded.close()
         searched_workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "query": "ge1/0/1"}, headers=headers)

@@ -1,9 +1,10 @@
-"""Read-only trackside AP business surface on the authenticated integer Catalog."""
+"""Trackside AP business surface on the authenticated integer Catalog."""
 from contextlib import ExitStack, closing, contextmanager
+import math
 import re
 import sqlite3
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import _current_ac_history_item, verify_native_ac_current
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
@@ -12,8 +13,10 @@ from netconsole.backend.v2_product_runtime_optical import _verify_native_optical
 from netconsole.backend.v2_product_runtime_switch_lldp import _verify_native_lldp_current
 from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
 from netconsole.core.paths import PathResolver
-from netconsole.core.settings import read_optical_rx_threshold_snapshot
+from netconsole.core.settings import (SettingsConflictError, SettingsFileInvalidError,
+    read_optical_rx_threshold_snapshot, save_optical_rx_threshold)
 from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
 from netconsole.repositories.v2_persistent_switch_ports import _read_ports
 from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
@@ -22,6 +25,8 @@ from netconsole.repositories.v2_product_runtime_targets import preview_runtime_t
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _OPTICAL_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
+_OPTICAL_SETTINGS_PATH = "/api/v2/integer/catalog/trackside-ap/optical-settings"
+_OPTICAL_SETTINGS_QUERY = {"site_id", "requested_launch_id"}
 
 
 @contextmanager
@@ -199,6 +204,72 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         actual = [key for key, _ in request.query_params.multi_items()]
         if len(set(actual)) != len(actual) or set(actual) - allowed:
             raise HTTPException(400, "invalid trackside AP page scope", headers=_NO_STORE)
+
+    @contextmanager
+    def hold_optical_settings():
+        if runtime is None or not runtime.matches(runtime.enrollment, launch_id):
+            raise HTTPException(503, "V2 光衰设置存储不可用", headers=_NO_STORE)
+        try:
+            with runtime.hold_site() as (native, root, held):
+                if native.site_id != site.site_id or root.canonical_root != runtime.enrollment.root:
+                    raise PermissionError("native optical Settings scope changed")
+                paths = PathResolver(data_root=root.canonical_root)
+                yield paths, root, held
+        except SettingsConflictError as exc:
+            raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+        except SettingsFileInvalidError as exc:
+            raise HTTPException(409, "光衰设置文件不可用，请检查配置文件", headers=_NO_STORE) from exc
+        except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as exc:
+            raise HTTPException(503, "V2 光衰设置存储不可用", headers=_NO_STORE) from exc
+
+    def pin_optical_config(paths, root, held, *, create=False) -> bool:
+        if create:
+            paths.config_dir.mkdir(exist_ok=True)
+        try:
+            handle, identity = root.api.open_checked(paths.config_dir, held, directory=True, read_control=True)
+        except FileNotFoundError:
+            if create:
+                raise
+            return False
+        except ValueError as exc:
+            raise SettingsFileInvalidError("光衰设置目录无效") from exc
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id:
+            raise PermissionError("native optical Settings crossed its approved volume")
+        return True
+
+    def optical_settings_response(threshold, version):
+        return {"threshold_dbm": threshold, "version": version, "default_threshold_dbm": OPTICAL_BUSINESS_RX_MIN_DBM}
+
+    @app.get(_OPTICAL_SETTINGS_PATH)
+    def get_optical_settings(request: Request, response: Response, site_id: str, requested_launch_id: str):
+        require_scope(request, response, site_id, requested_launch_id, _OPTICAL_SETTINGS_QUERY)
+        with hold_optical_settings() as (paths, root, held):
+            if not pin_optical_config(paths, root, held):
+                return optical_settings_response(None, None)
+            return optical_settings_response(*read_optical_rx_threshold_snapshot(paths, strict=True))
+
+    @app.put(_OPTICAL_SETTINGS_PATH)
+    def put_optical_settings(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        payload: dict[str, object] = Body(...),
+    ):
+        require_scope(request, response, site_id, requested_launch_id, _OPTICAL_SETTINGS_QUERY)
+        if set(payload) != {"threshold_dbm", "expected_version"}:
+            raise HTTPException(400, "光衰设置请求无效", headers=_NO_STORE)
+        version = payload["expected_version"]
+        if version is not None and (not isinstance(version, str) or re.fullmatch(r"[a-f0-9]{64}", version) is None):
+            raise HTTPException(400, "光衰设置版本无效", headers=_NO_STORE)
+        try:
+            threshold = payload["threshold_dbm"]
+            if type(threshold) not in (int, float) or not math.isfinite(threshold):
+                raise ValueError
+        except (OverflowError, ValueError):
+            raise HTTPException(400, "光衰告警阈值必须为有限数值", headers=_NO_STORE) from None
+        with hold_optical_settings() as (paths, root, held):
+            if not pin_optical_config(paths, root, held, create=version is None):
+                raise SettingsConflictError("光衰设置已变更，请重新加载后保存")
+            return optical_settings_response(*save_optical_rx_threshold(paths, threshold, version))
 
     def require_filters(ap_name: str | None, station: str | None, station_id: str | None) -> int | None:
         for value in (ap_name, station):
