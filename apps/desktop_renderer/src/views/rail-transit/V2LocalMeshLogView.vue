@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { analyzeLocalMeshLog, inspectLocalMeshLog, type LocalMeshAnalysisResult, type LocalMeshInspection } from '../../api/v2LocalMeshLog'
+import {
+  analyzeLocalMeshLog, inspectLocalMeshLog, MAX_LOCAL_MESH_BYTES, type LocalMeshAnalysisResult, type LocalMeshInspection,
+} from '../../api/v2LocalMeshLog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { getRuntimeConfig } from '../../platform/runtime'
@@ -16,7 +18,56 @@ const analysis = shallowRef<LocalMeshAnalysisResult>()
 const saving = ref(false)
 let request: AbortController | undefined
 
+type PreviewPosition = Pick<LocalMeshInspection, 'raw_sha256' | 'content_sha256' | 'next_preview_offset'>
+type PreviewCheckpoint = PreviewPosition & {
+  version: 1
+  expiresAt: number
+  raw_size: number
+  expanded_size: number
+  gzip: boolean
+  next_preview_offset: number
+}
+const checkpointLifetimeMs = 7 * 24 * 60 * 60 * 1000
+const digestPattern = /^[a-f0-9]{64}$/
+const checkpoint = shallowRef<PreviewCheckpoint>()
 const scope = computed(readScope)
+const resumeCheckpoint = computed(() => {
+  const saved = checkpoint.value
+  const selected = file.value
+  const requestedDigest = expected.value.trim().toLowerCase()
+  if (!result.value && saved && selected && saved.raw_size === selected.size
+    && saved.gzip === selected.name.toLowerCase().endsWith('.gz')
+    && (!requestedDigest || requestedDigest === saved.raw_sha256)) return saved
+})
+
+function checkpointKey(siteId: string) {
+  return 'netconsole.mesh-local.preview-checkpoint.' + siteId
+}
+
+function setCheckpoint(siteId: string, value?: PreviewCheckpoint) {
+  checkpoint.value = value
+  try {
+    if (value) localStorage.setItem(checkpointKey(siteId), JSON.stringify(value))
+    else localStorage.removeItem(checkpointKey(siteId))
+  } catch { /* Preview remains usable when local storage is unavailable. */ }
+}
+
+function restoreCheckpoint(siteId: string): PreviewCheckpoint | undefined {
+  try {
+    const raw = localStorage.getItem(checkpointKey(siteId))
+    if (!raw) return
+    const value = JSON.parse(raw) as PreviewCheckpoint | null
+    if (value?.version === 1 && Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now()
+      && typeof value.gzip === 'boolean'
+      && typeof value.raw_sha256 === 'string' && digestPattern.test(value.raw_sha256)
+      && typeof value.content_sha256 === 'string' && digestPattern.test(value.content_sha256)
+      && Number.isSafeInteger(value.raw_size) && value.raw_size > 0 && value.raw_size <= MAX_LOCAL_MESH_BYTES
+      && Number.isSafeInteger(value.expanded_size) && value.expanded_size <= MAX_LOCAL_MESH_BYTES
+      && Number.isSafeInteger(value.next_preview_offset) && value.next_preview_offset >= 0
+      && value.next_preview_offset < value.expanded_size) return value
+  } catch { /* Discard malformed saved state. */ }
+  setCheckpoint(siteId)
+}
 
 function readScope() {
   const runtime = getRuntimeConfig()
@@ -49,17 +100,21 @@ function selectFile(event: Event) {
   expected.value = ''
 }
 
-async function inspect(previous?: LocalMeshInspection) {
+async function inspect(previous?: PreviewPosition) {
   const binding = scope.value
   const selected = file.value
-  if (!binding || !selected || busy.value) return
+  if (!binding || !selected || busy.value || readScope() !== binding) return
+  if (previous && previous === checkpoint.value && checkpoint.value.expiresAt <= Date.now()) {
+    setCheckpoint(binding.siteId)
+    return
+  }
   const searchFrom = previous?.next_preview_offset
   if (previous && searchFrom == null) return
   if (!previous) resetInspection()
   error.value = ''
   const own = request = new AbortController()
   busy.value = true
-  const current = () => request === own && !own.signal.aborted && scope.value === binding && file.value === selected
+  const current = () => request === own && !own.signal.aborted && readScope() === binding && file.value === selected
   try {
     const value = previous && searchFrom != null
       ? await inspectLocalMeshLog(binding, selected, previous.raw_sha256, own.signal, searchFrom)
@@ -67,6 +122,15 @@ async function inspect(previous?: LocalMeshInspection) {
     if (!current()) return
     if (previous && previous.content_sha256 !== value.content_sha256) {
       throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+    }
+    if (value.next_preview_offset != null) {
+      setCheckpoint(binding.siteId, {
+        version: 1, expiresAt: Date.now() + checkpointLifetimeMs, gzip: selected.name.toLowerCase().endsWith('.gz'),
+        raw_size: value.raw_size, expanded_size: value.expanded_size, raw_sha256: value.raw_sha256,
+        content_sha256: value.content_sha256, next_preview_offset: value.next_preview_offset,
+      })
+    } else if (checkpoint.value?.raw_sha256 === value.raw_sha256) {
+      setCheckpoint(binding.siteId)
     }
     if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchEnd.value = value.scan
     else result.value = value
@@ -140,11 +204,12 @@ function eventLabel(eventType: string): string {
   return eventType
 }
 
-watch(scope, () => {
+watch(scope, binding => {
   resetInspection()
   file.value = undefined
   expected.value = ''
-})
+  checkpoint.value = binding ? restoreCheckpoint(binding.siteId) : undefined
+}, { immediate: true })
 onBeforeUnmount(resetInspection)
 </script>
 
@@ -164,6 +229,8 @@ onBeforeUnmount(resetInspection)
       </label>
       <div class="actions">
         <button type="submit" :disabled="busy || !file || !scope">{{ t('mesh_local.inspect', '读取并解析预览') }}</button>
+        <button v-if="resumeCheckpoint" type="button" data-testid="resume-mesh-preview" :disabled="busy"
+          @click="inspect(resumeCheckpoint)">{{ t('mesh_local.resume_preview', '从上次位置继续查找') }}</button>
         <button v-if="busy" type="button" @click="cancelRead">{{ t('mesh_local.cancel', '取消读取') }}</button>
       </div>
     </form>
@@ -238,9 +305,9 @@ onBeforeUnmount(resetInspection)
       </div>
       <button v-if="!searchEnd && result.next_preview_offset != null" type="button" :disabled="busy"
         @click="inspect(result)">{{ t('mesh_local.search_next', '查找后续观测') }}</button>
-      <p v-else-if="searchEnd" role="status">{{ t('mesh_local.search_eof', '查找已到文件末尾，未找到后续有效链路观测。') }} {{ scanSummary(searchEnd) }}</p>
-      <p v-else-if="result.preview_search === 'FOUND'">{{ t('mesh_local.preview_eof', '此预览已到文件末尾。') }}</p>
+      <p v-else-if="!searchEnd && result.preview_search === 'FOUND'">{{ t('mesh_local.preview_eof', '此预览已到文件末尾。') }}</p>
     </template>
+    <p v-if="searchEnd" role="status">{{ t('mesh_local.search_eof', '查找已到文件末尾，未找到后续有效链路观测。') }} {{ scanSummary(searchEnd) }}</p>
   </section>
 </template>
 
