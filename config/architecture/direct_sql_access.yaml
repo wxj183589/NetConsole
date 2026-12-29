@@ -232,7 +232,6 @@
   {"path":"scripts/maintenance/audit_mesh_database_cleanup.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"mesh","reason":"MESH 数据库维护审计及已验证备份复核仅使用 mode=ro/query_only 连接执行 SQLite 元数据、quick_check 和 integrity_check；数据库写入与隔离由独立受授权流程控制。"},
   {"path":"tests/test_mesh_identity_remap.py","classification":"TEST_ONLY","owner":"test","reason":"MESH 身份重映射测试构造 pytest 临时 SQLite 副本。"},
   {"path":"tests/test_mesh_source_delete_service.py","classification":"TEST_ONLY","owner":"test","reason":"MESH 来源删除服务测试构造临时 SQLite 副本。"},
-  {"path":"tests/test_database_upgrade_api.py","classification":"TEST_ONLY","owner":"test","reason":"数据库升级 API 测试 fixture。"},
   {"path":"tests/test_database_upgrade_framework.py","classification":"TEST_ONLY","owner":"test","reason":"数据库升级框架测试 fixture。"},
   {"path":"tests/test_mesh_derived_data_maintenance_service.py","classification":"TEST_ONLY","owner":"test","reason":"MESH 派生数据库维护测试 fixture。"},
   {"path":"tests/test_mesh_local_scan_service.py","classification":"TEST_ONLY","owner":"test","reason":"MESH 本地扫描测试 fixture。"}
