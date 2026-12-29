@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from netconsole.services.ap_identity.normalizers import format_mac, normalize_mac_key
+from netconsole.core.ap_identity.normalizers import format_mac, normalize_mac_key
 
 
 normalize_mac = normalize_mac_key

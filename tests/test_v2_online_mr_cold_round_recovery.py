@@ -31,28 +31,61 @@ from test_v2_persistent_mr_mesh_link import _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
-def test_native_mr_mesh_parse_does_not_load_legacy_ap_identity_storage():
+def test_native_mr_mesh_and_wireless_do_not_import_legacy_ap_identity():
     source = Path(__file__).resolve().parents[1] / "src"
-    check = """
+    check = r"""
 import sys
 
 sys.path.insert(0, sys.argv[1])
+legacy = {
+    "netconsole.core.database",
+    "netconsole.repositories.ap_identity_repository",
+    "netconsole.services.ap_identity",
+}
+
+class RejectLegacyIdentity:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + ".") for name in legacy):
+            raise AssertionError(f"Unexpected legacy import: {fullname}")
+
+guard = RejectLegacyIdentity()
+sys.meta_path.insert(0, guard)
 from netconsole.application.rail_transit.v2_mr_mesh_host_session import open_native_mr_mesh_ssh_session
+from netconsole.backend.v2_local_host_diagnostic import _wireless_observations
+from netconsole.core.ap_identity.normalizers import normalize_mac as core_normalize_mac
+from netconsole.parsers.mesh_log_parser import normalize_mac as mesh_normalize_mac
 from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows
 
 active, standby = parse_native_mr_mesh_rows(sys.stdin.buffer.read())
 assert active[1:3] == ("bc5a-3457-755f", "74ad-cb9d-3321")
 assert standby[1:3] == ("4ce9-e4ef-aae0", "5cf7-9605-960f")
-legacy = {
-    "netconsole.core.database",
-    "netconsole.repositories.ap_identity_repository",
-    "netconsole.services.ap_identity.query_service",
-}
+wireless = _wireless_observations({
+    "status": "completed",
+    "output_truncated": False,
+    "output": ("SSID 1 : fixture\n    BSSID 1 : BC:5A:34:57:75:5F\n"
+               "        Signal : 90%\n        Channel : 36"),
+})
+assert wireless["status"] == "observed" and len(wireless["rows"]) == 1
+row, = wireless["rows"]
+assert (row["ssid"], row["bssid"], row["channel"]) == ("fixture", "BC:5A:34:57:75:5F", 36)
+
+from netconsole.services.network_tools.wireless_channel_analyzer import format_h3c_mac
+
+for value in (
+    "BC:5A:34:57:75:5F", "BC-5A-34-57-75-5F", "BC5A.3457.755F", "BC5A-3457-755F", "bc5a3457755f",
+):
+    assert mesh_normalize_mac(value) == "bc:5a:34:57:75:5f"
+    assert format_h3c_mac(value) == "bc5a-3457-755f"
+assert mesh_normalize_mac("unknown") is None
+assert format_h3c_mac("unknown") == ""
 assert not legacy.intersection(sys.modules), sorted(legacy.intersection(sys.modules))
 
+sys.meta_path.remove(guard)
 from netconsole.services.ap_identity import ApIdentityMapService, ApIdentityQueryService
 from netconsole.services.ap_identity import query_service
+from netconsole.services.ap_identity.normalizers import normalize_mac as legacy_normalize_mac
 
+assert legacy_normalize_mac is core_normalize_mac
 assert ApIdentityMapService is query_service.ApIdentityMapService
 assert ApIdentityQueryService is query_service.ApIdentityQueryService
 """
