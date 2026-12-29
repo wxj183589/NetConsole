@@ -1,4 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import {
   DESKTOP_IPC,
   V2_MESH_PREVIEW_CHECKPOINT_KEY, V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, V2_MESH_PREVIEW_IPC,
@@ -24,7 +26,7 @@ import { validateArtifactFileName, validateChooseSavePathOptions, validateClipbo
 import { createPersistentShellScope, createPersistentNativeCollectionScope, finishPersistentNativeCollection } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, normalize, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type NativeTerminalOpenResult, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { promptFirstSiteName } from './first-site-name-dialog'
 import { resolveDesktopStorageContext } from './development-data-root'
@@ -131,6 +133,40 @@ const fixedOperatorApproval: ApprovedCatalogSource = async () => {
   return { operatorDirectory: operatorDirectory(), pythonExecutable, backendSourceRoot }
 }
 
+async function reopenAfterFirstRun(): Promise<boolean> {
+  const { PORTABLE_EXECUTABLE_DIR: directory, PORTABLE_EXECUTABLE_FILE: wrapper,
+    PORTABLE_EXECUTABLE_APP_FILENAME: packageName } = process.env
+  if (process.platform !== 'win32' || !app.isPackaged
+    || (directory === undefined && wrapper === undefined && packageName === undefined)) {
+    app.relaunch()
+    return true
+  }
+
+  const localPath = /^[a-z]:\\[^:\u0000]*$/iu
+  const pathKey = (path: string) => normalize(path).toLowerCase()
+  if (packageName !== 'netconsole-v2-product' || !wrapper || !directory
+    || !localPath.test(wrapper) || !localPath.test(directory) || !/\.exe$/iu.test(wrapper)
+    || pathKey(dirname(wrapper)) !== pathKey(directory)) return false
+
+  try {
+    const wrapperFile = lstatSync(wrapper, { bigint: true })
+    const currentFile = lstatSync(process.execPath, { bigint: true })
+    if (!wrapperFile.isFile() || pathKey(realpathSync.native(wrapper)) !== pathKey(wrapper)
+      || (wrapperFile.dev === currentFile.dev && wrapperFile.ino === currentFile.ino)) return false
+
+    // The first-run Backend has exited. Start the outer launcher independently
+    // so the old wrapper can clean up its own extracted Electron process.
+    const child = spawn(wrapper, process.argv.slice(1), {
+      cwd: directory, detached: true, shell: false, stdio: 'ignore',
+    })
+    await once(child, 'spawn')
+    child.unref()
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function startSelectedPersistentCatalog(
   loadApproved: ApprovedCatalogSource = fixedOperatorApproval,
   surface: PersistentCatalogSurface = 'catalog',
@@ -180,9 +216,14 @@ export async function startSelectedPersistentCatalog(
         if (status!=='cancelled') await dialog.showMessageBox({type:'warning',message:'首次局点初始化未确认。',detail:'不会重新初始化、覆盖已有文件或自动恢复。请保留可能已创建的目录和证据，检查后再处理。'})
         app.exit(status==='cancelled'?0:78);return
       }
-      // Launch normal product ownership afresh so Chromium uses the newly
-      // enrolled protected catalog-runtime profile, never first-run storage.
-      app.relaunch()
+      // A fresh process uses the enrolled catalog-runtime profile.
+      if (!await reopenAfterFirstRun()) {
+        await dialog.showMessageBox({ type: 'warning', title: 'NetConsole V2 · 请重新打开软件',
+          message: '首次局点登记已确认。请重新打开原来的 NetConsole V2 便携版程序。',
+          buttons: ['关闭软件'], noLink: true })
+        app.exit(78)
+        return
+      }
       app.exit(0)
       return
     }

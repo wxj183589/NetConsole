@@ -145,6 +145,9 @@ export async function buildV2Product(
               ? { artifactName: 'NetConsoleV2-${version}-${arch}-setup.${ext}' }
               : {}),
         },
+        // Dual packaging uses the NSIS project config for both targets.
+        // Each Portable invocation owns its own NSIS extraction directory.
+        ...(target === 'dir' ? {} : { portable: { unpackDirName: false } }),
         // V2 never uses the V1 HKLM DataRoot include; its operator authority is per-user.
         ...(target === 'nsis'
           ? { nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
