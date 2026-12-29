@@ -92,7 +92,8 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
         if should_cancel and should_cancel():
             raise ExportCancelled("导出已取消")
         replace_output(tmp_path, output_path)
-        return {"path": str(output_path), "row_count": report.row_count}
+        return {"path": str(output_path), "row_count": report.row_count,
+                "size_bytes": report.size_bytes, "sha256": report.sha256}
     if job.job_type == "table_xlsx":
         row_count = export_table_xlsx(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "multi_sheet_xlsx":
