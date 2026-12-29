@@ -10,11 +10,15 @@ from netconsole.backend.v2_product_runtime_ground_switch_recovery import _hold_e
 from netconsole.backend.v2_product_switch_cycle import _TERMINAL_OUTCOMES, read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD, is_unattended_switch_ac_plan
-from netconsole.repositories.v2_ac_resource_resident_origins import read_resident_ac_batch_origins
+from netconsole.repositories.v2_ac_resource_resident_origins import (
+    read_resident_ac_batch_origins, require_resident_ac_claim_empty,
+)
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
     read_ground_switch_ac_round_batch, read_ground_switch_cycle_origin,
 )
-from netconsole.repositories.v2_integer_foundation import _ground_switch_dispatch_origin_schema_ready
+from netconsole.repositories.v2_integer_foundation import (
+    _ground_switch_ac_round_schema_ready, _ground_switch_dispatch_origin_schema_ready,
+)
 from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task, read_exact_persisted_task_raw_evidence,
@@ -50,6 +54,22 @@ def require_resident_switch_unstarted(site, owner):
         current = preview_runtime_target(site, device_id, address_id)
         if (current.kind, current.role, current.address) != ("switch", role, address):
             raise PermissionError("resident switch endpoint changed before activation")
+
+
+def require_resident_switch_claim_empty(site, owner, *, claim_sha256):
+    """Require a sealed claim with no round or member admissions in Tasks."""
+    origin = _require_switch_cycle(site, owner)
+    if origin.closed_at_ns is None or origin.rounds_started or origin.rounds_completed:
+        raise PermissionError("resident switch recovery claim lacks a sealed zero-round cycle")
+    with closing(site._open("tasks")) as db:
+        if _ground_switch_ac_round_schema_ready(db) and db.execute(
+            """SELECT 1 FROM ground_switch_ac_round_batches
+               WHERE (launch_id=? AND cycle_id=?) OR activation_sha256=? LIMIT 1""",
+            (origin.launch_id, origin.cycle_id, claim_sha256),
+        ).fetchone():
+            raise PermissionError("resident switch recovery claim already owns an AC round")
+        if is_unattended_switch_ac_plan(owner["plan"]):
+            require_resident_ac_claim_empty(db, owner, claim_sha256=claim_sha256)
 
 
 def require_resident_switch_completed(runtime, site, owner, *, activation_sha256):
