@@ -29,7 +29,7 @@ const more=ref(false), commands=ref<Command[]>([]), rawLoading=ref(false)
 const rawPreview=ref<{taskId:WireId;sessionId:WireId;text:string}>()
 const savingRaw=ref(false),saveNotice=ref('')
 let rawRequest:AbortController|undefined
-let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
+let range:{start:string;end:string}|undefined, historyRequestKey='', cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
 const binding=computed(()=>{
   void revision.value
   const scope=getRuntimeConfig().integerPersistentReadOnly,site=activeSiteContext.value,target=props.target
@@ -49,10 +49,14 @@ async function history(direction:'first'|'next'|'previous'='first'){
   request?.abort();request=new AbortController();loading.value=true;message.value='';saveNotice.value=''
   rawRequest?.abort();rawLoading.value=false
   if(direction==='first'){
-    rawPreview.value=undefined
     const end=props.historyOnly?BigInt(Date.parse(props.fixedWindow!.before))*1_000_000n:BigInt(Date.now()+1)*1_000_000n
     const start=props.historyOnly?BigInt(Date.parse(props.fixedWindow!.from))*1_000_000n:end-BigInt(hours.value)*3600n*1_000_000_000n
-    range={start:String(start),end:String(end)};cursor=null;rows.value=[];commands.value=[];more.value=false;pageNumber.value=0;starts.value=[null]
+    range={start:String(start),end:String(end)}
+    const nextRequestKey=[scopeKey,selectedOrigin,range.start,range.end].join('/')
+    if(historyRequestKey!==nextRequestKey){
+      rawPreview.value=undefined;cursor=null;rows.value=[];commands.value=[];more.value=false;pageNumber.value=0;starts.value=[null]
+    }
+    historyRequestKey=nextRequestKey
   }
   const nextPage=direction==='next'?pageNumber.value+1:direction==='previous'?pageNumber.value-1:0
   const after=direction==='next'?cursor:direction==='previous'?starts.value[nextPage]:null
@@ -197,7 +201,7 @@ async function recover(){
 const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
 watch(key,()=>{
   generation++;request?.abort();rawRequest?.abort();cancelTaskRead();stopRequest?.abort();stopRequest=undefined
-  range=undefined;cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value=undefined;rawLoading.value=false;more.value=false;message.value='';saveNotice.value='';
+  range=undefined;historyRequestKey='';cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value=undefined;rawLoading.value=false;more.value=false;message.value='';saveNotice.value='';
   currentTask.value=undefined;ownerOccupied.value=false;taskReady.value=false;taskError.value='';loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false
   if(key.value&&capable.value){void history();if(!props.historyOnly)void pollTask()}
 },{immediate:true,flush:'sync'})
