@@ -679,10 +679,13 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
             assert owner.cycle.shutdown_drained and not read_status()["cycle"]["active"]
 
 
-@pytest.mark.parametrize("terminal_raw_only", [False, True])
+@pytest.mark.parametrize("terminal_raw_only,syslog_mode", [
+    (False, None), (True, None), (False, "retained"), (False, "replaced"),
+], ids=["observed", "terminal-raw-only", "retained-syslog", "replaced-syslog"])
 def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_history(
-    monkeypatch, tmp_path, enrolled, terminal_raw_only,  # noqa: F811
+    monkeypatch, tmp_path, enrolled, terminal_raw_only, syslog_mode,  # noqa: F811
 ):
+    import socket
     import sqlite3
     from collections import Counter
     from contextlib import contextmanager
@@ -696,19 +699,43 @@ def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_histor
     from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
     from netconsole.backend import v2_product_runtime_admission as admission
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_persistent_heartbeat import seed_runtime_heartbeat_catalog
     from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+    from test_v2_product_runtime_syslog import SyslogListenerConfig, _port, history, pair, segment
+    from test_v2_product_runtime_syslog import evidence as syslog_evidence
+    from test_v2_product_runtime_syslog import raw as syslog_raw
+    from test_v2_product_runtime_syslog import resident_plan, runtime_site_fixture as syslog_runtime_site_fixture
 
-    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    def seed(directory):
+        seed_runtime_heartbeat_catalog(directory)
+        with sqlite3.connect(directory / "static.sqlite3") as db:
+            db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
+
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog", seed)
+    independent_syslog = syslog_mode is not None
+    build_site = syslog_runtime_site_fixture if independent_syslog else runtime_site_fixture
+    owned, leaf, control, pin, protected = build_site(
+        monkeypatch, tmp_path, enrolled, writable_receipt=independent_syslog,
+    )
     monkeypatch.setattr(mesh, "runtime_mode", lambda: mesh.RuntimeMode.DESKTOP)
-    with sqlite3.connect(leaf / "static.sqlite3") as db:
-        db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
     for module in (mesh, approvals, dispatch):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
     monkeypatch.setattr(admission, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     publish = dispatch._publish_approved_empty_pair
     monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda root, folder, **kwargs:
         publish(root, folder, write_and_flush=lambda path, data: path.write_bytes(data), **kwargs))
+    if independent_syslog:
+        monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+        for module in (syslog_raw, history, segment):
+            monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+        for module in (syslog_raw, syslog_evidence, resident_plan):
+            monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        monkeypatch.setattr(syslog_evidence, "_protected_profile", protected)
+        monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *args, **kwargs:
+            pair._publish_approved_empty_pair(*args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
 
     class CredentialStore:
         def __init__(self, runtime):
@@ -782,11 +809,83 @@ def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_histor
         def read_cycle():
             return client.get(prefix + "/status", params=scope, headers=headers).json()["cycle"]
 
+        if independent_syslog:
+            syslog_url = "/api/v2/integer/syslog"
+            config = SyslogListenerConfig("127.0.0.1", _port(), tcp_enabled=False, udp_enabled=True)
+            current = client.get(syslog_url + "/config", params=scope, headers=headers)
+            assert current.status_code == 200, current.text
+            configured = client.put(syslog_url + "/config", params=scope, headers=headers, json={
+                **config.as_settings(), "expected_revision": current.json()["saved_listener"]["revision"],
+            })
+            assert configured.status_code == 200, configured.text
+            plan.update(syslog=True, syslog_revision=configured.json()["saved_listener"]["revision"])
+            assert client.post(syslog_url + "/reopen", params=scope, headers=headers).status_code == 200
+            original_marker, = control.glob("syslog-runtime-*-allocated.proof")
+
+            def listener_status():
+                response = client.get(syslog_url + "/status", params=scope, headers=headers)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            def receive_syslog(message, count):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.sendto(message, (config.address, config.port))
+                _wait(lambda: listener_status()["traffic"]["UDP"]["raw_confirmed_records"] == count)
+
+            original_messages = (b"<34>Dec 22 12:00:00 host independent-before-mr",
+                                 b"<34>Dec 22 12:00:01 host independent-after-mr")
+            receive_syslog(original_messages[0], 1)
+
         capture_start = time_ns()
+        if syslog_mode == "replaced":
+            read_scope = ProductRuntimeSyslog.current_scope.fget
+            read_traffic = ProductRuntimeSyslog.traffic_snapshot.fget
+            sampled_listener = Event()
+            replaced_listener = Event()
+
+            def capture_listener(application):
+                result = read_traffic(application)
+                sampled_listener.set()
+                return result
+
+            def replace_after_scope_read(application):
+                scope = read_scope(application)
+                if sampled_listener.is_set() and not replaced_listener.is_set():
+                    replaced_listener.set()
+                    assert application.stop() is True
+                    application.reopen()
+                    assert read_scope(application) != scope
+                return scope
+
+            with monkeypatch.context() as replacement:
+                replacement.setattr(ProductRuntimeSyslog, "traffic_snapshot", property(capture_listener))
+                replacement.setattr(ProductRuntimeSyslog, "current_scope", property(replace_after_scope_read))
+                refused = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
+            release_lagging_member.set()
+            release_observer.set()
+            assert replaced_listener.is_set()
+            assert refused.status_code == 409, refused.text
+            assert "existing Syslog owner changed" in refused.json()["detail"]
+            assert owner.cycle.snapshot()["cycle_id"] is None and not calls
+            with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM collection_admissions WHERE operation='MR_MESH_LINK'").fetchone() == (0,)
+            assert not list((leaf / "raw" / "mr_mesh_link").rglob("*.raw"))
+            assert listener_status()["state"] == "RUNNING"
+            assert original_marker in set(control.glob("syslog-runtime-*-allocated.proof"))
+            receive_syslog(original_messages[1], 1)
+            _wait(lambda: client.post(syslog_url + "/stop", params=scope, headers=headers).status_code == 200)
+            assert_synthetic_syslog_raw_hashes(leaf, original_messages, expected_runs=2)
+            return
+
         started = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
         assert started.status_code == 202, started.text
         generation = {"generation": started.json()["cycle"]["generation"]}
         try:
+            if independent_syslog:
+                assert {row["owner"]: row["status"] for row in started.json()["start_results"]} == {
+                    "mr_mesh_link": "QUEUED", "syslog": "RETAINED",
+                }
+                assert read_cycle()["syslog_ownership"] == "RETAINED_INDEPENDENT"
             skewed = wait_native(lambda rows: rows[0]["rounds_completed"] == 1 and calls[33] == 1)
             assert skewed[1]["rounds_completed"] == 0 and read_cycle()["rounds_completed"] == 0
             release_lagging_member.set()
@@ -811,6 +910,13 @@ def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_histor
             _wait(lambda: client.post(prefix + "/cycle/stop", params=scope, headers=headers, json=generation).status_code == 200)
 
         assert owner.cycle.shutdown_drained and read_cycle()["rounds_completed"] == 2
+        if independent_syslog:
+            assert listener_status()["state"] == "RUNNING"
+            assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            receive_syslog(original_messages[1], 2)
+            assert list(control.glob("syslog-runtime-*-allocated.proof")) == [original_marker]
+            _wait(lambda: client.post(syslog_url + "/stop", params=scope, headers=headers).status_code == 200)
+            assert_synthetic_syslog_raw_hashes(leaf, original_messages, expected_runs=1)
         history_url = "/api/v2/integer/history-index/mr-mesh"
         history_scope = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"]}
         window = {"from_ns": str(capture_start), "before_ns": str(time_ns())}
