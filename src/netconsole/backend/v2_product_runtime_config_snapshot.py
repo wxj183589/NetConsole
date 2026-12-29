@@ -50,6 +50,10 @@ class _Binding:
     def locator(self):
         return f"{self.operation_directory}/session-{self.admission.session_id}/1.raw"
 
+    @property
+    def unstarted_raw_slots(self):
+        return ((self.locator, self.raw_file_id, self.receipt_file_id),)
+
 
 @dataclass(frozen=True, slots=True)
 class _Credential:
@@ -276,13 +280,15 @@ class RuntimeConfigSnapshotOwner:
         a = b.admission
         error_code = "owner_stopped_before_dispatch"
         with self._runtime.hold_site() as (site, root, held):
-            path = site.directory / "raw" / b.locator
-            _, directory_id = _pin_raw_object(root, path.parent, held, directory=True)
-            raw, raw_id = _pin_raw_object(root, path, held)
-            receipt, receipt_id = _pin_raw_object(root, path.with_suffix(".receipt"), held)
-            if ((directory_id, raw_id, receipt_id) != (b.raw_directory_id, b.raw_file_id, b.receipt_file_id)
-                    or root.api.snapshot_length(raw, 1) != 0 or root.api.snapshot_length(receipt, 1) != 0):
-                raise PermissionError("undispatched configuration Raw slots changed")
+            raw_root = site.directory / "raw"
+            for locator, expected_raw_id, expected_receipt_id in b.unstarted_raw_slots:
+                path = raw_root / locator
+                _, directory_id = _pin_raw_object(root, path.parent, held, directory=True)
+                raw, raw_id = _pin_raw_object(root, path, held)
+                receipt, receipt_id = _pin_raw_object(root, path.with_suffix(".receipt"), held)
+                if ((directory_id, raw_id, receipt_id) != (b.raw_directory_id, expected_raw_id, expected_receipt_id)
+                        or root.api.snapshot_length(raw, 1) != 0 or root.api.snapshot_length(receipt, 1) != 0):
+                    raise PermissionError("undispatched configuration Raw slots changed")
 
             with collection_tasks._tasks_history_transaction(site) as db:
                 collection_tasks._require_committed_admission(db, a)
