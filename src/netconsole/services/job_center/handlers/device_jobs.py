@@ -14,12 +14,10 @@ from netconsole.services.device_task_service import DEVICE_TASK_TYPE, run_device
 
 device_csv_import = run_device_csv_import
 device_mutation = legacy_handler(legacy_tasks._device_mutation)
-device_lookup = legacy_handler(legacy_tasks._device_lookup)
 
 HANDLERS = {
     "device_csv_import": device_csv_import,
     "device_mutation": device_mutation,
-    "device_lookup": device_lookup,
     "device_connection_test": run_device_connection_test,
     "device_detail_collect": run_device_inventory_refresh,
     "device_sftp_enable": run_device_sftp_enable,

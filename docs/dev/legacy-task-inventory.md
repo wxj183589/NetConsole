@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1291 行、45 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 30 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1277 行、44 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 29 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 27 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 26 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 30 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 29 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -67,7 +67,7 @@ W057 继续退役无消费者的 `device_list_page` 与 `device_object_history_p
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 40 个 Legacy task type
+## 29 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -95,12 +95,10 @@ W057 继续退役无消费者的 `device_list_page` 与 `device_object_history_p
 | `mesh_log_import` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 原始 MESH 日志导入、解析和映射 shadow | HIGH |
 | `mesh_derived_rebuild` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 派生分析库重建 | HIGH |
 | `online_mr_report_export` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR parsed 数据导出 | HIGH |
-| `fit_ap_detail_load` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | FIT-AP 详情读取 | LOW |
 | `online_mr_collection_devices_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线采集设备范围刷新 | HIGH |
 | `online_mr_mark_stale_sessions` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR 会话过期标记 | HIGH |
 | `mesh_mr_profiles_refresh` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | MESH/MR Profile 与设备资料同步 | HIGH |
 | `device_mutation` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备资料本地写入 | MEDIUM |
-| `device_lookup` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备查询 | LOW |
 | `network_profile_store` | `network_jobs.py` | `job_registry.dispatch_job` → `handlers/network_jobs.HANDLERS` | 本地网络 Profile 文件读写 | LOW |
 
 ## 后续迁移排序

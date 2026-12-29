@@ -75,8 +75,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _mesh_mr_profiles_refresh(params, progress_callback, should_cancel)
     if job.task_type == "device_mutation":
         return _device_mutation(params, progress_callback, should_cancel)
-    if job.task_type == "device_lookup":
-        return _device_lookup(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
         return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
@@ -1209,18 +1207,6 @@ def _device_mutation(params: dict[str, Any], progress: ProgressCallback | None, 
             "count": len(deleted),
         }
     raise ValueError("不支持的设备写入操作")
-
-
-def _device_lookup(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-
-    device_uuid = str(params.get("device_uuid") or "")
-    device = next(
-        (item for item in DeviceRepository(Database(Path(str(params.get("db_path") or "")))).list() if str(item.device_uuid or "") == device_uuid),
-        None,
-    )
-    return {"device": device.to_record() if device is not None else None}
 
 
 def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
