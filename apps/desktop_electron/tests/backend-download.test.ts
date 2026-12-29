@@ -493,7 +493,7 @@ describe('backend download manager', () => {
       if (url.pathname === '/api/v2/integer/catalog/trackside-ap/export') {
         const version = url.searchParams.get('expected_optical_settings_version')
         tracksideRequests.push(url.searchParams)
-        if (version === 'd'.repeat(64)) {
+        if (version === 'none' || version === 'd'.repeat(64)) {
           res.writeHead(409).end()
           return
         }
@@ -565,12 +565,17 @@ describe('backend download manager', () => {
       { ...anomaly.query, optical_anomaly_only: '0' },
       { ...filtered.query, optical_anomaly_only: '2' },
       { ...query, mode: 'filtered', optical_anomaly_only: '1' },
+      { ...anomaly.query, expected_optical_settings_version: 'none' },
     ]) {
       expect(() => validatePersistentArtifactRequest({ ...trackside, query: invalid }, scope)).toThrow()
     }
 
     expect(validatePersistentArtifactRequest(trackside,scope).query).toEqual(trackside.query)
     const withVersion = (version: string) => ({ ...trackside, query: { ...trackside.query, expected_optical_settings_version: version } })
+    const filteredWithoutThreshold = { ...search, query: { ...search.query, expected_optical_settings_version: 'none' } }
+    expect(await manager.download(validatePersistentArtifactRequest(withVersion('none'), scope))).toMatchObject({ status: 'failed' })
+    expect(await manager.download(validatePersistentArtifactRequest(filteredWithoutThreshold, scope))).toMatchObject({ status: 'failed' })
+    await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' })
     for (const version of ['', 'D'.repeat(64), 'a'.repeat(63)]) {
       expect(() => validatePersistentArtifactRequest(withVersion(version), scope)).toThrow()
     }
@@ -585,6 +590,7 @@ describe('backend download manager', () => {
     await rm(target)
     expect(await manager.download(validatePersistentArtifactRequest(anomaly, scope))).toMatchObject({ status: 'saved' })
     expect(tracksideRequests.map(params => Object.fromEntries(params))).toEqual([
+      withVersion('none').query, filteredWithoutThreshold.query,
       withVersion('d'.repeat(64)).query, withVersion('e'.repeat(64)).query, combined.query, anomaly.query,
     ])
     expect(await readFile(target)).toEqual(bytes)

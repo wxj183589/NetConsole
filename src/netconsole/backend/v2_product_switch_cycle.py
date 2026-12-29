@@ -14,8 +14,8 @@ from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
 )
 from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, catalog_collection_job_id
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
-    GroundSwitchDispatch, close_ground_switch_cycle, complete_ground_switch_round, create_ground_switch_cycle_origin,
-    read_ground_switch_dispatch_origins, start_ground_switch_round,
+    GroundSwitchDispatch, admit_ground_switch_dispatch, close_ground_switch_cycle, complete_ground_switch_round,
+    create_ground_switch_cycle_origin, read_ground_switch_dispatch_origins, start_ground_switch_round,
 )
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -61,9 +61,6 @@ class _SwitchCycleAttempt:
     admission: CollectionAdmission | None = None
     prepared: object | None = None
 
-    def retain_admission(self, admission):
-        self.admission = admission
-
 
 class SwitchCollectionCycle:
     """One caller-driven round at a time, retaining at most one native dispatch."""
@@ -75,6 +72,8 @@ class SwitchCollectionCycle:
         self._cycle_id = token_hex(16)
         self._round_number = 0
         self._lock = Lock()
+        self._admission_lock = Lock()
+        self._admission_closed = False
         self._running = False
         self._stopped = False
         self._released = False
@@ -159,7 +158,7 @@ class SwitchCollectionCycle:
                 self._start_origin_round()
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
-                    if self._stopped:
+                    if self._stopped or (confirm_listener is not None and not confirm_listener()):
                         break
                     dispatch = GroundSwitchDispatch(self._cycle_id, self._round_number, position, token_hex(16))
                     attempt = self._prepare(operation, device_id, address_id, expected_target, dispatch)
@@ -200,10 +199,22 @@ class SwitchCollectionCycle:
     def _prepare(self, operation, device_id, address_id, expected_target, dispatch):
         coordinator = self._service._owner(operation)
         attempt = self._attempt = _SwitchCycleAttempt(coordinator, dispatch)
+
+        def admit_ground(site, target):
+            # Only the Tasks transaction shares the stop lock. Owner and Raw setup follow it.
+            with self._admission_lock:
+                if self._admission_closed:
+                    raise PermissionError("Ground switch cycle admission is closed")
+                attempt.admission = admit_ground_switch_dispatch(
+                    site, launch_id=coordinator._admission.launch_id, dispatch=dispatch,
+                    operation=coordinator.operation, target=target, require_cycle_origin=self._origin is not None,
+                )
+                return attempt.admission
+
         try:
             attempt.prepared = coordinator._prepare_bound_switch(
-                device_id, address_id, dispatch.dispatch_id, cycle=self, on_admitted=attempt.retain_admission,
-                expected_target=expected_target, ground_dispatch=dispatch, require_cycle_origin=self._origin is not None,
+                device_id, address_id, dispatch.dispatch_id, cycle=self, admit_ground=admit_ground,
+                expected_target=expected_target,
             )
         except _COLLECTION_ERRORS:
             if attempt.admission is None:
@@ -212,6 +223,11 @@ class SwitchCollectionCycle:
             # An allocation failure may have already settled the original Task.
             # Keep its admission even if the settling write itself was interrupted.
         return attempt
+
+    def close_admission(self):
+        """Fence new dispatches and leave any committed Task to drain."""
+        with self._admission_lock:
+            self._admission_closed = True
 
     def _dispatch(self, attempt):
         prepared, coordinator = attempt.prepared, attempt.coordinator

@@ -169,7 +169,13 @@ it('binds reports to a validated optical Settings version when the page provides
   expect(tracksideApWorkbookQuery(scope, { filters: { apName: 'AP' } }, version)).toMatchObject({
     mode: 'filtered', ap_name: 'AP', expected_optical_settings_version: version,
   })
-  expect(tracksideApWorkbookQuery(scope, { ids: [7] }, null)).not.toHaveProperty('expected_optical_settings_version')
+  expect(tracksideApWorkbookQuery(scope, { ids: [7] })).not.toHaveProperty('expected_optical_settings_version')
+  expect(tracksideApWorkbookQuery(scope, { ids: [7] }, null)).toMatchObject({
+    mode: 'selected', selected_ids: '7', expected_optical_settings_version: 'none',
+  })
+  expect(tracksideApWorkbookQuery(scope, { filters: { apName: 'AP' } }, null)).toMatchObject({
+    mode: 'filtered', ap_name: 'AP', expected_optical_settings_version: 'none',
+  })
   expect(tracksideApWorkbookQuery(scope, { filters: {}, opticalAnomalyOnly: true }, version)).toMatchObject({
     mode: 'filtered', optical_anomaly_only: '1', expected_optical_settings_version: version,
   })

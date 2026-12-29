@@ -1,4 +1,5 @@
 """Ordinary product Heartbeat: actual HTTP, native owner and SQLite; Linux pin/child emulation."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -276,6 +277,7 @@ def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch, 
 
 def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(monkeypatch, tmp_path, enrolled):  # noqa: F811
     entered = Event()
+    retry_ready, retry_entered, release_retry = Event(), Event(), Event()
     owned, _, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
     from netconsole.backend import v2_persistent_heartbeat as product_heartbeat
 
@@ -284,7 +286,11 @@ def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(m
 
     def report_pending(owner, run_id):
         pending_owner.append((owner, run_id))
-        return {"run_id": str(run_id), "drain": "DRAIN_PENDING", "native_state": "STOPPING"}
+        if not retry_ready.is_set():
+            return {"run_id": str(run_id), "drain": "DRAIN_PENDING", "native_state": "STOPPING"}
+        retry_entered.set()
+        assert release_retry.wait(10)
+        return original_stop_exact_run(owner, run_id)
 
     monkeypatch.setattr(product_heartbeat._HeartbeatProductOwner, "stop_exact_run", report_pending)
 
@@ -311,31 +317,51 @@ def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(m
         owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
         runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
     ) as app, TestClient(app) as client:
+        def stop_cycle(generation):
+            return client.post(base + "unattended/cycle/stop", params=scope, headers=headers,
+                               json={"generation": generation})
+
         assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=source).status_code == 200
         assert client.post(base + "unattended/start", params=scope, headers=headers, json=plan).status_code == 202
         try:
             assert entered.wait(5)
             cycle = client.get(base + "unattended/status", params=scope, headers=headers).json()["cycle"]
             generation = cycle["generation"]
-            pending = client.post(base + "unattended/cycle/stop", params=scope, headers=headers,
-                                  json={"generation": generation})
+            pending = stop_cycle(generation)
             assert pending.status_code == 202, pending.text
             _wait(lambda: not client.get(base + "unattended/status", params=scope, headers=headers).json()["cycle"]["active"])
             status = client.get(base + "unattended/status", params=scope, headers=headers).json()
             assert status["cycle"]["state"] == "STOPPING" and status["cycle"]["local_stop_pending"]
             assert status["aggregate_reserved_owners"] == ["heartbeat"]
-            assert len(pending_owner) == 1
-
+            assert pending_owner and all(pair == pending_owner[0] for pair in pending_owner)
             owner, run_id = pending_owner[0]
-            drained = original_stop_exact_run(owner, run_id)
-            assert drained["drain"] == "DRAINED"
-            complete = client.post(base + "unattended/cycle/stop", params=scope, headers=headers,
-                                   json={"generation": generation})
+            before_retry = len(pending_owner)
+
+            retry_ready.set()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                retry = executor.submit(stop_cycle, generation)
+                try:
+                    assert retry_entered.wait(5), "same generation did not retry the exact Heartbeat owner"
+                    assert stop_cycle(generation).status_code == 409
+                finally:
+                    release_retry.set()
+                complete = retry.result(timeout=5)
             assert complete.status_code == 200, complete.text
+            assert pending_owner[before_retry:] == [(owner, run_id)]
             status = client.get(base + "unattended/status", params=scope, headers=headers).json()
             assert status["cycle"]["state"] == "STOPPED" and not status["cycle"]["local_stop_pending"]
+            assert status["cycle"]["fault"] is None
             assert status["aggregate_reserved_owners"] == []
             assert client.get(base + "heartbeat/status", params=scope, headers=headers).json()["drained"]
+
+            entered.clear()
+            successor = client.post(base + "unattended/start", params=scope, headers=headers, json=plan)
+            assert successor.status_code == 202 and successor.json()["cycle"]["generation"] != generation
+            assert entered.wait(5)
+            successor_run = client.get(base + "heartbeat/status", params=scope, headers=headers).json()
+            assert not successor_run["drained"] and successor_run["run_id"] != str(run_id)
+            assert stop_cycle(generation).status_code == 409
+            assert pending_owner[before_retry:] == [(owner, run_id)]
         finally:
             _wait(lambda: client.post(base + "unattended/stop", params=scope, headers=headers).status_code == 200)
 

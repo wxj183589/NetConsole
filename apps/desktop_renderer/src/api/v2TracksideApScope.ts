@@ -148,7 +148,9 @@ function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenc
 export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters&{query?:string}),
   expectedOpticalSettingsVersion?:string|null):Record<string,string>{
   const params = tracksideFilterParams(scope, 'ids' in selection ? {} : selection.filters)
-  if (expectedOpticalSettingsVersion != null) {
+  if (expectedOpticalSettingsVersion === null) {
+    params.set('expected_optical_settings_version', 'none')
+  } else if (expectedOpticalSettingsVersion !== undefined) {
     if (!OPTICAL_SETTINGS_VERSION.test(expectedOpticalSettingsVersion)) throw new Error('光衰设置版本无效')
     params.set('expected_optical_settings_version', expectedOpticalSettingsVersion)
   }

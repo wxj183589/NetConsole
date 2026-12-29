@@ -38,7 +38,7 @@ from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_dige
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from netconsole.repositories.v2_integer_foundation import _FORMAL_SYSLOG_SCHEMA
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan
+from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan, save_unattended_plan
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
@@ -101,11 +101,11 @@ def _close_observed_switch_launch(f, guard, owners, payload):
 def cold_switch_launch(switch_runtime, monkeypatch):  # noqa: F811
     f, _, _, _, _, budget, sample = switch_runtime
 
-    def launch(*, retired_close=True):
+    def launch(*, retired_close=True, predecessor=f.runtime, launch_id="c" * 32):
         if retired_close:
-            _write_closed_launch_fixture(f.runtime, f.launch)
+            _write_closed_launch_fixture(predecessor, predecessor.launch_id)
         monkeypatch.setattr(controls, "_protected_profile", local_source._protected_profile)
-        cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+        cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, launch_id)
         owners = {
             _LLDP_OPERATION: ProductRuntimeSwitchLldpCoordinator(cold, _LLDP_OPERATION, budget=budget, sample=sample),
             _PORT_OPERATION: ProductRuntimeSwitchPortCoordinator(cold, _PORT_OPERATION, budget=budget, sample=sample),
@@ -257,29 +257,41 @@ def test_switch_claim_shape_requires_supported_siblings_and_active_predecessors(
         selected_switches = [row for row in plan["switch_targets"] if row["operation"] in operations]
         mixed = replace(active, plan=plan | {"switch_targets": selected_switches, "mr_mesh_link": [target]}, mr_cycle=mr_cycle)
         assert mixed.can_recover_in(other_launch)
+        with_listener = replace(mixed, plan=mixed.plan | {"syslog_enabled": True}, switch_syslog_run_id=1)
+        assert with_listener.can_recover_in(other_launch)
+        assert not replace(with_listener, mr_cycle=None).can_recover_in(other_launch)
+        assert not replace(with_listener, switch_syslog_run_id=None).can_recover_in(other_launch)
         for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
             assert not replace(mixed, action=action).can_recover_in(other_launch)
-        for sibling, selected in ((AC_PLAN_FIELD, ac_plan[AC_PLAN_FIELD]), ("syslog_enabled", True),
+            assert not replace(with_listener, action=action).can_recover_in(other_launch)
+        for sibling, selected in ((AC_PLAN_FIELD, ac_plan[AC_PLAN_FIELD]),
                                   ("quick_ping", [target]), ("heartbeat", [target])):
-            candidate = replace(mixed, plan=mixed.plan | {sibling: selected}, switch_syslog_run_id=1)
-            assert not candidate.can_recover_in(other_launch)
+            for candidate in (mixed, with_listener):
+                assert not replace(candidate, plan=candidate.plan | {sibling: selected}).can_recover_in(other_launch)
 
 
 _SWITCH_MR_RECOVERY_GAPS = (None, "switch_raw", "mr_raw", "mr_history", "mr_endpoint", "stop_requested", "claim_reread")
 _PORT_MR_RECOVERY_GAPS = (*_SWITCH_MR_RECOVERY_GAPS, "port_facts", "switch_endpoint", "retired_close")
 
 
-@pytest.mark.parametrize(("operations", "gap"), [
-    pytest.param(operations, gap, id=f"{'+'.join(operations)}-{gap}")
+@pytest.mark.parametrize(("operations", "gap", "with_syslog"), [
+    pytest.param(operations, gap, False, id=f"{'+'.join(operations)}-{gap}")
     for operations, gaps in (
         ((_LLDP_OPERATION,), _SWITCH_MR_RECOVERY_GAPS),
         ((_PORT_OPERATION,), _PORT_MR_RECOVERY_GAPS),
         ((_LLDP_OPERATION, _PORT_OPERATION), (*_PORT_MR_RECOVERY_GAPS, "port_raw", "lldp_fact_count")),
     )
     for gap in gaps
+] + [
+    pytest.param((operation,), gap, True, id=f"{operation}-syslog-{gap}")
+    for operation in (_LLDP_OPERATION, _PORT_OPERATION)
+    for gap in (None, "switch_raw", "mr_raw", "syslog_close")
+] + [
+    pytest.param((_LLDP_OPERATION, _PORT_OPERATION), gap, True, id=f"lldp+port-syslog-{gap}")
+    for gap in (None, "port_facts", "mr_endpoint", "retired_close", "stop_requested", "syslog_claim_reread")
 ])
-def test_saved_switch_and_mr_recover_only_with_both_original_owners(
-    switch_runtime, cold_switch_launch, monkeypatch, operations, gap,
+def test_saved_switch_and_mr_recover_only_with_exact_original_owners(
+    switch_runtime, cold_switch_launch, monkeypatch, operations, gap, with_syslog,  # noqa: F811
 ):
     from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
     from netconsole.backend import v2_product_mr_mesh_approval as approval
@@ -315,6 +327,9 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
 
     @contextmanager
     def open_session(slot, *, credential_provider, **kwargs):
+        assert (slot.target.device_id, slot.target.address_id, slot.target.role, slot.address) == (
+            mr, address, "BACKUP", "192.0.2.81",
+        )
         assert credential_provider(slot).slot == slot
 
         def respond(command, **kwargs):
@@ -336,8 +351,13 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
     plan = {key: value for key, value in payload.items() if key != "syslog_revision"} | {
         "switch_targets": [row | {"role": "BACKUP", "address": "192.0.2.69"} for row in selections],
         "mr_mesh_targets": [{"device_id": str(mr), "address_id": str(address)}],
+        "syslog": with_syslog,
     }
-    start = plan | {"syslog_revision": None}
+    config = _configure_resident_syslog(f, monkeypatch) if with_syslog else None
+    revision = syslog_listener_revision(f.site.site_id, config) if with_syslog else None
+    start = plan | {"syslog_revision": revision}
+    prior_syslog = b"<34>Dec 22 12:00:00 switch-mr-before-restart"
+    next_syslog = b"<34>Dec 22 12:00:01 switch-mr-after-restart"
     save_unattended_plan(f.site, parse_saved_unattended_plan(plan).repository_payload(f.site.site_id), None)
     with _ground_requests(f.runtime, guard, owners=with_mr(f.runtime, owners)) as (app, request):
         saved = request("GET", "/plan")
@@ -347,14 +367,33 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
         cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
                       lambda value: value["rounds_completed"] == 1 or value["state"] == "FAILED")
         assert cycle["rounds_completed"] == 1, request("GET", "/status").text
+        if with_syslog:
+            _receive_resident_syslog(request, config, prior_syslog)
+            syslog_run, = [row for row in request("GET", "/tasks").json()["other_runs"] if row["owner"] == "syslog"]
+            assert syslog_run["session_id"] == syslog_run["run_id"]
+            if gap == "stop_requested":
+                run_id = syslog_run["run_id"]
+                stopped = request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": run_id})
+                assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
         _wait(app.state.probe_owned_shutdown, lambda value: value == "closed")
     active = f.runtime.read_resident_plan_intent()
-    assert active.action == "ACTIVE" and len(mr_commands) == 1
+    assert active.action == ("STOP_REQUESTED" if with_syslog and gap == "stop_requested" else "ACTIVE")
+    assert len(mr_commands) == 1
+    if with_syslog:
+        run_id = int(syslog_run["run_id"])
+        if active.action == "ACTIVE":
+            assert active.switch_syslog_run_id == run_id
+        else:
+            assert _events(f.runtime)[-2]["switch_syslog_run_id"] == run_id
+        control = f.runtime._selection.location.directory
+        listener_close = control / f"syslog-runtime-site-{f.site.site_id}-run-{run_id}-{f.launch}-closed.proof"
     assert [op for op, _ in guard.connections] == list(operations)
     switch_domains = tuple(operation.lower() for operation in operations)
     raw_files = {op: next((f.site.directory / "raw" / op).rglob("*.raw"))
                  for op in (*switch_domains, "mr_mesh_link")}
     original_raw = {op: path.read_bytes() for op, path in raw_files.items()}
+    syslog_runs = f.site.directory / "raw" / "syslog"
+    original_syslog_runs = set(syslog_runs.glob("run-*"))
 
     def remove_port_facts():
         with closing(f.site._open("history", writable=True)) as db, db:
@@ -378,57 +417,73 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
         changed_address = address if gap == "mr_endpoint" else int(selections[0]["address_id"])
         with closing(f.site._open("static", writable=True)) as db, db:
             db.execute("UPDATE management_addresses SET address='192.0.2.82' WHERE address_id=?", (changed_address,))
-    elif gap == "stop_requested":
+    elif gap == "stop_requested" and not with_syslog:
         f.runtime.append_resident_plan_event(
             "STOP_REQUESTED", plan=active.plan, syslog_revision=None,
             source_id=active.source_id, generation_id=active.generation_id, prior=active,
         )
+    elif gap == "syslog_close":
+        listener_close.unlink()
 
     prior = f.runtime.read_resident_plan_intent()
     before = _events(f.runtime)
     origins = _origin_progress(f.site)
     cold, cold_owners = cold_switch_launch(retired_close=gap != "retired_close")
-    if gap == "claim_reread":
+    claim_reread = gap in {"claim_reread", "syslog_claim_reread"}
+    if claim_reread:
         append = cold.append_resident_plan_event
 
         def append_with_evidence_loss(action, **kwargs):
             if action == "RECOVERY_CLAIM":
-                if _PORT_OPERATION in operations:
+                if gap == "syslog_claim_reread":
+                    listener_close.unlink()
+                elif _PORT_OPERATION in operations:
                     remove_port_facts()
                 else:
                     raw_files["mr_mesh_link"].write_bytes(b"changed after recovery preflight")
             return append(action, **kwargs)
 
         monkeypatch.setattr(cold, "append_resident_plan_event", append_with_evidence_loss)
-    pending_stop = gap in {"switch_raw", "port_raw", "mr_history", "retired_close"}
-    with _ground_requests(cold, guard, owners=with_mr(cold, cold_owners)) as (_, request):
+    pending_stop = gap in {"switch_raw", "port_raw", "mr_history", "retired_close", "syslog_close", "syslog_claim_reread"}
+    with _ground_requests(cold, guard, owners=with_mr(cold, cold_owners)) as (app, request):
         if gap is None:
             cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
                           lambda value: value["rounds_completed"] == 1 or value["state"] == "FAILED")
             assert cycle["rounds_completed"] == 1, cycle
             successor = cold.read_resident_plan_intent()
             assert (successor.action, successor.plan, successor.launch_id) == ("ACTIVE", active.plan, cold.launch_id)
+            assert (successor.source_id, successor.generation_id) == (active.source_id, active.generation_id)
             assert successor.switch_cycle_id != active.switch_cycle_id
             assert successor.mr_cycle["targets"] == active.mr_cycle["targets"]
             assert successor.mr_cycle["cycle_id"] != active.mr_cycle["cycle_id"]
             assert request("POST", "/start", json=start).status_code == 409
             assert len(mr_commands) == len(set(mr_commands)) == 2
             assert [op for op, _ in guard.connections] == list(operations) * 2
+            assert len({session_id for _, session_id in guard.connections}) == len(guard.connections)
             assert {op: path.read_bytes() for op, path in raw_files.items()} == original_raw
             assert [event["action"] for event in _events(cold)] == ["START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "ACTIVE"]
+            if with_syslog:
+                new_run, = [row for row in request("GET", "/tasks").json()["other_runs"] if row["owner"] == "syslog"]
+                assert new_run["session_id"] == new_run["run_id"]
+                assert successor.switch_syslog_run_id == int(new_run["run_id"]) > active.switch_syslog_run_id
+                assert len(set(syslog_runs.glob("run-*")) - original_syslog_runs) == 1
+                _receive_resident_syslog(request, config, next_syslog)
             wrong_stop = request("POST", "/cycle/stop", json={"generation": cycle["generation"] + 1})
             assert wrong_stop.status_code == 409 and cold.read_resident_plan_intent() == successor
             stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
                             lambda response: response.status_code == 200)
             assert stopped.json()["aggregate_reserved_owners"] == []
+            if with_syslog:
+                assert stopped.json()["ground_syslog_run"]["state"] == "ARCHIVED"
+                _wait(app.state.probe_owned_shutdown, lambda value: value == "closed")
         else:
             status = request("GET", "/status").json()
-            blocked = "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED" if gap == "claim_reread" else "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            blocked = "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED" if claim_reread else "RESIDENT_SWITCH_RECOVERY_BLOCKED"
             assert status["cycle"]["fault"] == blocked
             assert request("POST", "/start", json=start).status_code == 409
             assert cold.read_resident_plan_intent() == prior and _events(cold) == before
             observed_origins = _origin_progress(f.site)
-            if gap == "claim_reread":
+            if claim_reread:
                 assert observed_origins[:-1] == origins
                 assert observed_origins[-1][0] == cold.launch_id and observed_origins[-1][2:4] == (0, 0)
                 assert observed_origins[-1][4] is not None
@@ -436,6 +491,7 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
                 assert observed_origins == origins
             assert [op for op, _ in guard.connections] == list(operations)
             assert len(mr_commands) == 1
+            assert set(syslog_runs.glob("run-*")) == original_syslog_runs
             stopped = _wait(lambda: request("POST", "/stop"),
                             lambda response: response.status_code == (202 if pending_stop else 200))
             if pending_stop:
@@ -444,6 +500,25 @@ def test_saved_switch_and_mr_recover_only_with_both_original_owners(
                 assert intent.action == "STOP_REQUESTED"
                 assert (intent.switch_cycle_id, intent.mr_cycle) == (active.switch_cycle_id, active.mr_cycle)
     assert (cold.read_resident_plan_intent() is None) == (not pending_stop)
+    if with_syslog and gap is None:
+        assert_synthetic_syslog_raw_hashes(f.site.directory, (prior_syslog, next_syslog), expected_runs=2)
+        old_task, new_task = synthetic_syslog_task_rows(f.site.directory)
+        for (task_id, locator), run_id in ((old_task, active.switch_syslog_run_id), (new_task, successor.switch_syslog_run_id)):
+            assert locator.startswith(f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/")
+            task, raw = syslog_history.read_enrolled_syslog_task_raw(cold, task_id)
+            assert (task.raw_locator, task.outcome, task.fact_count) == (locator, "OBSERVED", 1)
+            assert raw == (f.site.directory / "raw" / locator).read_bytes()
+        stopped_events = _events(cold)
+        assert [event["action"] for event in stopped_events[-2:]] == ["STOP_REQUESTED", "REVOKED"]
+        stopped_origins = _origin_progress(f.site)
+        assert len(stopped_origins) == 2 and stopped_origins[:1] == origins
+        stopped_runs = set(syslog_runs.glob("run-*"))
+        fresh, fresh_owners = cold_switch_launch(predecessor=cold, launch_id="d" * 32)
+        with _ground_requests(fresh, guard, owners=with_mr(fresh, fresh_owners)) as (_, request):
+            assert request("GET", "/status").json()["owners"]["syslog"]["state"] == "NOT_STARTED"
+            assert fresh.read_resident_plan_intent() is None and _events(fresh) == stopped_events
+            assert _origin_progress(f.site) == stopped_origins and set(syslog_runs.glob("run-*")) == stopped_runs
+            assert [op for op, _ in guard.connections] == list(operations) * 2 and len(mr_commands) == 2
 
 
 @pytest.fixture
@@ -501,14 +576,19 @@ def saved_switch_syslog_runtime(request, saved_switch_runtime, monkeypatch):
         f, guard, owners, payload, plan, ac_owner, ac_connections = request.getfixturevalue("saved_switch_ac_runtime")
     else:
         f, guard, owners, payload, plan = saved_switch_runtime
+    config = _configure_resident_syslog(f, monkeypatch)
+    revision = syslog_listener_revision(f.site.site_id, config)
+    save_unattended_plan(f.site, plan | {"syslog_enabled": True}, plan_digest(plan))
+    return f, guard, owners, payload | {"syslog": True, "syslog_revision": revision}, config, ac_owner, ac_connections
+
+
+def _configure_resident_syslog(f, monkeypatch):
     for domain, tables in _FORMAL_SYSLOG_SCHEMA.items():
         with closing(f.site._open(domain, writable=True)) as db, db:
             for _, _, _, ddl in tables:
                 db.execute(ddl)
     config = SyslogListenerConfig("127.0.0.1", _port(), False, True)
     f.site.set_syslog_settings(bind_address=config.address, port=config.port, tcp_enabled=False, udp_enabled=True)
-    revision = syslog_listener_revision(f.site.site_id, config)
-    save_unattended_plan(f.site, plan | {"syslog_enabled": True}, plan_digest(plan))
     monkeypatch.setattr(syslog_desktop, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     native_profile = local_source._protected_profile
 
@@ -534,7 +614,14 @@ def saved_switch_syslog_runtime(request, saved_switch_runtime, monkeypatch):
     monkeypatch.setattr(syslog_segment, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
         *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
     ))
-    return f, guard, owners, payload | {"syslog": True, "syslog_revision": revision}, config, ac_owner, ac_connections
+    return config
+
+
+def _receive_resident_syslog(request, config, message):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.sendto(message, (config.address, config.port))
+    _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
+          lambda status: status["traffic"]["UDP"]["raw_confirmed_records"] == 1)
 
 
 @pytest.mark.parametrize(
@@ -575,12 +662,6 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
             lambda application: {"failure_code": "fixture"} if failed.is_set() else loss(application),
         ))
 
-    def receive(request, message):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.sendto(message, (config.address, config.port))
-        _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
-              lambda status: status["traffic"]["UDP"]["raw_confirmed_records"] == 1)
-
     def run_id(request):
         owner, = [row for row in request("GET", "/tasks").json()["other_runs"] if row["owner"] == "syslog"]
         return int(owner["run_id"])
@@ -603,7 +684,7 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
             assert status["fault"] == "SYSLOG_RUNTIME_UNCONFIRMED"
             failed.clear()
         if gap != "empty":
-            receive(request, first)
+            _receive_resident_syslog(request, config, first)
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
 
     active = f.runtime.read_resident_plan_intent()
@@ -673,7 +754,7 @@ def test_switch_syslog_cold_recovery_uses_the_original_closed_listener(
             task, original_raw = syslog_history.read_enrolled_syslog_task_raw(cold, task_id)
             assert task.raw_locator == locator and task.outcome == "OBSERVED"
             assert original_raw == (f.site.directory / "raw" / locator).read_bytes()
-        receive(request, second)
+        _receive_resident_syslog(request, config, second)
         stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": status["cycle"]["generation"]}),
                         lambda response: response.status_code == 200)
         assert stopped.json()["ground_syslog_run"]["state"] == "ARCHIVED"
@@ -736,6 +817,180 @@ def test_stopping_the_exact_owned_syslog_run_fences_cold_switch_syslog_resume(
         if not finish_plan_stop:
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
     assert cold.read_resident_plan_intent() is None
+
+
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [True], indirect=True, ids=["with-ac"])
+@pytest.mark.parametrize("stop_during", ["ac", "switch"])
+def test_stopping_owned_syslog_fences_new_switch_dispatch(
+    saved_switch_syslog_runtime, cold_switch_launch, monkeypatch, stop_during,
+):
+    f, guard, owners, payload, config, ac_owner, _ = saved_switch_syslog_runtime
+    in_flight, release = Event(), Event()
+    open_ac = fixed_ac.open_native_ac_resource_ssh_session
+    dispatch_switch = switch_cycle.SwitchCollectionCycle._dispatch
+
+    @contextmanager
+    def hold_first_ac(slot, **kwargs):
+        with open_ac(slot, **kwargs) as session:
+            if slot.capture.approved_address == "192.0.2.72":
+                in_flight.set()
+                assert release.wait(10)
+            yield session
+
+    def hold_first_switch(cycle, attempt):
+        dispatch_switch(cycle, attempt)
+        if attempt.dispatch.position == 1:
+            in_flight.set()
+            assert release.wait(10)
+
+    admitted_switches = int(stop_during == "switch")
+    if stop_during == "ac":
+        monkeypatch.setattr(fixed_ac, "open_native_ac_resource_ssh_session", hold_first_ac)
+    else:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_dispatch", hold_first_switch)
+    raw_message = b"<34>Dec 22 12:00:00 switch-ac-syslog-stop-fence"
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        started = request("POST", "/start", json=payload)
+        assert started.status_code == 202, started.text
+        try:
+            assert in_flight.wait(10)
+            assert len(guard.connections) == admitted_switches
+            active = f.runtime.read_resident_plan_intent()
+            run_id = active.switch_syslog_run_id
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(raw_message, (config.address, config.port))
+            _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
+                  lambda body: body["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+
+            def stop_listener():
+                return request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
+
+            with monkeypatch.context() as fail_close:
+                fail_close.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+                pending = stop_listener()
+                assert pending.status_code == 202 and not pending.json()["archive_confirmed"], pending.text
+                fence = f.runtime.read_resident_plan_intent()
+                assert (fence.action, fence.previous_sha256) == ("STOP_REQUESTED", active.record_sha256)
+                release.set()
+                batch = owners["AC_FIT_AP_RESOURCES"].batch
+                completed = _wait(batch.snapshot, lambda body: body["status"] == "completed")
+                assert all(item["state"] == "observed" and item["raw_receipt_sha256"] for item in completed["items"])
+                cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
+                              lambda body: not body["active"] or body["rounds_completed"] > 0)
+                assert cycle["rounds_completed"] == 0 and len(guard.connections) == admitted_switches, cycle
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                archived = [future.result(timeout=10) for future in (pool.submit(stop_listener), pool.submit(stop_listener))]
+            assert all(response.status_code == 200 and response.json()["archive_confirmed"] for response in archived)
+            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda response: response.status_code == 200)
+        finally:
+            release.set()
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    assert f.runtime.read_resident_plan_intent() is None
+    assert [event["action"] for event in _events(f.runtime)] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+    assert_synthetic_syslog_raw_hashes(f.site.directory, (raw_message,))
+    assert len(list(f.runtime._selection.location.directory.glob("syslog-runtime-*-closed.proof"))) == 1
+    for item in completed["items"]:
+        raw_file = f.site.directory / "raw" / "ac_fit_ap_resources" / f"session-{item['session_id']}" / "1.raw"
+        assert raw_file.read_bytes()
+    evidence = switch_cycle.read_ground_switch_round_evidence(
+        f.runtime, launch_id=active.launch_id, cycle_id=active.switch_cycle_id, round_number=1,
+    )
+    assert len(evidence) == admitted_switches
+    assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for _, item in evidence)
+
+    cold, cold_owners = cold_switch_launch()
+    with _ground_requests(cold, guard, owners=cold_owners | ac_owner(cold)) as (_, request):
+        assert request("GET", "/status").json()["cycle"]["rounds_started"] == 0
+        assert cold.read_resident_plan_intent() is None
+        assert len(guard.connections) == admitted_switches
+
+
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [True], indirect=True, ids=["with-ac"])
+@pytest.mark.parametrize("second_operation", [_LLDP_OPERATION, _PORT_OPERATION])
+@pytest.mark.parametrize("second_admitted", [False, True], ids=["stop-first", "admit-first"])
+def test_owned_syslog_stop_orders_switch_task_admission(
+    saved_switch_syslog_runtime, monkeypatch, second_operation, second_admitted,
+):
+    f, guard, owners, payload, config, _, _ = saved_switch_syslog_runtime
+    if payload["switch_targets"][-1]["operation"] != second_operation:
+        plan = read_unattended_plan(f.site)
+        save_unattended_plan(f.site, plan | {"switch_targets": plan["switch_targets"][::-1]}, plan_digest(plan))
+        payload = payload | {"switch_targets": payload["switch_targets"][::-1]}
+    first_operation = payload["switch_targets"][0]["operation"]
+    reached, release = Event(), Event()
+    prepare = switch_cycle.SwitchCollectionCycle._prepare
+    dispatch_switch = switch_cycle.SwitchCollectionCycle._dispatch
+
+    def wait_on_second(dispatch):
+        if dispatch.position == 2:
+            reached.set()
+            assert release.wait(10)
+
+    def hold_before_admission(cycle, operation, device_id, address_id, expected_target, dispatch):
+        wait_on_second(dispatch)
+        return prepare(cycle, operation, device_id, address_id, expected_target, dispatch)
+
+    def hold_after_admission(cycle, attempt):
+        wait_on_second(attempt.dispatch)
+        return dispatch_switch(cycle, attempt)
+
+    if second_admitted:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_dispatch", hold_after_admission)
+    else:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_prepare", hold_before_admission)
+
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        try:
+            started = request("POST", "/start", json=payload)
+            assert started.status_code == 202, started.text
+            assert reached.wait(10)
+            assert [operation for operation, _ in guard.connections] == [first_operation]
+            active = f.runtime.read_resident_plan_intent()
+
+            def read_evidence():
+                return switch_cycle.read_ground_switch_round_evidence(
+                    f.runtime, launch_id=active.launch_id, cycle_id=active.switch_cycle_id, round_number=1,
+                )
+
+            before_stop = read_evidence()
+            assert len(before_stop) == 1 + second_admitted
+            assert before_stop[0][1].outcome == "OBSERVED" and before_stop[0][1].raw_receipt_sha256
+            if second_admitted:
+                assert before_stop[1][1].state == "ADMITTED"
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(b"<34>Dec 22 12:00:00 switch-admission-boundary", (config.address, config.port))
+            _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
+                  lambda body: body["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            run_id = active.switch_syslog_run_id
+            stopped = request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
+            assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
+            assert [operation for operation, _ in guard.connections] == [first_operation]
+            assert read_evidence() == before_stop
+
+            release.set()
+            cycle = _wait(lambda: request("GET", "/status").json()["cycle"], lambda body: not body["active"])
+            assert cycle["rounds_completed"] == 0
+            expected_operations = [first_operation, second_operation] if second_admitted else [first_operation]
+            assert [operation for operation, _ in guard.connections] == expected_operations
+            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda response: response.status_code == 200)
+        finally:
+            release.set()
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    after_stop = read_evidence()
+    assert [origin for origin, _ in after_stop] == [origin for origin, _ in before_stop]
+    assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for _, item in after_stop)
+    with closing(f.site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions WHERE operation=?", (second_operation,)).fetchone() == (
+            int(second_admitted),
+        )
+    raw_directory = f.site.directory / "raw" / second_operation.lower()
+    assert len(list(raw_directory.glob("session-*"))) == int(second_admitted)
 
 
 @pytest.mark.parametrize("gap", [None, "legacy", "batch", "member", "raw", "source"])

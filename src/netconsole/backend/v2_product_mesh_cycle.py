@@ -382,7 +382,7 @@ class ProductMeshCycle:
             if (
                 self._cycle_id != cycle_id or self._active or not self._online_stop_finish_busy
                 or self._parked is not None or self._pending_pre_dispatch is not None
-                or self._last is None or self._started != self._completed
+                or self._started != self._completed
             ):
                 return
             # Polling skips an occupied runtime transaction gate. The eventual

@@ -46,6 +46,7 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import TracksideSiteOpticalHistory from './TracksideSiteOpticalHistory.vue'
 import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
+import TracksideOpticalParentArchive from './TracksideOpticalParentArchive.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
@@ -3504,6 +3505,7 @@ onBeforeUnmount(() => {
           :blocked="nativeCollectionBusy || nativeOpticalReviewBusy"
           @busy-changed="nativeSwitchBatchBusy=$event" @finished="refreshNativeBusinessAfterCollection()" />
       </section>
+      <TracksideOpticalParentArchive v-if="pageActive && nativeScope && nativeOpticalParentAvailable" :scope="nativeScope" />
       <section v-if="(nativeOpticalBatchAvailable || nativeOpticalParentAvailable) && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
         <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !(currentNativeBatchId || currentNativeParentId)" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
         <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>

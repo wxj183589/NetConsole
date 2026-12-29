@@ -2379,7 +2379,8 @@ def test_resident_ac_cold_start_settles_only_proven_pre_dispatch(monkeypatch, tm
     assert successor.append_resident_plan_event(transition, prior=prior, **binding).action == transition
 
 
-def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("claim_failure", [None, "before-write", "after-write"])
+def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(monkeypatch, tmp_path, enrolled, claim_failure):
     from test_v2_product_heartbeat_approval import _wait
     from test_v2_product_native_launch import launch_record, stage
     from test_v2_product_runtime_heartbeat import runtime_site_fixture
@@ -2510,6 +2511,58 @@ def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(mon
         db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?", (original[0],))
 
     second = reopen("f" * 32)
+    if claim_failure is not None:
+        append = second.append_resident_plan_event
+        revoke_unconfirmed = False
+
+        def append_with_fault(action, **kwargs):
+            nonlocal revoke_unconfirmed
+            if action == "RECOVERY_CLAIM":
+                if claim_failure == "after-write":
+                    append(action, **kwargs)
+                raise OSError("fixture AC recovery claim write unconfirmed")
+            if action == "REVOKED" and not revoke_unconfirmed:
+                revoke_unconfirmed = True
+                raise OSError("fixture AC revocation temporarily unavailable")
+            return append(action, **kwargs)
+
+        monkeypatch.setattr(second, "append_resident_plan_event", append_with_fault)
+        with open_catalog(second) as app, TestClient(app) as client:
+            claimed = second.read_resident_plan_intent()
+            if claim_failure == "after-write":
+                assert (claimed.action, claimed.launch_id, claimed.previous_sha256) == (
+                    "RECOVERY_CLAIM", second.launch_id, active.record_sha256,
+                )
+            else:
+                assert claimed == active
+            current_cycle = cycle(client, second.launch_id)
+            assert (current_cycle["state"], current_cycle["fault"], current_cycle["rounds_started"]) == (
+                "FAILED", "RESIDENT_ADMISSION_UNCONFIRMED", 0,
+            )
+            assert calls == [address] and origins() == [original]
+
+            def stop_until_revoke_fails():
+                response = client.post(ground + "/stop", params=scope(second.launch_id), headers=headers)
+                assert response.status_code == 202 and response.json()["state"] == "DRAIN_PENDING", response.text
+                return revoke_unconfirmed
+
+            _wait(stop_until_revoke_fails)
+            fenced = second.read_resident_plan_intent()
+            assert (fenced.action, fenced.launch_id, fenced.previous_sha256) == (
+                "STOP_REQUESTED", second.launch_id, claimed.record_sha256,
+            )
+            for _ in range(2):
+                stopped = client.post(ground + "/stop", params=scope(second.launch_id), headers=headers)
+                assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+                assert second.read_resident_plan_intent() is None
+
+        third = reopen("9" * 32)
+        with open_catalog(third) as app, TestClient(app) as client:
+            assert cycle(client, third.launch_id)["rounds_started"] == 0
+            assert third.read_resident_plan_intent() is None
+            assert calls == [address] and origins() == [original]
+        return
+
     with open_catalog(second) as app, TestClient(app) as client:
         _wait(lambda: cycle(client, second.launch_id)["state"] in {"WAITING", "FAILED"})
         current = cycle(client, second.launch_id)
