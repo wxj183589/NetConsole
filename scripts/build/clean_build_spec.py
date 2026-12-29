@@ -108,12 +108,17 @@ V2_REQUIRED_BACKEND_MODULES = frozenset(
         "netconsole.backend.v2_product_first_run",
         "netconsole.backend.v2_product_quick_ping_prepare",
         "netconsole.backend.v2_product_syslog_prepare",
+        "netconsole.core.mr_collect.parser.online_mr_parser",
     }
 )
 V2_RETIRED_BACKEND_MODULES = (
     "netconsole.backend.api",
     "netconsole.backend.electron_runtime",
     "netconsole.background_worker",
+    "netconsole.core.mr_collect.engine",
+    "netconsole.core.mr_collect.scheduler",
+    "netconsole.core.mr_collect.session",
+    "netconsole.core.mr_collect.ssh_client",
     "netconsole.entrypoint",
     "netconsole.export_worker",
     "netconsole.launcher",
