@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from contextlib import closing
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -18,7 +19,7 @@ from netconsole.application.rail_transit.v2_persistent_heartbeat import (
 from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows as _syslog_base_rows
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import PersistentSyslogSeal, _decode as _decode_syslog
 from netconsole.core.v2_history_index_scope import HistoryIndexSelection
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_completed_heartbeat_raw_binding, read_completed_syslog_raw_binding,
 )
@@ -228,8 +229,6 @@ def build_v2_unattended_history_export(
         raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
     if collection_id is not None:
         require_id(collection_id)
-        if operation == "FIT_AP_OPTICAL":
-            raise ValueError("FIT-AP 光衰导出不接受运行或会话筛选")
     copy_syslog = stopped_copy and operation == "SYSLOG"
     parse_time = _syslog_utc_ns if copy_syslog else _utc_ns
     start, end = parse_time(from_at), parse_time(before_at)
@@ -365,8 +364,8 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         raise PermissionError("exact enrolled runtime export required")
     if operation not in _ENROLLED_OPERATIONS:
         raise ValueError("当前 V2 无人值守导出不支持该 operation")
-    if collection_id is not None:
-        require_id(collection_id)
+    if operation == "FIT_AP_OPTICAL" and collection_id is not None:
+        raise ValueError("FIT-AP 光衰导出不接受运行或会话筛选")
     start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
@@ -494,6 +493,20 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "device_id":device_id,"address_id":address_id,"collection_id":collection_id,
             }
             selections=[]
+            if operation == "FIT_AP_OPTICAL":
+                # Match local History even for retired APs. The current role guards
+                # against a stale selection, not against a different captured role.
+                with site.transaction_guard(), closing(site._open("static")) as db:
+                    selected = db.execute(
+                        """SELECT a.role FROM management_addresses a JOIN devices d USING(device_id)
+                           WHERE d.device_id=? AND a.address_id=? AND d.kind='fit_ap' LIMIT 2""",
+                        (device_id, address_id),
+                    ).fetchall()
+                if len(selected) != 1:
+                    raise PermissionError("所选管理地址不属于当前局点的 FIT-AP")
+                if selected[0][0] != role:
+                    raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
+                header["interval"]["time_basis"] = "COMPLETED_AT"
             if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}:
                 catalog=IntegerCatalog(site)
                 for selected_device,selected_address in selections_requested:
@@ -539,7 +552,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                             task is None
                             or bound.operation != "FIT_AP_OPTICAL"
                             or bound.device_id != device_id or bound.address_id != address_id
-                            or bound.role != role or bound.outcome != "OBSERVED"
+                            or bound.role != projected["role"] or bound.outcome != "OBSERVED"
+                            or bound.task_id != task_id or str(bound.observed_at_ns) != projected["completed_at_ns"]
+                            or encode_id(bound.source_id) != projected["source_id"]
+                            or encode_id(bound.generation_id) != projected["generation_id"]
                             or bound.raw_receipt_sha256 != projected["raw_receipt_sha256"]
                             or bound.fact_count != len(projected["observations"])
                             or task.state != "COMPLETED" or task.outcome != "OBSERVED"
