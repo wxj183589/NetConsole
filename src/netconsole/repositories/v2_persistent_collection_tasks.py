@@ -1791,6 +1791,9 @@ def read_exact_persisted_task_raw_evidence(
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
         return item, payload, receipt
+    if (item.operation, item.outcome, item.fact_count) == ("HEARTBEAT", "DRAIN_UNCONFIRMED", None):
+        _require_raw_tasks_history_binding(site, item)
+        return item, payload, receipt
     if item.outcome == "FAILED" and item.operation in _FINITE_MR_RAW_OPERATIONS | {"MR_MESH_LINK"}:
         _require_failed_mr_raw_binding(site, item, payload, receipt)
         return item, payload, receipt
@@ -1944,7 +1947,10 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             unconfirmed_save = (op, persisted, outcome, facts) == (
                 "CONFIG_SAVE_FORCE", "UNCONFIRMED", "UNCONFIRMED", None,
             )
-            if (ct is not None and (unconfirmed_save or (persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
+            unconfirmed_heartbeat = (op, persisted, outcome, facts) == (
+                "HEARTBEAT", "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None,
+            )
+            if (ct is not None and (unconfirmed_save or unconfirmed_heartbeat or (persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)

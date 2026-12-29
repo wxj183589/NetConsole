@@ -2060,7 +2060,9 @@ def test_unattended_stop_waits_for_preflight_request_to_exit(monkeypatch, tmp_pa
         assert owned.collector_guard_drained
 
 
-def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, raw_only=False, target=(11, 22), one_slot=False):
+def _heartbeat_exit_after_capture_boundary(
+    tmp_path, reservation, leaf, guard, raw_only=False, target=(11, 22), one_slot=False, before_fact_commit=False,
+):
     import os
 
     with pytest.MonkeyPatch.context() as patch:
@@ -2081,7 +2083,9 @@ def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, r
             raise RuntimeError("test capture did not reach the verified Fact boundary")
 
         patch.setattr(adapter, "run_fping_v5_json", fping)
-        if one_slot:
+        if before_fact_commit:
+            patch.setattr(adapter.native, "publish_native_heartbeat_fact", lambda *_: os._exit(73))
+        elif one_slot:
             patch.setattr(runtime_hb, "_SLOT_COUNT", 1)
         else:
             patch.setattr(adapter, "finish_collection_task", hard_exit)
@@ -2092,7 +2096,8 @@ def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, r
 
 
 @pytest.mark.parametrize("case", ["verified", "raw_only", "retired_raw_only", "retired_raw_only_tampered_receipt",
-                                  "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page",
+                                  "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact",
+                                  "fact_commit_interrupted", "beyond_first_page",
                                   "busy_released", "busy_held", "busy_released_after_retry", "busy_fact_changed"])
 def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
     import multiprocessing
@@ -2103,6 +2108,7 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
 
     retired_target = case.startswith("retired_raw_only")
     raw_only = case == "raw_only" or retired_target
+    before_fact_commit = case == "fact_commit_interrupted"
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=retired_target)
     owned.register_local_source(11, 22)
     reservation, _, guard, _, _ = enrolled
@@ -2110,6 +2116,7 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     target = (33, 23) if retired_target else (11, 22)
     child = multiprocessing.get_context("spawn").Process(
         target=_heartbeat_exit_after_capture_boundary, args=(tmp_path, reservation, leaf, guard, raw_only, target),
+        kwargs={"before_fact_commit": before_fact_commit},
     )
     child.start()
     try:
@@ -2129,7 +2136,7 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     history = leaf / "history.sqlite3"
     with sqlite3.connect(history) as db:
         original_facts = db.execute("SELECT * FROM heartbeat_facts").fetchall()
-        if raw_only:
+        if raw_only or before_fact_commit:
             assert original_facts == []
             original_fact = None
         else:
@@ -2249,15 +2256,17 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
 
     should_recover = case in {"verified", "raw_only", "retired_raw_only", "beyond_first_page",
                               "busy_released", "busy_released_after_retry"}
-    should_mark_unconfirmed = case in {"missing_task_binding", "damaged_raw", "wrong_source",
-                                       "missing_fact", "beyond_first_page", "busy_fact_changed",
-                                       "retired_raw_only_tampered_receipt"}
+    should_preserve_unconfirmed_raw = case in {"missing_fact", "fact_commit_interrupted"}
+    should_mark_unconfirmed = should_preserve_unconfirmed_raw or case in {
+        "missing_task_binding", "damaged_raw", "wrong_source", "beyond_first_page",
+        "busy_fact_changed", "retired_raw_only_tampered_receipt",
+    }
     expected_history_count = 15 + skipped_tasks + int(should_recover or should_mark_unconfirmed)
     with sqlite3.connect(history) as db:
         assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
         recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
-        outcome = ("RAW_ONLY", 0, json.loads(binding.read_bytes())["receipt_sha256"]) if raw_only else ("OBSERVED", 1, original_fact[-1])
         if should_recover:
+            outcome = ("RAW_ONLY", 0, witness["receipt_sha256"]) if raw_only else ("OBSERVED", 1, original_fact[-1])
             assert (task_id, *outcome) in recovered
             assert len(recovered) == expected_history_count
             if retired_target or case == "busy_released_after_retry":
@@ -2267,7 +2276,8 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
                 ).fetchone() == (int(witness["session_id"]), int(witness["source_id"]), int(witness["generation_id"]),
                                  *target, witness["role"], f"heartbeat/{run.name}/1.raw")
         elif should_mark_unconfirmed:
-            assert (task_id, "DRAIN_UNCONFIRMED", None, None) in recovered
+            digest = witness["receipt_sha256"] if should_preserve_unconfirmed_raw else None
+            assert (task_id, "DRAIN_UNCONFIRMED", None, digest) in recovered
             assert len(recovered) == expected_history_count
             with sqlite3.connect(leaf / "tasks.sqlite3") as tasks:
                 assert tasks.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("RESTART_RECOVERY_UNCONFIRMED",)
@@ -2281,6 +2291,33 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (0,)
     if case == "beyond_first_page":
         assert "Heartbeat terminal recovery incomplete: recovered=1 unconfirmed=280" in caplog.text
+    if before_fact_commit:
+        with catalog.open_v2_persistent_catalog(
+            restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+            runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            headers = {"x-netconsole-session": "a" * 32}
+            params = {"site_id": str(restarted.enrollment.site_id), "requested_launch_id": restarted.launch_id}
+            route = "/api/v2/integer/tasks/history"
+            page = client.get(route, params={**params, "operation": "HEARTBEAT"}, headers=headers)
+            assert page.status_code == 200, page.text
+            selected, = (item for item in page.json()["items"] if int(item["task_id"]) == task_id)
+            assert (selected["state"], selected["fact_count"], selected["raw_receipt_sha256"]) == (
+                "DRAIN_UNCONFIRMED", None, witness["receipt_sha256"],
+            )
+            raw_query = {**params, "session_id": selected["session_id"], "receipt_sha256": selected["raw_receipt_sha256"]}
+            raw_route = f"{route}/{task_id}/raw"
+            result = client.get(raw_route, params=raw_query, headers=headers)
+            assert result.status_code == 200, result.text
+            assert result.content == preserved["1.raw"]
+            for wrong in ({"session_id": str(int(selected["session_id"]) + 1)}, {"receipt_sha256": "f" * 64}):
+                assert client.get(raw_route, params=raw_query | wrong, headers=headers).status_code == 409
+            raw_path = run / "1.raw"
+            try:
+                raw_path.write_bytes(preserved["1.raw"] + b"corrupt")
+                assert client.get(raw_route, params=raw_query, headers=headers).status_code == 409
+            finally:
+                raw_path.write_bytes(preserved["1.raw"])
     if case == "verified":
         with catalog.open_v2_persistent_catalog(
             restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,

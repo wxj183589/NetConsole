@@ -227,6 +227,8 @@ def _install_task_raw(app: FastAPI, site, launch_id: str, runtime):
                 evidence,payload=result
             expected_state={"OBSERVED":"COMPLETED","RAW_ONLY":"RAW_ONLY","FAILED":"FAILED","CANCELLED":"CANCELLED",
                             "UNCONFIRMED":"UNCONFIRMED"}.get(evidence.outcome)
+            if (evidence.operation, evidence.outcome, evidence.fact_count) == ("HEARTBEAT", "DRAIN_UNCONFIRMED", None):
+                expected_state = "DRAIN_UNCONFIRMED"
             if (evidence!=selected or expected_state is None or status is None or
                 (status.task_id,status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
                 !=(task,session,evidence.operation,expected_state,evidence.outcome,evidence.fact_count,evidence.observed_at_ns)):

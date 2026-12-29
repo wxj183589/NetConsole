@@ -62,6 +62,28 @@ it.each([{ raw_receipt_sha256: null }, { operation: 'HEARTBEAT' }, { fact_count:
   },
 )
 
+const unconfirmedHeartbeat = { ...row, operation: 'HEARTBEAT', state: 'DRAIN_UNCONFIRMED',
+  outcome: 'DRAIN_UNCONFIRMED', fact_count: null, admitted_at_ns: 100, completed_at_ns: 101 } as const
+
+it('preserves the verified Raw receipt of an unconfirmed Heartbeat task', async () => {
+  mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+    next_cursor: null, unknown_time_count: 0, items: [unconfirmedHeartbeat] })
+  const result = await readPersistedTaskHistory(scope, {
+    operation: 'HEARTBEAT', state: 'DRAIN_UNCONFIRMED', cursor: null, signal: new AbortController().signal,
+  })
+  expect(result.items).toEqual([unconfirmedHeartbeat])
+})
+
+it.each([{ operation: 'SWITCH_PORT_INVENTORY' }, { fact_count: 1 }, { completed_at_ns: null }])(
+  'rejects a drain-unconfirmed raw receipt outside the exact Heartbeat scope %o', async invalid => {
+    mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      next_cursor: null, unknown_time_count: 0, items: [{ ...unconfirmedHeartbeat, ...invalid }] })
+    await expect(readPersistedTaskHistory(scope, {
+      operation: '', state: '', cursor: null, signal: new AbortController().signal,
+    })).rejects.toThrow()
+  },
+)
+
 function response(items: Record<string, string | null>[]) { return {
   site_id: scope.siteId, launch_id: scope.launchId, task_id: row.task_id, session_id: row.session_id,
   device_id: row.device_id, address_id: row.address_id, role: row.role, observed_at_ns: row.completed_at_ns,

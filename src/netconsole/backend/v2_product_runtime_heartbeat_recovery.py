@@ -89,7 +89,7 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         if not _hex(launch, 32):
             raise ValueError("Heartbeat recovery proof has no original launch")
         if launch == runtime.launch_id:
-            return False
+            return None
         run, sequence = (_proof_id(task.get(key)) for key in ("run_id", "sequence"))
         if sequence > _SLOT_COUNT:
             raise ValueError("Heartbeat recovery sequence exceeds the original runtime window")
@@ -144,30 +144,36 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
             raise PermissionError("Heartbeat recovery Raw evidence aliases an enrolled object")
         proof = TrustedHeartbeatNativeRead(slot, HeartbeatNativeSeal(seal["raw_sha256"], seal["receipt_sha256"]))
         projected = _cold_project(root, folder, held, proof.slot, proof.seal)
-        if projected != row:
-            raise ValueError("Heartbeat recovery requires the exact Raw-derived Fact or RAW_ONLY evidence")
-        if sequence == slots:
+        if row is not None and projected != row:
+            raise ValueError("Heartbeat recovery Fact differs from the verified Raw projection")
+        missing_fact = row is None and projected is not None
+        if sequence == slots and not missing_fact:
             # Even a verified last Fact does not establish that the capture source exited.
-            return False
+            return None
         outcome = "OBSERVED" if row is not None else "RAW_ONLY"
-        admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
         evidence = {
-            "outcome": outcome, "fact_count": 1 if row is not None else 0,
             "raw_receipt_sha256": proof.seal.receipt_sha256, "raw_file_id": slot.raw_file_id,
             "receipt_file_id": slot.receipt_file_id, "raw_locator": f"heartbeat/run-{run}/{sequence}.raw",
         }
+        if missing_fact:
+            # The exact Raw remains useful even when History never committed the Fact.
+            outcome = "DRAIN_UNCONFIRMED"
+            evidence["error_code"] = "RESTART_RECOVERY_UNCONFIRMED"
+        else:
+            evidence["fact_count"] = int(row is not None)
+        admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
         try:
-            finish_collection_task(site, admission, **evidence)
+            finish_collection_task(site, admission, outcome=outcome, **evidence)
         except sqlite3.OperationalError as exc:
             if not _is_sqlite_busy(exc):
                 raise
             # Keep the original proof and Raw handles pinned through the retry.
             # A busy commit rolled back, so recheck the Fact before trying once.
             sleep(0.05)
-            if read_heartbeat_recovery_fact(site, run, sequence) != row or _cold_project(root, folder, held, proof.slot, proof.seal) != row:
+            if read_heartbeat_recovery_fact(site, run, sequence) != row or _cold_project(root, folder, held, proof.slot, proof.seal) != projected:
                 raise ValueError("Heartbeat committed evidence changed before recovery retry") from exc
-            finish_collection_task(site, admission, **evidence)
-        return True
+            finish_collection_task(site, admission, outcome=outcome, **evidence)
+        return outcome
 
 
 def recover_prior_heartbeat_completions(runtime):
@@ -184,10 +190,7 @@ def recover_prior_heartbeat_completions(runtime):
             )
             for candidate in candidates:
                 try:
-                    if _recover_slot(runtime, site, root, control, identity, candidate):
-                        recovered += 1
-                    else:
-                        continue
+                    outcome = _recover_slot(runtime, site, root, control, identity, candidate)
                 except _ERRORS as exc:
                     if _is_sqlite_busy(exc):
                         # Contention leaves this candidate pending for the next runtime.
@@ -205,6 +208,11 @@ def recover_prior_heartbeat_completions(runtime):
                     except _ERRORS:
                         pass
                     unconfirmed += 1
+                else:
+                    if outcome == "DRAIN_UNCONFIRMED":
+                        unconfirmed += 1
+                    elif outcome is not None:
+                        recovered += 1
             if cursor is None:
                 break
     return recovered, unconfirmed

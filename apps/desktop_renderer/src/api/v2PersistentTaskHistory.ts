@@ -86,8 +86,11 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       row.device_id !== null && row.address_id !== null && row.role !== null && row.completed_at_ns !== null
     if ((row.state === 'UNCONFIRMED' || row.outcome === 'UNCONFIRMED') && !unconfirmedSave)
       throw Error('保存配置任务的原始尝试证据无效')
+    const unconfirmedHeartbeatRaw = row.operation === 'HEARTBEAT' && row.state === 'DRAIN_UNCONFIRMED' &&
+      row.outcome === 'DRAIN_UNCONFIRMED' && row.fact_count === null && row.completed_at_ns !== null &&
+      row.device_id !== null && row.address_id !== null && row.role !== null
     if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
-      !(unconfirmedSave||(row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
+      !(unconfirmedSave||unconfirmedHeartbeatRaw||(row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
       throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
