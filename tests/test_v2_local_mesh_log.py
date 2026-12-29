@@ -110,6 +110,53 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 404
 
 
+@pytest.mark.parametrize("encoding", ("utf-8-sig", "gb18030"))
+def test_full_local_analysis_reads_bounded_chunks_and_preserves_source_lines(app, monkeypatch, encoding):
+    raw = ("\u8bbe\u5907\uff1a\U00020000\u2028\r\n" + _CLOCK.decode() + _ACTIVE.decode()).encode(encoding)
+    input_files = []
+
+    class BoundedInput(BytesIO):
+        def read(self, size=-1):
+            assert size == 2
+            return super().read(size)
+
+    def make_input(**kwargs):
+        input_files.append(BoundedInput())
+        return input_files[-1]
+
+    monkeypatch.setattr(backend_mesh, "SpooledTemporaryFile", make_input)
+    monkeypatch.setattr(mesh, "_ANALYSIS_READ_BYTES", 2)
+    with TestClient(app) as client:
+        result = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mesh.log", "expected_sha256": sha256(raw).hexdigest(),
+        }, headers=_HEADERS, content=raw)
+        assert result.status_code == 200
+        assert len(input_files) == 1 and input_files[0].closed
+        report = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + result.json()["report_id"], params={
+            "site_id": "41", "requested_launch_id": "a" * 32,
+        }, headers={"X-NetConsole-Session": "synthetic"}).json()
+    assert report["source"]["raw_sha256"] == sha256(raw).hexdigest()
+    assert report["source"]["content_sha256"] == sha256(raw.removeprefix(b"\xef\xbb\xbf")).hexdigest()
+    assert [row["source_line_number"] for row in report["records"]] == [4]
+
+
+@pytest.mark.parametrize("overlong_record", (False, True))
+def test_full_local_analysis_bounds_lines_across_chunks(app, monkeypatch, overlong_record):
+    monkeypatch.setattr(mesh, "_ANALYSIS_READ_BYTES", 11)
+    monkeypatch.setattr(mesh, "_MAX_ANALYSIS_LINE_CHARS", 256)
+    prefix = b" " * 270 + (b"[1]" if overlong_record else b"ignored") + b"\r\n"
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mesh.log",
+        }, headers=_HEADERS, content=prefix + _CLOCK + _ACTIVE)
+        if overlong_record:
+            assert response.status_code == 413
+            assert response.json()["detail"] == "MESH analysis row exceeds the supported line limit"
+        else:
+            assert response.status_code == 200
+            assert response.json()["record_count"] == 1
+
+
 def test_full_local_analysis_archives_all_records_and_events_over_old_limit(app):
     count = 20_001
     start = datetime(2025, 12, 3, 10, 12, 33)
@@ -582,5 +629,45 @@ def test_analysis_disconnect_discards_staged_report_and_keeps_slot_until_worker_
             retry = await generate("retry.log")
             assert retry.status_code == 200
             assert (await read(retry.json()["report_id"])).status_code == 200
+
+    asyncio.run(run())
+
+
+def test_analysis_upload_timeout_waits_for_staging_write_before_closing_input(app, monkeypatch):
+    started = Event()
+    release_write = Event()
+
+    class PausedInput(BytesIO):
+        def write(self, data):
+            started.set()
+            assert release_write.wait(5)
+            return super().write(data)
+
+    content = PausedInput()
+    spool = backend_mesh.SpooledTemporaryFile
+    monkeypatch.setattr(backend_mesh, "SpooledTemporaryFile", lambda **kwargs: content)
+    monkeypatch.setattr(backend_mesh, "_ANALYSIS_TIMEOUT_SECONDS", 1)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async def analyze():
+                return await client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+                    **_SCOPE, "source_name": "mesh.log",
+                }, headers=_HEADERS, content=_CLOCK + _ACTIVE)
+
+            task = asyncio.create_task(analyze())
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                assert (await task).status_code == 408
+                assert (await analyze()).status_code == 409
+                assert not content.closed
+            finally:
+                release_write.set()
+
+            async with asyncio.timeout(2):
+                while not content.closed:
+                    await asyncio.sleep(0.01)
+            monkeypatch.setattr(backend_mesh, "SpooledTemporaryFile", spool)
+            assert (await analyze()).status_code == 200
 
     asyncio.run(run())

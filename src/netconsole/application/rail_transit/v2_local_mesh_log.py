@@ -3,6 +3,7 @@
 import json
 import re
 import zlib
+from codecs import getincrementaldecoder
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from hashlib import sha256
@@ -34,11 +35,11 @@ MESH_PREVIEW_BYTES = 64 * 1024
 _MAX_ROWS = 100
 _MAX_ANALYSIS_ENTRIES = 160_000
 _MAX_ANALYSIS_LINE_CHARS = 64 * 1024
+_ANALYSIS_READ_BYTES = 64 * 1024
 _PLAIN_REPORT_BYTES = 16 * 1024 * 1024
 _MAX_REPORT_JSON_BYTES = 512 * 1024 * 1024
 _REPORT_SPOOL_MEMORY_BYTES = 1024 * 1024
 _TEXT_LINE_END = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
-_ANALYSIS_ROW = re.compile(r"\s*\[")
 _LINE_END = re.compile(rb"\r\n|[\r\n]")
 _ClockKey = tuple[str, datetime | None, str | None]
 
@@ -54,25 +55,64 @@ class MeshInspectionLimit(ValueError):
     pass
 
 
-def _analysis_lines(text: str, check_active: Callable[[], None]) -> Iterator[str]:
-    start = 0
-    for boundary in _TEXT_LINE_END.finditer(text):
+def _decoded_chunks(file: BinaryIO, encoding: str, check_active: Callable[[], None]) -> Iterator[str]:
+    file.seek(0)
+    decoder = getincrementaldecoder(encoding)()
+    while chunk := file.read(_ANALYSIS_READ_BYTES):
         check_active()
-        if boundary.start() - start > _MAX_ANALYSIS_LINE_CHARS:
-            if _ANALYSIS_ROW.match(text, start):
+        yield decoder.decode(chunk)
+    check_active()
+    yield decoder.decode(b"", final=True)
+
+
+def _analysis_lines(chunks: Iterator[str], check_active: Callable[[], None]) -> Iterator[str]:
+    line = ""
+    first_non_space = ""
+    oversized = False
+    previous_cr = False
+    for decoded in chunks:
+        text = decoded.replace("\ufeff", "")
+        if not text:
+            continue
+        start = int(previous_cr and text.startswith("\n"))
+        previous_cr = text.endswith("\r")
+        for boundary in chain(_TEXT_LINE_END.finditer(text, start), (None,)):
+            end = len(text) if boundary is None else boundary.start()
+            segment = text[start:end]
+            if not first_non_space:
+                first_non_space = segment.lstrip()[:1]
+            if not oversized:
+                if len(line) + len(segment) > _MAX_ANALYSIS_LINE_CHARS:
+                    line = ""
+                    oversized = True
+                else:
+                    line += segment
+            if oversized and first_non_space == "[":
                 raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
-            yield ""
-        else:
-            yield text[start:boundary.start()]
-        start = boundary.end()
-    if start < len(text):
+            if boundary is None:
+                break
+            check_active()
+            yield line
+            line = ""
+            first_non_space = ""
+            oversized = False
+            start = boundary.end()
+    if line or oversized:
         check_active()
-        if len(text) - start > _MAX_ANALYSIS_LINE_CHARS:
-            if _ANALYSIS_ROW.match(text, start):
-                raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
-            yield ""
-        else:
-            yield text[start:]
+        yield line
+
+
+def _analysis_encoding(file: BinaryIO, check_active: Callable[[], None]) -> str:
+    # UTF-8 with a BOM is normalized by _analysis_lines. Validate the entire
+    # input before parsing so a malformed tail can still trigger codec fallback.
+    for encoding in ("utf-8", "gb18030", "cp936"):
+        try:
+            for _ in _decoded_chunks(file, encoding, check_active):
+                pass
+            return encoding
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("MESH log text encoding is unsupported")
 
 
 def _analysis_report_chunks(header: dict, sections: dict, check_active: Callable[[], None]) -> Iterator[bytes]:
@@ -277,7 +317,7 @@ class _ObservationSearch:
 class LocalMeshLogInspection:
     """Hash the whole input while retaining only a bounded text preview."""
 
-    def __init__(self, *, compressed: bool, search_from: int | None = None, retain_content: bool = False):
+    def __init__(self, *, compressed: bool, search_from: int | None = None, content: BinaryIO | None = None):
         self.raw_size = 0
         self.content_size = 0
         self._raw_digest = sha256()
@@ -286,7 +326,7 @@ class LocalMeshLogInspection:
         self._preview = bytearray()
         self._search = _ObservationSearch(search_from) if search_from is not None else None
         self._search_from = search_from
-        self._content = bytearray() if retain_content else None
+        self._content = content
         self._gzip = zlib.decompressobj(wbits=31) if compressed else None
 
     def _accept(self, data: bytes) -> None:
@@ -296,7 +336,7 @@ class LocalMeshLogInspection:
         if b"\x00" in data:
             raise ValueError("MESH log is not supported text")
         if self._content is not None:
-            self._content.extend(data)
+            self._content.write(data)
         if self._search is not None:
             self._search.feed(data)
         else:
@@ -362,28 +402,15 @@ class LocalMeshLogInspection:
         if self._content is None:
             raise ValueError("complete MESH analysis content was not retained")
         source_label = _safe_source_name(source_name)
-        content = self._content
-        self._content = None
-        text = None
-        for encoding in ("utf-8-sig", "utf-8", "gb18030", "cp936"):
-            try:
-                text = content.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        if text is None:
-            raise ValueError("MESH log text encoding is unsupported")
-        del content
-        if "\ufeff" in text:
-            text = text.replace("\ufeff", "")
+        encoding = _analysis_encoding(self._content, check_active)
+        chunks = _decoded_chunks(self._content, encoding, check_active)
         try:
             records, issues = parse_mesh_link_table(
-                _analysis_lines(text, check_active), source_label=source_label, source_file=source_label,
+                _analysis_lines(chunks, check_active), source_label=source_label, source_file=source_label,
                 max_entries=_MAX_ANALYSIS_ENTRIES,
             )
         except MeshLinkTableLimit as exc:
             raise MeshInspectionLimit(str(exc)) from exc
-        del text
         check_active()
         records, duplicate_counts = merge_and_deduplicate(records)
         imported = ImportedLogFile(

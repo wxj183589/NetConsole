@@ -5,6 +5,7 @@ import re
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from tempfile import SpooledTemporaryFile
 from threading import Event, Lock, Timer
 from time import monotonic
 from typing import BinaryIO
@@ -24,6 +25,7 @@ LOCAL_MESH_INSPECT_PATH = "/api/v2/integer/local-mesh-log/inspect"
 _HEADERS = {"Cache-Control": "no-store"}
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _BLOCK = 64 * 1024
+_INPUT_SPOOL_MEMORY_BYTES = 1024 * 1024
 _REPORT_TTL_SECONDS = 300
 _ANALYSIS_TIMEOUT_SECONDS = 120
 
@@ -159,12 +161,14 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         if not active.acquire(blocking=False):
             raise HTTPException(409, "another MESH inspection is running", headers=_HEADERS)
         worker = None
+        content = None
         payload = None
         interrupted = Event()
         try:
             with report_lock:
                 epoch = report_epoch
-            scanner = LocalMeshLogInspection(compressed=format == "gzip", retain_content=True)
+            content = SpooledTemporaryFile(max_size=_INPUT_SPOOL_MEMORY_BYTES, prefix="netconsole-mesh-analysis-")
+            scanner = LocalMeshLogInspection(compressed=format == "gzip", content=content)
             deadline = monotonic() + _ANALYSIS_TIMEOUT_SECONDS
 
             def check_active() -> None:
@@ -182,7 +186,9 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                 async for chunk in request.stream():
                     for start in range(0, len(chunk), _BLOCK):
                         check_active()
-                        await run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK])
+                        worker = asyncio.create_task(run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK]))
+                        await asyncio.shield(worker)
+                        worker = None
                 if length is not None and scanner.raw_size != int(length):
                     raise ValueError("incomplete MESH file upload")
                 disconnect = asyncio.create_task(watch_disconnect())
@@ -225,25 +231,28 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         except ValueError as exc:
             raise HTTPException(422, str(exc), headers=_HEADERS) from None
         except OSError:
-            raise HTTPException(503, "MESH analysis report staging unavailable", headers=_HEADERS) from None
+            raise HTTPException(503, "MESH analysis staging unavailable", headers=_HEADERS) from None
         finally:
-            if worker is None:
+            def release_input(finished: asyncio.Task | None = None) -> None:
                 try:
-                    if payload is not None:
-                        payload.close()
+                    try:
+                        if finished is not None and not finished.cancelled() and finished.exception() is None:
+                            completed_report = finished.result()
+                            if completed_report is not None:
+                                completed_report[1].close()
+                        if payload is not None:
+                            payload.close()
+                    finally:
+                        if content is not None:
+                            content.close()
                 finally:
                     active.release()
+
+            if worker is None or worker.done():
+                release_input(worker)
             else:
                 interrupted.set()
-
-                def discard_interrupted_report(finished: asyncio.Task) -> None:
-                    try:
-                        if not finished.cancelled() and finished.exception() is None:
-                            finished.result()[1].close()
-                    finally:
-                        active.release()
-
-                worker.add_done_callback(discard_interrupted_report)
+                worker.add_done_callback(release_input)
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
