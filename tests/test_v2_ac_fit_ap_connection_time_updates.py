@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import _receipt
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
-    CONNECTION_RECORD_COMMAND, IntegerAcResourceCapture, _raw_payload, _resource_rows,
+    CONNECTION_RECORD_COMMAND, FIT_AP_CAPTURE_IDENTITY, IntegerAcResourceCapture, _raw_payload, _resource_rows,
+    fit_ap_serial_fingerprint,
 )
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
@@ -48,6 +49,12 @@ def test_connection_replay_requires_one_capture_host_clock(second_token, stored_
 
 @pytest.mark.parametrize("later, expected_update", [
     pytest.param({}, True, id="new-device-time-while-still-running"),
+    pytest.param({"previous_id": 9_007_199_254_740_993, "capture_id": 9_007_199_254_740_993,
+                  "expected_id": "9007199254740993"}, True, id="same-captured-fit-ap"),
+    pytest.param({"previous_id": 40}, True, id="identity-only-in-previous-capture"),
+    pytest.param({"capture_id": 40}, True, id="identity-only-in-current-capture"),
+    pytest.param({"previous_id": 40, "capture_id": 40, "duplicate_serial": True}, True, id="ambiguous-capture-serial"),
+    pytest.param({"previous_id": 40, "capture_id": 41}, False, id="captured-fit-ap-replaced"),
     pytest.param({"role": "BACKUP"}, False, id="original-role-changed"),
     pytest.param({"endpoint": "192.0.2.14"}, False, id="original-endpoint-changed"),
     pytest.param({"serial": "SN-02"}, False, id="serial-conflict"),
@@ -79,6 +86,8 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
     view = _ReadOnlySite(site.directory, site.site_id, Event())
     current = dict(later)
     replay = current.pop("replay", None)
+    previous_id = current.pop("previous_id", None)
+    expected_id = current.pop("expected_id", None)
     captured_at = datetime(2026, 12, 28, 7, tzinfo=UTC)
     clock_prefix = "12-28 15:00"
 
@@ -99,7 +108,8 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
     current_device_time = f"{clock_prefix}:02"
 
     def publish(index, *, device_time="12-28 15:00:02", mac="0011-2233-4455", serial="SN-01",
-                role="PRIMARY", endpoint="192.0.2.13", duplicate=False, record_state="Run"):
+                role="PRIMARY", endpoint="192.0.2.13", duplicate=False, record_state="Run",
+                capture_id=None, duplicate_serial=False):
         if role != "PRIMARY" or endpoint != "192.0.2.13":
             with closing(site._open("static", writable=True)) as db, db:
                 db.execute("UPDATE management_addresses SET role=?,address=? WHERE address_id=?",
@@ -125,6 +135,13 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
             if duplicate:
                 records += "AP-01 192.0.2.41 Run 12-28 15:00:03\n"
             outputs[CONNECTION_RECORD_COMMAND] = records
+        if capture_id is not None:
+            outputs[FIT_AP_CAPTURE_IDENTITY] = json.dumps(
+                {fit_ap_serial_fingerprint(serial): capture_id}, separators=(",", ":"),
+            )
+        if duplicate_serial:
+            outputs["display wlan ap all"] += f"AP-02 8 R/M WA6624X {serial} default 1:00:00\n"
+            outputs["display wlan ap all address"] += "AP-02 192.0.2.42 0011-2233-4477\n"
         raw = _raw_payload(outputs)
         capture = IntegerAcResourceCapture(site.site_id, source_id, generation_id, ac_id, address_id, role, endpoint)
         receipt = _receipt(capture, session, raw, observed)
@@ -151,7 +168,7 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
     shared_mac = current.pop("shared_mac", "0011-2233-4455")
     current.setdefault("mac", shared_mac)
     current.setdefault("device_time", current_device_time)
-    prior_raw, prior_proof = publish(1, device_time=previous_device_time, mac=shared_mac)
+    prior_raw, prior_proof = publish(1, device_time=previous_device_time, mac=shared_mac, capture_id=previous_id)
     current_raw, current_proof = publish(2, **current)
     publish(3, **current)
     if replay is not None:
@@ -193,6 +210,7 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
             "apid": 7, "ap_name": "AP-01", "ap_mac": shared_mac.replace("-", ""),
             "device_time_source": "AC_CONNECTION_RECORD", "observed_at_source": "AC_RESOURCE_CAPTURE",
             "previous_device_time": previous_device_time, "device_time": current_device_time,
+            **({"fit_ap_id": expected_id} if expected_id is not None else {}),
             **{f"previous_{key}": value for key, value in prior_proof.items()}, **current_proof,
         }
         for prefix, original in (("previous_", prior_raw), ("", current_raw)):

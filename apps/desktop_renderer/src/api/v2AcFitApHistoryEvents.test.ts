@@ -102,11 +102,15 @@ describe('AC FIT-AP history event API', () => {
     const page = { ...basePage, capwap_establishment_updates: [update] }
     mocks.apiRequest.mockResolvedValueOnce(page)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(page)
+    const identifiedPage = { ...page, capwap_establishment_updates: [{ ...update, fit_ap_id: '9007199254740993' }] }
+    mocks.apiRequest.mockResolvedValueOnce(identifiedPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(identifiedPage)
     for (const invalid of [
       { device_time: '12-28 15:00:00' }, { device_time: '12-29 15:00:02' },
       { previous_observed_at_ns: update.observed_at_ns }, { previous_session_id: undefined },
       { raw_receipt_sha256: 'missing' }, { address_id: 4 },
       { ap_mac: '01005e000001' }, { ap_mac: 'ffffffffffff' }, { ap_mac: '000000000000' },
+      { fit_ap_id: null }, { fit_ap_id: 0 }, { fit_ap_id: 9007199254740992 }, { fit_ap_id: '9223372036854775808' },
     ]) {
       mocks.apiRequest.mockResolvedValueOnce({ ...page, capwap_establishment_updates: [{ ...update, ...invalid }] })
       await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('最近接入时刻证据无效')
