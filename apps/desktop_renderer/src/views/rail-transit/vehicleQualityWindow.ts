@@ -3,13 +3,19 @@ import type { NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 type Lane = {
   id: string; label: string; count: number; noReplies: number; rttCount: number; sum: number
   frequencies: Map<number, number>
+  coveredMinutes: number; firstReceived: string; lastReceived: string
 }
 
+const minuteMillis = 60_000
+
 // Keep frequencies for exact nearest-rank p95, never an array of historical rows.
-export function qualityWindow() {
+export function qualityWindow(effectiveFrom: string, effectiveBefore: string) {
   const lanes = new Map<string, Lane>()
+  const windowMinutes = Math.ceil(Date.parse(effectiveBefore) / minuteMillis)
+    - Math.floor(Date.parse(effectiveFrom) / minuteMillis)
   let total = 0, ambiguous = 0, unassigned = 0
   let last: [number, bigint, bigint] | undefined
+  let coveredMinutes = 0, lastCoveredMinute: number | undefined
 
   function add(page: NativeVehicleHistoryPage) {
     for (const item of page.items) {
@@ -24,13 +30,22 @@ export function qualityWindow() {
       total++
       if (location.status === 'AMBIGUOUS') { ambiguous++; continue }
       if (location.status === 'UNASSIGNED') { unassigned++; continue }
+      const minute = Math.floor(time / minuteMillis)
+      if (minute !== lastCoveredMinute) {
+        coveredMinutes++
+        lastCoveredMinute = minute
+      }
       const id = [fact.origin, item.source_id, item.generation_id].join(':')
       const label = (fact.origin === 'NATIVE_CAPTURE' ? '本机采集' : '其他电脑回传')
         + ' · Source ' + item.source_id + ' · Generation ' + item.generation_id
       let lane = lanes.get(id)
       if (!lane) {
-        lane = { id, label, count: 0, noReplies: 0, rttCount: 0, sum: 0, frequencies: new Map() }
+        lane = { id, label, count: 0, noReplies: 0, rttCount: 0, sum: 0, frequencies: new Map(),
+          coveredMinutes: 1, firstReceived: item.received_utc, lastReceived: item.received_utc }
         lanes.set(id, lane)
+      } else {
+        if (minute !== Math.floor(Date.parse(lane.lastReceived) / minuteMillis)) lane.coveredMinutes++
+        lane.lastReceived = item.received_utc
       }
       lane.count++
       if (fact.outcome === 'NO_REPLY') lane.noReplies++
@@ -57,7 +72,7 @@ export function qualityWindow() {
       return { ...lane, replies: lane.count - lane.noReplies, lossRate: lane.noReplies / lane.count,
         averageRtt: lane.rttCount ? sum / lane.rttCount : null, p95Rtt }
     })
-    return { total, ambiguous, unassigned, summaries }
+    return { total, ambiguous, unassigned, coveredMinutes, windowMinutes, summaries }
   }
   return { add, finish }
 }

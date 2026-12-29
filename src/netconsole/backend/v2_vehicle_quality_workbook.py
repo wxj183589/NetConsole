@@ -11,6 +11,7 @@ import re
 
 from openpyxl import Workbook
 
+from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.services.excel_report_utils import apply_standard_sheet_style
 from netconsole.services.export.export_job import CancelCallback, check_export_cancelled
@@ -18,6 +19,7 @@ from netconsole.services.export.export_job import CancelCallback, check_export_c
 
 _REPORT_MAX_ROWS = 10_000
 _REPORT_MAX_BYTES = 16 * 1024 * 1024
+_MINUTE_MS = 60_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,13 +42,20 @@ def _fill_workbook(book, rows, window, selection):
     summary = book.create_sheet("质量汇总")
     detail = book.create_sheet("观测明细")
     summary.append(["来源", "Source ID", "Generation ID", "已确认归属探测数", "未回复数", "未回复率",
-                    "有效 RTT 样本数", "平均 RTT (ms)", "P95 RTT (ms)"])
+                    "有效 RTT 样本数", "平均 RTT (ms)", "P95 RTT (ms)", "有探测的 UTC 分钟",
+                    "首条探测 UTC", "末条探测 UTC"])
     detail.append(["接收时间 (UTC)", "车辆归属", "车辆 ID", "车辆代码", "归属分配 ID", "设备 ID", "地址 ID", "角色",
                    "探测类型", "结果", "RTT (ms)", "来源", "Source ID", "Generation ID", "Task ID",
                    "会话或运行 ID", "序号", "采集启动 ID", "原始收据 SHA-256"])
 
     groups = defaultdict(list)
     statuses = Counter()
+    covered_minutes = set()
+    start = history_epoch_millis(window["received_from"])
+    before = history_epoch_millis(window["received_before"])
+    if start >= before:
+        raise ValueError("Vehicle History report has an empty effective window")
+    window_minutes = (before - 1) // _MINUTE_MS - start // _MINUTE_MS + 1
     for item, location, fact in rows:
         status = location["status"]
         origin = fact["origin"]
@@ -72,7 +81,13 @@ def _fill_workbook(book, rows, window, selection):
         ) != (selection["vehicle_id"], (selection["assignment_id"],)):
             raise ValueError("Vehicle History report assignment does not match the selected identity")
         if status == "MATCHED":
-            groups[key].append((fact["outcome"], rtt))
+            received = item["received_utc"]
+            received_ms = history_epoch_millis(received)
+            if not start <= received_ms < before:
+                raise ValueError("Vehicle History report observation is outside the effective window")
+            minute = received_ms // _MINUTE_MS
+            covered_minutes.add(minute)
+            groups[key].append((fact["outcome"], rtt, received, minute))
         _append_literal(detail, [
             item["received_utc"], status, str(location["vehicle_id"]) if location["vehicle_id"] is not None else None,
             location["fleet_code"], ", ".join(map(str, location["assignment_ids"])), str(item["device_id"]),
@@ -82,11 +97,13 @@ def _fill_workbook(book, rows, window, selection):
         ])
 
     for (origin, source, generation), probes in sorted(groups.items()):
-        no_replies = sum(outcome == "NO_REPLY" for outcome, _ in probes)
-        rtts = sorted(rtt for _, rtt in probes if rtt is not None)
+        no_replies = sum(outcome == "NO_REPLY" for outcome, _, _, _ in probes)
+        rtts = sorted(rtt for _, rtt, _, _ in probes if rtt is not None)
+        timestamps = [received for _, _, received, _ in probes]
         _append_literal(summary, [origin, str(source), str(generation), len(probes), no_replies,
                                   no_replies / len(probes), len(rtts), fsum(rtts) / len(rtts) if rtts else None,
-                                  rtts[ceil(0.95 * len(rtts)) - 1] if rtts else None])
+                                  rtts[ceil(0.95 * len(rtts)) - 1] if rtts else None,
+                                  len({minute for _, _, _, minute in probes}), min(timestamps), max(timestamps)])
         summary.cell(summary.max_row, 6).number_format = "0.00%"
 
     for label, value in [
@@ -98,6 +115,8 @@ def _fill_workbook(book, rows, window, selection):
         ("实际接收时间终点（不含，UTC）", window["received_before"]),
         ("历史索引快照时间（UTC）", window["frozen_at"]), ("已核验观测数", sum(statuses.values())),
         ("已确认归属", statuses["MATCHED"]), ("归属不明确", statuses["AMBIGUOUS"]), ("未分配", statuses["UNASSIGNED"]),
+        ("实际窗口相交的 UTC 分钟", window_minutes), ("有明确归属探测的 UTC 分钟", len(covered_minutes)),
+        ("分钟统计口径", "按 UTC 整分钟分桶。同一分钟内多次探测计为 1 分钟，首末不足一分钟按相交的分钟计。"),
         ("汇总范围", "按来源、Source 和 Generation 统计已确认归属的探测。未采集时段及无记录的探测不进入统计。"),
     ]:
         _append_literal(scope, [label, value])

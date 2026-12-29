@@ -65,6 +65,9 @@ const summaryColumns = [
   { key: 'rttCount', label: 'RTT 样本数', width: 110 },
   { key: 'averageRtt', label: '平均 RTT', width: 110 },
   { key: 'p95Rtt', label: 'P95 RTT', width: 110 },
+  { key: 'coveredMinutes', label: '有探测的 UTC 分钟', width: 145 },
+  { key: 'firstReceived', label: '首条探测 UTC', minWidth: 210 },
+  { key: 'lastReceived', label: '末条探测 UTC', minWidth: 210 },
 ]
 const observationColumns = [
   { key: 'received', label: '接收时间 UTC', minWidth: 210 },
@@ -172,7 +175,7 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
   loadingPage.value = true
   error.value = ''
   try {
-    const aggregate = qualityWindow()
+    const aggregate = qualityWindow(selection.effectiveFrom, selection.effectiveBefore)
     let initial: NativeVehicleHistoryPage | undefined
     do {
       const result = await getNativeVehicleHistory({ ...query }, request.signal)
@@ -357,6 +360,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
     <template v-if="page && report">
       <p class="scope">接收时间 UTC {{ page.received_from }} 至 {{ page.received_before }}（不含结束）</p>
       <p>完整窗口核验证据 {{ report.total }} 条 · 归属冲突 {{ report.ambiguous }} 条 · 未归属 {{ report.unassigned }} 条。仅统计明确归属的样本，缺失记录不计为未回复。</p>
+      <p>有明确归属探测的 UTC 分钟 {{ report.coveredMinutes }} / {{ report.windowMinutes }}。同一分钟内多次探测计为 1 分钟。</p>
       <NcDataTable v-if="report.summaries.length" table-id="vehicle-probe-quality-history" route-key="vehicle-history"
         :data="report.summaries" :columns="summaryColumns" row-key="id" :show-column-settings="false" compact>
         <template #cell-lossRate="{ row }">{{ (row.lossRate * 100).toFixed(1) }}%</template>
