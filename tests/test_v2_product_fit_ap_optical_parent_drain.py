@@ -37,7 +37,7 @@ from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 from netconsole.repositories.v2_parent_child_journal import read_parent_journal
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+    _require_raw_tasks_history_binding, read_collection_history_task, read_collection_raw_evidence, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
@@ -193,6 +193,110 @@ def test_product_archive_replays_original_optical_history_and_raw_after_restart(
     with closing(f.site._open("tasks")) as db:
         assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall() == original_tasks
     assert f.calls == ["display transceiver diagnosis interface", "closed"]
+
+
+@pytest.mark.parametrize("reset_credential", [False, True], ids=["rotated", "revoked"])
+def test_parent_optical_revalidates_saved_credential_at_dispatch(ordinary, optical_parent, monkeypatch, reset_credential):  # noqa: F811
+    product, _, address_id = optical_parent
+    scheduler = ordinary.coordinator.batch.scheduler
+    store = ssh.ProductSshCredentialStore(ordinary.runtime)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    job_id = catalog_collection_job_id("FIT_AP_OPTICAL", product.site.site_id, ordinary.ap)
+    slot_release, optical_queued = Event(), Event()
+    blockers = []
+    used_login = []
+    submit = scheduler.submit
+    open_session = optical_approval.open_native_fit_ap_ssh_session
+
+    def record_login(slot, *, credential_provider, **kwargs):
+        def provide(target):
+            credential = credential_provider(target)
+            used_login.append((credential.port, credential.username))
+            return credential
+
+        return open_session(slot, credential_provider=provide, **kwargs)
+
+    def queue_optical(job, device, run, **kwargs):
+        if job != job_id:
+            return submit(job, device, run, **kwargs)
+        for index in range(scheduler.max_active):
+            entered = Event()
+
+            def hold_slot(_stop, ready=entered):
+                ready.set()
+                assert slot_release.wait(8)
+
+            blocker = f"fixture:{index}"
+            status, future = submit(blocker, blocker, hold_slot)
+            assert status == ScheduleAdmission.ACCEPTED and entered.wait(3)
+            blockers.append(future)
+        ticket = submit(job, device, run, **kwargs)
+        assert ticket[0] == ScheduleAdmission.ACCEPTED and scheduler.job_state(job_id) == "QUEUED"
+        optical_queued.set()
+        return ticket
+
+    def start(client, request_id):
+        response = client.post(base + "/start", params=product.parent_scope,
+                               headers=product.headers | {"Idempotency-Key": request_id},
+                               json={"role": "PRIMARY", "ap_name": "same name AP"})
+        assert response.status_code == 202, response.text
+        return product.parent_scope | {"parent_task_id": response.json()["parent_task_id"]}
+
+    def finish(client, scope):
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            response = client.get(base + "/status", params=scope, headers=product.headers)
+            assert response.status_code == 200, response.text
+            detail = response.json()
+            if detail["status"] in {"completed", "partial", "failed", "cancelled"}:
+                return detail
+            sleep(0.01)
+        pytest.fail(f"optical parent did not finish: {response.text}")
+
+    with TestClient(product.app) as client:
+        assert finish(client, start(client, "e" * 32))["status"] == "completed"
+        before_calls = list(ordinary.calls)
+        with ordinary.runtime.hold_site() as (native, _, __):
+            previous = read_fit_ap_optical_current(native, fit_ap_id=ordinary.ap, address_id=address_id, after="", limit=8)
+        assert previous
+        monkeypatch.setattr(optical_approval, "open_native_fit_ap_ssh_session", record_login)
+        monkeypatch.setattr(scheduler, "submit", queue_optical)
+        try:
+            scope = start(client, "d" * 32)
+            assert optical_queued.wait(5), "FIT-AP ticket did not enter the shared scheduler queue"
+            if reset_credential:
+                store.reset(ordinary.ap, address_id)
+            else:
+                store.save(ordinary.ap, address_id, ssh.SshConfiguration(2222, "rotated-fixture", "new-synthetic"),
+                           replace_existing=True)
+        finally:
+            slot_release.set()
+        for blocker in blockers:
+            blocker.result(timeout=5)
+
+        detail = finish(client, scope)
+        item, = (row for row in detail["items"] if row["kind"] == "FIT_AP_OPTICAL")
+        assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+        assert scheduler.budget_snapshot()["dispatched_slots"] == 0
+        with ordinary.runtime.hold_site() as (native, _, __):
+            task = read_collection_task(native, int(item["task_id"]))
+            history = read_collection_history_task(native, task.task_id)
+            current = read_fit_ap_optical_current(native, fit_ap_id=ordinary.ap, address_id=address_id, after="", limit=8)
+            if reset_credential:
+                assert _require_raw_tasks_history_binding(native, history) == "saved_credential_unavailable_before_dispatch"
+        assert task.session_id == history.session_id == int(item["session_id"])
+        if reset_credential:
+            assert (detail["status"], item["state"]) == ("partial", "failed")
+            assert (task.state, task.outcome, history.outcome, history.raw_receipt_sha256) == ("FAILED", "FAILED", "FAILED", None)
+            assert task.fact_count is None and current == previous
+            assert used_login == [] and ordinary.calls == before_calls
+            assert client.get(base + "/status", params=scope, headers=product.headers).json() == detail
+        else:
+            assert (detail["status"], item["state"]) == ("completed", "observed")
+            assert (task.state, task.outcome, history.outcome) == ("COMPLETED", "OBSERVED", "OBSERVED")
+            assert history.raw_receipt_sha256 == item["raw_receipt_sha256"] and current != previous
+            assert used_login == [(2222, "rotated-fixture")]
+            assert ordinary.calls == before_calls + ["display transceiver diagnosis interface", "closed"]
 
 
 @pytest.mark.parametrize("view", ["live", "cold", "no-raw"])
