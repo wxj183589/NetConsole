@@ -334,6 +334,97 @@ def test_prepared_optical_recovery_requires_original_dispatch_and_exact_terminal
     assert f.coordinator.shutdown_drained
 
 
+@pytest.mark.parametrize("recovery", ["ipc", "http", "ipc_parked", "http_parked"])
+def test_optical_recovers_exact_preparation_after_cancel_index_contention(ordinary, monkeypatch, recovery):
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+    from netconsole.backend import v2_persistent_fit_ap_optical as route
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+
+    f = ordinary
+    dispatch = "c" * 32
+    scope = {"site_id": str(f.site.site_id), "launch_id": f.launch, "operation": "fit-ap"}
+    target = {"device_id": str(f.ap), "address_id": str(f.backup)}
+    prepared = f.private({"command": "prepare-runtime-collection", "request_id": dispatch, **scope, **target})
+    assert prepared["status"] == "prepared"
+    assert f.private({
+        "command": "provide-fit-ap-credential", "request_id": dispatch, "scope": prepared["scope"],
+        "port": 22, "username": "fixture", "password": "synthetic",
+    })["status"] == "accepted"
+    owner = f.coordinator.batch_owner_token(dispatch, f.ap, f.backup)
+    admission = owner._runtime_binding.admission
+    folder = f.site.directory / "raw" / "fit_ap_optical" / f"session-{admission.session_id}"
+    slots = {path.name: path.read_bytes() for path in folder.iterdir()}
+    assert slots and not any(slots.values())
+
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, f.launch, runtime_owner=f.coordinator, scheduler=scheduler)
+        params = {"site_id": scope["site_id"], "requested_launch_id": f.launch,
+                  "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+        headers = {DESKTOP_SESSION_HEADER: "b" * 32, "x-netconsole-optical-request": dispatch}
+        path = "/api/v2/integer/catalog/fit-ap-optical"
+
+        def recover_ipc(request_id):
+            return f.private({"command": "recover-fit-ap-preparation", "request_id": request_id,
+                              "dispatch_id": dispatch, **scope, **target})
+
+        entered, release = Event(), Event()
+        if recovery.endswith("_parked"):
+            schedule = route.run_catalog_collection
+
+            def late_schedule(*args, **kwargs):
+                entered.set()
+                assert release.wait(10)
+                return schedule(*args, **kwargs)
+
+            monkeypatch.setattr(route, "run_catalog_collection", late_schedule)
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                pending = None
+                if recovery.endswith("_parked"):
+                    pending = executor.submit(client.post, path + "/collect", params=params, headers=headers)
+                    assert entered.wait(10)
+                with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    stopped = f.private({"command": "cancel-runtime-collection", "request_id": dispatch, **scope})
+                    assert stopped["status"] == "failed"
+                    assert owner.unattended_state == "DRAIN_UNCONFIRMED" and not owner.pending.authorized(dispatch)
+            finally:
+                release.set()
+            if pending is not None:
+                assert pending.result(timeout=10).status_code == 403
+                assert scheduler.owns_parked_device(f"{admission.site_id}:{admission.device_id}", owner)
+            with f.runtime.hold_site() as (site, _, __):
+                assert read_collection_task(site, admission.task_id).state == "ADMITTED"
+                assert read_collection_history_task(site, admission.task_id) is None
+            assert client.post(path + "/recover", params=params, headers={
+                **headers, "x-netconsole-optical-request": "e" * 32,
+            }).status_code == 403
+            if recovery.startswith("ipc"):
+                result = recover_ipc("d" * 32)
+                assert result["status"] == "cancelled", result
+                assert not scheduler.owns_parked_device(f"{admission.site_id}:{admission.device_id}", owner)
+            result = client.post(path + "/recover", params=params, headers=headers)
+            assert result.status_code == 200 and result.json()["status"] == "drained", result.text
+            assert recover_ipc("f" * 32)["status"] == "cancelled"
+            assert client.post(path + "/collect", params=params, headers=headers).status_code == 403
+            assert scheduler.budget_snapshot()["parked_native_slots"] == 0
+        with f.runtime.hold_site() as (site, _, __):
+            task = read_collection_task(site, admission.task_id)
+            history = read_collection_history_task(site, admission.task_id)
+        assert (task.task_id, task.session_id, task.state) == (admission.task_id, admission.session_id, "CANCELLED")
+        assert (history.task_id, history.session_id, history.outcome) == (
+            admission.task_id, admission.session_id, "CANCELLED",
+        )
+        assert history.observed_at_ns == task.completed_at_ns
+        assert history.raw_locator is None and history.fact_count is None
+        assert {path.name: path.read_bytes() for path in folder.iterdir()} == slots and f.calls == []
+        assert owner.shutdown_drained
+
+
 @pytest.mark.parametrize("arrival", ["lost", "before_schedule", "after_claim"])
 def test_dispatched_optical_recovery_serializes_with_late_collect(ordinary, monkeypatch, arrival):
     from concurrent.futures import ThreadPoolExecutor
