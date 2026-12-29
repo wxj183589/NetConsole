@@ -1,6 +1,6 @@
 """Native Catalog admission and supervised Export Worker for vehicle quality."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import fields
 from hashlib import sha256
 import json
@@ -11,10 +11,11 @@ import re
 from sqlite3 import DatabaseError
 import subprocess
 import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import quote
+from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request, Response
 
@@ -125,6 +126,34 @@ def _artifact_directory(root, site, held, *, create):
             path.mkdir(exist_ok=True)
         _pin_raw_object(root, path, held, directory=True)
     return path
+
+
+@contextmanager
+def _report_workspace(root, directory, task_id):
+    work = directory / f".report-{task_id}-{uuid4().hex}"
+    # Default mkdir inherits the verified parent DACL. The 0o700 used by
+    # TemporaryDirectory on Windows replaces it starting in Python 3.13.
+    work.mkdir()
+    original = work.lstat()
+    try:
+        with ExitStack() as stage_pin:
+            _pin_raw_object(root, work, stage_pin, directory=True)
+            try:
+                yield work
+            finally:
+                for name in ("input.json", "job.json", "report.xlsx", "report.xlsx.tmp", "cancel"):
+                    path = work / name
+                    try:
+                        with ExitStack() as file_pin:
+                            _pin_raw_object(root, path, file_pin)
+                            original_file = path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if os.path.samestat(original_file, path.lstat()):
+                        path.unlink()
+    finally:
+        if os.path.samestat(original, work.lstat()):
+            work.rmdir()
 
 
 class VehicleQualityExports:
@@ -240,56 +269,54 @@ class VehicleQualityExports:
                     self._transition(site, task.task_id, "ADMITTED", "RUNNING")
                     started = True
                 directory = _artifact_directory(root, site, held, create=True)
-                with TemporaryDirectory(prefix=f".report-{task.task_id}-", dir=directory) as work_dir:
-                    work = Path(work_dir)
+                with _report_workspace(root, directory, task.task_id) as work:
                     # The worker receives only this snapshot and internal staging paths.
-                    with ExitStack() as stage_pin:
-                        _pin_raw_object(root, work, stage_pin, directory=True)
-                        request = task.request
-                        assignment = {name: getattr(request, name) for name in (
-                            "device_id", "address_id", "role", "effective_from", "effective_until",
-                        )}
-                        snapshot = work / "input.json"
-                        digest = prepare_vehicle_quality_snapshot(
-                            self._runtime, snapshot, vehicle_id=request.vehicle_id, assignment_id=request.assignment_id,
-                            kind=request.kind, received_from=request.received_from, received_before=request.received_before,
-                            expected_assignment=assignment, should_cancel=cancel.is_set,
-                        )
-                        output = work / "report.xlsx"
-                        job = ExportJob(str(task.task_id), "v2_vehicle_quality_xlsx", output_path=str(output),
-                                        tmp_path=str(work / "pending.xlsx"), cancel_path=str(work / "cancel"),
-                                        params={"snapshot_path": str(snapshot), "snapshot_sha256": digest})
-                        exit_code, receipt = _run_worker(job, work, cancel)
-                        handle, _ = _pin_raw_object(root, output, stage_pin)
+                    request = task.request
+                    assignment = {name: getattr(request, name) for name in (
+                        "device_id", "address_id", "role", "effective_from", "effective_until",
+                    )}
+                    snapshot = work / "input.json"
+                    digest = prepare_vehicle_quality_snapshot(
+                        self._runtime, snapshot, vehicle_id=request.vehicle_id, assignment_id=request.assignment_id,
+                        kind=request.kind, received_from=request.received_from, received_before=request.received_before,
+                        expected_assignment=assignment, should_cancel=cancel.is_set,
+                    )
+                    output = work / "report.xlsx"
+                    job = ExportJob(str(task.task_id), "v2_vehicle_quality_xlsx", output_path=str(output),
+                                    tmp_path=str(work / "pending.xlsx"), cancel_path=str(work / "cancel"),
+                                    params={"snapshot_path": str(snapshot), "snapshot_sha256": digest})
+                    exit_code, receipt = _run_worker(job, work, cancel)
+                    with ExitStack() as output_pin:
+                        handle, _ = _pin_raw_object(root, output, output_pin)
                         size = root.api.snapshot_length(handle, tasks._MAX_BYTES)
                         payload = root.api.read_snapshot(handle, size)
-                    if (size != receipt["size_bytes"] or sha256(payload).hexdigest() != receipt["sha256"]):
-                        raise ValueError("车辆探测报告与生成回执不一致")
-                    with self._lock:
-                        if cancel.is_set() or self._stopping.is_set():
-                            raise ExportCancelled("车辆探测报告已取消")
-                        destination = directory / f"{task.task_id}.xlsx"
-                        owned = False
-                        try:
-                            with destination.open("xb") as stream:
-                                owned = True
-                                stream.write(payload)
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                            with ExitStack() as committed_pin:
-                                handle, _ = _pin_raw_object(root, destination, committed_pin)
-                                stored_size = root.api.snapshot_length(handle, tasks._MAX_BYTES)
-                                stored = root.api.read_snapshot(handle, stored_size)
-                                tasks.publish_vehicle_quality_export_artifact(
-                                    site, task.task_id, launch_id=self.launch_id, worker_exit_code=exit_code,
-                                    relative_path=tasks.vehicle_quality_artifact_locator(task.task_id), artifact_bytes=stored,
-                                    size_bytes=receipt["size_bytes"], sha256_hex=receipt["sha256"],
-                                    row_count=receipt["row_count"],
-                                )
-                                published = True
-                        finally:
-                            if owned and not published:
-                                destination.unlink(missing_ok=True)
+                if (size != receipt["size_bytes"] or sha256(payload).hexdigest() != receipt["sha256"]):
+                    raise ValueError("车辆探测报告与生成回执不一致")
+                with self._lock:
+                    if cancel.is_set() or self._stopping.is_set():
+                        raise ExportCancelled("车辆探测报告已取消")
+                    destination = directory / f"{task.task_id}.xlsx"
+                    owned = False
+                    try:
+                        with destination.open("xb") as stream:
+                            owned = True
+                            stream.write(payload)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        with ExitStack() as committed_pin:
+                            handle, _ = _pin_raw_object(root, destination, committed_pin)
+                            stored_size = root.api.snapshot_length(handle, tasks._MAX_BYTES)
+                            stored = root.api.read_snapshot(handle, stored_size)
+                            tasks.publish_vehicle_quality_export_artifact(
+                                site, task.task_id, launch_id=self.launch_id, worker_exit_code=exit_code,
+                                relative_path=tasks.vehicle_quality_artifact_locator(task.task_id), artifact_bytes=stored,
+                                size_bytes=receipt["size_bytes"], sha256_hex=receipt["sha256"],
+                                row_count=receipt["row_count"],
+                            )
+                            published = True
+                    finally:
+                        if owned and not published:
+                            destination.unlink(missing_ok=True)
         except Exception as error:
             cancelled = isinstance(error, ExportCancelled) or cancel.is_set()
             if not cancelled:
