@@ -64,6 +64,14 @@ def _wire(task, launch_id):
     return result
 
 
+def _wire_history_record(task, launch_id):
+    request = task.request
+    return _wire(task, launch_id) | {"selection": {
+        "vehicle_id": str(request.vehicle_id), "assignment_id": str(request.assignment_id),
+        "kind": request.kind, "received_from": request.received_from, "received_before": request.received_before,
+    }}
+
+
 def _run_worker(job, work: Path, cancel: Event):
     job_file = work / "job.json"
     job_file.write_text(json.dumps(job.to_dict(), ensure_ascii=False), encoding="utf-8")
@@ -387,7 +395,7 @@ def install_vehicle_quality_exports(app, runtime, *, lease_active):
         scope(request, {"before_task_id"})
         response.headers.update(_HEADERS)
         items, cursor = operation(lambda: owner.page(None if before_task_id is None else _read_id(before_task_id)))
-        return {"site_id": site, "launch_id": launch, "items": [_wire(task, launch) for task in items],
+        return {"site_id": site, "launch_id": launch, "items": [_wire_history_record(task, launch) for task in items],
                 "next_before_task_id": None if cursor is None else str(cursor)}
 
     @app.get(_PATH + "/{task_id}")

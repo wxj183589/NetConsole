@@ -6,7 +6,13 @@ import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleH
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleQualityHistory from './NativeVehicleQualityHistory.vue'
 
-const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), chooseExport: vi.fn() }))
+const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), chooseExport: vi.fn(), request: vi.fn(), download: vi.fn() }))
+vi.mock('../../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/client')>(), apiRequest: api.request,
+}))
+vi.mock('../../platform/runtime', async importOriginal => ({
+  ...await importOriginal<typeof import('../../platform/runtime')>(), downloadBackendResource: api.download,
+}))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: api.catalog }))
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: api.history }))
 vi.mock('../../composables/useUserSelectedExport', async importOriginal => ({
@@ -107,6 +113,60 @@ function mountPage(options: { range?: [string, string]; effectiveUntil?: string 
   })
 }
 afterEach(() => vi.resetAllMocks())
+
+const exportRoute = '/api/v2/integer/vehicle-quality/exports'
+const exportScope = { site_id: binding.siteId, launch_id: binding.launchId }
+const exportArtifact = {
+  artifact_id: '92', display_name: '车辆通信质量报告.xlsx', api_path: `${exportRoute}/92/artifacts/92`,
+  query: { site_id: binding.siteId, requested_launch_id: binding.launchId },
+  media_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size_bytes: 4096, sha256: 'd'.repeat(64),
+}
+const exportRecord = {
+  ...exportScope, task_id: '92', origin_launch_id: '9'.repeat(32), status: 'COMPLETED', artifact_download: exportArtifact,
+  selection: { vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING',
+    received_from: '2026-12-22T01:00:00.000Z', received_before: '2026-12-22T02:00:00.000Z' },
+}
+
+it('distinguishes saved exports by their persisted selection and re-saves the chosen exact artifact', async () => {
+  const second = { ...exportRecord, task_id: '91', artifact_download: { ...exportArtifact, artifact_id: '91',
+    api_path: `${exportRoute}/91/artifacts/91`, sha256: 'e'.repeat(64) }, selection: { ...exportRecord.selection,
+    vehicle_id: '70', assignment_id: '80', kind: 'HEARTBEAT', received_from: '2026-12-23T01:00:00.000Z',
+    received_before: '2026-12-23T02:00:00.000Z' } }
+  api.request.mockResolvedValue({ ...exportScope, items: [exportRecord, second], next_before_task_id: null })
+  api.download.mockResolvedValue({ status: 'saved' })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(element => element.text() === '导出记录')!.trigger('click')
+    await flushPromises()
+    const rows = wrapper.get('[aria-label="车辆探测报告导出记录"]').findAll('li')
+    expect(rows[0]?.text()).toContain('车辆 #71 · 地址分配 #81')
+    expect(rows[0]?.text()).toContain('Quick Ping')
+    expect(rows[0]?.text()).toContain('2026-12-22T01:00:00.000Z')
+    expect(rows[1]?.text()).toContain('车辆 #70 · 地址分配 #80')
+    expect(rows[1]?.text()).toContain('Heartbeat')
+    expect(rows[1]?.text()).toContain('2026-12-23T02:00:00.000Z')
+    await rows[1]!.get('button').trigger('click')
+    await flushPromises()
+    expect(api.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      apiPath: second.artifact_download.api_path, query: second.artifact_download.query,
+      expectedSha256: second.artifact_download.sha256, expectedSizeBytes: second.artifact_download.size_bytes,
+    }))
+  } finally { wrapper.unmount() }
+})
+
+it.each([undefined, { ...exportRecord.selection, received_before: '2026-12-22T00:00:00.000Z' }])('rejects unusable persisted export scope (%j)', async selection => {
+  api.request.mockResolvedValue({ ...exportScope, items: [{ ...exportRecord, selection }], next_before_task_id: null })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(element => element.text() === '导出记录')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('报告范围')
+    expect(wrapper.find('[aria-label="车辆探测报告导出记录"]').exists()).toBe(false)
+    expect(api.download).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
 
 it('keeps full-window statistics stable across cursor pagination', async () => {
   api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => query.cursor

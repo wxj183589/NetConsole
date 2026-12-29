@@ -6,7 +6,7 @@ import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVe
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import {
   cancelNativeVehicleQualityExport, listNativeVehicleQualityExports, submitNativeVehicleQualityExport,
-  vehicleQualityExportBindingId, type NativeVehicleQualityExport,
+  vehicleQualityExportBindingId, type NativeVehicleQualityExport, type NativeVehicleQualityExportRecord,
 } from '../../api/v2VehicleQualityExports'
 import { retryArtifactSave, submitExportAfterDestinationSelected, useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -32,7 +32,7 @@ const action = 'rail.native_vehicle_quality_xlsx'
 const reportName = '车辆通信质量报告.xlsx'
 const exportSaving = ref(false)
 const exportError = ref('')
-const exportTasks = shallowRef<NativeVehicleQualityExport[]>()
+const exportTasks = shallowRef<NativeVehicleQualityExportRecord[]>()
 const exportCursor = ref<string>()
 const { pending } = useUserSelectedExport()
 const activeExport = computed(() => pending.value.filter(binding => binding.action === action
@@ -332,6 +332,9 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
         <li v-for="task in exportTasks" :key="task.task_id">
           任务 {{ task.task_id }} · {{ historyStatus[task.status] }}
           <el-button v-if="task.artifact_download" :disabled="exportSaving" @click="saveHistoryExport(task)">另存原报告</el-button>
+          <p>车辆 #{{ task.selection.vehicle_id }} · 地址分配 #{{ task.selection.assignment_id }} ·
+            {{ task.selection.kind === 'QUICK_PING' ? 'Quick Ping' : 'Heartbeat' }}</p>
+          <p>请求接收时间 UTC {{ task.selection.received_from }} 至 {{ task.selection.received_before }}（不含结束）</p>
         </li>
       </ul>
       <el-button v-if="exportCursor" @click="loadQualityExports(exportCursor)">更早的记录</el-button>
