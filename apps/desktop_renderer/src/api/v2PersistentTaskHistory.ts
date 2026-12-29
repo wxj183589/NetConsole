@@ -4,7 +4,8 @@ import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2
 export const taskHistoryOperations = {
   QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog', FIT_AP_OPTICAL: '轨旁 AP 光衰',
   SWITCH_LLDP: '交换机 LLDP', SWITCH_PORT_INVENTORY: '交换机端口', AC_FIT_AP_RESOURCES: 'AC / FIT-AP',
-  AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', MR_MESH_SWITCH_HISTORY: 'MR 主链路切换记录', CONFIG_SNAPSHOT: '配置采集',
+  AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', MR_MESH_SWITCH_HISTORY: 'MR 主链路切换记录',
+  MR_CHANNEL_BUSY: 'MR 信道繁忙度', CONFIG_SNAPSHOT: '配置采集',
   DEVICE_DIAGNOSTIC: '设备诊断', CONFIG_SAVE_FORCE: '保存设备配置',
 }
 export const taskHistoryStates = {
