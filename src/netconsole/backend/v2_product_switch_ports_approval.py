@@ -30,6 +30,7 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCr
 from netconsole.backend.v2_product_finite_collection_readback import (
     ExactFiniteCollectionReadback, pin_collection_indexes, read_exact_finite_collection,
 )
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeSwitchTargetChanged
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
@@ -280,7 +281,7 @@ class ProductSwitchPortOwner:
                     with task_site.transaction_guard(), closing(task_site._open("static")) as static:
                         current = _read_current_switch_address(static, grant.host_slot.request)
                     if current != (target.approved_address,):
-                        raise PermissionError("switch port target role or identity no longer matches Static")
+                        raise RuntimeSwitchTargetChanged("switch port target role or identity no longer matches Static")
                     enrollment = grant.slot.reservation.enrollment
                     index_root = index_hold.enter_context(pin_persistent_windows_root(enrollment.root))
                     if (index_root.volume_id, index_root.file_id) != (

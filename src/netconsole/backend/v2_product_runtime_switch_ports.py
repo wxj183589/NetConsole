@@ -18,7 +18,9 @@ from netconsole.backend.v2_product_finite_collection_readback import (
     ExactFiniteCollectionReadback, read_exact_finite_collection,
 )
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations
+from netconsole.backend.v2_product_runtime_ssh_drain import (
+    RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations, RuntimeSwitchTargetChanged,
+)
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_ground_switch_dispatch_origins import admit_ground_switch_dispatch
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -99,7 +101,7 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
             raise PermissionError("runtime switch port binding changed")
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.target.approved_address,):
-                raise PermissionError("runtime switch port selected target changed")
+                raise RuntimeSwitchTargetChanged("runtime switch port selected target changed")
         if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.target.vendor:
             raise PermissionError("runtime switch port confirmed vendor changed")
         current = read_collection_task(site, grant.admission.task_id)

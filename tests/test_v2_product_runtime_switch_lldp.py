@@ -356,6 +356,44 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
             assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+
+            retained_current = client.get(path, params=params, headers=headers).json()
+            stale_scope = prepare("6" * 32)["scope"]
+            owner.provide("6" * 32, stale_scope, 22, "fixture", "synthetic")
+            stale_headers = headers | {"x-netconsole-switch-request": "6" * 32}
+            with closing(site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.83", backup))
+            commands_before_rejection = calls.copy()
+            assert client.post(path + "/collect", params=params, headers=stale_headers).status_code == 403
+            assert calls == commands_before_rejection
+            with closing(site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", (host.host, backup))
+            assert client.get(path, params=params, headers=headers).json() == retained_current
+
+            primary_scope = prepare("7" * 32, primary)["scope"]
+            owner.provide("7" * 32, primary_scope, 22, "fixture", "synthetic")
+            host.host = primary_scope["address"]
+            primary_params = params | {"address_id": str(primary)}
+            entered.clear()
+            release.clear()
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                running = workers.submit(client.post, path + "/collect", params=primary_params,
+                    headers=headers | {"x-netconsole-switch-request": "7" * 32})
+                try:
+                    assert entered.wait(5)
+                    for action in ("stop", "recover"):
+                        assert client.post(path + f"/collect/{action}", params=primary_params, headers=stale_headers).status_code == 403
+                    late_stop = client.post(path + "/collect/stop", params=params, headers=stale_headers)
+                    assert late_stop.status_code == 200 and late_stop.json()["state"] == "FAILED", late_stop.text
+                    late_recover = client.post(path + "/collect/recover", params=params, headers=stale_headers)
+                    assert late_recover.status_code == 200 and late_recover.json()["status"] == "drained", late_recover.text
+                finally:
+                    release.set()
+                observed = running.result(timeout=8)
+            assert observed.status_code == 200 and observed.json()["status"] == "observed", observed.text
+            primary_evidence = owner.read_collection_evidence(int(observed.json()["task_id"]))
+            assert primary_evidence.item.address_id == primary and primary_evidence.item.role == "PRIMARY"
+            assert client.get(path, params=params, headers=headers).json() == retained_current
             stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stop.status_code==200 and stop.json()["owners"]["switch_lldp"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
@@ -367,7 +405,8 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
     with product.open_v2_persistent_catalog(restarted.enrollment,session_token="b"*32,launch_id=restarted.launch_id,
         live_static_enrollment=restarted.live_static_enrollment,runtime_admission=restarted) as cold_app, TestClient(cold_app) as client:
         assert client.get("/api/v2/integer/unattended/tasks",params={"site_id":query["site_id"],"launch_id":restarted.launch_id},headers=headers).json()["other_runs"]==[]
-        page=client.get(history_path,params=query|{"operation":"SWITCH_LLDP"},headers=headers)
+        page=client.get(history_path,params=query|{"operation":"SWITCH_LLDP","device_id":str(device),
+            "address_id":str(backup),"role":"BACKUP"},headers=headers)
         assert page.status_code==200,page.text
         rows=page.json()["items"]
         selected=next(row for row in rows if str(row["task_id"])==str(proof.item.task_id))
@@ -468,6 +507,92 @@ def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):
         db.execute("DROP TABLE switch_lldp_current")
     with pytest.raises(ValueError):
         qualify_runtime_switch_lldp(site)
+
+
+@pytest.mark.parametrize("operation,path_name", [
+    ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"),
+])
+@pytest.mark.parametrize("settlement_fault", [None, "before_commit", "after_commit"])
+def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch, operation, path_name, settlement_fault):  # noqa: F811
+    from netconsole.backend import v2_product_runtime_ssh_drain as ssh_drain
+    from netconsole.backend import v2_product_switch_ports_approval as fixed_ports
+    from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+
+    fixture = ordinary
+    site = fixture.site
+    device = site.register_device("Switch with edited backup address", kind="switch")
+    address = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    def unexpected_ssh(*args, **kwargs):
+        pytest.fail("stale address opened SSH")
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    for module in (fixed, fixed_ports):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+        monkeypatch.setattr(module, "open_native_switch_ssh_session", unexpected_ssh)
+    budget = ResourceBudget()
+    factory = ProductRuntimeSwitchLldpCoordinator if operation == "SWITCH_LLDP" else ProductRuntimeSwitchPortCoordinator
+    owner = factory(fixture.runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    dispatch_header = "x-netconsole-switch-request" if operation == "SWITCH_LLDP" else "x-netconsole-switch-port-request"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32, dispatch_header: "a" * 32}
+    params = {"site_id": str(site.site_id), "requested_launch_id": fixture.launch,
+              "device_id": str(device), "address_id": str(address)}
+    with product.open_v2_persistent_catalog(
+        fixture.runtime.enrollment, session_token="b" * 32, launch_id=fixture.launch,
+        live_static_enrollment=fixture.runtime.live_static_enrollment, runtime_admission=fixture.runtime,
+        runtime_finite_owners={operation: owner},
+    ) as app, TestClient(app) as client:
+        scope = owner.prepare(device, address, "a" * 32)
+        owner.provide("a" * 32, scope, 22, "fixture", "synthetic")
+        original = owner.exact_dispatch_owner(device, address, "a" * 32)._drain_admission()
+        with closing(site._open("static", writable=True)) as db, db:
+            if operation == "SWITCH_LLDP":
+                db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.83", address))
+            else:
+                db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (address,))
+        path = f"/api/v2/integer/catalog/{path_name}/collect"
+        finish = ssh_drain.finish_collection_task
+
+        def interrupt_settlement(native_site, item, **kwargs):
+            assert item == original and kwargs["outcome"] == "FAILED"
+            if settlement_fault == "after_commit":
+                finish(native_site, item, **kwargs)
+            raise sqlite3.OperationalError("injected exact switch terminal write interruption")
+
+        with monkeypatch.context() as fault:
+            if settlement_fault:
+                fault.setattr(ssh_drain, "finish_collection_task", interrupt_settlement)
+            response = client.post(path, params=params, headers=headers)
+            assert response.status_code == (503 if settlement_fault else 403), response.text
+            with fixture.runtime.hold_site() as (native_site, _, __):
+                pending = read_collection_task(native_site, original.task_id)
+            assert pending.state == ("ADMITTED" if settlement_fault == "before_commit" else "FAILED")
+        recovered = client.post(path + "/recover", params=params, headers=headers)
+        assert recovered.status_code == 200 and recovered.json()["status"] == "drained", recovered.text
+        with fixture.runtime.hold_site() as (native_site, _, __):
+            current = read_collection_task(native_site, original.task_id)
+            history = read_collection_history_task(native_site, original.task_id)
+        assert (current.state, current.outcome) == ("FAILED", "FAILED")
+        assert (history.session_id, history.device_id, history.address_id, history.role, history.outcome) == (
+            original.session_id, device, address, "BACKUP", "FAILED",
+        )
+        assert history.raw_locator is None and history.raw_receipt_sha256 is None
+        assert client.post(path, params=params, headers=headers).status_code == 403
+        owner.prepare(device, address, "c" * 32)
+        next_admission = owner.exact_dispatch_owner(device, address, "c" * 32)._drain_admission()
+        assert next_admission.task_id != original.task_id
+        assert owner.cancel("c" * 32)
 
 
 @pytest.mark.parametrize("after_commit", [False, True], ids=["before_commit", "after_commit_with_conflict"])

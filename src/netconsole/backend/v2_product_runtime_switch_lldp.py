@@ -13,7 +13,9 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_finite_collection_readback import ExactFiniteCollectionReadback, read_exact_finite_collection
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations
+from netconsole.backend.v2_product_runtime_ssh_drain import (
+    RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations, RuntimeSwitchTargetChanged,
+)
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
@@ -85,7 +87,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
             raise PermissionError("runtime LLDP binding changed")
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.approved_address,):
-                raise PermissionError("runtime LLDP selected target changed")
+                raise RuntimeSwitchTargetChanged("runtime LLDP selected target changed")
         from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
         if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.vendor:
             raise PermissionError("runtime LLDP confirmed vendor changed")

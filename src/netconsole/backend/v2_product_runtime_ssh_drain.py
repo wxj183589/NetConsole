@@ -15,6 +15,10 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 
 
+class RuntimeSwitchTargetChanged(PermissionError):
+    """The exact prepared switch target changed before dispatch."""
+
+
 class RuntimeFiniteSshDrainOwner:
     def _initialize_runtime_drain(self):
         self._runtime_capture_lock = Lock()
@@ -48,6 +52,12 @@ class RuntimeFiniteSshDrainOwner:
                 if self._close_unconfirmed:
                     self._parked_guard = held
                     held = None
+        except RuntimeSwitchTargetChanged:
+            # Super has released the owner lock. Discard the private credential
+            # and settle its original admission before another dispatch can run.
+            with self._lock:
+                self._reject_unstarted_locked(error_code="SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM")
+            raise
         finally:
             try:
                 if held is not None:
@@ -69,11 +79,13 @@ class RuntimeFiniteSshDrainOwner:
             if not self._lock.acquire(blocking=False):
                 return False
             try:
-                if self._parked_guard is None:
-                    return not self._close_unconfirmed
-                if self._parked_scheduler is None:
-                    return False
                 try:
+                    if self._parked_guard is None:
+                        if self._unstarted_error_code and self._close_unconfirmed:
+                            self._settle_unstarted_locked()
+                        return not self._close_unconfirmed
+                    if self._parked_scheduler is None:
+                        return False
                     scheduler,key = self._parked_scheduler
                     if not scheduler.owns_parked_device(key,self):
                         return False
@@ -181,16 +193,19 @@ class RuntimeFiniteSshDrainOwner:
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            if self._used or self._parked_guard is not None:
-                return False
-            if not self._stop.is_set():
-                # Keep this reason in the original owner if the index needs a retry.
-                self._unstarted_error_code = error_code
-            super().request_shutdown()
-            self._settle_unstarted_locked()
-            return self._cancelled_unstarted
+            return self._reject_unstarted_locked(error_code=error_code)
         finally:
             self._lock.release()
+
+    def _reject_unstarted_locked(self, *, error_code):
+        if self._used or self._parked_guard is not None:
+            return False
+        if not self._stop.is_set():
+            # Keep this reason in the original owner if the index needs a retry.
+            self._unstarted_error_code = error_code
+        super().request_shutdown()
+        self._settle_unstarted_locked()
+        return self._cancelled_unstarted
 
 
 class BoundedSwitchPreparations:
@@ -429,7 +444,7 @@ class RuntimeFiniteSshDrainCoordinator:
     def parked_dispatch(self, device_id, address_id, dispatch_id):
         with self._lock:
             owner = self._get(dispatch_id, device_id, address_id).owner
-        return owner if owner.unattended_state == "DRAIN_UNCONFIRMED" else None
+        return owner if owner._parked_guard is not None else None
 
     def recover_exact(self, device_id, address_id, dispatch_id):
         """Only a retained original private request can confirm its own drain."""
