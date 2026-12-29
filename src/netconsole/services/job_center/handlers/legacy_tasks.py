@@ -85,8 +85,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_delete_many":
         return _ac_fit_ap_delete_many(params, progress_callback, should_cancel)
-    if job.task_type == "ac_station_overview_value_save":
-        return _ac_station_overview_value_save(params, progress_callback, should_cancel)
     if job.task_type == "device_detail_load_all":
         return _device_detail_load_all(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_detail_load":
@@ -1420,19 +1418,6 @@ def _ac_fit_ap_delete_many(params: dict[str, Any], progress: ProgressCallback | 
     count = _ac_repository(params).delete_fit_aps(str(params.get("ac_uuid") or ""), [str(value) for value in params.get("names") or []])
     _rebuild_ap_identity_index(params, "ac_fit_ap_deleted")
     return {"count": count}
-
-
-def _ac_station_overview_value_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    repository = _ac_repository(params)
-    station = str(params.get("station") or "")
-    kind = str(params.get("kind") or "")
-    if kind == "remark":
-        repository.upsert_station_ap_remark(station, str(params.get("value") or ""))
-    elif kind == "capacity":
-        repository.upsert_station_ap_capacity(station, int(params.get("value") or 0))
-    else:
-        raise ValueError("不支持的在线概览保存类型")
-    return {"station": station, "kind": kind}
 
 
 def _device_detail_load_all(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

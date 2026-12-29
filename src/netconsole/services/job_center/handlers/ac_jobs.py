@@ -52,7 +52,6 @@ ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_
 ac_station_online_history_page = legacy_handler(legacy_tasks._ac_station_online_history_page)
 ac_ap_history_page = legacy_handler(legacy_tasks._ac_ap_history_page)
 ac_devices_refresh = legacy_handler(legacy_tasks._ac_devices_refresh)
-ac_station_overview_value_save = legacy_handler(legacy_tasks._ac_station_overview_value_save)
 
 
 def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
@@ -254,6 +253,22 @@ def ac_ap_extension_clear(context: JobContext) -> dict[str, object]:
     ApIdentityQueryService(repository.database).rebuild_index("base_data_cleared")
     context.check_cancelled()
     return {"count": count}
+
+
+def ac_station_overview_value_save(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    params = dict(context.params)
+    repository = AcRepository(Database(Path(str(params.get("db_path") or ""))))
+    station = str(params.get("station") or "")
+    kind = str(params.get("kind") or "")
+    if kind == "remark":
+        repository.upsert_station_ap_remark(station, str(params.get("value") or ""))
+    elif kind == "capacity":
+        repository.upsert_station_ap_capacity(station, int(params.get("value") or 0))
+    else:
+        raise ValueError("不支持的在线概览保存类型")
+    context.check_cancelled()
+    return {"station": station, "kind": kind}
 
 
 def _identity_shadow_payload(
