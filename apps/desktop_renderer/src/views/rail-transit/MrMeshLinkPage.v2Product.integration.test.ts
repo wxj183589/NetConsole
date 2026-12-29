@@ -30,6 +30,8 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
   const rawDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', rawPayload)), b => b.toString(16).padStart(2, '0')).join('')
   let taskState: 'RUNNING' | 'CANCELLED' | 'RAW_ONLY' = 'RUNNING'
   let liveTaskId=51,liveSessionId=52,pendingStop=false
+  let repeatBoundary = false
+  let failFirstHistory = false
   let cancelAvailable = true
   const unattended = () => ({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
@@ -78,6 +80,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
         raw_receipt_sha256:'e'.repeat(64),original_receipt_sha256:'e'.repeat(64),observations:[{ordinal:1,peer_name:'LATEST-AP',peer_mac:'00:11:22:33:44:55',bssid:'66:77:88:99:aa:bb',interface:'WLAN0',reported_link_state:'UP',rssi:-42,radio_mode:'11ac',reported_online_time:'1d'}]}
     }
     if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
+      if (failFirstHistory) throw new Error('history unavailable')
       const query = new URL(path, 'http://localhost').searchParams
       expect(query.get('role')).toBe('PRIMARY')
       const range = { from_ns: query.get('from_ns'), before_ns: query.get('before_ns') }
@@ -86,7 +89,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
         expect(query.get('after_task_id')).toBe('51')
         return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK', ...range,
           evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false, next_cursor: null,
-          items: [{ task_id: '52', session_id: '53', received_ns: '1797897601123456789', observations: [{ peer_name: 'AP-2',
+          items: [{ task_id: repeatBoundary ? '51' : '52', session_id: '53', received_ns: repeatBoundary ? '1797897600123456789' : '1797897601123456789', observations: [{ peer_name: 'AP-2',
             peer_mac: '00:11:22:33:44:66', bssid: '66:77:88:99:aa:bc', interface: 'WLAN1', reported_link_state: 'UP', rssi: -54,
             radio_mode: '11ac', reported_online_time: '2d' }] }] }
       }
@@ -173,6 +176,11 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(vm.native.historyHasMore.value).toBe(false)
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
     await expectFreshHistory()
+    repeatBoundary = true
+    await vm.native.loadMoreHistory()
+    expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1'])
+    expect(vm.native.historyHasMore.value).toBe(true)
+    repeatBoundary = false
     await vm.native.loadMoreHistory()
     await flushPromises()
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
@@ -281,6 +289,11 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(vm.native.historyItems.value).toHaveLength(0)
     // If the runtime scope actually changes, abort old Task reads and stop
     // the fast poll; a late old-launch result cannot revive the old page.
+    failFirstHistory = true
+    await vm.native.selectDevice('31')
+    await flushPromises()
+    expect(vm.native.observations.value).toBeNull()
+    expect(vm.native.canCollect.value).toBe(true)
     let finishOld!:(value:{status:'raw_only'})=>void
     runtime.collect.mockReturnValueOnce(new Promise(resolve=>{finishOld=resolve}) as never)
     const oldLaunch=vm.native.collect();await flushPromises()
