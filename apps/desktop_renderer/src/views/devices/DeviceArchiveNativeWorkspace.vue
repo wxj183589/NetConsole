@@ -18,6 +18,7 @@ import { identity, scopedDeviceArchiveRoute } from './deviceInventoryIdentity'
 import { useRouter } from 'vue-router'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
+import SwitchManagementAddressHistory from './SwitchManagementAddressHistory.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
@@ -459,6 +460,8 @@ async function saveRaw(item: ArchiveHistoryItem) {
                 <dt>{{ address.role === 'PRIMARY' ? '主管理' : '备用' }}</dt><dd>{{ address.address }}</dd>
               </template></dl>
               <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
+              <SwitchManagementAddressHistory v-if="enrolledHistoryRead && detail.device.kind === 'switch' && !detailError"
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)" />
             </section>
             <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateEnabled:fitApControllerReplaceEnabled)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @saved="()=>detail&&showDetail(detail.device)" @refresh="()=>detail&&showDetail(detail.device)"/></section>
             <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
