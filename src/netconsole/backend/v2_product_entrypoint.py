@@ -55,6 +55,10 @@ def dispatch_v2_product_command() -> int | None:
         from netconsole.backend.v2_product_native_launch_prepare import packaged_main
 
         return packaged_main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-site-ssh-relay-prepare":
+        from netconsole.backend.v2_product_site_ssh_relay_prepare import packaged_main
+
+        return packaged_main()
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-quick-ping-prepare":
         from netconsole.backend.v2_product_quick_ping_prepare import packaged_main
 
