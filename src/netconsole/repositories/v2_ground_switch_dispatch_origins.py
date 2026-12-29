@@ -327,6 +327,16 @@ def finish_retired_ground_switch_dispatch(site, origin, *, current_launch_id):
     if not _hex(current_launch_id, 32) or origin.launch_id == current_launch_id:
         raise PermissionError("Ground switch recovery requires a retired launch")
     admission, dispatch = origin.admission, origin.dispatch
+    # Closing an old dispatch uses its historical endpoint, even after replacement.
+    with site.transaction_guard(), closing(site._open("static")) as static:
+        scope = static.execute(
+            """SELECT d.kind,a.role,a.address FROM management_addresses a JOIN devices d USING(device_id)
+               JOIN source_device_bindings b USING(device_id)
+               WHERE d.device_id=? AND a.address_id=? AND b.source_id=? AND b.generation_id=? LIMIT 2""",
+            (admission.device_id, admission.address_id, admission.source_id, admission.generation_id),
+        ).fetchall()
+        if scope != [("switch", admission.role, origin.address)]:
+            raise PermissionError("Ground switch endpoint differs from the original dispatch")
     with _tasks_history_transaction(site) as db:
         origins = _read_dispatch_origins(db, site.site_id, origin.launch_id, dispatch.cycle_id, dispatch.round_number)
         if origin not in origins:

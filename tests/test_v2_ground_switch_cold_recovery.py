@@ -10,6 +10,7 @@ from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_
 from netconsole.repositories import v2_ground_switch_dispatch_origins as origins
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
 from netconsole.repositories.v2_ground_switch_dispatch_origins import GroundSwitchDispatch, admit_ground_switch_dispatch
+from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_ground_switch_launch import (  # noqa: F401
@@ -17,8 +18,10 @@ from test_v2_ground_switch_launch import (  # noqa: F401
 )
 
 
-@pytest.mark.parametrize("proof", ["exact", "missing_close", "retained_raw", "missing_pair", "started", "closed_cycle"])
-def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(switch_runtime, monkeypatch, proof):
+@pytest.mark.parametrize("proof", ["exact", "retired", "missing_close", "retained_raw", "missing_pair", "started", "closed_cycle"])
+def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(
+    switch_runtime, monkeypatch, proof,  # noqa: F811
+):
     f, guard, _, payload, *_ = switch_runtime
     selected = next(row for row in payload["switch_targets"] if row["operation"] == _PORT_OPERATION)
     with f.runtime.hold_site() as (site, root, held):
@@ -46,6 +49,8 @@ def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(
     if proof == "started":
         with closing(f.site._open("tasks", writable=True)) as db, db:
             db.execute("UPDATE collection_admissions SET started_at_ns=admitted_at_ns WHERE task_id=?", (task.task_id,))
+    if proof == "retired":
+        assert f.site.retire_managed_device(task.device_id)
     if proof != "missing_close":
         _write_closed_launch_fixture(f.runtime, f.launch)
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()}
@@ -65,7 +70,7 @@ def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(
                     "SELECT error_code FROM collection_admissions WHERE task_id=?", (task.task_id,),
                 ).fetchone()
         assert status.session_id == task.session_id
-        if proof == "exact":
+        if proof in {"exact", "retired"}:
             assert status.state == "FAILED"
             assert error_code == "RETIRED_LAUNCH_CLOSED_WITHOUT_RAW"
             assert (item.task_id, item.session_id, item.outcome, item.raw_locator) == (
@@ -88,6 +93,9 @@ def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(
     (_PORT_OPERATION, "invalid_close", "RUNNING", False),
     (_PORT_OPERATION, "nonempty_raw", "RUNNING", False),
     (_PORT_OPERATION, "changed_endpoint", "RUNNING", False),
+    (_PORT_OPERATION, "replaced", "RUNNING", True),
+    (_LLDP_OPERATION, "replaced", "DISPATCH_CLAIMED", True),
+    (_LLDP_OPERATION, "replaced_changed_endpoint", "RUNNING", False),
     (_PORT_OPERATION, "rollback_retry", "RUNNING", True),
     (_LLDP_OPERATION, "missing_raw_slot", "RUNNING", False),
     (_LLDP_OPERATION, "same_launch", "RUNNING", False),
@@ -144,10 +152,24 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
         (folder / "1.raw").write_bytes(b"uncommitted switch output")
     if proof == "missing_raw_slot":
         (folder / "1.receipt").unlink()
-    if proof == "changed_endpoint":
+    if proof in {"replaced", "replaced_changed_endpoint"}:
+        primary = f.site.register_management_address(interrupted.device_id, "PRIMARY", "192.0.2.68")
+        assert f.site.retire_managed_device(interrupted.device_id)
+        replacement = register_device_replacement(
+            f.site, interrupted.device_id, expected_primary_address_id=primary,
+            name="Ground switch", kind="switch", org_id=None,
+            primary_address="192.0.2.68", backup_address=target.address,
+        )
+        assert replacement != interrupted.device_id
+        assert f.site.register_management_address(replacement, target.role, target.address) != interrupted.address_id
+    if proof in {"changed_endpoint", "replaced_changed_endpoint"}:
         with closing(f.site._open("static", writable=True)) as db, db:
             db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",
                        ("192.0.2.70", interrupted.address_id))
+    current_table = "switch_port_current" if selected["operation"] == _PORT_OPERATION else "switch_lldp_current"
+    with closing(f.site._open("dynamic")) as db:
+        current_before = db.execute(f"SELECT * FROM {current_table}").fetchall()
+        assert current_before
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()}
     if proof != "missing":
         closed = _write_closed_launch_fixture(f.runtime, "8" * 32 if proof == "wrong_launch" else f.launch)
@@ -185,12 +207,17 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
             assert tasks.read_collection_task(site, ordinary_task.task_id).state == state
             assert tasks.read_collection_history_task(site, ordinary_task.task_id) is None
             assert tasks.read_collection_raw_evidence(site, int(observed["task_id"])) == observed_raw
+            with closing(site._open("dynamic")) as db:
+                assert db.execute(f"SELECT * FROM {current_table}").fetchall() == current_before
             with closing(site._open("tasks")) as db:
                 assert db.execute("SELECT count(*) FROM tasks").fetchone() == (3,)
                 assert db.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
             if settles:
                 assert (item.task_id, item.session_id, item.outcome, item.raw_locator) == (
                     interrupted.task_id, interrupted.session_id, "FAILED", None,
+                )
+                assert (item.device_id, item.address_id, item.role) == (
+                    interrupted.device_id, interrupted.address_id, interrupted.role,
                 )
                 assert status.completed_at_ns == item.observed_at_ns
                 if completed_at is not None:
