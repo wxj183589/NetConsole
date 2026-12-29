@@ -85,8 +85,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _device_detail_load_all(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_detail_load":
         return _fit_ap_detail_load(params, progress_callback, should_cancel)
-    if job.task_type == "fit_ap_metadata_save":
-        return _fit_ap_metadata_save(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_collection_devices_refresh":
         return _online_mr_collection_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_mark_stale_sessions":
@@ -1459,16 +1457,6 @@ def _fit_ap_detail_load(params: dict[str, Any], progress: ProgressCallback | Non
     metadata = repository.get_fit_ap_metadata_by_uuid(ap_uuid) or {}
     summary = dict(optical)
     return {"resource": resource, "optical": optical, "metadata": metadata, "optical_summary": summary, "ap_uuid": ap_uuid}
-
-
-def _fit_ap_metadata_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.rail_ap_engineering_repository import RailApEngineeringRepository
-
-    metadata = RailApEngineeringRepository(_ac_repository(params).database).save(
-        dict(params.get("metadata") or {}), ac_uuid=str(params.get("ac_uuid") or params.get("device_uuid") or "")
-    )
-    _rebuild_ap_identity_index(params, "ac_metadata_saved")
-    return {"metadata": metadata}
 
 
 def _online_mr_collection_devices_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
