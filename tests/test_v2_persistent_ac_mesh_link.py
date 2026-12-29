@@ -1170,8 +1170,11 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     ("invalid-close", "ADMITTED"), ("invalid-origin", "ADMITTED"), ("partial-raw", "ADMITTED"),
     ("nonempty-raw", "ADMITTED"), ("claimed", "DISPATCH_CLAIMED"), ("same-launch", "ADMITTED"),
     ("changed-generation", "ADMITTED"), ("unknown-schema", "ADMITTED"), ("terminal-rollback", "ADMITTED"),
+    ("dispatched-raw", "RAW_ONLY"), ("dispatched-empty", "FAILED"),
+    ("dispatched-no-origin", "RUNNING"), ("dispatched-unsealed", "RUNNING"),
+    ("dispatched-replaced", "RUNNING"), ("dispatched-missing-close", "RUNNING"),
 ])
-def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
+def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     native_ac, native_ac_runtime, fixed_ac_prepare, monkeypatch, tmp_path, evidence, expected_state,
 ):
     import json
@@ -1208,7 +1211,8 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
         running=lambda: True, output=output,
     )
     assert json.loads(output.getvalue())["status"] == "prepared"
-    ordinary = owner.exact_dispatch_owner(target.ac_id, target.address_id, "d" * 32)._runtime_binding.slot
+    ordinary_owner = owner.exact_dispatch_owner(target.ac_id, target.address_id, "d" * 32)
+    ordinary = ordinary_owner._runtime_binding.slot
     assert ordinary.task_id != slot.task_id
     assert confirm_fixed_product_ac_mesh(
         fixed_ac_prepare, ordinary.target, review=lambda _: None, confirm=lambda: True,
@@ -1227,8 +1231,12 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
         admission = next(row for row in read_unfinished_collection_admissions_page(
             view, operation="AC_MESH_LINK", after_task_id=0, limit=64,
         ) if row.task_id == ordinary.task_id)
-        if evidence == "claimed":
+        if evidence in {"claimed", "dispatched-no-origin"}:
             transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+            if evidence == "dispatched-no-origin":
+                transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        elif evidence.startswith("dispatched-"):
+            ordinary_owner._start_dispatch(view, admission)
     folder = site.directory / "raw" / "ac_mesh_link" / f"session-{ordinary.session_id}"
     assert (folder / "1.raw").read_bytes() == (folder / "1.receipt").read_bytes() == b""
     if evidence == "not-provisioned":
@@ -1239,6 +1247,19 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
         (folder / "1.receipt").unlink()
     elif evidence == "nonempty-raw":
         (folder / "1.raw").write_bytes(b"preserved")
+    projection = None
+    if evidence.startswith("dispatched-") and evidence != "dispatched-empty":
+        projection = _capture(ordinary, host)
+    if evidence == "dispatched-unsealed":
+        (folder / "1.receipt").write_bytes(b"")
+    if evidence == "dispatched-replaced":
+        pin = recovery._pin_raw_object
+
+        def replaced_raw(root, path, held, **kwargs):
+            handle, file_id = pin(root, path, held, **kwargs)
+            return handle, "f" * 32 if path == folder / "1.raw" else file_id
+
+        monkeypatch.setattr(recovery, "_pin_raw_object", replaced_raw)
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
     with closing(site._open("tasks", writable=True)) as db, db:
         assert db.execute("SELECT task_id, session_id, request_sha256 FROM ac_mesh_runtime_origins").fetchall() == [
@@ -1263,7 +1284,7 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
     consumed = native._consumed_bytes(receipt, prior_launch, record)
     prefix.with_name(prefix.name + "-retired.json").write_bytes(native._canonical(record))
     prefix.with_name(prefix.name + "-consumed.proof").write_bytes(consumed)
-    if evidence != "missing-close":
+    if evidence not in {"missing-close", "dispatched-missing-close"}:
         closed = native._closed_bytes(receipt, prior_launch, record, consumed)
         prefix.with_name(prefix.name + "-closed.proof").write_bytes(closed if evidence != "invalid-close" else b"invalid")
 
@@ -1311,10 +1332,15 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
             recovered = read_collection_task(view, ordinary.task_id)
             assert recovered.state == expected_state
             history = read_collection_history_task(view, ordinary.task_id)
-            if expected_state == "CANCELLED":
+            if expected_state in {"CANCELLED", "FAILED", "RAW_ONLY"}:
+                expected_locator = f"ac_mesh_link/session-{ordinary.session_id}/1.raw" if projection else None
                 assert (history.session_id, history.outcome, history.observed_at_ns, history.raw_locator) == (
-                    ordinary.session_id, "CANCELLED", recovered.completed_at_ns, None,
+                    ordinary.session_id, expected_state, recovered.completed_at_ns, expected_locator,
                 )
+                if projection is not None:
+                    assert (history.observed_at_ns, history.raw_receipt_sha256) == (
+                        projection.received_ns, projection.receipt_sha256,
+                    )
                 if observed_at is not None:
                     assert history.observed_at_ns == observed_at
                 observed_at = history.observed_at_ns
@@ -1326,7 +1352,26 @@ def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
             assert read_collection_task(view, slot.task_id).state == "DISPATCH_CLAIMED"
     raw_after = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
     assert raw_after == raw_before
-    assert host.calls == []
+    assert len(host.calls) == int(projection is not None)
+    if expected_state == "RAW_ONLY":
+        from fastapi.testclient import TestClient
+        from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+
+        token = "synthetic-ac-cold-readback-session"
+        with open_v2_persistent_catalog(
+            ordinary.reservation.enrollment, session_token=token, launch_id=new_launch,
+            live_static_enrollment=cold.live_static_enrollment, runtime_admission=cold,
+        ) as app, TestClient(app) as client:
+            result = client.get(
+                f"/api/v2/integer/collection-history/{ordinary.task_id}/raw",
+                params={"site_id": str(site.site_id), "requested_launch_id": new_launch},
+                headers={"x-netconsole-session": token},
+            )
+            assert result.status_code == 200, result.text
+            assert result.content == _RESPONSE.encode()
+            assert result.headers["x-netconsole-raw-receipt-sha256"] == projection.receipt_sha256
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
 
 
 def test_runtime_ac_mesh_origin_conflict_rolls_back_task_and_session(native_ac, native_ac_runtime):

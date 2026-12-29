@@ -1,17 +1,21 @@
-"""Cold cancellation of proven ordinary AC Mesh-Link tasks before dispatch."""
+"""Cold recovery of proven ordinary AC Mesh-Link tasks from retired launches."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from itertools import islice
-from json import dumps
+from json import dumps, loads
 from logging import getLogger
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
+    AcMeshProjection, AcMeshSlot, _MAX_RAW, _MAX_RECEIPT, _receipt,
+)
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
-from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import (
-    AcMeshRuntimeOrigin, cancel_prior_ac_mesh_origin, read_prior_ac_mesh_origins,
+    AcMeshRuntimeOrigin, cancel_prior_ac_mesh_origin, finish_retired_ac_mesh_dispatch,
+    read_prior_ac_mesh_origins, read_retired_ac_mesh_dispatches, require_ac_mesh_dispatch_scope,
 )
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
@@ -35,7 +39,7 @@ def ac_mesh_runtime_scope_digest(runtime, target: IntegerAcMeshTarget, address: 
     return sha256(dumps(scope, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _require_empty_raw_slots(site, root, held, session_id, pins):
+def _pin_raw_slots(site, root, held, session_id, pins, *, allow_unprovisioned=False):
     base = site.directory / "raw" / "ac_mesh_link"
     directory = base / f"session-{session_id}"
     try:
@@ -43,7 +47,9 @@ def _require_empty_raw_slots(site, root, held, session_id, pins):
         _, directory_id = _pin_raw_object(root, directory, held, directory=True)
     except FileNotFoundError:
         # The positive origin commits before any Raw provisioning takes place.
-        return
+        if allow_unprovisioned:
+            return None
+        raise
     ids = {root.file_id, pins.reservation.guard_file_id, pins.static_file_id, pins.tasks_file_id,
            pins.history_file_id, pins.raw_layer_id, pins.dynamic_file_id}
     if base_id in ids or directory_id in ids or base_id == directory_id:
@@ -52,14 +58,14 @@ def _require_empty_raw_slots(site, root, held, session_id, pins):
     expected = {"1.raw", "1.receipt"}
     if {path.name for path in islice(directory.iterdir(), len(expected) + 1)} != expected:
         raise PermissionError("ordinary AC Mesh-Link Raw provisioning is incomplete or changed")
-    for path in (directory / "1.raw", directory / "1.receipt"):
-        handle, file_id = _pin_raw_object(root, path, held)
-        if file_id in ids or root.api.snapshot_length(handle, 0) != 0:
-            raise PermissionError("ordinary AC Mesh-Link task has conflicting Raw evidence")
-        ids.add(file_id)
+    raw, raw_id = _pin_raw_object(root, directory / "1.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, directory / "1.receipt", held)
+    if raw_id == receipt_id or ids & {raw_id, receipt_id}:
+        raise PermissionError("ordinary AC Mesh-Link Raw files alias protected evidence")
+    return raw, raw_id, receipt, receipt_id, directory_id
 
 
-def _recover_origin(runtime, site, root, origin):
+def _resolve_origin_target(runtime, site, origin):
     admitted = origin.admission
     target = resolve_runtime_target(
         site, admitted.device_id, admitted.address_id, source_id=admitted.source_id, generation_id=admitted.generation_id,
@@ -72,16 +78,79 @@ def _recover_origin(runtime, site, root, origin):
     )
     if not origin.matches_scope(ac_mesh_runtime_scope_digest(runtime, exact, target.address)):
         raise PermissionError("ordinary AC Mesh-Link origin differs from exact scope")
+    return exact, target.address
+
+
+@contextmanager
+def _hold_retired_launch(runtime, launch_id):
     location = runtime._selection.location
     with _protected_profile(location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("ordinary AC Mesh-Link CONTROL identity changed")
         require_retired_launch_closed(
-            runtime._selection, runtime._receipt, control, held, launch_id=origin.launch_id,
+            runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
             static_file_id=runtime.pins.static_file_id,
         )
-        _require_empty_raw_slots(site, root, held, admitted.session_id, runtime.pins)
+        yield held
+
+
+def _recover_origin(runtime, site, root, origin):
+    _resolve_origin_target(runtime, site, origin)
+    with _hold_retired_launch(runtime, origin.launch_id) as held:
+        pair = _pin_raw_slots(site, root, held, origin.admission.session_id, runtime.pins, allow_unprovisioned=True)
+        if pair is not None and (root.api.snapshot_length(pair[0], 0) or root.api.snapshot_length(pair[2], 0)):
+            raise PermissionError("ordinary AC Mesh-Link task has conflicting Raw evidence")
         cancel_prior_ac_mesh_origin(site, origin)
+
+
+def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha256):
+    target, address = _resolve_origin_target(runtime, site, origin)
+    admitted = origin.admission
+    pins = runtime.pins
+    with _hold_retired_launch(runtime, origin.launch_id) as held:
+        raw, raw_id, receipt, receipt_id, directory_id = _pin_raw_slots(site, root, held, admitted.session_id, pins)
+        slot = AcMeshSlot(pins.reservation, target, address, admitted.task_id, admitted.session_id, 1,
+                          pins.static_file_id, pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id)
+        require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
+        raw_length = root.api.snapshot_length(raw, _MAX_RAW)
+        receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
+        projection = None
+        if raw_length or receipt_length:
+            if not (raw_length and receipt_length):
+                raise PermissionError("ordinary AC Mesh-Link dispatch Raw is unsealed")
+            payload = root.api.read_snapshot(raw, raw_length)
+            body = root.api.read_snapshot(receipt, receipt_length)
+            fields = loads(body)
+            received_ns = require_id(fields.get("received_ns") if type(fields) is dict else None)
+            if received_ns < started_at_ns or body != _receipt(slot, payload, received_ns):
+                raise PermissionError("ordinary AC Mesh-Link receipt differs from the original capture")
+            projection = AcMeshProjection(slot, sha256(body).hexdigest(), received_ns)
+        finish_retired_ac_mesh_dispatch(site, origin, slot, started_at_ns, dispatch_sha256, projection)
+
+
+def _recover_dispatched(runtime, site, root, identity):
+    after_task_id = recovered = unconfirmed = 0
+    while True:
+        rows = read_retired_ac_mesh_dispatches(
+            site, current_launch_id=runtime.launch_id, source_id=identity.source_id,
+            generation_id=identity.generation_id, after_task_id=after_task_id, limit=_PAGE_SIZE,
+        )
+        for task_id, session_id, device_id, address_id, role, launch_id, request_digest, proof_digest, started, proof in rows:
+            after_task_id = task_id
+            try:
+                admission = CollectionAdmission(site.site_id, task_id, session_id, "AC_MESH_LINK", identity.source_id,
+                                                identity.generation_id, device_id, address_id, role)
+                origin = AcMeshRuntimeOrigin(admission, launch_id, request_digest, proof_digest)
+                _recover_dispatch(runtime, site, root, origin, started, proof)
+                recovered += 1
+            except (OSError, RuntimeError, ValueError, TypeError, DatabaseError) as exc:
+                unconfirmed += 1
+                _logger.warning("ordinary AC Mesh-Link dispatch recovery unconfirmed task_id=%s reason=%s",
+                                task_id, type(exc).__name__)
+        if len(rows) < _PAGE_SIZE:
+            if recovered or unconfirmed:
+                _logger.info("ordinary AC Mesh-Link dispatch recovery recovered=%d unconfirmed=%d", recovered, unconfirmed)
+            return
 
 
 def recover_prior_ac_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
@@ -107,4 +176,5 @@ def recover_prior_ac_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
                     _logger.warning("AC Mesh-Link pre-dispatch recovery unconfirmed task_id=%s reason=%s",
                                     task_id, type(exc).__name__)
             if len(rows) < _PAGE_SIZE:
+                _recover_dispatched(runtime, site, root, identity)
                 return recovered, unconfirmed
