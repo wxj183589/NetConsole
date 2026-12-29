@@ -17,6 +17,69 @@ from test_v2_ground_switch_launch import (  # noqa: F401
 )
 
 
+@pytest.mark.parametrize("proof", ["exact", "missing_close", "retained_raw", "missing_pair", "started", "closed_cycle"])
+def test_cold_start_settles_preclaim_switch_task_with_exact_cycle_and_empty_raw(switch_runtime, monkeypatch, proof):
+    f, guard, _, payload, *_ = switch_runtime
+    selected = next(row for row in payload["switch_targets"] if row["operation"] == _PORT_OPERATION)
+    with f.runtime.hold_site() as (site, root, held):
+        target = f.runtime.allocate_target(int(selected["device_id"]), int(selected["address_id"]), _PORT_OPERATION)
+        cycle = origins.create_ground_switch_cycle_origin(
+            site, launch_id=f.launch, cycle_id="7" * 32, source_id=target.source_id,
+            generation_id=target.generation_id,
+            targets=[{**selected, "device_id": target.device_id, "address_id": target.address_id,
+                      "role": target.role, "address": target.address}],
+        )
+        cycle = origins.start_ground_switch_round(site, cycle)
+        task = admit_ground_switch_dispatch(
+            site, launch_id=f.launch, dispatch=GroundSwitchDispatch(cycle.cycle_id, 1, 1, "9" * 32),
+            operation=_PORT_OPERATION, target=target, require_cycle_origin=True,
+        )
+        provision_finite_raw(root, site, held, operation_directory=_PORT_OPERATION.lower(), session_id=task.session_id)
+        if proof == "closed_cycle":
+            cycle = origins.close_ground_switch_cycle(site, cycle)
+
+    folder = f.site.directory / "raw" / _PORT_OPERATION.lower() / f"session-{task.session_id}"
+    if proof == "retained_raw":
+        (folder / "1.raw").write_bytes(b"uncommitted evidence")
+    if proof == "missing_pair":
+        (folder / "1.receipt").unlink()
+    if proof == "started":
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE collection_admissions SET started_at_ns=admitted_at_ns WHERE task_id=?", (task.task_id,))
+    if proof != "missing_close":
+        _write_closed_launch_fixture(f.runtime, f.launch)
+    raw_before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    monkeypatch.setattr(controls, "_protected_profile", local_source._protected_profile)
+
+    previous = None
+    for _ in range(2):
+        cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+        with cold.hold_site() as (site, _, __):
+            status = tasks.read_collection_task(site, task.task_id)
+            item = tasks.read_collection_history_task(site, task.task_id)
+            assert origins.read_ground_switch_cycle_origin(site, launch_id=f.launch, cycle_id=cycle.cycle_id) == cycle
+            with closing(site._open("tasks")) as db:
+                assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+                assert db.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
+                error_code, = db.execute(
+                    "SELECT error_code FROM collection_admissions WHERE task_id=?", (task.task_id,),
+                ).fetchone()
+        assert status.session_id == task.session_id
+        if proof == "exact":
+            assert status.state == "FAILED"
+            assert error_code == "RETIRED_LAUNCH_CLOSED_WITHOUT_RAW"
+            assert (item.task_id, item.session_id, item.outcome, item.raw_locator) == (
+                task.task_id, task.session_id, "FAILED", None,
+            )
+            if previous is not None:
+                assert item == previous
+            previous = item
+        else:
+            assert status.state == "ADMITTED" and item is None and error_code is None
+        assert {path.name: path.read_bytes() for path in folder.iterdir()} == raw_before
+        assert guard.connections == []
+
+
 @pytest.mark.parametrize(("operation", "proof", "state", "settles"), [
     (_LLDP_OPERATION, "exact", "DISPATCH_CLAIMED", True),
     (_PORT_OPERATION, "exact", "RUNNING", True),

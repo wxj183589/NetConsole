@@ -304,11 +304,19 @@ def read_retired_ground_switch_candidates(site, *, current_launch_id, source_id,
         _verify_collection_schema(db, "tasks")
         if not _ground_switch_dispatch_origin_schema_ready(db):
             return ()
+        preclaim = ""
+        if _ground_switch_cycle_origin_schema_ready(db):
+            preclaim = """OR (t.state='ADMITTED' AND EXISTS (
+                SELECT 1 FROM ground_switch_cycle_origins AS c
+                WHERE c.launch_id=o.launch_id AND c.cycle_id=o.cycle_id
+                  AND c.rounds_started=o.round_number AND c.rounds_completed<o.round_number
+                  AND c.closed_at_ns IS NULL
+            ))"""
         return tuple(db.execute(
-            """SELECT o.task_id, o.launch_id, o.cycle_id, o.round_number
+            f"""SELECT o.task_id, o.launch_id, o.cycle_id, o.round_number
                FROM ground_switch_dispatch_origins AS o JOIN tasks AS t ON t.task_id=o.task_id
                WHERE o.task_id>? AND o.launch_id<>? AND o.source_id=? AND o.generation_id=?
-                 AND t.state IN ('DISPATCH_CLAIMED','RUNNING')
+                 AND (t.state IN ('DISPATCH_CLAIMED','RUNNING') {preclaim})
                ORDER BY o.task_id LIMIT ?""",
             (after_task_id, current_launch_id, source_id, generation_id, GROUND_SWITCH_RECOVERY_PAGE_SIZE),
         ))
@@ -324,16 +332,23 @@ def finish_retired_ground_switch_dispatch(site, origin, *, current_launch_id):
         if origin not in origins:
             raise PermissionError("Ground switch origin changed before recovery")
         timing = db.execute(
-            """SELECT a.admitted_at_ns, a.started_at_ns
+            """SELECT a.admitted_at_ns, a.started_at_ns, t.state
                FROM collection_admissions AS a JOIN tasks AS t USING(task_id)
-               WHERE a.task_id=? AND t.state IN ('DISPATCH_CLAIMED','RUNNING')
+               WHERE a.task_id=? AND t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING')
                  AND NOT EXISTS (SELECT 1 FROM history_db.collection_history_index WHERE task_id=a.task_id)""",
             (admission.task_id,),
         ).fetchone()
         if timing is None:
             raise PermissionError("Ground switch dispatch no longer has an unfinished Task without History")
+        admitted_at, started_at, state = timing
+        if state == "ADMITTED":
+            cycle = _read_cycle_origin(db, site.site_id, origin.launch_id, dispatch.cycle_id)
+            if (started_at is not None or cycle is None or cycle.closed_at_ns is not None
+                    or cycle.rounds_started != dispatch.round_number
+                    or cycle.rounds_completed >= dispatch.round_number):
+                raise PermissionError("unclaimed Ground switch dispatch lacks its exact open cycle round")
         result = _prepare_collection_finish(
             site, admission, outcome="FAILED", error_code="RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
-            observed_at_ns=max(time_ns(), timing[0], timing[1] or 0),
+            observed_at_ns=max(time_ns(), admitted_at, started_at or 0),
         )
         _commit_collection_finish(db, site, admission, **result)
