@@ -319,6 +319,7 @@ const en: Record<string, string> = {
   'mesh_local.truncated': 'Each preview displays up to 64 KiB of log text. Digests cover the whole file.',
   'mesh_local.continuation_digest_match': 'File digests match the previous preview',
   'mesh_local.search_next': 'Find later observations',
+  'mesh_local.resume_preview': 'Continue from the last preview position',
   'mesh_local.search_eof': 'Reached the end of the file with no further valid link observations.',
   'mesh_local.preview_eof': 'This preview reaches the end of the file.',
   'mesh_local.observations': 'Link observations in preview',
