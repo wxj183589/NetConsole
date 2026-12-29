@@ -57,8 +57,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _vehicle_mr_history_query(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_metadata_import":
         return _fit_ap_metadata_import(params, progress_callback, should_cancel)
-    if job.task_type == "fit_ap_extension_preview":
-        return _fit_ap_extension_preview(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_extension_commit":
         return _fit_ap_extension_commit(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
@@ -756,26 +754,6 @@ def _fit_ap_metadata_import(params: dict[str, Any], progress: ProgressCallback |
     result = service.import_metadata_file(Path(str(params.get("path") or "")))
     _emit(progress, "fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
     return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
-
-
-def _fit_ap_extension_preview(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.services.fit_ap_import_export import FitApImportExportService
-
-    _emit(progress, "fit_ap_extension_preview", 0, 1, "正在解析 AP 扩展信息预览")
-    _check_cancel(should_cancel)
-    service = FitApImportExportService(AcRepository(Database(Path(str(params.get("db_path") or "")))))
-    preview = service.preview_ap_extension_import(Path(str(params.get("path") or "")), str(params.get("import_mode") or "standard_template"))
-    _emit(progress, "fit_ap_extension_preview", 1, 1, "AP 扩展信息预览完成")
-    return {
-        "file_name": preview.file_name,
-        "template_type": preview.template_type,
-        "confidence_score": preview.confidence_score,
-        "sheet_count": len(preview.sheets),
-        "summary": dict(preview.summary),
-        "low_confidence": bool(preview.low_confidence),
-    }
 
 
 def _fit_ap_extension_commit(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

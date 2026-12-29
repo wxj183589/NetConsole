@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1860 行、71 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 56 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1838 行、70 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 55 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 56 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 55 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -20,6 +20,8 @@ W038 已退役 7 个配置快照/比较旧分支：`config_jobs.py` 的 `JobCont
 W040 已退役 `device_csv_import` 的旧兼容分支和 `_device_csv_import` 实现：正式设备 CSV 导入由 `handlers/device_jobs.HANDLERS["device_csv_import"]` 的 `run_device_csv_import` 接管；V2 Renderer/API 使用原生整数身份导入链，源码中不再引用旧实现。
 
 W040 继续退役 `file_management_navigation_refresh`：正式文件管理页面使用 `FileManagementApplicationService.list_remote_devices()` 和 `/api/file-management/devices`，全仓无旧任务消费者；旧兼容分支、handler 和专属入口已删除。
+
+H010 已退役 `fit_ap_extension_preview` 的 legacy 分支和 helper：正式 task type 已由 `handlers/ac_jobs.fit_ap_extension_preview` 的 `JobContext` handler 注册，服务层使用 `FitApImportExportService.preview_ap_extension_import()` 并返回 V2 identity shadow；全仓没有 Renderer、Electron IPC 或 API 直接调用 legacy task。原生 handler 的身份适配测试保留。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -31,7 +33,7 @@ W040 继续退役 `file_management_navigation_refresh`：正式文件管理页�
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 56 个 Legacy task type
+## 55 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -54,7 +56,6 @@ W040 继续退役 `file_management_navigation_refresh`：正式文件管理页�
 | `vehicle_mr_event_page` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件历史查询 | LOW |
 | `vehicle_mr_history_query` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线历史筛选查询 | LOW |
 | `fit_ap_metadata_import` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 元数据文件导入 | MEDIUM |
-| `fit_ap_extension_preview` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | 扩展字段预览 | LOW |
 | `fit_ap_extension_commit` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 扩展字段写入 | MEDIUM |
 | `ac_overview_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览领域刷新 | MEDIUM |
 | `ac_fit_ap_resources_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC/FIT-AP 资源采集和持久化 | MEDIUM |
