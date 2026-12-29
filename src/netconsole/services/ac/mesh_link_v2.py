@@ -22,6 +22,11 @@ from netconsole.core.v2_collection_engine import (
     Limits,
 )
 from netconsole.core.v2_identity_contract import CaptureFormat, DeviceKey, StreamKey, TargetRole
+from netconsole.parsers.h3c.ac.mesh_link_parser import (
+    C08_MESH_V9,
+    CLI_FAILURE_MARKERS,
+    needs_mesh_v5_fallback,
+)
 from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink, _wire
 from netconsole.storage.v2_generation_seal import GenerationSeal
@@ -33,7 +38,6 @@ from netconsole.storage.v2_sealed_transfer import (
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _SOURCE = "netconsole.ac.mesh_link.command_text.v1"
 C08_CLOCK = "display clock"
-C08_MESH_V9 = "display wlan mesh-link ap"
 C08_HISTORY = "display wlan mesh-link switch-history"
 C08_MESH_V5 = "display wlan mesh-link ap all"
 _COMMAND_SELECTORS = {
@@ -42,19 +46,10 @@ _COMMAND_SELECTORS = {
     C08_HISTORY: "ac_mesh_switch_history",
     C08_MESH_V5: "ac_mesh_link_v5",
 }
-CLI_FAILURE_MARKERS = (
-    "% unrecognized command", "% incomplete command", "% wrong parameter", "permission denied", "error:",
-)
 _HISTORY_CLI_REJECTION = re.compile(
     r"(?:\A|(?<=[\r\n]))[^\S\r\n]*(?:" + "|".join(map(re.escape, CLI_FAILURE_MARKERS)) + ")",
     re.IGNORECASE,
 )
-
-
-def needs_mesh_v5_fallback(output: str) -> bool:
-    text = str(output or "")
-    lowered = text.casefold()
-    return not text.strip() or any(marker in lowered for marker in CLI_FAILURE_MARKERS)
 
 
 def _component(value: str) -> bool:

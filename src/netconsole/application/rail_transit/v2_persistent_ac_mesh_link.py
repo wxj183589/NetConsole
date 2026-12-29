@@ -19,14 +19,17 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
+from netconsole.parsers.h3c.ac.mesh_link_parser import (
+    C08_MESH_V9,
+    H3CComwareV9VehicleMrMeshLinkParser,
+    needs_mesh_v5_fallback,
+)
 from netconsole.repositories.v2_persistent_ac_mesh_link import (
     IntegerAcMeshTarget, commit_closed_ac_mesh_observations, current_ac_mesh_address, exact_ac_mesh_task_state,
     index_closed_ac_mesh_raw_only, publish_ac_mesh_observations, read_ac_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
-from netconsole.services.ac.mesh_link_v2 import C08_MESH_V9, needs_mesh_v5_fallback
-from netconsole.services.vehicle_mr_online import H3CComwareV9VehicleMrMeshLinkParser
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _MAX_RAW = 4 * 1024 * 1024
