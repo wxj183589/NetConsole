@@ -93,6 +93,7 @@ class ProductRuntimeAdmission:
             self._recover_mr_mesh_pre_dispatch_tasks()
             if ac_mesh_origin_schema:
                 self._recover_ac_mesh_pre_dispatch_tasks()
+            self._recover_ground_switch_dispatches()
 
     def _recover_heartbeat_completions(self):
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
@@ -160,6 +161,19 @@ class ProductRuntimeAdmission:
             _logger.warning("AC Mesh-Link pre-dispatch recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("AC Mesh-Link pre-dispatch recovery cancelled %d task(s)", recovered)
+
+    def _recover_ground_switch_dispatches(self):
+        from netconsole.backend.v2_product_runtime_ground_switch_recovery import recover_prior_ground_switch_dispatches
+
+        try:
+            recovered, unconfirmed = recover_prior_ground_switch_dispatches(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("Ground switch dispatch recovery unavailable: %s", type(exc).__name__)
+            return
+        if unconfirmed:
+            _logger.warning("Ground switch dispatch recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
+        elif recovered:
+            _logger.info("Ground switch dispatch recovery restored %d Task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):
