@@ -3,6 +3,7 @@ from contextlib import closing
 from hashlib import sha256
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -81,7 +82,8 @@ def test_saved_plan_route_empty_first_write_cas_cold_read_and_retired_target(adm
     assert not any(item.is_file() for item in (admitted.site.directory/"raw").rglob("*"))
 
 
-def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewed_selection(admitted):
+@pytest.mark.parametrize("with_mr", [False, True])
+def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewed_selection(admitted, with_mr):
     owner, site = admitted.owner, admitted.site
     path = "/api/v2/integer/unattended/plan"
     headers = {"x-netconsole-session": "a" * 32}
@@ -100,6 +102,17 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
     ) as app, TestClient(app) as client:
+        if with_mr:
+            created = client.post("/api/v2/integer/catalog/devices", params={"site_id": scope["site_id"]},
+                                  headers=headers, json={"name": "Ground MR", "kind": "mr",
+                                  "org_id": str(admitted.line), "primary_address": "192.0.2.81", "backup_address": None})
+            assert created.status_code == 200, created.text
+            mr = created.json()["device_id"]
+            with closing(site._open("static")) as db:
+                mr_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (mr,)).fetchone()
+            plan = plan | {"mr_mesh_targets": [{"device_id": str(mr), "address_id": str(mr_address)}],
+                           "switch_targets": [row for row in switch_targets if row["operation"] == "SWITCH_LLDP"]}
+
         def save(selected, revision):
             return client.put(path, params=scope, headers=headers, json={
                 "plan": selected, "expected_revision": revision, "syslog_revision": None,
@@ -117,9 +130,11 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         assert response.status_code == 200, response.text
         saved = response.json()
         assert saved["revision"] != previous
+        if with_mr:
+            assert [row["state"] for row in saved["plan"]["mr_mesh_targets"]] == ["READY"]
         assert saved["plan"]["switch_targets"] == [
             row | {"device_id": admitted.device, "address_id": address_id, "state": "READY", "device_name": "before", "reason": None}
-            for row in switch_targets
+            for row in plan["switch_targets"]
         ]
         backup, = admitted.control.glob("unattended-switch-plan-before-*.sqlite3")
         assert backup.read_bytes() == before
@@ -141,6 +156,7 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         assert changed["plan"]["switch_targets"] == [
             row | {"state": "UNAVAILABLE", "reason": "TARGET_RETIRED"} for row in saved["plan"]["switch_targets"]
         ]
+        assert changed["plan"]["mr_mesh_targets"] == saved["plan"]["mr_mesh_targets"]
     assert all(file.read_bytes() == before for file, before in nonstatic.items())
     assert not any(file.is_file() for file in (site.directory / "raw").rglob("*"))
 

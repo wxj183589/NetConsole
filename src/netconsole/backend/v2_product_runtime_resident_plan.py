@@ -73,8 +73,12 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
             return False
         if plan.get("syslog_enabled"):
             return switch_syslog_run_id is not None and is_unattended_switch_syslog_plan(plan)
+        if plan.get("mr_mesh_link"):
+            return (mr_cycle is not None
+                    and all(row["operation"] == "SWITCH_LLDP" for row in plan[SWITCH_PLAN_FIELD])
+                    and not any(plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)))
         return is_unattended_switch_ac_plan(plan) or not any(
-            plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD)
+            plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)
         )
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
@@ -273,11 +277,16 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
     from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_completed
 
     if (not owner["plan"].get(SWITCH_PLAN_FIELD) or owner["launch_id"] == runtime.launch_id
-            or not _recoverable_prior(owner["action"], owner["plan"],
+            or not _recoverable_prior(owner["action"], owner["plan"], owner.get(_MR_CYCLE),
                                       switch_syslog_run_id=owner.get(_SWITCH_SYSLOG_RUN_ID))):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
     _require_retired_close(runtime, control, held, owner["launch_id"])
-    require_resident_switch_completed(runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
+    completed_round = require_resident_switch_completed(
+        runtime, site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest(),
+    )
+    if owner["plan"]["mr_mesh_link"]:
+        members = _require_resident_mr_terminal(site, owner, retired=True)
+        _require_resident_mr_observations(site, root, members, completed_round)
     if owner["plan"]["syslog_enabled"]:
         from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
@@ -305,19 +314,51 @@ def _require_resident_terminal(runtime, site, control, held, owner):
 
         require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
     if owner["plan"].get("mr_mesh_link"):
-        from netconsole.repositories.v2_online_mr_sessions import require_resident_mr_terminal
+        _require_resident_mr_terminal(site, owner, retired=retired)
 
-        binding = owner.get(_MR_CYCLE)
-        if binding is None:
-            raise PermissionError("prior resident MR collection lacks an exact native cycle binding")
-        members = require_resident_mr_terminal(
-            site, launch_id=owner["launch_id"], cycle_id=binding["cycle_id"],
-            targets=tuple((row["device_id"], row["address_id"], row["role"], row["address"]) for row in binding["targets"]),
-            period_seconds=owner["plan"]["period_seconds"], source_id=owner["source_id"],
-            generation_id=owner["generation_id"], retired_owner_closed=retired,
+
+def _require_resident_mr_terminal(site, owner, *, retired):
+    from netconsole.repositories.v2_online_mr_sessions import require_resident_mr_terminal
+
+    binding = owner.get(_MR_CYCLE)
+    if binding is None:
+        raise PermissionError("prior resident MR collection lacks an exact native cycle binding")
+    members = require_resident_mr_terminal(
+        site, launch_id=owner["launch_id"], cycle_id=binding["cycle_id"],
+        targets=tuple((row["device_id"], row["address_id"], row["role"], row["address"]) for row in binding["targets"]),
+        period_seconds=owner["plan"]["period_seconds"], source_id=owner["source_id"],
+        generation_id=owner["generation_id"], retired_owner_closed=retired,
+    )
+    if members is None and owner["action"] == "ACTIVE":
+        raise PermissionError("active resident MR collection lacks its original Sessions")
+    return members
+
+
+def _require_resident_mr_observations(site, root, members, round_number):
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    from netconsole.repositories.v2_online_mr_sessions import read_online_mr_session
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
+    for member in members:
+        # A Switch round can finish before the aggregate observes the MR round.
+        # Require the matching ordinal of every original MR cycle member.
+        current, rounds, _ = read_online_mr_session(
+            site, member.online_session_id, after_round=round_number - 1, limit=1,
         )
-        if members is None and owner["action"] == "ACTIVE":
-            raise PermissionError("active resident MR collection lacks its original Sessions")
+        if current != member or not rounds or not rounds[0].confirmed or rounds[0].outcome != "OBSERVED":
+            raise PermissionError("resident Switch and MR recovery requires observations from both owners")
+        observed = rounds[0]
+        item = read_collection_history_task(site, observed.task_id)
+        if (item is None or item.raw_receipt_sha256 is None
+                or (item.session_id, item.operation, item.outcome, item.raw_receipt_sha256)
+                != (observed.session_id, "MR_MESH_LINK", "OBSERVED", observed.raw_receipt_sha256)):
+            raise PermissionError("resident MR observation lacks its original Raw binding")
+        try:
+            verified = _verified_command(site, root, item)
+        except LookupError as exc:
+            raise PermissionError("resident MR observation lost its original Raw binding") from exc
+        if verified["observed_address"] != member.address:
+            raise PermissionError("resident MR Raw differs from its original endpoint")
 
 
 def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revision: str | None, source_id: int,

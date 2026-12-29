@@ -5027,7 +5027,7 @@ def open_v2_persistent_catalog(
                         return
                 saved = read_saved_unattended_plan()["plan"]
                 if saved is None:
-                    if intent.plan["mr_mesh_link"]:
+                    if intent.plan["mr_mesh_link"] and not switch_rows:
                         resident_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                     return
                 if saved["period_seconds"] is None and (not saved["syslog"] or any(
@@ -5075,7 +5075,7 @@ def open_v2_persistent_catalog(
             except (HTTPException, OSError, PermissionError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
                 if intent is None:
                     resident_recovery_fault = _RESIDENT_JOURNAL_READ_UNCONFIRMED
-                elif intent.plan["mr_mesh_link"] and resident_uncertain_prior is None:
+                elif not intent.plan.get(SWITCH_PLAN_FIELD) and intent.plan["mr_mesh_link"] and resident_uncertain_prior is None:
                     resident_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                 _logger.error(
                     "RESIDENT_UNATTENDED_RECOVERY_BLOCKED site=%s error=%s",
