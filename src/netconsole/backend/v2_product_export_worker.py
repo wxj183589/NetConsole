@@ -7,8 +7,7 @@ from pathlib import Path
 import re
 
 from netconsole.backend.v2_vehicle_quality_workbook import render_vehicle_quality_report
-from netconsole.services.export.common_exporters import ExportCancelled
-from netconsole.services.export.export_job import ExportJob
+from netconsole.services.export.export_job import ExportCancelled, ExportJob
 from netconsole.services.job_center.job_events import cancelled_event, error_event, finished_event
 
 
