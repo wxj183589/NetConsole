@@ -18,6 +18,7 @@ class ProductHeartbeatBatch:
         self._closed = self._running = False
         self._rows = []
         self._owners = {}
+        self._native_released = set()
         self._pending = {}
         self._round = 0
         self._individual_stopping=set()
@@ -58,23 +59,33 @@ class ProductHeartbeatBatch:
                      "individual_stop_available":int(row["run_id"]) not in self._drained_runs}
                     for row in self._rows if row["run_id"] is not None]
 
-    def _finish_parked(self,key,owner,row):
-        device_key=f"{self._runtime.enrollment.site_id}:{key[0]}"
-        if not self._scheduler.owns_parked_device(device_key,owner):
-            return False
-        if not self._scheduler.release_parked_device(device_key,owner):
-            return False
-        try:
-            recorded=self._record(row,owner)
-        except Exception:
-            recorded=False
-        if not recorded:
-            self._update(row,state="UNCONFIRMED",reason="TASK_READBACK_UNCONFIRMED")
-        elif row["reason"] == "NATIVE_EXIT_UNCONFIRMED":
-            self._update(row,reason=None)
+    def _finish_parked(self, key, owner, row):
         with self._lock:
-            if self._owners.get(key)==(owner,row):
-                self._owners.pop(key,None)
+            current = self._owners.get(key)
+            if current is None or current[0] is not owner or current[1] is not row:
+                return False
+            native_released = owner in self._native_released
+        if not native_released:
+            device_key = f"{self._runtime.enrollment.site_id}:{key[0]}"
+            if not self._scheduler.release_parked_device(device_key, owner):
+                return False
+            with self._lock:
+                self._native_released.add(owner)
+        # The physical slot is free. Retain the original Owner for exact Task
+        # readback until settlement is confirmed; the persisted device fence
+        # independently rejects new Heartbeat windows for unfinished Tasks.
+        try:
+            recorded = self._record(row, owner)
+        except Exception:
+            recorded = False
+        if not recorded:
+            self._update(row, state="DRAIN_UNCONFIRMED", reason="TASK_READBACK_UNCONFIRMED")
+            return False
+        with self._lock:
+            if row["reason"] in {"NATIVE_EXIT_UNCONFIRMED", "TASK_READBACK_UNCONFIRMED"}:
+                row["reason"] = None
+            self._owners.pop(key)
+            self._native_released.remove(owner)
             if row["run_id"] is not None:
                 self._drained_runs.add(int(row["run_id"]))
         return True
@@ -89,12 +100,14 @@ class ProductHeartbeatBatch:
             if owner is None:
                 return {"run_id":encode_id(run_id),"native_state":row["state"],"drain":"DRAINED" if run_id in self._drained_runs else "DRAIN_PENDING"}
             self._individual_stopping.add(run_id)
+            native_released = owner in self._native_released
         # Stop only the selected window/process and its exact scheduler token.
         # An active sibling has an independent owner and stop event.
         job=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,key[0])
-        result=owner.stop_exact_run(run_id)
-        self._scheduler.cancel_owned(job,row)
-        if result["drain"]=="DRAINED" and not self._scheduler.owns_job(job,row) and self._drain.acquire(blocking=False):
+        if not native_released:
+            native_released = owner.stop_exact_run(run_id)["drain"] == "DRAINED"
+            self._scheduler.cancel_owned(job,row)
+        if native_released and not self._scheduler.owns_job(job,row) and self._drain.acquire(blocking=False):
             try:self._finish_parked(key,owner,row)
             finally:self._drain.release()
         with self._lock:
@@ -108,10 +121,11 @@ class ProductHeartbeatBatch:
     def request_stop(self):
         self._stop.set()
         with self._lock:
-            pending, owners = tuple(self._pending.items()), tuple(self._owners.values())
+            pending = tuple(self._pending.items())
+            owners = tuple(owner for owner, _ in self._owners.values() if owner not in self._native_released)
         for job_id, future in pending:
             self._scheduler.cancel_pending(job_id,future)
-        for owner, _row in owners:
+        for owner in owners:
             owner.request_shutdown()
 
     def shutdown_drained(self):
@@ -122,15 +136,18 @@ class ProductHeartbeatBatch:
                 if self._running:
                     return False
                 owners = tuple(self._owners.items())
+                native_released = self._native_released.copy()
             for key,(owner,row) in owners:
-                if owner.close():self._finish_parked(key,owner,row)
+                if owner in native_released or owner.close():
+                    self._finish_parked(key, owner, row)
             return not self.busy
         finally:
             self._drain.release()
 
     def _record(self,row,owner,*,terminal=True):
         evidence = owner.run_snapshot()
-        if not evidence or evidence["status"] != "READ":
+        if (not evidence or evidence["status"] != "READ"
+                or (row["run_id"] is not None and evidence["run_id"] != row["run_id"])):
             if terminal:self._update(row,state="UNCONFIRMED")
             return False
         tasks=evidence["tasks"]
