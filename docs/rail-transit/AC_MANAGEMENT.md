@@ -3,6 +3,7 @@
 V2 原生 AC/FIT-AP 资源采集在同一个受控连接中尝试读取 `display wlan ap all radio verbose filter bbssid`。已获准的切换记录先采集，连接记录的 FIT-AP 整数身份附件优先占用 Raw 容量。BBSSID 读取超时或完整回显超出剩余 Raw 容量时，该次 Raw 省略此命令。回显已落盘但增强后的 Facts 超出容量时，保留完整 Raw，Current 和 History 省略整批 BBSSID 结构化证据。缺少 BBSSID 证据表示该次无法核证相应观测。
 
 快照中的 `bbssid_observations` 按 AP 与 Radio 保留当次报告值。同一 Radio 有多个值或同一值出现在多个 Radio 时标为冲突。没有唯一 AC 原生 APID 时无法核证归属。BBSSID 证据仅适用于该次快照，车辆位置回放仍需要带有效期的 FIT-AP 整数身份及事件字段类型证据。
+BBSSID 表仅解析 RID `1`、`2`、`3`。其他 RID 行保留在已封存的命令原文中，同批合法 Radio 观测和核心资源仍可查询。
 
 轨旁端口 PVID 候选发现只使用当前逐站规划的 VLAN 集合；最终核验在 AP 身份解析后，将实际端口 PVID 与该 AP 归属站点的规划 VLAN 比较，不通过交换机所属站点或 VLAN 反推 AP 身份。相同 VLAN 跨站点是合法情况。旧 VLAN 分组数据不参与当前候选或核验。规划和核验细节见 [轨旁 AP 逐站规划](./base-data/TRACKSIDE_AP_PLANNING.md)。
 

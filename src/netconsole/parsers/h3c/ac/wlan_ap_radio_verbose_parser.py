@@ -39,11 +39,8 @@ def iter_wlan_ap_radio_bbssid(output: str) -> Iterator[tuple[str, int, str]]:
         if len(parts) < 2:
             continue
         rid_text = parts[-1]
-        if not rid_text.isdigit():
-            continue
-        rid = int(rid_text)
-        if rid not in (1, 2, 3):
+        if rid_text not in {"1", "2", "3"}:
             continue
         ap_name = " ".join(parts[:-1]).strip()
         if ap_name:
-            yield ap_name, rid, mac_match.group(0)
+            yield ap_name, int(rid_text), mac_match.group(0)
