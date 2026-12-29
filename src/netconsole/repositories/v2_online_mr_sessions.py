@@ -241,7 +241,7 @@ def read_online_mr_resident_cycle(site, *, launch_id, cycle_id, target_ids, peri
     return members
 
 
-def _require_resident_rounds_terminal(tasks, history, site_id, member, source):
+def _require_resident_rounds_terminal(tasks, history, site_id, member, source, *, require_no_rounds):
     rounds = tasks.execute(
         """SELECT r.round_number,r.task_id,r.session_id,r.confirmed,a.device_id,a.address_id,a.role
              FROM mr_online_session_rounds AS r LEFT JOIN collection_admissions AS a USING(task_id)
@@ -250,6 +250,8 @@ def _require_resident_rounds_terminal(tasks, history, site_id, member, source):
     )
     endpoint = member.device_id, member.address_id, member.role
     for expected_round, (number, task_id, session_id, confirmed, device_id, address_id, role) in enumerate(rounds, 1):
+        if require_no_rounds:
+            raise PermissionError("unactivated resident MR cycle has an admitted round")
         if number != expected_round or confirmed != 1 or (device_id, address_id, role) != endpoint:
             raise PermissionError("resident MR cycle has an unconfirmed or different round")
         task = tasks.execute(_COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?", (task_id,)).fetchone()
@@ -267,12 +269,13 @@ def _require_resident_rounds_terminal(tasks, history, site_id, member, source):
 
 
 def require_resident_mr_terminal(site, *, launch_id, cycle_id, targets, period_seconds, source_id, generation_id,
-                                 retired_owner_closed=False):
+                                 retired_owner_closed=False, require_no_rounds=False):
     """Reconcile the exact persisted cycle after the caller verifies its plan and owner exit."""
     _require_collection_domains(site, "tasks", "history")
     _launch(launch_id)
     _cycle(cycle_id)
-    if type(targets) is not tuple or not 1 <= len(targets) <= 2 or type(retired_owner_closed) is not bool:
+    if (type(targets) is not tuple or not 1 <= len(targets) <= 2
+            or type(retired_owner_closed) is not bool or type(require_no_rounds) is not bool):
         raise ValueError("one or two exact resident MR endpoints and verified close state required")
     for target in targets:
         if type(target) is not tuple or len(target) != 4:
@@ -280,7 +283,9 @@ def require_resident_mr_terminal(site, *, launch_id, cycle_id, targets, period_s
         _validate_target(*target, period_seconds)
     source = require_id(source_id), require_id(generation_id)
     acceptable = {"STOPPED", "PARTIAL", "FAILED", "ROUND_LIMIT"}
-    if retired_owner_closed:
+    if require_no_rounds:
+        acceptable = {"STOPPED", "FAILED"}
+    elif retired_owner_closed:
         acceptable.update({"RUNNING", "DRAIN_UNCONFIRMED"})
     with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
         tasks.execute("BEGIN")
@@ -298,7 +303,8 @@ def require_resident_mr_terminal(site, *, launch_id, cycle_id, targets, period_s
                 if (member.state not in acceptable or (member.state == "RUNNING") != (member.closed_at_ns is None)
                         or (member.closed_at_ns is not None and member.closed_at_ns < member.created_at_ns)):
                     raise PermissionError("resident MR session drain is unconfirmed")
-                _require_resident_rounds_terminal(tasks, history, site.site_id, member, source)
+                _require_resident_rounds_terminal(tasks, history, site.site_id, member, source,
+                                                  require_no_rounds=require_no_rounds)
     if not site.active():
         raise PermissionError("resident MR terminal read ended with its lease")
     return members
