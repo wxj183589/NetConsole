@@ -97,6 +97,37 @@ it('reads actual reported device-clock text, requests the distinct native operat
   wrapper.unmount()
 })
 
+it('keeps verified switch History after a same-window refresh fails',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:binding.siteId,revision:binding.launchId,display_name:'fixture'})
+  const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
+  const window={from:'2026-12-20T00:00:00.000Z',before:'2026-12-20T01:00:00.000Z'}
+  let fail=false
+  vi.mocked(apiRequest).mockImplementation(async path=>{
+    const query=new URL(path,'http://localhost').searchParams
+    if(fail)throw Error('temporary switch history failure')
+    const from=query.get('from_ns')!,received=String(BigInt(from)+1n)
+    return {site_id:41,launch_id:binding.launchId,device_id:31,address_id:44,role:'BACKUP',from_ns:from,before_ns:query.get('before_ns'),
+      operation:'MR_MESH_SWITCH_HISTORY',evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
+      items:[{site_id:41,device_id:31,address_id:44,observed_address:target.address,task_id:9,session_id:10,received_ns:received,terminal_at_ns:received,
+        historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:'b'.repeat(64),
+        observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY',observations:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
+          reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
+          event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
+  })
+  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target,historyOnly:true,fixedWindow:window},global:{stubs:{
+    'el-button':{emits:['click'],template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},
+    'el-select':true,'el-option':true,'el-empty':true,
+  }}})
+  await flushPromises()
+  const rows=()=>((wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data'))
+  expect(rows()).toHaveLength(1)
+  fail=true
+  await wrapper.findAll('button').find(button=>button.text()==='读取切换历史')!.trigger('click');await flushPromises()
+  expect(rows()).toHaveLength(1)
+  expect(wrapper.text()).toContain('temporary switch history failure')
+  wrapper.unmount()
+})
+
 it('reopens an actual selected running switch-history task, stops exact identity, and never overlaps slow or stale status reads',async()=>{
   vi.useFakeTimers();setSiteContextMode('v2-product')
   setActiveSiteContext({site_id:binding.siteId,revision:binding.launchId,display_name:'fixture'})
