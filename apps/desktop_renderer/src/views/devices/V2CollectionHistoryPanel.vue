@@ -309,6 +309,11 @@ async function loadNativeMrArchive(next=false) {
   if(!target){
     state.value='error';error.value='请选择有效的 31 天以内 MR 历史时间范围。';return
   }
+  const previousItems = items.value
+  const previousCursor = nativeMrArchiveCursor.value
+  const previousRawPreview = rawPreview.value
+  const previousChannelBusyFacts = channelBusyFacts.value
+  const previousChannelBusyError = channelBusyError.value
   reset();nativeMrArchiveMode.value=true;state.value='loading'
   const current=epoch,signal=(controller=new AbortController()).signal
   try{
@@ -324,6 +329,17 @@ async function loadNativeMrArchive(next=false) {
     state.value='ready'
   }catch(cause){
     if(current!==epoch||signal.aborted)return
+    if(next){
+      // A failed continuation must not erase the already verified page or
+      // the Raw/Facts evidence opened from it. Keep the cursor so retrying
+      // requests the same bounded page instead of skipping the gap.
+      items.value=previousItems
+      nativeMrArchiveCursor.value=previousCursor
+      nativeMrArchiveMode.value=true
+      rawPreview.value=previousRawPreview
+      channelBusyFacts.value=previousChannelBusyFacts
+      channelBusyError.value=previousChannelBusyError
+    }
     state.value='error';error.value=cause instanceof Error?cause.message:'V2 MR 归档历史读取失败。'
   }
 }
