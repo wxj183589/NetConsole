@@ -1056,9 +1056,15 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
         raise ValueError("Syslog returned Raw container invalid")
     try:
         allocation=packet["allocation"]; segment=packet["segment"]; closed=ClosedSyslogRawRun(**packet["closed"])
-        if type(allocation) is not dict or allocation.keys()!={"kind","schema","site_id","launch_id","run_id","source_id","generation_id","revision"}:
+        allocation_keys = {"kind", "schema", "site_id", "launch_id", "run_id", "source_id", "generation_id", "revision"}
+        if type(allocation) is not dict or type(allocation.get("schema")) is not int or allocation["schema"] not in (1, 2):
             raise ValueError("invalid original allocation")
-        if (allocation["kind"]!="netconsole-v2-runtime-syslog-allocation" or type(allocation["schema"]) is not int or allocation["schema"]!=1
+        if allocation["schema"] == 2:
+            generation_keys = {"ready_marker_sha256", "static_snapshot_sha256"}
+            if any(type(allocation.get(key)) is not str or _HEX64.fullmatch(allocation[key]) is None for key in generation_keys):
+                raise ValueError("invalid original allocation Static generation")
+            allocation_keys |= generation_keys
+        if (allocation.keys() != allocation_keys or allocation["kind"]!="netconsole-v2-runtime-syslog-allocation"
                 or (allocation["site_id"],allocation["source_id"],allocation["generation_id"])!=(str(site_id),str(source_id),str(generation_id))
                 or not _HEX32.fullmatch(allocation["launch_id"]) or not _HEX64.fullmatch(allocation["revision"])):
             raise ValueError("Syslog returned source allocation differs")

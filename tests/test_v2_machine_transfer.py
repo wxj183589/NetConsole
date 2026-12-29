@@ -1641,9 +1641,8 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
     from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts,read_stopped_copy_unassociated_syslog_facts
-    from test_v2_product_runtime_heartbeat import runtime_site_fixture
-    from test_v2_product_runtime_syslog import _port,_wait
-    sender,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    from test_v2_product_runtime_syslog import _port,_wait,runtime_site_fixture
+    sender,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -1688,6 +1687,33 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
                    read_segment=replay.read_enrolled_syslog_segment)==([],{},set())
     assert 1<=len(facts)==len(raws)<=2 and sum(len(fact["items"]) for fact in facts)==2
     assert {row["mapping_state"] for fact in facts for row in fact["items"]}=={"MAPPED","UNMAPPED"}
+    if stage == "after_terminal":
+        fact = facts[0]
+        packet = json.loads(raws[fact["raw_member"]])
+        allocation = packet["allocation"]
+        assert allocation["schema"] == 2
+        verify_scope = {"site_id": enrollment.site_id, "source_id": target.source_id, "generation_id": target.generation_id}
+        schema_one = {key: value for key, value in allocation.items()
+                      if key not in {"ready_marker_sha256", "static_snapshot_sha256"}}
+        schema_one["schema"] = 1
+        proof = {"allocation": schema_one, "segment": packet["segment"], "closed": packet["closed"]}
+        prior = transfer._canonical({**packet, **proof})
+        prior_fact = {**fact, "raw_sha256": sha256(prior).hexdigest(),
+                      "segment_proof_sha256": sha256(transfer._canonical(proof)).hexdigest()}
+        assert transfer._verified_return_syslog(prior_fact, prior, **verify_scope)[:3] == (
+            transfer._verified_return_syslog(fact, raws[fact["raw_member"]], **verify_scope)[:3])
+        for field, value in (("schema", 3), ("ready_marker_sha256", "f" * 63), ("static_snapshot_sha256", None)):
+            mutated = {**allocation, field: value}
+            if value is None:
+                del mutated[field]
+            proof = {"allocation": mutated, "segment": packet["segment"], "closed": packet["closed"]}
+            altered = transfer._canonical({**packet, **proof})
+            with pytest.raises(ValueError, match="Syslog original segment proof invalid"):
+                transfer._verified_return_syslog({**fact, "raw_sha256": sha256(altered).hexdigest(),
+                    "segment_proof_sha256": sha256(transfer._canonical(proof)).hexdigest()}, altered, **verify_scope)
+        altered = transfer._canonical({**packet, "facts": []})
+        with pytest.raises(ValueError, match="Syslog returned Raw container invalid"):
+            transfer._verified_return_syslog({**fact, "raw_sha256": sha256(altered).hexdigest()}, altered, **verify_scope)
     root=tmp_path/"host";root.mkdir()
     host=foundation.PersistentIntegerSite(root,enrollment.site_id);host.directory.mkdir()
     foundation._build_integer_site(host.directory,host.site_id,include_formal_syslog=True)
@@ -1956,7 +1982,17 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             stopped=client.post(url+"/stop",params=local_scope,headers=headers)
             assert stopped.status_code==200,stopped.text
             assert stopped.json()["state"]=="STOPPED" and local.collector_guard_drained
-        cold=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"f"*32)
+        cold=runtime.ProductRuntimeAdmission(local._selection,local._receipt,"f"*32)
+        from contextlib import contextmanager
+        @contextmanager
+        def cold_live_static(candidate, *, hold_files=True):
+            assert candidate == cold.live_static_enrollment and not hold_files
+            closed = Event()
+            try:
+                yield _ReadOnlySite(recipient.directory, cold.enrollment.site_id, closed, ("static",))
+            finally:
+                closed.set()
+        monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", cold_live_static)
         with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
                 runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
             mixed_query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,
@@ -2021,10 +2057,9 @@ def test_syslog_duplicate_import_recovers_missing_facts(monkeypatch, tmp_path, e
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
     from netconsole.storage import v2_catalog_operator_receipt as controls
-    from test_v2_product_runtime_heartbeat import runtime_site_fixture
-    from test_v2_product_runtime_syslog import _port, _wait
+    from test_v2_product_runtime_syslog import _port, _wait, runtime_site_fixture
 
-    sender, _leaf, _control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    sender, _leaf, _control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
