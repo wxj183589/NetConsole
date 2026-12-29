@@ -25,7 +25,10 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_online_mr_sessions as online
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
-from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, start_mr_mesh_dispatch
+from netconsole.repositories.v2_persistent_mr_mesh_link import (
+    IntegerMrMeshTarget, commit_terminal_mr_mesh_observations, start_mr_mesh_dispatch,
+)
+from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_persistent_mr_mesh_link import _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
@@ -203,6 +206,8 @@ def test_cold_start_confirms_original_resident_round_after_terminal_commit(
     ("unstarted_pair", "DISPATCH_CLAIMED", False),
     ("other_launch_pair", "RUNNING", False),
     ("committed_pair_missing_facts", "COMPLETED", False),
+    ("retired_device_committed_pair", "COMPLETED", True),
+    ("retired_device_committed_pair_missing_facts", "COMPLETED", False),
 ])
 def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     monkeypatch, tmp_path, enrolled, proof, task_state, settles,  # noqa: F811
@@ -254,14 +259,26 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
         captured_at = 1 if proof == "pair_before_start" else time_ns()
         (folder / "1.receipt").write_bytes(canonical_mr_mesh_receipt(slot, _RESPONSE, captured_at))
         (folder / "1.raw").write_bytes(_RESPONSE + (b"changed" if proof == "damaged_payload_pair" else b""))
-        if proof == "committed_pair_missing_facts":
+        if task_state == "COMPLETED":
             with prior.hold_site() as (site, _, __):
-                tasks.finish_collection_task(
-                    site, admitted, outcome="OBSERVED", fact_count=2, observed_at_ns=captured_at,
-                    raw_receipt_sha256=sha256((folder / "1.receipt").read_bytes()).hexdigest(),
-                    raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
-                    raw_locator=f"mr_mesh_link/session-{admitted.session_id}/1.raw",
-                )
+                receipt_hash = sha256((folder / "1.receipt").read_bytes()).hexdigest()
+                if proof.endswith("missing_facts"):
+                    tasks.finish_collection_task(
+                        site, admitted, outcome="OBSERVED", fact_count=2, observed_at_ns=captured_at,
+                        raw_receipt_sha256=receipt_hash, raw_file_id=slot.raw_file_id,
+                        receipt_file_id=slot.receipt_file_id,
+                        raw_locator=f"mr_mesh_link/session-{admitted.session_id}/1.raw",
+                    )
+                else:
+                    rows = tuple(
+                        (admitted.session_id, 1, ordinal, admitted.device_id, admitted.address_id,
+                         admitted.source_id, admitted.generation_id, captured_at, *record, receipt_hash)
+                        for ordinal, record in enumerate(parse_native_mr_mesh_rows(_RESPONSE), 1)
+                    )
+                    assert commit_terminal_mr_mesh_observations(
+                        site, admitted, rows, raw_receipt_sha256=receipt_hash, raw_file_id=slot.raw_file_id,
+                        receipt_file_id=slot.receipt_file_id, include_dynamic=True,
+                    ) == 2
                 before_history = tasks.read_collection_history_task(site, admitted.task_id)
                 before_observed_task = tasks.read_collection_task(site, admitted.task_id)
     if proof == "nonempty_raw":
@@ -281,6 +298,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
                 db.execute("DELETE FROM source_device_bindings WHERE device_id=?", (admitted.device_id,))
     before_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
     before_current = (leaf / "dynamic.sqlite3").read_bytes()
+    before_history_file = (leaf / "history.sqlite3").read_bytes()
     verified_launch = "8" * 32 if proof in {"other_launch", "other_launch_pair"} else prior.launch_id
     closed = _write_closed_launch_fixture(prior, verified_launch)
     with local_source._protected_profile(prior._selection.location.directory) as control, ExitStack() as held:
@@ -307,7 +325,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             assert not rounds[0].confirmed
 
     completed_at = None
-    terminal = "RAW_ONLY" if has_pair else "FAILED"
+    terminal = "COMPLETED" if task_state == "COMPLETED" else "RAW_ONLY" if has_pair else "FAILED"
     for _ in range(2):
         current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch)
         with current.hold_site() as (site, _, __):
@@ -319,7 +337,9 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
                 "DISPATCH_CLAIMED" if task_state == "DISPATCH_CLAIMED" else "RUNNING"
             )
             assert tasks.read_collection_history_task(site, ordinary.task_id) is None
-            if settles:
+            if task_state == "COMPLETED":
+                assert history == before_history and status == before_observed_task
+            elif settles:
                 assert (history.session_id, history.outcome, history.fact_count) == (admitted.session_id, terminal, None)
                 if has_pair:
                     assert (history.observed_at_ns, history.raw_locator, history.raw_receipt_sha256) == (
@@ -337,13 +357,13 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
                 completed_at = status.completed_at_ns
             else:
                 assert history == before_history
-                if proof == "committed_pair_missing_facts":
-                    assert status == before_observed_task
             header, rounds, _ = online.read_online_mr_session(site, session.online_session_id)
             assert header.launch_id == prior.launch_id
             assert rounds[0].confirmed == settles
         assert {path.name: path.read_bytes() for path in folder.iterdir()} == before_raw
         assert (leaf / "dynamic.sqlite3").read_bytes() == before_current
+        if task_state == "COMPLETED":
+            assert (leaf / "history.sqlite3").read_bytes() == before_history_file
 
     if settles:
         budget = ResourceBudget()
