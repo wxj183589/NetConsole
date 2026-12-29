@@ -1646,7 +1646,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     completed=[]
     heartbeat_ids=[]
     expected_exit = pytest.raises(RuntimeError,match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure or durability_failure else nullcontext()
-    with expected_exit, catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+    with expected_exit as teardown_error, catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
         runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
         original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
@@ -1654,9 +1654,10 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         assert saved.status_code==200
         external = collector.ApprovedV2CollectorReservation(owned.enrollment, owned.pins.reservation.guard_file_id)
         hb_targets=[{"device_id":"11","address_id":"21"},chosen,{"device_id":"33","address_id":"23"}]
+        period = 3600 if (sole_listener and not during_round) or durability_failure else 2
         selection={"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],
                    **({"heartbeat_targets":hb_targets} if multi_hb else {"heartbeat_target":chosen}),
-                   "syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"],"period_seconds":2}
+                   "syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"],"period_seconds":period}
         endpoint=url+"unattended/start"
         if local_stop_mode=="independent":
             assert client.post(url+"syslog/reopen",params=scope,headers=headers).status_code==200
@@ -2044,6 +2045,10 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         if multi_hb:
             primary=client.get(live_endpoint,params=scope|{"device_id":"11","address_id":"21","kind":"HEARTBEAT","window_seconds":60},headers=headers)
             assert primary.status_code==200 and primary.json()["observed"]==2 and primary.json()["role"]=="PRIMARY"
+    if teardown_error is not None:
+        # A drain error raised by Catalog teardown can mask a failed assertion.
+        assert teardown_error.value.__context__ is None
+        return
     # Cold read all four real previous native tasks from a fresh launch,
     # independently verifying commit receipts and the original raw pairs.
     pressure=False

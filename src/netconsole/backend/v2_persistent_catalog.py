@@ -4034,20 +4034,25 @@ def open_v2_persistent_catalog(
                             or application.saved_revision != syslog_revision or application.saved_listener != config):
                         return None
                     try:
-                        status = syslog_status(application)
+                        actual = (
+                            (config.tcp_enabled, _syslog_address(application.tcp_address)),
+                            (config.udp_enabled, _syslog_address(application.udp_address)),
+                        )
+                        # Ingress can retire a socket while its peer stays live.
+                        # Read the resulting state after the socket addresses.
+                        state = application.state
+                        if (state not in {"RUNNING", "PARTIAL"} or application.storage_snapshot.get("closed") is not False
+                                or application.loss_snapshot.get("failure_code")):
+                            return None
                     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                         return None
-                    if (status["state"] not in {"RUNNING","PARTIAL"} or status["storage"].get("closed") is not False
-                            or status["loss"].get("failure_code")):
-                        return None
-                    actual = ((config.tcp_enabled,status["tcp_address"]), (config.udp_enabled,status["udp_address"]))
                     expected = {"host":config.address,"port":config.port}
                     if any(address is not None and (not enabled or address != expected) for enabled,address in actual):
                         return None
                     live = sum(address is not None for _,address in actual)
-                    if not live or (status["state"] == "RUNNING" and live != sum(enabled for enabled,_ in actual)):
+                    if not live or (state == "RUNNING" and live != sum(enabled for enabled,_ in actual)):
                         return None
-                    return "RETAINED" if status["state"] == "RUNNING" else "RETAINED_PARTIAL"
+                    return "RETAINED" if state == "RUNNING" else "RETAINED_PARTIAL"
 
                 if syslog_revision is not None:
                     with syslog_lock:
@@ -4498,6 +4503,9 @@ def open_v2_persistent_catalog(
                             stop_mesh_cycle()
                         return fault
 
+                    def inter_round_fault():
+                        return renewal_fault() or (mesh_cycle_fault() if mesh_targets else None)
+
                     def activate_before_mr_dispatch():
                         if round_stopping() or not activate_resident_intent():
                             raise RuntimeError("resident MR activation remains unconfirmed")
@@ -4509,7 +4517,8 @@ def open_v2_persistent_catalog(
                                                 observe_rounds=observe_mesh_rounds if mesh_only_plan else None,
                                                 local_stop=plan_stop,
                                                 check_renewal=renewal_fault if syslog_revision is not None and not mesh_only_plan else None,
-                                                check_wait=mesh_cycle_fault if mesh_targets and not mesh_only_plan else None,
+                                                check_wait=inter_round_fault if (mesh_targets or syslog_revision is not None)
+                                                and not mesh_only_plan else None,
                                                 allow_resume_after_resource_hold=not (mesh_targets or ac_targets or switch_targets)
                                                 and resident_intent is None)
                         ac_cycle_started = ac_cycle_owner is not None
