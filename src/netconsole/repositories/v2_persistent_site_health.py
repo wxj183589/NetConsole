@@ -29,13 +29,26 @@ def _require_abandoned_quick_ping_rows(site, tasks, timed_out):
     _verify_collection_schema(tasks, "tasks")
     _verify_formal_quick_ping_schema(tasks, "tasks")
     _verify_exact_table(tasks, "sessions", _COLLECTION_SESSIONS_DDL, "Tasks sessions")
+    # Upgraded V2 sites record the shared admission before the native claim.
     with (
         _hold_health_snapshot(site, "static", timed_out) as static,
         _hold_health_snapshot(site, "history", timed_out) as history,
         closing(tasks.execute(
             f"""SELECT t.state,t.task_id,t.parent_task_id,s.session_id,s.source_id,s.generation_id,
                       q.admission_id,q.device_id,q.address_id,q.role,
-                      EXISTS (SELECT 1 FROM collection_admissions c WHERE c.task_id=t.task_id OR c.session_id=s.session_id)
+                      EXISTS (
+                          SELECT 1 FROM collection_admissions AS c
+                          WHERE (c.task_id=t.task_id OR c.session_id=s.session_id)
+                            AND NOT (
+                                c.task_id=t.task_id AND c.session_id IS s.session_id
+                                AND c.operation='QUICK_PING'
+                                AND c.source_id IS s.source_id AND c.generation_id IS s.generation_id
+                                AND c.device_id IS q.device_id AND c.address_id IS q.address_id AND c.role IS q.role
+                                AND c.started_at_ns IS NULL AND c.completed_at_ns IS NULL AND c.outcome IS NULL
+                                AND c.fact_count IS NULL AND c.error_code IS NULL AND c.raw_receipt_sha256 IS NULL
+                                AND c.raw_file_id IS NULL AND c.receipt_file_id IS NULL AND c.raw_locator IS NULL
+                            )
+                      )
                FROM tasks AS t LEFT JOIN sessions AS s ON s.task_id=t.task_id
                LEFT JOIN quick_ping_admissions AS q USING(session_id)
                WHERE t.{_NEEDS_QUIESCENCE_CHECK} ORDER BY t.task_id""",
@@ -45,10 +58,10 @@ def _require_abandoned_quick_ping_rows(site, tasks, timed_out):
         _verify_formal_quick_ping_schema(history, "history")
         has_completion = _has_completion_evidence(history)
         previous_task = None
-        for state, task, parent, session, source, generation, admission, device, address, role, collection in rows:
+        for state, task, parent, session, source, generation, admission, device, address, role, conflict in rows:
             if state != "PREPARATION_ABANDONED":
                 raise PermissionError("collection tasks remain active or unconfirmed")
-            if (timed_out() or task == previous_task or parent is not None or collection
+            if (timed_out() or task == previous_task or parent is not None or conflict
                     or any(type(value) is not int or value <= 0 for value in (task,session,source,generation,admission,device,address))
                     or role not in {"PRIMARY", "BACKUP"}):
                 raise PermissionError("abandoned Quick Ping task ownership is unconfirmed")
@@ -64,7 +77,9 @@ def _require_abandoned_quick_ping_rows(site, tasks, timed_out):
                 (device, address, role, source, generation),
             ).fetchone() is None:
                 raise PermissionError("abandoned Quick Ping target ownership is unconfirmed")
-            if (history.execute("SELECT 1 FROM collection_history_index WHERE task_id=?", (task,)).fetchone()
+            if (history.execute(
+                    "SELECT 1 FROM collection_history_index WHERE task_id=? OR session_id=?", (task, session),
+                ).fetchone()
                     or history.execute("SELECT 1 FROM quick_ping_facts WHERE session_id=? LIMIT 1", (session,)).fetchone()
                     or has_completion and history.execute(
                         "SELECT 1 FROM quick_ping_completion_evidence WHERE session_id=? OR task_id=?", (session, task),
