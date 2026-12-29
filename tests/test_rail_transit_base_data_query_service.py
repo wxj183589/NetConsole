@@ -14,7 +14,10 @@ from netconsole.services.rail_transit.trackside_ap_location import (
     resolve_trackside_ap_location,
 )
 from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
-from tests.support.rail_transit_base_data_fixture import build_rail_transit_base_data_fixture
+from tests.support.rail_transit_base_data_fixture import (
+    build_rail_transit_base_data_fixture,
+    insert_device_station_source_rows,
+)
 
 
 def _fingerprint(path: Path) -> tuple[str, int]:
@@ -61,6 +64,79 @@ def test_base_data_queries_relations_and_quality_are_read_only(tmp_path: Path) -
     codes = {item.code for item in issues.items}
     assert {"ap_mac_duplicate", "ap_mileage_invalid", "mr_train_unbound", "section_mileage_unavailable"} <= codes
     assert _fingerprint(db_path) == before
+
+
+def test_edit_snapshot_uses_rail_device_scope_and_station_binding_authority(
+    tmp_path: Path,
+) -> None:
+    paths, db_path = build_rail_transit_base_data_fixture(tmp_path)
+    now = "2026-12-06T12:00:00+08:00"
+    with Database(db_path).connect() as connection:
+        group_id = connection.execute(
+            "INSERT INTO device_groups (site_id, name, sort_order, created_at, updated_at) "
+            "VALUES ('demo', '车站', 9, ?, ?)",
+            (now, now),
+        ).lastrowid
+        connection.execute(
+            """
+            INSERT INTO ap_extension_points(
+                site_id, belong_type, station_id, station_name, ap_point_code,
+                raw_payload_json, source_file, created_at, updated_at
+            ) VALUES ('demo', '__base_station__', 'station:source-a', '车站A', '-', ?, ?, ?, ?)
+            """,
+            (
+                json.dumps(
+                    {
+                        "node_uid": "node:source-a",
+                        "code": "01",
+                        "sort_order": 1,
+                        "node_type": "station",
+                        "path_code": "MAIN",
+                        "participates_in_direction": True,
+                        "enabled": True,
+                        "source_kind": "device_station_field",
+                        "source_station_value": "01-车站A",
+                    },
+                    ensure_ascii=False,
+                ),
+                "device-source-test",
+                now,
+                now,
+            ),
+        )
+        insert_device_station_source_rows(
+            connection,
+            [
+                ("station-source-included", "来源设备在用", "SOURCE-IN", "01-车站A", "station:source-a", group_id, "10.90.0.1"),
+                ("station-source-excluded", "来源设备停用", "SOURCE-OUT", "01-车站A", "station:source-a", group_id, "10.90.0.2"),
+            ],
+            now,
+        )
+        connection.execute(
+            "UPDATE devices SET work_scope_status='excluded' "
+            "WHERE device_uuid='station-source-excluded'"
+        )
+        connection.commit()
+
+    snapshot = RailTransitBaseDataQueryService(paths).get_edit_snapshot(
+        "demo", scope="stations"
+    )
+    station = next(item for item in snapshot["stations"] if item.id == "station:source-a")
+
+    assert station.source_device_count == 1
+    assert station.source_sync_status == "matched"
+    assert snapshot["device_station_bindings"] == [
+        {
+            "device_id": "station-source-included",
+            "station_id": "station:source-a",
+            "source": "migration",
+        },
+        {
+            "device_id": "station-source-excluded",
+            "station_id": "station:source-a",
+            "source": "migration",
+        },
+    ]
 
 
 def test_infrastructure_projects_bidirectional_sections_as_one_stable_interval(tmp_path: Path) -> None:
