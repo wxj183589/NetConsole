@@ -4137,7 +4137,7 @@ def open_v2_persistent_catalog(
                         resident_cycle_launch_id = resident_intent.launch_id
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         if (resident_recovery is not None and syslog_revision is not None and period is not None
-                                and (targets or heartbeat or heartbeat_targets) and not (mesh_targets or ac_targets or switch_targets)):
+                                and (targets or heartbeat or heartbeat_targets) and not (ac_targets or switch_targets)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
@@ -5012,7 +5012,7 @@ def open_v2_persistent_catalog(
                 if switch_rows:
                     resident_recovery_fault = None
             except (HTTPException, OSError, PermissionError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
-                if intent is not None and intent.plan["mr_mesh_link"]:
+                if intent is not None and intent.plan["mr_mesh_link"] and resident_uncertain_prior is None:
                     resident_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                 _logger.error(
                     "RESIDENT_UNATTENDED_RECOVERY_BLOCKED site=%s error=%s",
