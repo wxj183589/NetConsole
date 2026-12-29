@@ -81,7 +81,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     if(path.includes('/api/v2/integer/tasks/history?')){
       const query=new URL(path,'http://localhost').searchParams
       expect(Object.fromEntries(query)).toEqual({site_id:m.site,requested_launch_id:m.launch,limit:'50',
-        operation:'CONFIG_SNAPSHOT',state:'COMPLETED',before_session_id:'15',device_id:device.device_id})
+        operation:'CONFIG_SNAPSHOT',state:'COMPLETED',before_session_id:'15',device_id:device.device_id,address_id:'12',role:'BACKUP'})
       return {site_id:m.site,launch_id:m.launch,next_cursor:null,unknown_time_count:0,items:[{
         task_id:13,session_id:14,operation:'CONFIG_SNAPSHOT',state:'COMPLETED',outcome:'OBSERVED',fact_count:2,
         source_id:1,generation_id:1,device_id:device.device_id,address_id:taskAddress,role:'BACKUP',
