@@ -91,6 +91,11 @@ it('loads exact cycle terminal RAW_ONLY instead of any newer unrelated latest co
     await wrapper.findAll('button').find(button=>button.text()==='保存完整原始响应')!.trigger('click');await flushPromises()
     expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/ac-mesh/73/result/raw',query:expect.objectContaining({session_id:'74',receipt_sha256:exact.receiptSha256})}))
     expect(wrapper.text()).toContain('完整原始响应已保存')
+    vi.stubGlobal('fetch',vi.fn().mockRejectedValue(new Error('offline')))
+    await wrapper.get('[data-testid="mesh-latest-raw"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toContain(payload)
+    expect(wrapper.html()).toContain('保留上次核证')
     setActiveSiteContext({site_id:'9',revision:'b'.repeat(32)});await flushPromises()
     expect(wrapper.find('[data-testid="mesh-latest"]').exists()).toBe(false)
   }finally{wrapper.unmount()}

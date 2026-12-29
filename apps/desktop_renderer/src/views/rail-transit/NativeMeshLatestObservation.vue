@@ -36,13 +36,13 @@ async function load(){
 async function readRaw(){
   if(!current.value||rawLoading.value)return
   const selectedResult=current.value;rawRequest?.abort()
-  const controller=rawRequest=new AbortController();rawLoading.value=true;rawText.value='';error.value=''
+  const controller=rawRequest=new AbortController();rawLoading.value=true;error.value=''
   try{
     const bytes=await getNativeMeshExactRaw(selectedResult.exact,selectedResult.result.command.raw_sha256,controller.signal)
     if(rawRequest===controller&&!controller.signal.aborted){
       rawText.value=new TextDecoder().decode(bytes.slice(0,64*1024))+(bytes.length>64*1024?'\n【仅显示前64 KiB，完整原始响应已核证】':'')
     }
-  }catch(cause){if(rawRequest===controller&&!controller.signal.aborted)error.value=String(cause)}
+  }catch(cause){if(rawRequest===controller&&!controller.signal.aborted)error.value=(rawText.value?'重新读取失败，保留上次核证的原始响应。':'')+String(cause)}
   finally{if(rawRequest===controller)rawLoading.value=false}
 }
 async function saveRaw(){
