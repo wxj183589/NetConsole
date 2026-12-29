@@ -1,5 +1,5 @@
 import { expect,it,vi } from 'vitest'
-import { DESKTOP_IPC } from '../src/shared/bridge'
+import { DESKTOP_IPC, V2_MESH_PREVIEW_IPC } from '../src/shared/bridge'
 const ipc=vi.hoisted(()=>({invoke:vi.fn(async()=>({success:true})),send:vi.fn(),on:vi.fn(),removeListener:vi.fn(),expose:vi.fn()}))
 vi.mock('electron',()=>({contextBridge:{exposeInMainWorld:ipc.expose},ipcRenderer:ipc}))
 it('actual persistent product preload exposes bounded clipboard write and report IPC but never reads clipboard',async()=>{
@@ -28,4 +28,25 @@ it('actual persistent product preload exposes bounded clipboard write and report
   expect(()=>bridge.startV2ConfigSaveForce({...saveRequest,command:'save force'})).toThrow()
   expect(()=>bridge.startV2ConfigSaveForce({...saveRequest,addressId:'9223372036854775808'})).toThrow()
   expect(ipc.invoke).toHaveBeenCalledTimes(4)
+})
+
+it('forwards only bounded MESH checkpoint metadata through the persistent preload', async () => {
+  await import('../src/preload/persistent-catalog')
+  const [, bridge] = ipc.expose.mock.calls[0] as unknown as [string, Record<string, (arg?: unknown) => unknown>]
+  const checkpoint = {
+    version: 1, expiresAt: Date.now() + 1_000, gzip: true, raw_size: 4, expanded_size: 256,
+    next_preview_offset: 64, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64),
+  }
+  ipc.invoke.mockClear()
+  await bridge.loadV2MeshPreviewCheckpoint()
+  expect(ipc.invoke).toHaveBeenLastCalledWith(V2_MESH_PREVIEW_IPC.load)
+  await bridge.saveV2MeshPreviewCheckpoint(checkpoint)
+  expect(ipc.invoke).toHaveBeenLastCalledWith(V2_MESH_PREVIEW_IPC.save, checkpoint)
+  for (const invalid of [
+    { siteId: '42' }, { source_path: 'log.gz' }, { launch_id: 'a'.repeat(32) },
+    { raw_sha256: 'bad' }, { next_preview_offset: 256 }, { raw_size: 0 }, { version: 0 },
+  ]) expect(() => bridge.saveV2MeshPreviewCheckpoint({ ...checkpoint, ...invalid })).toThrow()
+  expect(ipc.invoke).toHaveBeenCalledTimes(2)
+  await bridge.saveV2MeshPreviewCheckpoint(null)
+  expect(ipc.invoke).toHaveBeenLastCalledWith(V2_MESH_PREVIEW_IPC.save, null)
 })

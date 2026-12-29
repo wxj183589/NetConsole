@@ -7,6 +7,7 @@ import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, type V2MeshPreviewCheckpoint } from '../../../../desktop_electron/src/shared/bridge'
 
 const file = shallowRef<File>()
 const expected = ref('')
@@ -19,17 +20,9 @@ const saving = ref(false)
 let request: AbortController | undefined
 
 type PreviewPosition = Pick<LocalMeshInspection, 'raw_sha256' | 'content_sha256' | 'next_preview_offset'>
-type PreviewCheckpoint = PreviewPosition & {
-  version: 1
-  expiresAt: number
-  raw_size: number
-  expanded_size: number
-  gzip: boolean
-  next_preview_offset: number
-}
-const checkpointLifetimeMs = 7 * 24 * 60 * 60 * 1000
 const digestPattern = /^[a-f0-9]{64}$/
-const checkpoint = shallowRef<PreviewCheckpoint>()
+const checkpoint = shallowRef<V2MeshPreviewCheckpoint>()
+let checkpointRevision = 0
 const scope = computed(readScope)
 const resumeCheckpoint = computed(() => {
   const saved = checkpoint.value
@@ -44,19 +37,22 @@ function checkpointKey(siteId: string) {
   return 'netconsole.mesh-local.preview-checkpoint.' + siteId
 }
 
-function setCheckpoint(siteId: string, value?: PreviewCheckpoint) {
+async function setCheckpoint(siteId: string, value?: V2MeshPreviewCheckpoint) {
+  checkpointRevision += 1
   checkpoint.value = value
   try {
     if (value) localStorage.setItem(checkpointKey(siteId), JSON.stringify(value))
     else localStorage.removeItem(checkpointKey(siteId))
   } catch { /* Preview remains usable when local storage is unavailable. */ }
+  try { await window.netconsoleDesktop?.saveV2MeshPreviewCheckpoint?.(value ?? null) }
+  catch { /* Preview remains usable when desktop persistence is unavailable. */ }
 }
 
-function restoreCheckpoint(siteId: string): PreviewCheckpoint | undefined {
+function restoreLocalCheckpoint(siteId: string): V2MeshPreviewCheckpoint | undefined {
   try {
     const raw = localStorage.getItem(checkpointKey(siteId))
     if (!raw) return
-    const value = JSON.parse(raw) as PreviewCheckpoint | null
+    const value = JSON.parse(raw) as V2MeshPreviewCheckpoint | null
     if (value?.version === 1 && Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now()
       && typeof value.gzip === 'boolean'
       && typeof value.raw_sha256 === 'string' && digestPattern.test(value.raw_sha256)
@@ -66,7 +62,7 @@ function restoreCheckpoint(siteId: string): PreviewCheckpoint | undefined {
       && Number.isSafeInteger(value.next_preview_offset) && value.next_preview_offset >= 0
       && value.next_preview_offset < value.expanded_size) return value
   } catch { /* Discard malformed saved state. */ }
-  setCheckpoint(siteId)
+  try { localStorage.removeItem(checkpointKey(siteId)) } catch { /* Local storage is optional. */ }
 }
 
 function readScope() {
@@ -105,7 +101,7 @@ async function inspect(previous?: PreviewPosition) {
   const selected = file.value
   if (!binding || !selected || busy.value || readScope() !== binding) return
   if (previous && previous === checkpoint.value && checkpoint.value.expiresAt <= Date.now()) {
-    setCheckpoint(binding.siteId)
+    void setCheckpoint(binding.siteId)
     return
   }
   const searchFrom = previous?.next_preview_offset
@@ -124,13 +120,13 @@ async function inspect(previous?: PreviewPosition) {
       throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
     }
     if (value.next_preview_offset != null) {
-      setCheckpoint(binding.siteId, {
-        version: 1, expiresAt: Date.now() + checkpointLifetimeMs, gzip: selected.name.toLowerCase().endsWith('.gz'),
+      void setCheckpoint(binding.siteId, {
+        version: 1, expiresAt: Date.now() + V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, gzip: selected.name.toLowerCase().endsWith('.gz'),
         raw_size: value.raw_size, expanded_size: value.expanded_size, raw_sha256: value.raw_sha256,
         content_sha256: value.content_sha256, next_preview_offset: value.next_preview_offset,
       })
     } else if (checkpoint.value?.raw_sha256 === value.raw_sha256) {
-      setCheckpoint(binding.siteId)
+      void setCheckpoint(binding.siteId)
     }
     if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchEnd.value = value.scan
     else result.value = value
@@ -204,11 +200,25 @@ function eventLabel(eventType: string): string {
   return eventType
 }
 
-watch(scope, binding => {
+watch(scope, async (binding, _previous, onCleanup) => {
   resetInspection()
   file.value = undefined
   expected.value = ''
-  checkpoint.value = binding ? restoreCheckpoint(binding.siteId) : undefined
+  checkpoint.value = binding ? restoreLocalCheckpoint(binding.siteId) : undefined
+  const load = window.netconsoleDesktop?.loadV2MeshPreviewCheckpoint
+  if (!binding || !load) return
+  let current = true
+  onCleanup(() => { current = false })
+  const revision = checkpointRevision
+  try {
+    const saved = await load()
+    if (!current || readScope() !== binding || revision !== checkpointRevision || !saved) return
+    if (saved.expiresAt <= Date.now()) {
+      if (!checkpoint.value) void setCheckpoint(binding.siteId)
+    } else if (!checkpoint.value || saved.expiresAt > checkpoint.value.expiresAt) {
+      checkpoint.value = saved
+    }
+  } catch { /* Preview remains usable without a durable checkpoint. */ }
 }, { immediate: true })
 onBeforeUnmount(resetInspection)
 </script>

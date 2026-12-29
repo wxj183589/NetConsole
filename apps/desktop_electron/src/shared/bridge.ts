@@ -571,6 +571,24 @@ export interface TraySiteSwitchRequest {
   siteId: string
 }
 
+export const V2_MESH_PREVIEW_CHECKPOINT_KEY = 'v2.mesh-preview.checkpoint'
+export const V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000
+export const V2_MESH_PREVIEW_IPC = Object.freeze({
+  load: 'netconsole:v2-catalog:load-mesh-preview-checkpoint',
+  save: 'netconsole:v2-catalog:save-mesh-preview-checkpoint',
+})
+
+export interface V2MeshPreviewCheckpoint {
+  version: 1
+  expiresAt: number
+  gzip: boolean
+  raw_sha256: string
+  content_sha256: string
+  raw_size: number
+  expanded_size: number
+  next_preview_offset: number
+}
+
 export const UI_PREFERENCE_KEYS = Object.freeze([
   'console.layout',
   'console.sftp-download-directory',
@@ -606,7 +624,7 @@ export const UI_PREFERENCE_KEYS = Object.freeze([
   'rail.trackside-ap-business.table.unmatched-online',
 ] as const)
 
-export type UiPreferenceKey = typeof UI_PREFERENCE_KEYS[number]
+export type UiPreferenceKey = typeof UI_PREFERENCE_KEYS[number] | typeof V2_MESH_PREVIEW_CHECKPOINT_KEY
 
 export interface DailyRestartSettings {
   enabled: boolean
@@ -649,6 +667,8 @@ export interface NetConsoleDesktopBridge {
   cancelV2SwitchBatch?(requestId:string):Promise<{status:'requested'|'idle'}>
   startV2MeshBatch?(request: V2MeshBatchRequest): Promise<V2MeshBatchResult>
   cancelV2MeshBatch?(): Promise<V2MeshBatchCancelResult>
+  loadV2MeshPreviewCheckpoint?(): Promise<V2MeshPreviewCheckpoint | null>
+  saveV2MeshPreviewCheckpoint?(value: V2MeshPreviewCheckpoint | null): Promise<void>
   recoverV2NativeCollection?(request: V2NativeCollectionRequest): Promise<{status:"drained"|"unconfirmed"}>
   configureV2Ssh?(request: {deviceId:string,addressId:string}): Promise<{status:'accepted' | 'cancelled' | 'failed' | 'unconfirmed'}>
   saveV2PeerDescriptor?(request:{siteId:string;launchId:string;descriptor:Record<string,unknown>}):Promise<{status:'saved'|'cancelled'|'exists'|'failed'}>
