@@ -67,6 +67,68 @@ def inventory(isolated):  # noqa: F811
     return site, scope, ap, missing, missing_addr, ac, source, peer, lldp, optics
 
 
+def test_trackside_reused_address_keeps_old_observation_out_of_successor_consumers(inventory):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
+
+    site, scope, original, unaffected, _, ac, source, peer, lldp, _ = inventory
+    with closing(site._open("static")) as static:
+        station, = static.execute("SELECT org_id FROM devices WHERE device_id=?", (original,)).fetchone()
+    lldp([peer, peer | {"neighbor_ip": "192.0.2.22", "neighbor_mac": "aa:bb:cc:dd:ee:01",
+                       "local_interface": "GE1/0/7"}], stamp=102)
+    publish_trackside_ap_states(inventory, [{"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"}])
+    protected = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3") if path.name != "static.sqlite3"}
+
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        initial = client.get(_PATH, params=params, headers=headers)
+        assert initial.status_code == 200, initial.text
+        old = next(row for row in initial.json()["items"] if row["fit_ap_id"] == original)
+        assert old["association_state"] == "reported_ip_match" and old["lldp_observed_at_ns"] == "102"
+        with pytest.raises(ValueError, match="requires no collection evidence"):
+            site.save_device("TEST unplanned AP", kind="fit_ap", org_id=station, device_id=original,
+                             primary_address="192.0.2.23", backup_address=None)
+        assert site.retire_managed_device(original)
+        successor = site.save_device("TEST replacement AP", kind="fit_ap", org_id=station,
+                                     primary_address=peer["neighbor_ip"])
+        site.enroll_fit_ap(successor, ac)
+        site.bind_source_device(SourceDeviceKey(source, 1, 5), successor)
+
+        response = client.get(_PATH, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        rows = {row["fit_ap_id"]: row for row in response.json()["items"]}
+        assert set(rows) == {unaffected, successor}
+        assert rows[unaffected]["association_state"] == "reported_ip_match"
+        assert rows[unaffected]["interface_name"] == "GE1/0/7"
+        row = rows[successor]
+        assert row["association_state"] == "ambiguous"
+        assert all(row[key] is None for key in ("switch_device_id", "switch_address_id", "device_name",
+                                               "interface_name", "ap_mac", "lldp_observed_at_ns"))
+        summary = client.get(_PATH + "/summary", params=params | {"ap_name": "replacement"}, headers=headers)
+        assert summary.status_code == 200, summary.text
+        summary_data = summary.json()
+        assert summary_data["last_reported_online_count"] == 0 and summary_data["unknown_count"] == 1
+
+    export = build_trackside_ap_workbook(scope, launch_id=_LAUNCH, selected_ids=(successor,))
+    workbook = load_workbook(BytesIO(export.data), data_only=True)
+    try:
+        business = workbook["轨旁AP业务"]
+        assert {business.cell(2, column).value for column in (2, 4, 6)} == {"未知"}
+        evidence = workbook["观测证据"]
+        assert evidence.cell(2, 2).value == str(successor)
+        assert evidence.cell(2, 5).value == "ambiguous" and evidence.cell(2, 7).value is None
+    finally:
+        workbook.close()
+    assert all(path.read_bytes() == data for path, data in protected.items())
+
+
 def test_planning_filter_reads_static_without_inventing_runtime_association(inventory):
     site, scope, ap, missing, *_ = inventory
     before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
