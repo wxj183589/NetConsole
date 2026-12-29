@@ -6,7 +6,7 @@ export { organizationTree } from './deviceInventoryIdentity'
 
 export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string; focusedDeviceId?: string }
 export interface InventoryDetailPosition { fitApSearch: string; fitApCount: number }
-export function useDeviceInventory(scope: InventoryScope) {
+export function useDeviceInventory(scope: InventoryScope, includeReplacements = false) {
   const rows = ref<InventoryDevice[]>([])
   const organizations = ref<IntegerCatalogOrganization[]>([])
   const tree = computed(() => organizationTree(organizations.value))
@@ -139,7 +139,9 @@ export function useDeviceInventory(scope: InventoryScope) {
       if (part && (!prior || (part !== 'ports' && (cursor == null || !prior[part].has_more)))) return
       let result = await getIntegerInventoryDetail(site, id, {
         ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor ?? undefined }
-          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}), fitApSearch: fitApSearch.value, signal: request.signal,
+          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}),
+        ...(!part && includeReplacements ? { includeReplacements } : {}),
+        fitApSearch: fitApSearch.value, signal: request.signal,
       })
       if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
       if (!sameScope(result, site, launch) || identity(result.device.device_id) !== id) throw new Error('设备详情身份已变更')

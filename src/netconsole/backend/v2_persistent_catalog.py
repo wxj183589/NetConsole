@@ -382,6 +382,7 @@ def _install_catalog_device_reads(app, scope, binding):
                inventory: bool = False, after_fit_ap_id: str | None = None,
                fit_ap_org_id: str | None = None, fit_ap_unassigned: bool = False,
                fit_ap_search: str | None = Query(None, max_length=100),
+               include_replacements: bool = False,
                limit: int = Query(100, ge=1, le=500)) -> dict:
         catalog = scope(site_id, response)
         identity = _optional_id(device_id)
@@ -390,6 +391,8 @@ def _install_catalog_device_reads(app, scope, binding):
         address_cursor, port_cursor = _optional_id(after_address_id), _optional_id(after_port_id)
         if not inventory and (after_fit_ap_id is not None or fit_ap_org_id is not None or fit_ap_unassigned or fit_ap_search is not None):
             raise HTTPException(400, "FIT-AP filters require inventory detail", headers=_NO_STORE)
+        if include_replacements and not inventory:
+            raise HTTPException(400, "device replacements require inventory detail", headers=_NO_STORE)
         if (fit_ap_org_id is not None and fit_ap_unassigned) or (
             fit_ap_search is not None and (
                 not fit_ap_search or fit_ap_search != fit_ap_search.strip() or any(ord(c) < 32 for c in fit_ap_search)
@@ -399,17 +402,25 @@ def _install_catalog_device_reads(app, scope, binding):
         record = _read_catalog(lambda: catalog.get_device(
             identity, after_address_id=address_cursor, after_port_id=port_cursor,
             after_fit_ap_id=_optional_id(after_fit_ap_id), fit_ap_org_id=_optional_id(fit_ap_org_id),
-            fit_ap_unassigned=fit_ap_unassigned, fit_ap_search=fit_ap_search, inventory=inventory, limit=limit,
+            fit_ap_unassigned=fit_ap_unassigned, fit_ap_search=fit_ap_search, inventory=inventory,
+            include_replacements=include_replacements, limit=limit,
         ))
         if record is None:
             raise HTTPException(404, "persistent V2 device not found", headers=_NO_STORE)
-        return {
+        detail = {
             **binding, "device": _wire_item(record.device),
             "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
             "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
             **({"controller_name": record.controller_name, "fit_aps": _wire_page(record.fit_aps),
                 "fit_ap_summary": record.fit_ap_summary} if inventory else {}),
         }
+        if include_replacements:
+            predecessor, successor = record.replacement_ids
+            detail["replacements"] = {
+                "predecessor_id": None if predecessor is None else encode_id(predecessor),
+                "successor_id": None if successor is None else encode_id(successor),
+            }
+        return detail
 
 
 def _syslog_address(value: object) -> dict[str, object] | None:

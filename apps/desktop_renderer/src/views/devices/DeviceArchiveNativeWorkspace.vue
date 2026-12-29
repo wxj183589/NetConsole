@@ -26,11 +26,28 @@ const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; si
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
-} = useDeviceInventory(props)
+} = useDeviceInventory(props, true)
 const router=useRouter()
 function closeArchiveDetail(){ if(props.focusedDeviceId) void router.push({name:'device-archives'}); else closeDetail() }
 const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他设备' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
+const replacementLinks = computed(() => {
+  const record = detail.value
+  if (!record?.replacements || record.device.kind === 'fit_ap') return []
+  try {
+    const current = identity(record.device.device_id)
+    if (current !== selected.value) return []
+    const predecessor = identity(record.replacements.predecessor_id)
+    const successor = identity(record.replacements.successor_id)
+    if ((predecessor && BigInt(predecessor) >= BigInt(current))
+      || (successor && (!record.device.retired || BigInt(successor) <= BigInt(current)))) return []
+    return [{ label: '更换前', id: predecessor }, { label: '更换后', id: successor }]
+      .filter(link => link.id)
+      .map(link => ({ ...link, to: scopedDeviceArchiveRoute(props.expectedSiteId, link.id) }))
+  } catch {
+    return []
+  }
+})
 const archiveColumns: NcTableColumn<InventoryDevice>[] = [
   { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', minWidth: 196, stretch: 'priority' },
   { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 142, displayValue: row => row.primary_address ?? '未登记' },
@@ -401,6 +418,11 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <dt>设备类型</dt><dd>{{ kinds[detail.device.kind] ?? detail.device.kind }}</dd>
               <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
               <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
+            </dl></section>
+            <section v-if="replacementLinks.length"><h3>设备更换记录</h3><dl>
+              <template v-for="link in replacementLinks" :key="link.id">
+                <dt>{{ link.label }}</dt><dd><RouterLink :to="link.to">设备 #{{ link.id }}</RouterLink></dd>
+              </template>
             </dl></section>
             <PeerSourceEnrollmentPanel v-if="enrolledHistoryRead && !detail.device.retired && !detail.addresses.has_more"
               :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)"

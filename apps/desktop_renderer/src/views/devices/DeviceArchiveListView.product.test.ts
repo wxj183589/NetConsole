@@ -119,6 +119,46 @@ async function openSwitchArchive(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTO
   return wrapper
 }
 
+it('links to the exact previous device archive and uses its own address when reading history', async () => {
+  const predecessorId = '9007199254740994'
+  const predecessorAddress = '9007199254740992'
+  const getDetail = m.detail.getMockImplementation()!
+  const inventoryApi = await vi.importActual<typeof import('../../api/v2DeviceInventory')>('../../api/v2DeviceInventory')
+  m.detail.mockImplementation(inventoryApi.getIntegerInventoryDetail)
+  m.taskRequest.mockImplementation(async path => {
+    const url = new URL(path, 'http://localhost')
+    if (url.pathname === '/api/v2/integer/tasks/history') return { ...scope, items: [], unknown_time_count: 0, next_cursor: null }
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, inventory: 'true', include_replacements: 'true' })
+    const result = await getDetail()
+    if (url.pathname === '/api/v2/integer/catalog/devices/' + predecessorId) {
+      return {
+        ...result, device: { ...row, device_id: predecessorId, retired: true },
+        addresses: { ...result.addresses, items: [{ ...addresses[0], address_id: predecessorAddress }] },
+        replacements: { predecessor_id: null, successor_id: device },
+      }
+    }
+    expect(url.pathname).toBe('/api/v2/integer/catalog/devices/' + device)
+    return { ...result, replacements: { predecessor_id: predecessorId, successor_id: null } }
+  })
+  const wrapper = await render(site)
+  try {
+    expect(m.detail).toHaveBeenCalledWith(site, device, expect.objectContaining({ includeReplacements: true }))
+    const predecessor = wrapper.get(`a[href="/devices/${predecessorId}?site_id=${site}"]`)
+    expect(predecessor.text()).toContain(predecessorId)
+    await predecessor.trigger('click'); await flushPromises()
+    expect(m.detail).toHaveBeenCalledWith(site, predecessorId, expect.objectContaining({ includeReplacements: true }))
+    expect(wrapper.get(`a[href="/devices/${device}?site_id=${site}"]`).text()).toContain(device)
+    await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+    await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+    const url = new URL(m.taskRequest.mock.lastCall?.[0], 'http://localhost')
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
+      device_id: predecessorId, address_id: predecessorAddress, role: 'PRIMARY', operation: 'SWITCH_LLDP' })
+    assertNoLegacy()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('reads older LLDP tasks and verified Raw in the archive with no live collection owner', async () => {
   m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null })

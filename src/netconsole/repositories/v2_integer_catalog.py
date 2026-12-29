@@ -9,6 +9,7 @@ from sqlite3 import Connection
 from typing import Generic, Protocol, TypeVar
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_device_replacement import read_device_replacement_ids
 
 class CatalogReadScope(Protocol):
     def _open(self, store: str) -> Connection: ...
@@ -94,6 +95,7 @@ class DeviceInventoryDetail(DeviceCatalogDetail):
     controller_name: str | None
     fit_aps: IntegerCatalogPage[DeviceInventoryEntry]
     fit_ap_summary: dict[str, int]
+    replacement_ids: tuple[int | None, int | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +513,7 @@ class IntegerCatalog:
         fit_ap_unassigned: bool = False,
         fit_ap_search: str | None = None,
         inventory: bool = False,
+        include_replacements: bool = False,
         limit: int = 100,
     ) -> DeviceCatalogDetail | None:
         """Read a single local device and bounded child pages from one Static snapshot."""
@@ -527,6 +530,8 @@ class IntegerCatalog:
             raise ValueError("invalid FIT-AP search")
         if not inventory and (after_fit_ap_id is not None or fit_ap_org_id is not None or fit_ap_unassigned or fit_ap_search is not None):
             raise ValueError("FIT-AP filters require inventory detail")
+        if include_replacements and not inventory:
+            raise ValueError("device replacements require inventory detail")
         limit = _limit(limit)
         with closing(self.site._open("static")) as connection, connection:
             connection.execute("PRAGMA query_only = ON").close()
@@ -549,6 +554,7 @@ class IntegerCatalog:
                 device_id=device_id, after_id=after_port_id, limit=limit,
             )
             if inventory:
+                replacement_ids = read_device_replacement_ids(connection, device_id) if include_replacements else None
                 with closing(connection.execute(
                     "SELECT name FROM devices WHERE device_id=?", (row[5],),
                 )) as cursor:
@@ -587,6 +593,7 @@ class IntegerCatalog:
             return DeviceInventoryDetail(
                 detail.device, detail.controller_id, detail.addresses, detail.ports,
                 None if controller is None else str(controller[0]), _page(fit_aps, limit, _inventory_device), fit_ap_summary,
+                replacement_ids,
             )
         return detail
 

@@ -28,6 +28,18 @@ def replacement_schema_present(db) -> bool:
     return True
 
 
+def read_device_replacement_ids(db, device_id: int) -> tuple[int | None, int | None]:
+    if not replacement_schema_present(db):
+        return None, None
+    predecessor, successor = db.execute(
+        """SELECT (SELECT old_device_id FROM device_replacements WHERE new_device_id=?),
+                  (SELECT new_device_id FROM device_replacements WHERE old_device_id=?)""",
+        (device_id, device_id),
+    ).fetchone()
+    return (None if predecessor is None else require_id(predecessor),
+            None if successor is None else require_id(successor))
+
+
 def register_device_replacement(
     site: "IntegerSite", old_device_id: int, *, expected_primary_address_id: int,
     name: str, kind: str, org_id: int | None, primary_address: str, backup_address: str | None,

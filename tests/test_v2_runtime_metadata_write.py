@@ -163,6 +163,7 @@ def test_enrolled_product_replaces_device_with_same_installation_identity(admitt
     base = "/api/v2/integer/catalog/devices"
     path = f"{base}/{admitted.device}"
     params = {"site_id": "8"}
+    archive_params = {**params, "inventory": "true", "include_replacements": "true"}
     payload = {
         "name": "before", "kind": "switch", "org_id": str(admitted.line),
         "primary_address": "192.0.2.1", "backup_address": None,
@@ -174,6 +175,10 @@ def test_enrolled_product_replaces_device_with_same_installation_identity(admitt
         replacement_path = f"{path}/replace"
         replacement_params = {**params, "requested_launch_id": owner.launch_id}
         original = client.get(path, params=params, headers=headers).json()
+        assert client.get(path, params=archive_params, headers=headers).json()["replacements"] == {
+            "predecessor_id": None, "successor_id": None,
+        }
+        assert "replacements" not in client.get(path, params={**params, "inventory": "true"}, headers=headers).json()
         original_address_id = original["addresses"]["items"][0]["address_id"]
         replacement = {**payload, "expected_primary_address_id": original_address_id}
         assert client.post(replacement_path, params=replacement_params, headers=headers, json=replacement).status_code == 409
@@ -206,6 +211,19 @@ def test_enrolled_product_replaces_device_with_same_installation_identity(admitt
     assert restarted.static_receipt == owner.static_receipt
     with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
         assert db.execute("SELECT * FROM device_replacements").fetchall() == [(admitted.device, int(new_id))]
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.get(path, params=archive_params).status_code == 401
+        assert client.get(path, params={**archive_params, "site_id": "9"}, headers=headers).status_code == 409
+        old_detail = client.get(path, params=archive_params, headers=headers).json()
+        new_detail = client.get(new_path, params=archive_params, headers=headers).json()
+        assert old_detail["launch_id"] == new_detail["launch_id"] == restarted.launch_id
+        assert old_detail["replacements"] == {"predecessor_id": None, "successor_id": new_id}
+        assert new_detail["replacements"] == {"predecessor_id": admitted.device, "successor_id": None}
+        assert old_detail["addresses"]["items"][0]["address_id"] == original_address_id
+        assert new_detail["addresses"]["items"][0]["address_id"] == new_address["address_id"]
 
 
 def test_device_replacement_survives_concurrent_retry_and_static_restore(admitted):

@@ -64,6 +64,7 @@ export interface InventoryDetail extends IntegerCatalogDeviceDetail {
   controller_name: string | null
   fit_aps: { items: InventoryDevice[]; next_cursor: IntegerWireId | null; has_more: boolean }
   fit_ap_summary?: { total: number; retired: number; unassigned: number; segment_unrecorded: number }
+  replacements?: { predecessor_id: IntegerWireId | null; successor_id: IntegerWireId | null }
 }
 
 export function getIntegerInventoryDetail(siteId: string, deviceId: string, options: {
@@ -72,6 +73,7 @@ export function getIntegerInventoryDetail(siteId: string, deviceId: string, opti
   afterFitApId?: IntegerWireId
   fitApOrganization?: string
   fitApSearch?: string
+  includeReplacements?: boolean
   signal?: AbortSignal
 } = {}): Promise<InventoryDetail> {
   const params = new URLSearchParams({ site_id: siteId, inventory: 'true', limit: '100' })
@@ -81,6 +83,7 @@ export function getIntegerInventoryDetail(siteId: string, deviceId: string, opti
   if (options.fitApOrganization === '__unassigned__') params.set('fit_ap_unassigned', 'true')
   else if (options.fitApOrganization) params.set('fit_ap_org_id', options.fitApOrganization)
   if (options.fitApSearch) params.set('fit_ap_search', options.fitApSearch)
+  if (options.includeReplacements) params.set('include_replacements', 'true')
   return apiRequest<InventoryDetail>(`/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?${params}`, {
     ...(options.signal ? { signal: options.signal } : {}), coalesce: false,
   })
