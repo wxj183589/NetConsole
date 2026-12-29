@@ -144,7 +144,7 @@ def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switc
     def task_snapshot():
         with closing(connect(uri, uri=True)) as db:
             return (
-                db.execute("SELECT name FROM sqlite_schema ORDER BY name").fetchall(),
+                db.execute("SELECT name FROM sqlite_schema WHERE name<>'ground_switch_cycle_origins' ORDER BY name").fetchall(),
                 db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
                 db.execute("SELECT * FROM sessions ORDER BY session_id").fetchall(),
                 db.execute("SELECT * FROM collection_admissions ORDER BY task_id").fetchall(),
@@ -167,6 +167,10 @@ def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switc
                            lambda status: status["cycle"]["state"] in {"WAITING", "FAILED"})
             assert (result["cycle"]["state"], guard.connections, task_snapshot()) == ("FAILED", [], before)
             assert attempted == ["ground_switch_dispatch_origins"]
+            with closing(connect(uri, uri=True)) as db:
+                assert db.execute(
+                    "SELECT rounds_started,rounds_completed,closed_at_ns FROM ground_switch_cycle_origins"
+                ).fetchall() == [(1, 0, None)]
             stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": result["cycle"]["generation"]}),
                             lambda response: response.status_code == 200)
             assert stopped.json()["cycle"]["last_results"] == result["cycle"]["last_results"]
@@ -203,10 +207,13 @@ def test_stopped_diagnostic_upgrade_preserves_ground_switch_origin_and_raw(switc
                 db.execute("SELECT * FROM sessions ORDER BY session_id").fetchall(),
                 db.execute("SELECT * FROM collection_admissions ORDER BY task_id").fetchall(),
                 db.execute("SELECT * FROM ground_switch_dispatch_origins ORDER BY position").fetchall(),
+                db.execute("SELECT * FROM ground_switch_cycle_origins").fetchall(),
             )
 
     before = task_evidence()
-    assert all(len(rows) == 2 for rows in before)
+    assert [len(rows) for rows in before] == [2, 2, 2, 2, 1]
+    cycle, = before[-1]
+    assert cycle[-4:-2] == (1, 1) and cycle[-1] is not None
     with closing(f.site._open("tasks")) as db:
         (cycle_id,), = db.execute("SELECT DISTINCT cycle_id FROM ground_switch_dispatch_origins").fetchall()
     scope = {"launch_id": f.launch, "cycle_id": cycle_id, "round_number": 1}

@@ -13,6 +13,7 @@ from netconsole.backend import v2_catalog_switch_parent_child_adapter as switch_
 from netconsole.backend import v2_ground_switch_cycle as ground
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_runtime_admission as admission
+from netconsole.backend import v2_product_switch_cycle as switch_cycle_runtime
 from netconsole.backend import v2_product_switch_lldp_approval as fixed_lldp
 from netconsole.backend import v2_product_switch_ports_approval as fixed_ports
 from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
@@ -24,13 +25,14 @@ from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collector_source import require_unused_peer_stores
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, read_collection_history_task, read_collection_raw_evidence,
     read_collection_task, transition_collection_task,
 )
-from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
+from netconsole.repositories.v2_persistent_device_import import preview_device_import
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
@@ -174,8 +176,14 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         before = {p: p.read_bytes() for p in f.site.directory.rglob("*") if p.is_file()}
         with pytest.raises(PermissionError, match="credential"):
             ground.reserve_ground_switch_cycle(service, f.runtime, ((_LLDP_OPERATION, device, primary),))
-        cycle = ground.reserve_ground_switch_cycle(service, f.runtime, parsed)
         assert {p: p.read_bytes() for p in f.site.directory.rglob("*") if p.is_file()} == before
+        cycle = ground.reserve_ground_switch_cycle(service, f.runtime, parsed)
+        assert {p: p.read_bytes() for p in f.site.directory.rglob("*") if p.is_file() and p.name != "tasks.sqlite3"} == {
+            path: contents for path, contents in before.items() if path.name != "tasks.sqlite3"
+        }
+        with closing(f.site._open("tasks")) as db:
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
         assert credential_status == [(device, primary), (device, address)]
         assert not connections and not credential_resolve
         with pytest.raises(PermissionError, match="reserved"):
@@ -242,7 +250,23 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
             assert read_collection_history_task(site, original.task_id) == prior_history
         assert len(connections) == 4
         exit_confirmed = True
+
+        def fail_close(*_args):
+            raise RuntimeError("synthetic interruption before sealing the original cycle")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(switch_cycle_runtime, "close_ground_switch_cycle", fail_close)
+            assert cycle.stop() is False
+            with pytest.raises(RuntimeError, match="occupied"):
+                service.reserve_cycle(parsed)
+            with cold.hold_site() as (site, _, __):
+                open_cycle = read_ground_switch_cycle_origin(site, **round_scope)
+            assert (open_cycle.rounds_started, open_cycle.rounds_completed, open_cycle.closed_at_ns) == (2, 1, None)
         assert cycle.stop() is True
+        with cold.hold_site() as (site, _, __):
+            closed_cycle = read_ground_switch_cycle_origin(site, **round_scope)
+        assert (closed_cycle.rounds_started, closed_cycle.rounds_completed) == (2, 1)
+        assert closed_cycle.closed_at_ns is not None
         recovered = cycle.last_round_items()
         assert recovered[0] == retained[0] and len(recovered) == 2
         assert (recovered[1]["operation"], recovered[1]["session_id"]) == connections[3]
@@ -279,7 +303,7 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
             db.execute("UPDATE ground_switch_dispatch_origins SET generation_id=? WHERE task_id=?",
                        (original.generation_id, original.task_id))
             db.execute("UPDATE ground_switch_dispatch_origins SET address=? WHERE task_id=?", ("192.0.2.98", original.task_id))
-        with pytest.raises(PermissionError, match="Raw endpoint differs"):
+        with pytest.raises(PermissionError, match="differs from its original cycle selection"):
             read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
         with closing(f.site._open("tasks", writable=True)) as db, db:
             db.execute("CREATE INDEX invalid_switch_origin_index ON ground_switch_dispatch_origins(address)")
@@ -313,7 +337,7 @@ def test_switch_admission_blocks_unfinished_same_source_device(ordinary):  # noq
 @pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
 @pytest.mark.parametrize("correct_during_prepare", [False, True])
 def test_ground_switch_cycle_rejects_same_id_address_correction(
-    admitted, configured_store, monkeypatch, operation, correct_during_prepare,
+    admitted, configured_store, monkeypatch, operation, correct_during_prepare,  # noqa: F811
 ):
     runtime = admitted.owner
     device, address = admitted.device, 1
@@ -358,11 +382,11 @@ def test_ground_switch_cycle_rejects_same_id_address_correction(
         destination = (admitted.line, "line", "line", None)
         with runtime.hold_site() as (site, _, __):
             prepared = preview_device_import(site, source, destination, "DEVICE_NAME", "UPDATE_ONLY")
-        assert not prepared["errors"]
-        with runtime.metadata_writer().open(runtime=runtime) as writer:
-            writer.mutate(lambda site: create_device_import(
-                site, source, destination, prepared["preview_digest"], "DEVICE_NAME", "UPDATE_ONLY",
-            ))
+        issue, = prepared["errors"]
+        assert "requires no collection evidence" in issue["message"]
+        # Exercise the dispatch fence against an externally altered Static store.
+        with closing(admitted.site._open("static", writable=True)) as db, db:
+            db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", (corrected_ip, address))
         target = runtime.preview_target(device, address)
         assert (target.device_id, target.address_id, target.address, target.role) == (device, address, corrected_ip, "PRIMARY")
         status = configured_store.status(device, address)
@@ -385,7 +409,6 @@ def test_ground_switch_cycle_rejects_same_id_address_correction(
         service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=lldp, port_owner=port)
         assert runtime.preview_target(device, address).address == before_ip
         cycle = ground.reserve_ground_switch_cycle(service, runtime, selected)
-        tasks_before = (admitted.site.directory / "tasks.sqlite3").read_bytes()
         raw_before = tuple((admitted.site.directory / "raw").rglob("*"))
         if not correct_during_prepare:
             correct_address()
@@ -402,7 +425,14 @@ def test_ground_switch_cycle_rejects_same_id_address_correction(
         assert not connections
         with runtime.hold_site() as (site, _, __), closing(site._open("static")) as db:
             assert db.execute("SELECT 1 FROM source_device_bindings WHERE device_id=?", (device,)).fetchone() is None
-        assert (admitted.site.directory / "tasks.sqlite3").read_bytes() == tasks_before
+        with closing(admitted.site._open("tasks")) as db:
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM sqlite_schema WHERE name='ground_switch_dispatch_origins'").fetchone() == (0,)
+            assert db.execute(
+                "SELECT rounds_started,rounds_completed,closed_at_ns FROM ground_switch_cycle_origins WHERE cycle_id=?",
+                (cycle.cycle_id,),
+            ).fetchone() == (1, 0, None)
         assert tuple((admitted.site.directory / "raw").rglob("*")) == raw_before
         assert fault == "SWITCH_ROUND_UNCONFIRMED"
         assert results == [{"owner": "switch_collection", "status": "UNCONFIRMED", "items": []}]

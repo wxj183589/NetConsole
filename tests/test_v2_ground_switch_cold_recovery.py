@@ -51,12 +51,14 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
             _wait(lambda: client.post(_GROUND + "/stop", params=guard.scope, headers=guard.headers),
                   lambda response: response.status_code == 200)
 
+    # Reproduce an older V2 Tasks store containing only per-dispatch origins.
+    with closing(f.site._open("tasks", writable=True)) as db, db:
+        db.execute("DROP TABLE ground_switch_cycle_origins")
+        cycle_id, round_number = db.execute(
+            "SELECT cycle_id,round_number FROM ground_switch_dispatch_origins WHERE task_id=?",
+            (int(observed["task_id"]),),
+        ).fetchone()
     with f.runtime.hold_site() as (site, root, held):
-        with closing(site._open("tasks")) as db:
-            cycle_id, round_number = db.execute(
-                "SELECT cycle_id,round_number FROM ground_switch_dispatch_origins WHERE task_id=?",
-                (int(observed["task_id"]),),
-            ).fetchone()
         target = f.runtime.allocate_target(int(selected["device_id"]), int(selected["address_id"]), operation)
         interrupted = admit_ground_switch_dispatch(
             site, launch_id=f.launch, dispatch=GroundSwitchDispatch(cycle_id, round_number, 2, "9" * 32),

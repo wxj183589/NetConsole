@@ -43,6 +43,7 @@ def reserve_ground_switch_cycle(service, runtime, targets, *, expected_endpoints
         raise ValueError("each Ground switch selection requires its reviewed endpoint")
     previews = {}
     with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
+        source_scope = source.source_id, source.generation_id
         for device, address in selected:
             target = preview_runtime_target(site, device, address)
             if target.kind != "switch":
@@ -58,7 +59,13 @@ def reserve_ground_switch_cycle(service, runtime, targets, *, expected_endpoints
             True, False, target.role, target.address,
         ):
             raise PermissionError("current saved SSH credential required for the selected switch address")
-    return GroundSwitchCycle(service.reserve_cycle(targets, expected_targets=previews), targets)
+    cycle = service.reserve_cycle(targets, expected_targets=previews)
+    try:
+        cycle.persist_origin(runtime, source_scope)
+    except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
+        cycle.stop()
+        raise
+    return GroundSwitchCycle(cycle, targets)
 
 
 def _wire_evidence(evidence):

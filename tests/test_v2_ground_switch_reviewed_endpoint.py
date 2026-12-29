@@ -69,7 +69,7 @@ def test_saved_switch_targets_use_ordered_exact_endpoints_and_keep_legacy_digest
 
 
 @pytest.mark.parametrize("change", [None, "role", "address"])
-def test_reserving_reviewed_switch_endpoint_requires_exact_current_selection(switch_runtime, change):
+def test_reserving_reviewed_switch_endpoint_requires_exact_current_selection(switch_runtime, change):  # noqa: F811
     f, guard, owners, payload, *_ = switch_runtime
     targets = ground.parse_unattended_switch_targets(payload["switch_targets"])
     _, device_id, address_id = targets[0]
@@ -96,7 +96,14 @@ def test_reserving_reviewed_switch_endpoint_requires_exact_current_selection(swi
 
         cycle = ground.reserve_ground_switch_cycle(service, f.runtime, targets, expected_endpoints=reviewed)
         try:
-            assert not guard.connections and tasks.read_bytes() == before
+            assert not guard.connections
+            with closing(f.site._open("tasks")) as db:
+                assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+                assert db.execute(
+                    "SELECT rounds_started,rounds_completed,closed_at_ns FROM ground_switch_cycle_origins WHERE cycle_id=?",
+                    (cycle.cycle_id,),
+                ).fetchone() == (0, 0, None)
             result, fault = cycle.run_round()
             assert fault is None
             assert [item["operation"] for item in result[0]["items"]] == [operation for operation, _, _ in targets]
@@ -104,7 +111,7 @@ def test_reserving_reviewed_switch_endpoint_requires_exact_current_selection(swi
             assert cycle.stop()
 
 
-def test_ground_start_route_rechecks_reviewed_switch_endpoint_before_dispatch(switch_runtime):
+def test_ground_start_route_rechecks_reviewed_switch_endpoint_before_dispatch(switch_runtime):  # noqa: F811
     f, guard, owners, payload, *_ = switch_runtime
     reviewed = [target | {"role": "BACKUP", "address": "192.0.2.69"} for target in payload["switch_targets"]]
     tasks = f.site.directory / "tasks.sqlite3"
