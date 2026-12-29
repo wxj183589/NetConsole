@@ -213,6 +213,27 @@ _OUTPUTS={
 }
 
 
+def _large_bbssid_outputs(count):
+    from test_v2_ac_resource_parser_index import resource_outputs
+
+    outputs = resource_outputs(count)
+    radios = []
+    connections = ["AP name IP address State Time"]
+    bbssids = ["AP name RID bbssid"]
+    for index in range(count):
+        name = f"AP-{index:05d}"
+        connections.append(f"{name} 10.2.{index//250}.{index%250+1} Run 12-24 10:00:00")
+        for radio in (1, 2, 3):
+            if radio != 1:
+                radios.append(f"{name} {radio} Up 149 40 27 17 0")
+            bbssids.append(f"{name} {radio} 0211-2233-{3 * index + radio:04x}")
+            bbssids.append(f"{name} {radio} 0211-2234-{3 * index + radio:04x}")
+    outputs["display wlan ap all radio"] += "\n" + "\n".join(radios)
+    outputs[capture.CONNECTION_RECORD_COMMAND] = "\n".join(connections)
+    outputs[capture.BBSSID_COMMAND] = "\n".join(bbssids)
+    return outputs
+
+
 @pytest.mark.parametrize("variant,command_sent,status", [
     ("supported", True, "observed"),
     ("other_address", False, "not_captured"),
@@ -228,6 +249,9 @@ _OUTPUTS={
     ("invalid_calendar_day", True, "unparseable"),
     ("partial_with_leap_day", True, "partial"),
     ("ambiguous", True, "observed"),
+    ("bbssid_timeout", True, "observed"),
+    ("bbssid_raw_budget", True, "observed"),
+    ("bbssid_facts_budget", True, "observed"),
 ])
 def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch, tmp_path, variant, command_sent, status):
     from netmiko.exceptions import ReadTimeout
@@ -241,6 +265,9 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
     site = f.site
     _upgrade_diagnostic(site, tmp_path / "diagnostic-backup")
     ac = site.register_device("Fixture AC", kind="ac")
+    fingerprint = capture.fit_ap_serial_fingerprint("SN-01")
+    archived_identity = {fingerprint: (23, 1, 1)}
+    monkeypatch.setattr(raw, "_read_fit_ap_archive_scope", lambda *_: archived_identity)
     address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
     diagnostic_address = "192.0.2.46" if variant == "other_address" else "192.0.2.45"
     diagnostic_address_id = (site.register_management_address(ac, "PRIMARY", diagnostic_address)
@@ -298,6 +325,17 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         output = output.replace("\r\n<AC>", "\r\n" + invalid_row + "<AC>")
     elif variant == "empty":
         output = "<AC>display wlan ap statistics switch-over-record\r\n<AC>\r\n"
+    fixture_outputs = dict(_OUTPUTS)
+    if variant == "bbssid_raw_budget":
+        without_bbssid = {command: text for command, text in fixture_outputs.items() if command != capture.BBSSID_COMMAND}
+        without_bbssid[capture.SWITCH_OVER_RECORD_COMMAND] = output
+        without_bbssid[capture.BBSSID_COMMAND] = ""
+        room = capture._MAX_RAW_BYTES - len(capture._raw_payload(without_bbssid))
+        fixture_outputs[capture.BBSSID_COMMAND] = "x" * room
+    elif variant == "bbssid_facts_budget":
+        fixture_outputs = _large_bbssid_outputs(3072)
+        output = output.replace("AP-01", "AP-00000")
+
     calls = []
     def ac_command(command, **_):
         calls.append(command)
@@ -309,7 +347,9 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
             if variant == "oversized":
                 return "x" * (capture._MAX_RAW_BYTES + 1)
             return output
-        response = _OUTPUTS[command]
+        if command == capture.BBSSID_COMMAND and variant == "bbssid_timeout":
+            raise ReadTimeout("synthetic optional BBSSID timeout")
+        response = fixture_outputs[command]
         if variant == "ambiguous" and command == "display wlan ap all address":
             return response + "AP-01 192.0.2.142 0011-2233-4477\n"
         return response
@@ -341,8 +381,12 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         collected = client.post(path + "/collect", params=query | {"ac_id": str(ac), "address_id": str(address)},
                                 headers=headers | {"x-netconsole-ac-resource-request": dispatch})
         assert collected.status_code == 200 and collected.json()["status"] == "observed", collected.text
-        assert calls == [*capture.AC_RESOURCE_CAPTURE_COMMANDS,
-                         *([capture.SWITCH_OVER_RECORD_COMMAND] if command_sent else []), "closed"]
+        expected_commands = list(capture.AC_RESOURCE_CAPTURE_COMMANDS[:-1])
+        if command_sent:
+            expected_commands.append(capture.SWITCH_OVER_RECORD_COMMAND)
+        if variant not in {"timeout", "failed"}:
+            expected_commands.append(capture.BBSSID_COMMAND)
+        assert calls == [*expected_commands, "closed"]
         outcome = collected.json()
         proof = owner.read_collection_evidence(int(outcome["task_id"]))
         raw_params = query | {"session_id": str(outcome["session_id"]), "receipt_sha256": outcome["raw_receipt_sha256"]}
@@ -350,6 +394,11 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         assert original.status_code == 200 and original.content == proof.payload
         outputs = json.loads(original.content)
         assert outputs.get(capture.SWITCH_OVER_RECORD_COMMAND) == (output if status != "not_captured" else None)
+        assert capture.read_capture_fit_ap_identities(outputs) == {fingerprint: 23}
+        if variant in {"bbssid_timeout", "bbssid_raw_budget", "timeout", "failed"}:
+            assert capture.BBSSID_COMMAND not in outputs
+        else:
+            assert outputs[capture.BBSSID_COMMAND] == fixture_outputs[capture.BBSSID_COMMAND]
         report_params = raw_params | {"task_id": str(outcome["task_id"])}
         response = client.get(path + "/switch-over-report", params=report_params, headers=headers)
         assert response.status_code == 200, response.text
@@ -357,10 +406,30 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         assert (report["status"], report["captured_address"], report["role"]) == (status, "192.0.2.45", "BACKUP")
         assert client.get(path + "/switch-over-report", params=report_params | {"receipt_sha256": "0" * 64},
                           headers=headers).status_code == 404
-        expected = [{"reported_ap_name": "AP-01", "ap_mac": None if variant == "ambiguous" else "001122334455",
+        ap_name, ap_mac = (("AP-00000", "000000000001")
+                           if variant == "bbssid_facts_budget" else ("AP-01", "001122334455"))
+        expected = [{"reported_ap_name": ap_name, "ap_mac": None if variant == "ambiguous" else ap_mac,
                      "device_time": device_time, "reason": "VSRP", "result": "Operation failed",
                      "tunnel_down_reason": "Backup AC closed the backup tunnel"}] if status in {"observed", "partial"} else []
         assert report["records"] == expected
+        if variant == "bbssid_facts_budget":
+            from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json
+
+            current = client.get(path, params=query | {"ac_id": str(ac), "address_id": str(address)}, headers=headers)
+            assert current.status_code == 200 and current.json()["total_count"] == 3072, current.text
+            item = current.json()["items"][0]
+            assert item["connection_record_status"] == "observed"
+            with closing(site._open("history")) as db:
+                stored = db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",
+                                    (int(outcome["task_id"]),)).fetchone()[0]
+            stored_items = json.loads(stored)
+            assert len(stored_items) == 3072 and all("bbssid_observations" not in row for row in stored_items)
+            assert item == stored_items[0]
+            assert _resources_json(stored_items) == stored
+            inventory = capture.parse_wlan_ap_list(outputs["display wlan ap all"])
+            bbssids = capture._bbssid_observations(outputs[capture.BBSSID_COMMAND], inventory)
+            with pytest.raises(ValueError, match="FIT-AP resource snapshot exceeds its bounded size"):
+                _resources_json([{**row, "bbssid_observations": bbssids[row["ap_name"]][1]} for row in stored_items])
         item = proof.item
         fact = {"operation": item.operation, "device_local_id": ac, "observed_at_ns": item.observed_at_ns,
                 "items": list(capture._resource_rows(outputs, ac, item.observed_at_ns))}
