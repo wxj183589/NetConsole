@@ -32,6 +32,7 @@ from netconsole.parsers.h3c.ac.wlan_ap_unauthenticated_parser import (
     classify_wlan_ap_unauthenticated_snapshot,
     parse_wlan_ap_unauthenticated_rows,
 )
+from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json
 
 _MAX_RAW_BYTES = 4 * 1024 * 1024
 UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
@@ -267,6 +268,14 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
         str(item.get("ap_mac") or "").casefold(), str(item.get("serial_number") or "").casefold(),
         str(item.get("ap_name") or "").casefold(),
     ))
+    if bbssid_by_name:
+        try:
+            _resources_json(normalized)
+        except ValueError:
+            # Keep the original BBSSID response in Raw when its projection does not fit.
+            for item in normalized:
+                item.pop("bbssid_observations", None)
+            _resources_json(normalized)
     return tuple(normalized)
 
 
@@ -294,6 +303,7 @@ def capture_native_ac_fit_ap_resources(
     outputs: dict[str, str] = {}
     payload = b""
     observed_at_ns = 0
+    bbssid_output: str | None = None
     try:
         for command in _AC_RESOURCE_CORE_COMMANDS:
             if stop.is_set():
@@ -319,7 +329,9 @@ def capture_native_ac_fit_ap_resources(
             payload = bounded
             observed_at_ns = require_id(time_ns())
         else:
-            optional_commands = (BBSSID_COMMAND, SWITCH_OVER_RECORD_COMMAND) if switch_over_supported else (BBSSID_COMMAND,)
+            optional_commands = (
+                (SWITCH_OVER_RECORD_COMMAND, BBSSID_COMMAND) if switch_over_supported else (BBSSID_COMMAND,)
+            )
             for command in optional_commands:
                 if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
                     break
@@ -334,11 +346,34 @@ def capture_native_ac_fit_ap_resources(
                     break
                 if type(output) is not str or len(output) > _MAX_RAW_BYTES:
                     continue
+                if command == BBSSID_COMMAND:
+                    bbssid_output = output
+                    continue
                 candidate = {**outputs, command: output}
                 try:
                     bounded = _raw_payload(candidate)
                 except ValueError:
                     continue
+                outputs, payload = candidate, bounded
+        if capture_fit_ap_identity is not None and CONNECTION_RECORD_COMMAND in outputs:
+            identity = capture_fit_ap_identity()
+            if identity is not None:
+                candidate = {**outputs, FIT_AP_CAPTURE_IDENTITY: identity}
+                try:
+                    bounded = _raw_payload(candidate)
+                except ValueError:
+                    # Keep the original core responses when the attachment does not fit.
+                    pass
+                else:
+                    outputs, payload = candidate, bounded
+        if bbssid_output is not None:
+            # Admit BBSSID after reserving Raw for the switch report and archived identities.
+            candidate = {**outputs, BBSSID_COMMAND: bbssid_output}
+            try:
+                bounded = _raw_payload(candidate)
+            except ValueError:
+                pass
+            else:
                 outputs, payload = candidate, bounded
     except BaseException:
         if payload and persist_raw is not None:
@@ -346,17 +381,6 @@ def capture_native_ac_fit_ap_resources(
         raise
     # Original bytes and exact receipt are committed before any parser or
     # post-capture cancellation decision, even for a rejected device command.
-    if capture_fit_ap_identity is not None and CONNECTION_RECORD_COMMAND in outputs:
-        identity = capture_fit_ap_identity()
-        if identity is not None:
-            candidate = {**outputs, FIT_AP_CAPTURE_IDENTITY: identity}
-            try:
-                bounded = _raw_payload(candidate)
-            except ValueError:
-                # Prioritize complete original command output over optional identity evidence.
-                pass
-            else:
-                outputs, payload = candidate, bounded
     if persist_raw is not None:
         persist_raw(payload, observed_at_ns)
     if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
