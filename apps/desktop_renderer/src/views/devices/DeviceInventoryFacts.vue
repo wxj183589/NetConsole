@@ -17,6 +17,8 @@ const selectedAddress = ref('')
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const lldp = ref<SwitchLldpPage>()
 const optical = ref<FitApOpticalPage>()
+const opticalAddress = ref('')
+const opticalRetryCursor = ref<string>()
 const collectionAvailable = ref(false)
 const collectionState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
 const collecting = ref(false)
@@ -40,6 +42,8 @@ function resetFacts(resetOpticalCollection = false) {
   collectionRequest = undefined
   lldp.value = undefined
   optical.value = undefined
+  opticalAddress.value = ''
+  opticalRetryCursor.value = undefined
   collectionAvailable.value = false
   collectionState.value = 'idle'
   collecting.value = false
@@ -166,9 +170,10 @@ async function collectSwitch(): Promise<void> {
 }
 
 async function readOptical(cursor?: string) {
-  resetFacts()
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
   const address = selectedAddress.value
+  const previousOptical = opticalAddress.value === address ? optical.value : undefined
+  resetFacts()
   try {
     if (!address) return
     if (!current(site, launch, device, address)) { state.value = 'error'; return }
@@ -181,10 +186,19 @@ async function readOptical(cursor?: string) {
     if (request !== controller || controller.signal.aborted) return
     if (!current(site, launch, device, address)) { state.value = 'error'; return }
     optical.value = response
+    opticalAddress.value = address
+    opticalRetryCursor.value = undefined
     state.value = 'ready'
     return controller
   } catch {
-    if (request === controller && !controller.signal.aborted) state.value = 'error'
+    if (request === controller && !controller.signal.aborted) {
+      if (previousOptical) {
+        optical.value = previousOptical
+        opticalAddress.value = address
+      }
+      opticalRetryCursor.value = cursor
+      state.value = 'error'
+    }
   }
 }function selectAddress(id: string) {
   opticalCollectionGeneration++
@@ -209,8 +223,8 @@ async function readOptical(cursor?: string) {
     </div>
     <p v-if="state === 'idle' && addresses.length && kind !== 'switch'">选择管理地址读取已保存观测。</p>
     <p v-else-if="state === 'loading'" role="status">正在读取已保存的观测记录…</p>
-    <p v-else-if="state === 'error'" role="alert">当前观测资料无法核验，请重新读取。</p>
-    <template v-else-if="optical">
+    <p v-if="state === 'error'" role="alert">当前观测资料无法核验，请重新读取。</p>
+    <template v-if="optical">
       <div v-if="opticalCollectionApproved && !opticalCollecting && !opticalCollectionResult" class="fact-actions">
         <el-button link type="primary" @click="collectOptical">采集一次光衰</el-button>
       </div>
@@ -229,8 +243,8 @@ async function readOptical(cursor?: string) {
       </dl>
     </template>
     <div v-if="selectedAddress && kind !== 'switch' && state !== 'loading'" class="fact-actions">
-      <el-button link @click="readOptical()">重新读取</el-button>
-      <el-button v-if="next !== null" link @click="readOptical(next)">下一页</el-button>
+      <el-button link @click="readOptical(opticalRetryCursor)">重新读取</el-button>
+      <el-button v-if="state !== 'error' && next !== null" link @click="readOptical(next)">下一页</el-button>
     </div>
     </template>
     <V2SwitchLldpPanel v-if="kind === 'switch'"
