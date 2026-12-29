@@ -3416,8 +3416,11 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             # The Syslog mapper uses only source IP. Two role-scoped IDs for
             # one device remain ambiguous; never synthesize a role from it.
             from netconsole.repositories.v2_persistent_syslog_facts import _map_approved_static
-            base=(None,)*6+(backup_ip,)
-            assert _map_approved_static(site,(base,))[0][-3:]==(None,None,"AMBIGUOUS")
+            base = (1, 1, 1, 1, 1, 1, backup_ip, None, None, None, None, "a" * 64)
+            with closing(site._open("static")) as db:
+                rows, roles = _map_approved_static((base,), db, reporter_sequences={base[2]})
+            assert rows == ((*base, None, None, "AMBIGUOUS"),)
+            assert roles == []
         for operation,device,address,expected in (("AC_FIT_AP_RESOURCES",host_ac,ac_addr,ac_raw),("SWITCH_PORT_INVENTORY",host_sw,sw_addr,sw_raw)):
             item,=read_collection_history(site,operation=operation,device_id=device,address_id=address)
             bound,data,_=read_collection_raw_evidence(site,item.task_id)
