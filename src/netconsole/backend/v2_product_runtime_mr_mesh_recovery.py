@@ -1,6 +1,6 @@
 """Recover exact MR/MESH evidence left by an exited product owner."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from itertools import islice
 import json
@@ -39,6 +39,25 @@ _PAGE_SIZE = 64
 _DISPATCH_RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
 
 
+def _read_retired_mr_source(site, candidate):
+    admitted = candidate.admission
+    with site.transaction_guard(), closing(site._open("static")) as db:
+        rows = db.execute(
+            """SELECT b.local_device_id FROM devices d JOIN management_addresses a USING(device_id)
+               JOIN source_device_bindings b USING(device_id)
+               WHERE d.device_id=? AND d.kind='mr' AND d.retired=1
+                 AND a.address_id=? AND a.role=? AND a.address=?
+                 AND b.source_id=? AND b.generation_id=?
+                 AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
+               LIMIT 2""",
+            (admitted.device_id, admitted.address_id, admitted.role, candidate.address,
+             admitted.source_id, admitted.generation_id),
+        ).fetchall()
+    if len(rows) != 1:
+        raise PermissionError("dispatched Online MR has no exact retired source binding")
+    return SourceDeviceKey(admitted.source_id, admitted.generation_id, rows[0][0])
+
+
 def _hold_online_mr_raw_pair(runtime, site, root, held, session_id):
     base = site.directory / "raw" / "mr_mesh_link"
     directory = base / f"session-{session_id}"
@@ -73,7 +92,7 @@ def _hold_retired_mr_launch(runtime, launch_id):
         yield held
 
 
-def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
+def _read_dispatched_mr_raw(runtime, site, root, held, candidate):
     admitted = candidate.admission
     pins = runtime.pins
     raw, raw_id, receipt, receipt_id, directory_id = _hold_online_mr_raw_pair(
@@ -81,21 +100,31 @@ def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
     )
     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
     receipt_length = root.api.snapshot_length(receipt, 4096)
-    if raw_length == receipt_length == 0:
-        if target.address != candidate.address:
-            raise PermissionError("dispatched Online MR endpoint differs from the original session")
-        return None
-    if not (raw_length and receipt_length and candidate.task_state == "RUNNING"):
+    empty = raw_length == receipt_length == 0
+    if not empty and not (raw_length and receipt_length and candidate.task_state == "RUNNING"):
         raise PermissionError("dispatched Online MR lacks complete started command evidence")
+    try:
+        target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
+                                        source_id=admitted.source_id, generation_id=admitted.generation_id)
+    except PermissionError:
+        if empty:
+            raise
+        source = _read_retired_mr_source(site, candidate)
+    else:
+        if (target.kind, target.role) != ("mr", admitted.role):
+            raise PermissionError("dispatched Online MR target differs from the original session")
+        if empty:
+            if target.address != candidate.address:
+                raise PermissionError("dispatched Online MR endpoint differs from the original session")
+            return None
+        source = SourceDeviceKey(target.source_id, target.generation_id, target.local_device_id)
     payload = root.api.read_snapshot(raw, raw_length)
     body = root.api.read_snapshot(receipt, receipt_length)
     fields = json.loads(body)
     received = require_id(fields.get("received_ns") if type(fields) is dict else None)
     slot = ApprovedMrMeshRawSlot(
         pins.reservation,
-        IntegerMrMeshTarget(admitted.site_id, SourceDeviceKey(target.source_id, target.generation_id,
-                                                             target.local_device_id),
-                            admitted.device_id, admitted.address_id, admitted.role),
+        IntegerMrMeshTarget(admitted.site_id, source, admitted.device_id, admitted.address_id, admitted.role),
         candidate.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
         pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
     )
@@ -119,12 +148,8 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
             admitted = candidate.admission
             after_task_id = admitted.task_id
             try:
-                target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
-                                                source_id=admitted.source_id, generation_id=admitted.generation_id)
-                if (target.kind, target.role) != ("mr", admitted.role):
-                    raise PermissionError("dispatched Online MR target differs from the original session")
                 with _hold_retired_mr_launch(runtime, candidate.launch_id) as held:
-                    projection = _read_dispatched_mr_raw(runtime, site, root, held, candidate, target)
+                    projection = _read_dispatched_mr_raw(runtime, site, root, held, candidate)
                     finish_retired_online_mr_dispatched_round(
                         site, candidate, current_launch_id=runtime.launch_id, projection=projection,
                     )
