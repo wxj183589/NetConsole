@@ -8,7 +8,7 @@ from netconsole.application.rail_transit.v2_persistent_ac_resources import (
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import ParentChildEvidence
 from netconsole.backend.v2_product_runtime_ground_switch_recovery import _hold_empty_dispatch_raw
 from netconsole.backend.v2_product_switch_cycle import _TERMINAL_OUTCOMES, read_ground_switch_round_evidence
-from netconsole.backend.v2_product_switch_port_history import read_exact_switch_port_history
+from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD, is_unattended_switch_ac_plan
 from netconsole.repositories.v2_ac_resource_resident_origins import read_resident_ac_batch_origins
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
@@ -70,12 +70,11 @@ def require_resident_switch_completed(runtime, site, owner, *, activation_sha256
             _require_resident_switch_ac_completed(site, origin, owner, activation_sha256)
         if owner["plan"].get("mr_mesh_link"):
             for dispatch, evidence in members:
-                if evidence.operation == "SWITCH_PORT_INVENTORY":
-                    port = read_exact_switch_port_history(
-                        runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256,
-                    )
-                    if port["captured_address"] != dispatch.address:
-                        raise PermissionError("resident switch port Facts differ from their original endpoint")
+                read_history = (read_exact_switch_lldp_history if evidence.operation == "SWITCH_LLDP"
+                                else read_exact_switch_port_history)
+                observation = read_history(runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256)
+                if observation["captured_address"] != dispatch.address:
+                    raise PermissionError("resident switch observation differs from its original endpoint")
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch recovery lacks original round evidence") from exc
     return origin.rounds_completed
