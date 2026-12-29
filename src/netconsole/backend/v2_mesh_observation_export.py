@@ -1,4 +1,4 @@
-"""Exact original-receipt-time local or returned Mesh command observation export."""
+"""Exact original-receipt-time Mesh observations and local MR command archives."""
 from base64 import b64encode
 from contextlib import nullcontext
 from hashlib import sha256
@@ -25,15 +25,21 @@ _MAX_COMMANDS=256
 _MAX_OBSERVATIONS=16384
 _MAX_BYTES=32*1024*1024
 _PAGE=4
+_DEFAULT_ARCHIVE_OPERATIONS = {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
+_MR_ARCHIVE_OPERATIONS = _DEFAULT_ARCHIVE_OPERATIONS | {"MR_MESH_LINK"}
+_EXPORT_QUERY = {"site_id", "requested_launch_id", "device_id", "address_id", "role", "operation",
+                 "origin", "from_at", "before_at", "format", "include_raw_only"}
 
 
-def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_id,role,from_at,before_at):
+def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_id,role,from_at,before_at,
+                                  include_raw_only=False):
     require_id(device_id);require_id(address_id)
     start,end=history_epoch_millis(from_at)*1_000_000,history_epoch_millis(before_at)*1_000_000
-    archive_command = operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
-    supported_operations = {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
+    archive_command = include_raw_only or operation in _DEFAULT_ARCHIVE_OPERATIONS
+    supported_operations = _MR_ARCHIVE_OPERATIONS | {"AC_MESH_LINK"}
     if (operation not in supported_operations or origin not in {"NATIVE_CAPTURE","MACHINE_RETURN"} or
-        archive_command and origin != "NATIVE_CAPTURE" or
+        type(include_raw_only) is not bool or
+        archive_command and (origin != "NATIVE_CAPTURE" or operation not in _MR_ARCHIVE_OPERATIONS) or
         role not in {"PRIMARY","BACKUP"} or not 0<start<end<=9223372036854775807 or end-start>31*86400*10**9):
         raise ValueError("invalid exact MR history export scope")
     peer=origin=="MACHINE_RETURN"
@@ -55,6 +61,12 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
                     "coverage":"COMPLETE_SELECTED_COMMITTED_OBSERVATIONS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                     "source_scope":"VERIFIED_MAPPED_PEER_SOURCES" if peer else {"source_id":encode_id(identity.source_id),"generation_id":encode_id(identity.generation_id)},
                     "note":"Reported command observations only, not inferred connection switches or historical duration."}
+            if include_raw_only:
+                header.update(
+                    evidence="NATIVE_LOCAL_SOURCE_TASKS_RAW_AND_AVAILABLE_FACTS_RECONCILED",
+                    coverage="COMPLETE_SELECTED_COMMITTED_OBSERVED_AND_RAW_ONLY_COMMANDS",
+                    note="Committed commands include verified Raw. RAW_ONLY commands have no parsed observations.",
+                )
             write(encode(header)[:-1]+b',"items":[')
             while True:
                 scope=dict(operation=operation,device_id=device_id,address_id=address_id,role=role,
@@ -123,7 +135,7 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
 def install_mesh_observation_export(app,runtime,*,lease_active):
     @app.get(_PATH)
     def route(request:Request,site_id:str,requested_launch_id:str,device_id:str,address_id:str,role:str,operation:str,origin:str,
-              from_at:str,before_at:str,format:str="json"):
+              from_at:str,before_at:str,format:str="json",include_raw_only:str|None=None):
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
@@ -134,8 +146,11 @@ def install_mesh_observation_export(app,runtime,*,lease_active):
             return require_id(int(value))
         try:
             keys=[k for k,_ in request.query_params.multi_items()]
-            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","operation","origin","from_at","before_at","format"} or format!="json":
+            if len(keys)!=len(set(keys)) or set(keys)-_EXPORT_QUERY or format!="json":
                 raise ValueError("invalid Mesh-Link export query")
+            if include_raw_only is not None and (include_raw_only != "true" or origin != "NATIVE_CAPTURE"
+                                                 or operation not in _MR_ARCHIVE_OPERATIONS):
+                raise ValueError("invalid MR archive export query")
             device,address=integer(device_id),integer(address_id)
         except ValueError:
             raise HTTPException(400,"invalid Mesh-Link export scope",headers=_NO_STORE) from None
@@ -144,7 +159,7 @@ def install_mesh_observation_export(app,runtime,*,lease_active):
         spool=None
         try:
             spool=build_mesh_observation_export(runtime,operation=operation,origin=origin,device_id=device,address_id=address,role=role,
-                                                from_at=from_at,before_at=before_at)
+                                                from_at=from_at,before_at=before_at,include_raw_only=include_raw_only=="true")
             if not lease_active():
                 raise PermissionError("Mesh-Link export lease ended")
             return StreamingResponse(iter_enrolled_export(spool),media_type="application/json",

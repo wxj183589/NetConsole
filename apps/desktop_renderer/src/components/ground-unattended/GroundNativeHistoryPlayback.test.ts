@@ -625,11 +625,12 @@ it('paginates nearby copied Syslog using the exact saved cursor without falling 
   wrapper.unmount()
 })
 
-it('retries the failed history page with its original cursor and clears the retry on selection change', async () => {
-  const selected = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
-  const cursor = { received_utc: row.received_utc, collection_id: 8, sequence: 0 }
-  const first = { items: [row], has_more: true, next_cursor: cursor }
-  const second = { items: [{ ...row, sequence: 1 }], has_more: false, next_cursor: null }
+it.each(['QUICK_PING', 'HEARTBEAT'] as const)('retries the failed %s page with its original cursor and clears it on selection change', async kind => {
+  const selected = { ...binding, kind, deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  const sample = kind === "HEARTBEAT" ? { ...row, session_id: null, run_id: 8, sequence: 1, task_id: null, capture_launch_id: null } : row
+  const cursor = { received_utc: sample.received_utc, collection_id: 8, sequence: sample.sequence }
+  const first = { items: [sample], has_more: true, next_cursor: cursor }
+  const second = { items: [{ ...sample, sequence: sample.sequence + 1 }], has_more: false, next_cursor: null }
   mocks.scope.mockResolvedValue(selected)
   let resolveFirst!: (result: typeof first) => void
   let rejectNext!: (error: Error) => void
@@ -655,6 +656,8 @@ it('retries the failed history page with its original cursor and clears the retr
     expect(loading()).toBe('正在读取第 2 页…')
     expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(false)
     rejectNext(new Error('page unavailable')); await flushPromises()
+    expect(wrapper.text()).toContain('仍显示本次查询已核证的第 1 页')
+    expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(true)
     expect(loading()).toBe('')
     expect(mocks.index).toHaveBeenCalledTimes(2)
     await wrapper.get(retry).trigger('click'); await flushPromises()
@@ -668,6 +671,7 @@ it('retries the failed history page with its original cursor and clears the retr
     expect(wrapper.find(retry).exists()).toBe(false)
 
     await click('上一页')
+    expect(wrapper.text()).toContain('仍显示本次查询已核证的第 2 页')
     expect(wrapper.find(retry).exists()).toBe(true)
     wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', null)
     await flushPromises()

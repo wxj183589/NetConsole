@@ -541,6 +541,7 @@ async function loadDevice(value: string, after?: IntegerWireId) {
 async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
   const requested = queryScope.value
   if (!requested) return
+  const previous = page.value
   const attempt = { index, after }
   pageRetry.value = attempt
   historyRequest?.abort(); clearFacts(); clearObservationFocus(); clearNearbyLogs(); clearNeighbors(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
@@ -564,8 +565,12 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
     cursors.value.splice(index + 1)
   } catch {
     if (historyRequest === controller && current(requested, controller)) {
-      // Keep the explicit return action; do not fetch or display the previous range automatically.
-      error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。'
+      // A new range clears the page in query(). Only restore the same query's
+      // verified index, never a pending or failed Raw preview.
+      if (previous && queryScope.value === requested) page.value = previous
+      error.value = page.value
+        ? '翻页失败，仍显示本次查询已核证的第 ' + (pageNumber.value + 1) + ' 页。'
+        : '当前历史范围未获批准或暂不可读。未改用旧历史。'
     }
   }
   finally { if (historyRequest === controller) loading.value = false }

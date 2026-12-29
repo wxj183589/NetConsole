@@ -12,7 +12,7 @@ it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY','MR_MESH_LINK'] as const)('e
  const request=nativeMrArchiveDownloadRequest(target,operation)
  expect(request.apiPath).toBe('/api/v2/integer/history-index/mesh-observation-export')
  expect(request.query).toEqual({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
-   role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'})
+   role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json',include_raw_only:'true'})
  expect(request.suggestedName).toContain(operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':'mr-mesh-link')
 })
 it('peer command original receipt and terminal remain independent, exact route and selected role',async()=>{
