@@ -22,7 +22,6 @@ ROOT_FILE_ALLOWLIST = frozenset(
         "pyproject.toml",
         "pytest.ini",
         "requirements.txt",
-        "一键打包安装包.cmd",
     }
 ) | frozenset(
     {

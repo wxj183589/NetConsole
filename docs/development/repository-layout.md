@@ -81,8 +81,7 @@ AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。
 - `.gitattributes`、`.gitignore`、`AGENTS.md`、`README.md`、`README_EN.md`、`LICENSE`；
 - `main.py`、`pyproject.toml`、`pytest.ini`、`constraints.txt`；
 - `requirements.txt` 与 `requirements-*.txt`；
-- AOCI 正式认知文件：`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt`、`aoci.database.txt`（仅实际启用数据库卷时存在）；
-- `一键打包安装包.cmd`。
+- AOCI 正式认知文件：`aoci.txt`、`aoci.meta.txt`、`aoci.code.txt`、`aoci.database.txt`（仅实际启用数据库卷时存在）。
 
 机器检查器 [`scripts/quality/check_repository_root_layout.py`](../../scripts/quality/check_repository_root_layout.py) 按文件名白名单检查根目录，包含未跟踪文件；未知 root file 直接失败。`requirements-*.txt` 是唯一保留的项目级文件名模式，其他新根文件必须先经过 review 并同步更新 allowlist。
 
