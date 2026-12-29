@@ -4,9 +4,14 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage } from '../../api/v2AcFitApConnectionHistory'
+import { getV2CollectionTaskStatus, type V2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import { downloadBackendResource } from '../../platform/runtime'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
 
-vi.mock('../../api/v2AcFitApConnectionHistory', () => ({ getAcFitApConnectionHistoryPage: vi.fn() }))
+vi.mock('../../api/v2AcFitApConnectionHistory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2AcFitApConnectionHistory')>(),
+  getAcFitApConnectionHistoryPage: vi.fn(),
+}))
 vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionTaskStatus: vi.fn() }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: vi.fn() }))
 
@@ -21,7 +26,7 @@ const observation = (taskId: string, stamp: string, name: string) => ({
   raw_receipt_sha256: 'a'.repeat(64), fact_count: 1,
   record: { ap_name: name, apid: '7', state: 'Run', ip: '192.0.2.41', device_time: '12-28 15:00:01' },
 })
-const page = (rows: ReturnType<typeof observation>[], next_cursor: AcFitApConnectionHistoryPage['next_cursor']): AcFitApConnectionHistoryPage => ({
+const page = (rows: AcFitApConnectionHistoryPage['observations'], next_cursor: AcFitApConnectionHistoryPage['next_cursor']): AcFitApConnectionHistoryPage => ({
   ...scope, observations: rows, next_cursor,
 })
 
@@ -67,20 +72,54 @@ describe('FIT-AP connection history consumer', () => {
     }
   })
 
-  it('retains the last valid page when a continuation request fails', async () => {
+  it('retains the verified page, then releases an old Raw check when the same cursor succeeds', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(86_400_000)
-    vi.mocked(getAcFitApConnectionHistoryPage).mockReset()
-      .mockResolvedValueOnce(page([observation('10', '1000', 'AP-01')], { observed_at_ns: '1000', task_id: '10' }))
-      .mockRejectedValueOnce(new Error('temporary history failure'))
+    const first = observation('10', '1000', 'AP-01')
+    const next = { ...observation('11', '2000', 'AP-01'), reason: 'CONNECTION_RECORD_NOT_CAPTURED',
+      record: null, raw_receipt_sha256: 'b'.repeat(64) }
+    const cursor = { observed_at_ns: '1000', task_id: '10' }
+    const firstStatus: V2CollectionTaskStatus = { site_id: target.siteId, launch_id: target.launchId,
+      task_id: first.task_id, session_id: first.session_id, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED',
+      outcome: 'OBSERVED', fact_count: first.fact_count, completed_at_ns: first.observed_at_ns }
+    let completeFirstCheck!: (status: V2CollectionTaskStatus) => void
+    const load = vi.mocked(getAcFitApConnectionHistoryPage).mockReset().mockResolvedValueOnce(page([first], cursor))
+      .mockRejectedValueOnce(new Error('temporary history failure')).mockResolvedValueOnce(page([next], null))
+    const readTask = vi.mocked(getV2CollectionTaskStatus).mockReset()
+      .mockImplementationOnce(() => new Promise(resolve => { completeFirstCheck = resolve }))
+      .mockResolvedValueOnce({ ...firstStatus, task_id: next.task_id, session_id: next.session_id,
+        completed_at_ns: next.observed_at_ns })
+    const download = vi.mocked(downloadBackendResource).mockReset().mockResolvedValue({ status: 'saved' })
     const wrapper = mountHistory()
     try {
       await flushPromises()
+      await wrapper.get('tbody button').trigger('click')
+      const firstCheck = readTask.mock.calls[0]?.[2]
       await wrapper.get('.history-pagination button').trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
-      expect(wrapper.text()).toContain('AP-01')
+      expect(wrapper.get('tbody tr').text()).toContain('10 / 110')
+      expect(wrapper.text()).toContain('第 1 页')
       expect(wrapper.text()).toContain('读取 FIT-AP 连接记录历史失败')
-      expect(wrapper.find('.history-pagination button').exists()).toBe(true)
+      expect(firstCheck?.aborted).toBe(false)
+      expect(download).not.toHaveBeenCalled()
+
+      await wrapper.get('.history-pagination button').trigger('click')
+      await flushPromises()
+      expect(load.mock.calls.slice(1).map(([, range]) => range.after)).toEqual([cursor, cursor])
+      expect(firstCheck?.aborted).toBe(true)
+      expect(wrapper.text()).toContain('第 2 页')
+      expect(wrapper.get('tbody tr').text()).toContain('当次未采集连接记录')
+      expect(download).not.toHaveBeenCalled()
+
+      await wrapper.get('tbody button').trigger('click')
+      await flushPromises()
+      completeFirstCheck(firstStatus)
+      await flushPromises()
+      expect(download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        apiPath: '/api/v2/integer/tasks/history/11/raw',
+        query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: '111',
+          receipt_sha256: next.raw_receipt_sha256 },
+      }))
+      expect(wrapper.text()).toContain('Raw 已保存。')
     } finally {
       wrapper.unmount()
       vi.restoreAllMocks()

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
+  getAcFitApConnectionHistoryPage, hasAcFitApConnectionRaw, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
   type AcFitApConnectionObservation,
 } from '../../api/v2AcFitApConnectionHistory'
 import { getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
@@ -39,9 +39,7 @@ function observationTime(value: string) {
 }
 
 function canSaveRaw(row: AcFitApConnectionObservation): row is AcFitApConnectionObservation & { raw_receipt_sha256: string } {
-  return !!row.record && row.reason === null && validIntegerId(row.task_id) && validIntegerId(row.session_id)
-    && typeof row.raw_receipt_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
-    && typeof row.fact_count === 'number' && Number.isSafeInteger(row.fact_count) && row.fact_count > 0
+  return validIntegerId(row.task_id) && validIntegerId(row.session_id) && hasAcFitApConnectionRaw(row)
 }
 
 function resetSave() {
@@ -106,6 +104,8 @@ async function load(next = false) {
       fromNs, beforeNs, after: next ? page.value?.next_cursor : undefined, signal: active.signal,
     })
     if (!active.signal.aborted) {
+      if (next) resetSave()
+      error.value = ''
       page.value = result
       pageNumber.value = next ? pageNumber.value + 1 : 1
     }

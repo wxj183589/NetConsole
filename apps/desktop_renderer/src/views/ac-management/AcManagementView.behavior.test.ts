@@ -1813,7 +1813,9 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
           ap_name: apA.name, apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:02',
         }, reason: null, raw_receipt_sha256: 'b'.repeat(64), fact_count: 1 },
         { task_id: '53', session_id: '63', observed_at_ns: '3000', record: null, reason: 'AP_IDENTITY_UNPROVEN',
-          raw_receipt_sha256: null, fact_count: null },
+          raw_receipt_sha256: 'c'.repeat(64), fact_count: 1 },
+        { task_id: '54', session_id: '64', observed_at_ns: '4000', record: null, reason: 'CONNECTION_RECORD_NOT_CAPTURED',
+          raw_receipt_sha256: 'd'.repeat(64), fact_count: 1 },
       ] }).mockResolvedValueOnce({ next_cursor: null, observations: [] })
       await click(acA.name)
       await click('连接记录历史')
@@ -1821,6 +1823,7 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       expect(history.text()).toContain('12-28 15:00:01')
       expect(history.text()).toContain('12-28 15:00:02')
       expect(history.text()).toContain('无法核实当次 AP 身份')
+      expect(history.text()).toContain('当次未采集连接记录')
       expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[0]).toEqual({
         ...scope, acId: '21', addressId: '121', role: 'PRIMARY', address: acA.primary_address, apMac: '001122334455',
       })
@@ -1830,7 +1833,7 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       mocks.getCollectionTaskStatus.mockReset().mockResolvedValue(terminal)
       mocks.download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
       const save = history.findAll('button').find(button => button.text() === '另存当次 AC Raw')!
-      expect(history.findAll('button').filter(button => button.text() === '另存当次 AC Raw')).toHaveLength(2)
+      expect(history.findAll('button').filter(button => button.text() === '另存当次 AC Raw')).toHaveLength(3)
       expect(history.findAll('tbody tr')[2]?.find('button').exists()).toBe(false)
       await save.trigger('click')
       await flushPromises()
@@ -1852,6 +1855,18 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       expect(mocks.download).toHaveBeenCalledTimes(2)
       expect(wrapper.text()).toContain('任务回读与该条 AC/FIT-AP 历史不一致')
 
+      mocks.getCollectionTaskStatus.mockResolvedValueOnce({
+        ...terminal, task_id: '54', session_id: '64', completed_at_ns: '4000',
+      })
+      mocks.download.mockResolvedValueOnce({ status: 'saved' })
+      await history.findAll('tbody tr')[3]!.get('button').trigger('click')
+      await flushPromises()
+      expect(mocks.download).toHaveBeenLastCalledWith({
+        apiPath: '/api/v2/integer/tasks/history/54/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '64', receipt_sha256: 'd'.repeat(64) },
+        suggestedName: 'netconsole-v2-task-54.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+      })
+
       let finishTaskCheck!: (value: typeof terminal) => void
       mocks.getCollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishTaskCheck = resolve }))
       await save.trigger('click')
@@ -1862,7 +1877,7 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       finishTaskCheck(terminal)
       await flushPromises()
       expect(saveSignal.aborted).toBe(true)
-      expect(mocks.download).toHaveBeenCalledTimes(2)
+      expect(mocks.download).toHaveBeenCalledTimes(3)
       expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[1].signal.aborted).toBe(true)
       expect(wrapper.find('[data-testid="ac-fit-ap-connection-history"]').exists()).toBe(false)
       await click('连接记录历史')

@@ -40,7 +40,17 @@ export interface AcFitApConnectionHistoryPage {
 const HISTORY_PAGE_LIMIT = 16
 const MAX_HISTORY_NS = 9223372036854775807n
 const HISTORY_REASON = /^[A-Z][A-Z0-9_]{2,127}$/
-const SHA256 = /^[a-f0-9]{64}$/i
+const SHA256 = /^[a-f0-9]{64}$/
+
+export function hasAcFitApConnectionRaw(
+  row: Partial<AcFitApConnectionObservation>,
+): row is typeof row & { raw_receipt_sha256: string; fact_count: number } {
+  const captureAllowsRaw = row.record ? row.reason === null
+    : row.record === null && (row.reason === 'CONNECTION_RECORD_NOT_CAPTURED'
+      || row.reason === 'CONNECTION_RECORD_UNAVAILABLE' || row.reason === 'CONNECTION_RECORD_ABSENT')
+  return captureAllowsRaw && typeof row.raw_receipt_sha256 === 'string' && SHA256.test(row.raw_receipt_sha256)
+    && typeof row.fact_count === 'number' && Number.isSafeInteger(row.fact_count) && row.fact_count > 0
+}
 
 function validHistoryNs(value: unknown): value is string {
   return typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= MAX_HISTORY_NS
@@ -68,20 +78,18 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     || typeof row.session_id !== 'string' || !validIntegerId(row.session_id)
     || !validHistoryNs(row.observed_at_ns) || BigInt(row.observed_at_ns) < from || BigInt(row.observed_at_ns) >= before
     || !(row.reason === null || typeof row.reason === 'string' && HISTORY_REASON.test(row.reason))) return false
-  if (row.record === null) {
-    if (row.reason === null || row.raw_receipt_sha256 !== null || row.fact_count !== null) return false
-  } else {
-    const record = row.record
-    if (!record || typeof record !== 'object'
-      || typeof record.ap_name !== 'string' || !record.ap_name
-      || typeof record.apid !== 'string' || !validIntegerId(record.apid)
-      || typeof record.state !== 'string' || !record.state
-      || !(record.ip === null || typeof record.ip === 'string')
-      || typeof record.device_time !== 'string') return false
-    if (row.reason !== null || typeof row.raw_receipt_sha256 !== 'string' || !SHA256.test(row.raw_receipt_sha256)
-      || !Number.isSafeInteger(row.fact_count) || row.fact_count! <= 0) return false
+  const record = row.record
+  if (record === null) {
+    return row.reason !== null && (
+      row.raw_receipt_sha256 === null && row.fact_count === null || hasAcFitApConnectionRaw(row)
+    )
   }
-  return true
+  return !!record && typeof record === 'object'
+    && typeof record.ap_name === 'string' && !!record.ap_name
+    && typeof record.apid === 'string' && validIntegerId(record.apid)
+    && typeof record.state === 'string' && !!record.state
+    && (record.ip === null || typeof record.ip === 'string')
+    && typeof record.device_time === 'string' && hasAcFitApConnectionRaw(row)
 }
 
 export function connectionHistoryMac(value: string): string | null {

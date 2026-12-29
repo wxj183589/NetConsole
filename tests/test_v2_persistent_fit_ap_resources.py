@@ -48,7 +48,8 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     view = _ReadOnlySite(site.directory, site.site_id, Event())
 
     def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
-                reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True):
+                reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True,
+                record_override=None, capture_connection_record=True):
         session = index + 100
         observed = index * 1_000
         endpoint = reused_address_id or address_ids[role]
@@ -70,8 +71,9 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             "display wlan ap all address": f"AP name IP address MAC address\nAP-01 192.0.2.41 {mac}\n",
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
                                         "AP-01 1 Up 149 40 27 17 0\n",
-            "display wlan ap all connection-record": records,
         }
+        if capture_connection_record:
+            outputs[capture.CONNECTION_RECORD_COMMAND] = records if record_override is None else record_override
         payload = capture._raw_payload(outputs)
         resources = list(capture._resource_rows(outputs, ac, observed))
         receipt = ac_resources._receipt(capture.IntegerAcResourceCapture(
@@ -267,6 +269,19 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         assert response.status_code == 200, response.text
         event, = response.json()["events"]
         assert (event["event_kind"], event["apid"], event["ap_mac"]) == ("AP_ONLINE", 7, None)
+
+        no_command = publish(15, **new_capture, capture_connection_record=False)
+        empty_output = publish(16, **new_capture, record_override="AP name IP address State Time\n")
+        rejected_output = publish(17, **new_capture, record_override="% Unrecognized command found at '^' position.")
+        assert capture.CONNECTION_RECORD_COMMAND not in json.loads(no_command.read_bytes())
+        rows = read(primary | new_scope | {"from_ns": "15000", "before_ns": "18000"})["observations"]
+        assert [(row["record"], row["reason"]) for row in rows] == [
+            (None, "CONNECTION_RECORD_NOT_CAPTURED"),
+            (None, "CONNECTION_RECORD_ABSENT"),
+            (None, "CONNECTION_RECORD_UNAVAILABLE"),
+        ]
+        for row, raw in zip(rows, (no_command, empty_output, rejected_output), strict=True):
+            verify_download(row, raw)
 
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811

@@ -38,6 +38,34 @@ describe('AC FIT-AP connection history API', () => {
   })
 
   it.each([
+    'CONNECTION_RECORD_NOT_CAPTURED', 'CONNECTION_RECORD_UNAVAILABLE', 'CONNECTION_RECORD_ABSENT',
+  ])('accepts exact AC Raw without a connection record for %s', async reason => {
+    const observation = { ...row, record: null, reason }
+    vi.mocked(apiRequest).mockResolvedValue(page({ observations: [observation] }))
+    await expect(getAcFitApConnectionHistoryPage(target, {
+      fromNs: '0', beforeNs: '100000', signal: new AbortController().signal,
+    })).resolves.toMatchObject({ observations: [observation] })
+  })
+
+  it.each(['CONNECTION_RECORD_ABSENT', 'AP_IDENTITY_UNPROVEN'])(
+    'accepts an observation without downloadable Raw for %s', async reason => {
+      const observation = { ...row, record: null, reason, raw_receipt_sha256: null, fact_count: null }
+      vi.mocked(apiRequest).mockResolvedValue(page({ observations: [observation] }))
+      await expect(getAcFitApConnectionHistoryPage(target, {
+        fromNs: '0', beforeNs: '100000', signal: new AbortController().signal,
+      })).resolves.toMatchObject({ observations: [observation] })
+    },
+  )
+
+  it.each([
+    { observations: [{ ...row, record: null, reason: 'RAW_EVIDENCE_UNAVAILABLE' }] },
+    { observations: [{ ...row, record: null, reason: 'AC_ENDPOINT_UNPROVEN' }] },
+    { observations: [{ ...row, record: null, reason: 'AP_IDENTITY_UNPROVEN' }] },
+    { observations: [{ ...row, record: null, reason: 'CONNECTION_RECORD_IDENTITY_UNPROVEN' }] },
+    { observations: [{ ...row, record: null, reason: 'CONNECTION_RECORD_ABSENT', raw_receipt_sha256: null }] },
+    { observations: [{ ...row, record: null, reason: 'CONNECTION_RECORD_ABSENT', fact_count: null }] },
+    { observations: [{ ...row, record: null, reason: 'CONNECTION_RECORD_ABSENT', fact_count: 0 }] },
+    { observations: [{ ...row, record: null, reason: 'CONNECTION_RECORD_ABSENT', raw_receipt_sha256: 'A'.repeat(64) }] },
     { observations: [{ ...row }, { ...row }] },
     { observations: [{ ...row, task_id: 'not-an-integer' }] },
     { next_cursor: { observed_at_ns: '2000', task_id: 12 } },
