@@ -1,5 +1,8 @@
+from base64 import b64decode
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from shutil import copyfile
 from sqlite3 import connect
 from threading import Event
@@ -10,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _publish_approved_empty_pair
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_mr_mesh_approval as approvals
@@ -17,11 +21,14 @@ from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_runtime_mr_mesh_recovery as recovery
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories import v2_mr_runtime_dispatch_origins as mr_origins
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
+from netconsole.repositories.v2_integer_foundation import (
+    PersistentIntegerSite, _create_vehicle_assignment_schema, initialize_integer_site,
+)
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     _tasks_transaction,
@@ -30,8 +37,12 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from netconsole.repositories.v2_persistent_mr_mesh_link import start_mr_mesh_dispatch
+from netconsole.repositories.v2_persistent_rail_base_data import (
+    add_vehicle_device_address_assignment, close_vehicle_device_address_assignment,
+)
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_integer_catalog import isolated  # noqa: F401
+from test_v2_persistent_mr_mesh_link import _CHANNEL_BUSY_RESPONSE, _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
@@ -92,6 +103,142 @@ _ORDINARY_MR_RECOVERY_CASES = (
     ("sessions-trigger", "RUNNING"),
     ("terminal-rollback", "FAILED"),
 )
+
+
+@pytest.mark.parametrize(("mr_admission", "route", "payload", "expected_facts"), [
+    ("MR_MESH_LINK", "mr-mesh", _RESPONSE, 2),
+    ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history", (
+        f"<MR>{mesh.mr_command_contract('MR_MESH_SWITCH_HISTORY')[2]}\n"
+        " Peer Name Peer MAC Reason In/Out RSSI Switched At ActiveTime\n"
+        " bc5a-3457-cde0 bc5a-3457-cdef(A) N/A 54/0 01-01 00:00:01 01h 07m 41s\n"
+        "<MR>\n"
+    ).encode(), 1),
+    (("MR_CHANNEL_BUSY", 2), "mr-channel-busy", _CHANNEL_BUSY_RESPONSE, 2),
+], indirect=["mr_admission"], ids=["mesh-link", "switch-history", "channel-busy"])
+def test_observed_mr_archive_replays_original_retired_device(mr_admission, route, payload, expected_facts, monkeypatch):
+    runtime, owner, prior, calls, coordinator = mr_admission
+    ticket = "d" * 32
+    dispatch_owner = coordinator.exact_dispatch_owner(prior.device_id, prior.address_id, ticket)
+    coordinator.provide(ticket, dispatch_owner.pending.scope, 22, "fixture", "fixture-secret")
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, **_options):
+        assert credential_provider(slot).slot == slot
+
+        def send_command(command, **_options):
+            calls.append((slot.task_id, command))
+            return payload.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+
+    def publish(root, folder, **kwargs):
+        _publish_approved_empty_pair(root, folder, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data))
+
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", publish)
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    collected = coordinator.run(prior.device_id, prior.address_id, dispatch_id=ticket)
+    assert collected["status"] == "observed", collected
+    assert len(calls) == 1
+    coordinator.request_shutdown()
+    assert coordinator.shutdown_drained
+
+    with runtime.hold_site() as (site, _, __):
+        item = read_collection_history_task(site, prior.task_id)
+        detail = IntegerCatalog(site).get_device(prior.device_id)
+        primary = next(address for address in detail.addresses.items if address.role == "PRIMARY")
+        backup = next(address for address in detail.addresses.items if address.role == "BACKUP")
+    assert item.outcome == "OBSERVED" and item.fact_count == expected_facts
+    assert primary.address_id == prior.address_id
+    _write_closed_launch_fixture(runtime, runtime.launch_id)
+    persistent = PersistentIntegerSite(runtime.enrollment.root, prior.site_id)
+    received = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
+    from_at = (received - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    before_at = (received + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    with closing(persistent._open("static", writable=True)) as db, db:
+        _create_vehicle_assignment_schema(db)
+    vehicle = persistent.register_vehicle("fixture vehicle")
+    assignment = add_vehicle_device_address_assignment(
+        persistent, vehicle_id=vehicle, device_id=prior.device_id, address_id=prior.address_id,
+        role=prior.role, expected_address=primary.address, effective_from=from_at,
+    )
+    close_vehicle_device_address_assignment(
+        persistent, assignment_id=assignment, expected_effective_until=None, effective_until=before_at,
+    )
+    assert persistent.retire_managed_device(prior.device_id)
+    replacement = register_device_replacement(
+        persistent, prior.device_id, expected_primary_address_id=primary.address_id, name=detail.device.name,
+        kind="mr", org_id=detail.device.org_id, primary_address=primary.address, backup_address=backup.address,
+    )
+    cold = admission.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "9" * 32)
+    with cold.hold_site() as (site, _, __):
+        successor = IntegerCatalog(site).get_device(replacement)
+        successor_primary = next(address for address in successor.addresses.items if address.role == "PRIMARY")
+    assert successor_primary.address == primary.address and successor_primary.address_id != primary.address_id
+
+    base = "/api/v2/integer/history-index/" + route
+    exact_url = f"{base}/{prior.task_id}/result"
+    scope = {"site_id": str(prior.site_id), "requested_launch_id": cold.launch_id,
+             "device_id": str(prior.device_id), "address_id": str(prior.address_id), "role": prior.role}
+    exact = scope | {"session_id": str(prior.session_id), "receipt_sha256": item.raw_receipt_sha256}
+    window = scope | {"from_ns": str(item.observed_at_ns), "before_ns": str(item.observed_at_ns + 1)}
+    token = "a" * 32
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token=token, launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+    ) as app, TestClient(app, headers={"x-netconsole-session": token}) as client:
+        archive = client.get(base + "/archive", params=window)
+        assert archive.status_code == 200, archive.text
+        row, = archive.json()["items"]
+        assert (row["task_id"], row["outcome"], row["raw_receipt_sha256"]) == (
+            prior.task_id, "OBSERVED", item.raw_receipt_sha256,
+        )
+        result = client.get(exact_url, params=exact)
+        assert result.status_code == 200, result.text
+        command = result.json()["command"]
+        assert (command["device_id"], command["address_id"], command["source_id"], command["generation_id"]) == (
+            prior.device_id, prior.address_id, prior.source_id, prior.generation_id,
+        )
+        assert command["observed_address"] == primary.address
+        assert len(command["observations"]) == expected_facts
+        history = client.get(base, params=window)
+        assert history.status_code == 200, history.text
+        assert history.json()["items"] == [command]
+        raw = client.get(exact_url + "/raw", params=exact)
+        assert raw.status_code == 200 and raw.content == payload
+        assert raw.headers["x-netconsole-raw-receipt-sha256"] == item.raw_receipt_sha256
+        assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(payload).hexdigest()
+        if route != "mr-mesh":
+            history_raw = client.get(f"{base}/{prior.task_id}/raw", params=scope)
+            assert history_raw.status_code == 200 and history_raw.content == payload
+        successor_scope = {"device_id": str(replacement), "address_id": str(successor_primary.address_id)}
+        for wrong in (successor_scope, {"session_id": str(prior.session_id + 1)}, {"receipt_sha256": "0" * 64}):
+            assert client.get(exact_url, params=exact | wrong).status_code == 403
+            assert client.get(exact_url + "/raw", params=exact | wrong).status_code == 403
+
+        export_scope = scope | {"operation": prior.operation, "origin": "NATIVE_CAPTURE",
+                                "from_at": from_at, "before_at": before_at}
+        for options in ({}, {"include_raw_only": "true"}):
+            exported = client.get("/api/v2/integer/history-index/mesh-observation-export", params=export_scope | options)
+            assert exported.status_code == 200, exported.text
+            exported_command, = exported.json()["items"]
+            assert exported_command["observations"] == command["observations"]
+            assert b64decode(exported_command["raw_payload_base64"]) == payload
+
+        timeline = client.get("/api/v2/integer/history-index/vehicle-assignment", params={
+            "site_id": scope["site_id"], "requested_launch_id": cold.launch_id, "vehicle_id": str(vehicle),
+            "assignment_id": str(assignment), "kind": prior.operation,
+            "received_from": from_at, "received_before": before_at,
+        })
+        assert timeline.status_code == 200, timeline.text
+        observation, = timeline.json()["items"]
+        assert observation["vehicle_location"]["status"] == "MATCHED"
+        assert observation["raw_ref"]["receipt_sha256"] == item.raw_receipt_sha256
+        assert observation["fact"]["observations"] == command["observations"]
+
+    with pytest.raises(PermissionError, match="selected management address is not current"):
+        owner(cold).prepare(prior.device_id, prior.address_id, "5" * 32)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(("mr_admission", "proof", "expected"), [

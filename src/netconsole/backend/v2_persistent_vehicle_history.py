@@ -313,7 +313,7 @@ def _read_vehicle_mr_history_page(
         from netconsole.backend.v2_product_runtime_mr_history import _verified_command
         rows = []
         for item in items:
-            command = _verified_command(site, root, item, allow_raw_only=True)
+            command = _verified_command(site, root, item, allow_raw_only=True, allow_retired=True)
             received_utc = _history_utc_from_ns(item.observed_at_ns)
             rows.append({
                 "received_at": received_utc, "received_utc": received_utc,

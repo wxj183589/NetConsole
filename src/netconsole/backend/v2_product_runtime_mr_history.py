@@ -94,7 +94,8 @@ def _read_pinned_command_pair(site, root, item, held, *, domain_name, max_raw):
     return sequence, payload, body
 
 
-def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=False):
+def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=False, allow_retired=False):
+    """Reconcile terminal command evidence with pinned Raw and any persisted Facts."""
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
     channel_busy = item.operation == "MR_CHANNEL_BUSY"
@@ -149,7 +150,7 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
                 _, exact = read_exact_ac_mesh_task(site, target_identity, item.task_id, item.session_id)
             else:
                 _, exact = read_exact_mr_mesh_task(site, target_identity, item.task_id, item.session_id,
-                                                  operation=item.operation, allow_retired=raw_only)
+                                                  operation=item.operation, allow_retired=allow_retired or raw_only)
             if exact != task:
                 raise ValueError("Mesh-Link exact admission changed")
         if raw_only:
@@ -325,7 +326,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 _require_enrolled_history_target(site,device,address,role)
                 page,more=read_native_mesh_history_page(site,operation=operation,device_id=device,address_id=address,role=role,
                     source_id=identity.source_id,generation_id=identity.generation_id,start=start,before=end,after=after,limit=limit,outcome=outcome)
-                items=[_verified_command(site,root,item,allow_raw_only=outcome=="RAW_ONLY") for item in page]
+                items = [_verified_command(site, root, item, allow_raw_only=outcome == "RAW_ONLY", allow_retired=True)
+                         for item in page]
         except PermissionError:
             raise HTTPException(403,"MR history scope or native evidence unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
@@ -377,7 +379,9 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                     operation,device,address,role,identity.source_id,identity.generation_id,session,receipt_sha256
                 ) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
                     raise PermissionError("exact native Mesh-Link result differs")
-                command,payload,raw_receipt=_verified_command(site,root,item,allow_raw_only=True,include_raw=True)
+                command, payload, raw_receipt = _verified_command(
+                    site, root, item, allow_raw_only=True, include_raw=True, allow_retired=True,
+                )
         except PermissionError:
             raise HTTPException(403,"exact Mesh-Link result scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError,KeyError):
@@ -421,7 +425,9 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id)!=(
                         operation,device,address,role,identity.source_id,identity.generation_id) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
                     raise PermissionError("exact native switch-history scope required")
-                _,payload,receipt=_verified_command(site,root,item,include_raw=True,allow_raw_only=True)
+                _, payload, receipt = _verified_command(
+                    site, root, item, include_raw=True, allow_raw_only=True, allow_retired=True,
+                )
         except PermissionError:
             raise HTTPException(403,"MR history Raw scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
