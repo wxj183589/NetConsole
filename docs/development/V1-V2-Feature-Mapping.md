@@ -2,10 +2,10 @@
 
 ## 盘点基线
 
-- 首次盘点日期为 2026-12-28。本轮复核日期为 2026-12-29，GitHub 主线证据截至 `78ae18539f30d3867afa4ac0e83b4c8b05b52c72`。
+- 首次盘点日期为 2026-12-28。本轮复核日期为 2026-12-29，GitHub 主线证据截至 `e6ca0905fc33df65b093be566aa5157b6fea9cdb`。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
 - V2 正式主线为 `nc-v2`。本轮源码原盘点基线为 `nc-v2@c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`。C086 和 E097 已按本地与 GitHub 独立回读一致的 `nc-v2@67340cf6407aaedf848517aad34b8a9d3e2160f5` 补录。F103、A100、B095 的本轮证据按 nc-v2@9600cd0aca37d743aeee77709f803bdefb8d2aff 核对。V2 产品版本以 `src/netconsole/core/version.py` 的 `V2_PRODUCT_VERSION` 为准。
-- V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范围，仅保留历史参考和归档。现场 V1 进程停用、末次采集和写入未核验。以下接管状态依据核对基线，历史结果保留原验证范围。新增主线调用链证据见 [P0 缺口清单](V2-Takeover-Gaps.md)。
+- V2 是唯一正式产品。V1 退役准备已启动，产品决策已将 V1 退出研发和生产使用范围。V1 历史参考和归档资产继续保留。现场 V1 进程停用、末次采集和写入未核验。以下接管状态依据核对基线，历史结果保留原验证范围。新增主线调用链证据见 [P0 缺口清单](V2-Takeover-Gaps.md)。
 - V1 参考来源为同一仓库的冻结分支 `github/main@3c4c23fd2681a2058f00d69318fce51364ea2234`。源码标记为 `v1.5.30`，稳定发布版和现场部署版本待核实。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
 - V1 开发数据根：D:/NetConsoleData-dev。
@@ -67,4 +67,5 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 - A114（`db7e1efa0`）已在 Ground 正式入口接通 MR 保存计划、激活、停止排空及冷恢复。正式复验 5 项通过，覆盖单 MR、双 MR 和双 MR 加 Heartbeat。缺原关闭凭证或 History 不一致时保持原计划并阻断自动续采。真实 MR、Windows 和长稳仍待验收。相关实现见 [Ground 正式入口](../../src/netconsole/backend/v2_persistent_catalog.py) 和 [主线定向用例](../../tests/test_v2_product_runtime_resident_plan.py)。
 - E119（`8c6c72687`）在 SQLite 写锁解除后，按原 admission 重试未派发 MR 任务的取消，并以 Tasks 和 History 的终态证据确认排空。相关实现见 [MR 运行时 Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py)。
 - F122（`75848ec83`）交付 Ground 交换机周期适配。F123（`3d7652f4e`）在写入来源绑定前重新核对预检端点，拒绝已漂移的设备地址。F124（`5afe76ecb`）已在正式 Ground 界面及启动接口接通 LLDP 与端口采集，覆盖独立交换机周期及与 MR、Heartbeat 混合运行。定向用例验证原任务与会话的 Raw 回执可回读，旧代次停止请求被拒绝，原 SSH 排空未确认时保持停止待确认，确认后才返回已停止。F124 当时的交换机选择仅限本次启动。见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [正式入口定向用例](../../tests/test_v2_ground_switch_launch.py)。
-- F128（`faf143181`）保存并冷读交换机 LLDP 和端口目标，经端点复核可显式启动。A123（`e48e589bc`）在续停时按原排空凭证结算轮次。含交换机目标的计划仍拦截自动常驻恢复，B127 的探测和 Syslog 中断续跑能力仅覆盖其已核实的混合来源。真实设备、Electron GUI 和全来源长稳待验收。见 [本轮主线证据](V2-Takeover-Gaps.md#交换机保存计划与采集恢复)。
+- F128（`faf143181`）保存并冷读交换机 LLDP 和端口目标，经端点复核可显式启动。A123（`e48e589bc`）在续停时按原排空凭证结算轮次。F130（`3fc2c9898`、`3d99982c2`）保存原始轮次和端点身份，冷启动可按原证据结算已派发任务。F131（`c2300a78b`）将已保存交换机计划绑定至精确 cycle ID，支持常驻启动、停止和原轮次终态确认。含交换机目标的计划仍禁止在新启动中自动续跑。真实设备、Electron GUI 和全来源长稳待验收。见 [本轮主线证据](V2-Takeover-Gaps.md#交换机保存计划与采集恢复)。
+- B131（`def8d270d`）独立确认地面周期各来源的停止状态。B132（`83f7fdf6e`）允许 MR 周期复用精确核对的独立 Syslog 监听。B133（`e0b213e74`）在轮间等待检测纳入计划的 Syslog 故障，阻止继续派发下一轮，保留原有 Raw。其证据范围见 [主线续录](V2-Takeover-Gaps.md#主线续录)。

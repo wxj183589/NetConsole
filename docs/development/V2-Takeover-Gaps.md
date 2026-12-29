@@ -75,7 +75,7 @@
 
 三项切片仍沿用各自 P0 缺口的 PARTIAL 状态。Windows、真实设备和现场接管均待核验。
 
-A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地面无人值守入口](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeEntry.vue)可从当前窗口手工启停 AC 资源周期，[AC 资源 Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py)在周期等待和停机未确认时拒绝单次采集准备，已有单次准备也会阻止地面周期准入。排空确认后可重新准备。[运行时用例](../../tests/test_v2_product_runtime_ac_resources.py)核验两轮 Task、Raw 和 History，拒绝请求时无新增 Task 或 Raw，已保存计划仍拒绝 AC 资源目标。Windows GUI、真实设备和现场长稳待验。
+A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地面无人值守入口](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeEntry.vue)可从当前窗口手工启停 AC 资源周期，[AC 资源 Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py)在周期等待和停机未确认时拒绝单次采集准备，已有单次准备也会阻止地面周期准入。排空确认后可重新准备。[运行时用例](../../tests/test_v2_product_runtime_ac_resources.py)核验两轮 Task、Raw 和 History，拒绝请求时无新增 Task 或 Raw，A112 当时只覆盖手工启停。后续 A113（`560c903a4`）已接通 AC 资源保存计划、原轮次排空和冷恢复。Windows GUI、真实设备和现场长稳待验。
 
 ### 交换机保存计划与采集恢复
 
@@ -85,13 +85,27 @@ A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地�
 | --- | --- | --- |
 | B127 | `1411e9a17` | P0-03、P0-07。[Ground 常驻计划](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)经原启动关闭凭证核验后，允许 Quick Ping、Heartbeat、Syslog 混合计划从已认领的中断状态继续，保留原 Syslog Raw。[Python 定向验收](../../tests/test_v2_product_runtime_resident_plan.py) 26 项通过。旧构建无法解释新增的重复认领转换，正式产品升级与回退矩阵待验。 |
 | E130 | `68e2421f8` | P0-07。[任务历史仓储](../../src/netconsole/repositories/v2_persistent_collection_tasks.py)在原生退出已确认且原任务、会话与回执匹配时，允许从任务中心及闭合副本回读 MR 切换历史和 Channel Busy 的失败 Raw。[Python 定向验收](../../tests/test_v2_persistent_mr_mesh_link.py) 14 项、Renderer 4 项通过。 |
-| F128 | `faf143181` | P0-03、P0-04、P0-06。Static 15 保存并冷读有序交换机 LLDP 和端口目标，经[目标端点复核](../../src/netconsole/backend/v2_ground_switch_cycle.py)后可在 Ground 显式启动。[自动常驻恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)仍拦截含交换机目标的计划。[Python 定向验收](../../tests/test_v2_saved_unattended_plan_route.py) 57 项、Electron 13 项、Renderer 58 项与 Vue 类型检查通过。 |
+| F128 | `faf143181` | P0-03、P0-04、P0-06。Static 15 保存并冷读有序交换机 LLDP 和端口目标，经[目标端点复核](../../src/netconsole/backend/v2_ground_switch_cycle.py)后可在 Ground 显式启动。F128 当时仍拦截交换机目标的常驻恢复。F131 后续新增常驻计划与原轮次绑定，跨启动自动续跑仍关停。[Python 定向验收](../../tests/test_v2_saved_unattended_plan_route.py) 57 项、Electron 13 项、Renderer 58 项与 Vue 类型检查通过。 |
 | A123 | `e48e589bc` | P0-03、P0-06。[Ground 停止入口](../../src/netconsole/backend/v2_persistent_catalog.py)续停时根据最新排空凭证结算原交换机轮次。[Python 定向验收](../../tests/test_v2_ground_switch_launch.py) 19 项通过，覆盖端点、错误代次和混合 Heartbeat。 |
 | D117 | `57d035a64` | P0-03、P0-04。[配置批采预检](../../src/netconsole/backend/v2_product_config_batch.py)将已确认地址传到共享准备入口，凭据核验期间 CSV 改绑会在分配 Task、会话、来源绑定及 Raw 之前拒绝旧地址，也不会发 SSH。[Python 定向验收](../../tests/test_v2_product_config_batch.py) 8 项通过。AC/MESH 聚合计数另有基线失败，本切片未重跑该用例。 |
 | E125 | `5f98b1701` | P0-07。[正式 MR 页面](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.vue)续页失败后保留同一会话的上一已核证页，可用原轮次游标重试。切站取消旧请求。[Renderer 定向验收](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.integration.test.ts) 4 个文件 36 项通过，Vue 类型检查通过。 |
 | C114 | `78ae18539` | P0-05、P0-16。[FIT-AP 接入事件投影](../../src/netconsole/application/rail_transit/v2_fit_ap_snapshot_events.py)在前一或当前快照存在共享物理 MAC 时，标记身份冲突并跳过该状态事件，原 Raw 仍可下载。[Python 定向验收](../../tests/test_v2_persistent_fit_ap_resources.py) 58 项通过。 |
 
-V2 仍需完成全来源无人值守、真实设备和数据、Windows 正式安装与 GUI、长稳验收。V1 现场停用、末次采集和写入待核验，批量历史导入继续暂缓。
+### 主线续录
+
+下列生产切片已从 GitHub 主线回读至 `e6ca0905fc33df65b093be566aa5157b6fea9cdb`。本次文档更新依据对应源码和定向证据。接管矩阵仍为 16 项 B、5 项 C，另有 1 项 G 归档资产。
+
+| 业务 | 正式主线证据 | 剩余验收 |
+| --- | --- | --- |
+| Ground 统一采集和交换机常驻计划 | `3fc2c9898` 在冷启动时结算原已派发任务，`3d99982c2` 持久化精确轮次与端点。`c2300a78b` 将已保存交换机目标绑定 cycle ID 和原轮次证据，贯通常驻启动、停止和撤销。见 [交换机常驻逻辑](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)及[定向用例](../../tests/test_v2_product_runtime_resident_plan.py)。 | 含交换机目标的计划仍禁止在新启动中自动续跑。待验证真实设备与多来源长稳。 |
+| Ground 多来源停止和 Syslog | `def8d270d` 独立确认各来源停止，`83f7fdf6e` 允许 MR 周期复用精确核对的独立 Syslog 监听。`e0b213e74` 在周期轮间核对原监听端点、状态和丢失证据，失效后停止续轮并保留原 Raw。见[正式入口](../../src/netconsole/backend/v2_persistent_catalog.py)和[定向用例](../../tests/test_v2_product_runtime_syslog.py)。 | 全来源统一运行、多轮现场异常及长稳。 |
+| 采集任务排空和回读 | `1eab8aab0` 保留 Heartbeat 事实写入失败的原 Raw，`8d5bb1b5b` 等待原任务回读后确认排空，`b63ebcda8` 保留 Quick Ping 清理失败的停止证据。`1e0aa3e52` 关闭后补写光衰任务索引，`d57cbd9fc` 保留父任务未排空时的 AC Raw，`522c16deb` 和 `4bdaad4d0` 加固 AC 与 FIT-AP 子采集关闭及原任务回读。 | 快慢来源混合排空、现场光衰和 Windows。 |
+| 静态身份与地址复用 | `3ec9f703d` 复核车辆关联的精确 MR 地址，`8f76bf3bd` 恢复本机采集来源登记的原待提交意图。`61544bd08` 和 `ffa05ee0c` 隔离退役地址复用前后的轨旁 AP 观测，并保留全局 MAC 歧义。 | 真实基础资料和跨业务四库一致性。 |
+| MR 历史及 Raw | `65d41322a` 在冷启动按原在线 MR 轮次保全 Raw，`3e50941e4` 补齐较旧 History 时保留已有 Current，`6198b0e5` 保留 MR/MESH 归档翻页失败前的核证页面和 Raw。见[原生历史用例](../../tests/test_v2_persistent_mr_mesh_link.py)及[归档页用例](../../apps/desktop_renderer/src/views/rail-transit/RailHistoryV2NativeWmesh.test.ts)。 | 真实大日志、全时间窗跨来源回放与长期运行。 |
+| AC/FIT-AP 接入证据 | `1bcbb35e8` 支持按完整 MAC 查询旧 AC 的已登记地址连接记录。`5afb3ba62` 在已知型号和软件版本证据匹配的端点上可选采集 AP 主备切换报表，沿既有任务保留原始命令回显。见[AC 管理业务说明](../rail-transit/AC_MANAGEMENT.md)及[AC 原生采集用例](../../tests/test_v2_product_runtime_ac_resources.py)。 | 完整接入事件时间轴、全站身份连续性和真实设备验收。 |
+| FIT-AP 同名身份和 WMESH 报告地址 | `f176e30db` 阻止已退役同名 FIT-AP 观测串入新设备详情。`e6ca0905f` 为首次核证入库的本机 WMESH 报告绑定采集时整数设备、地址及原回执，独立显示当时角色。旧 Fact 和回传数据继续保留原角色未知。已有 V2 局点可在停机备份后加空表，保留旧数据。见 [AP 接入证据读取](../../src/netconsole/backend/v2_ap_connection_history.py)及[旧库升级用例](../../tests/test_v2_product_closed_config_upgrade.py)。 | 定向用例覆盖本机史料、旧库与回滚。Machine Return 的真实联调用例在升级前后的共同基线均于保存 Syslog listener 时返回 409，回传链待复验。 |
+
+V1 退役准备已启动，按只读归档保护代码、数据库、原始日志及必要工具。现场 V1 停用、末次采集和写入待核验。批量历史导入继续暂缓。V2 仍需完成全来源无人值守、真实设备和数据、Windows 正式安装与 GUI、长稳验收。
 
 ## 历史验证记录
 
