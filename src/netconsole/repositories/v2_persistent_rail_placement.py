@@ -1,19 +1,32 @@
 """Native engineering placement of registered FIT-APs on registered rail segments."""
 from contextlib import closing
 
-from netconsole.repositories.v2_integer_foundation import require_id, encode_id
+from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema, encode_id, require_id
 
 _MAX = 5000
+
+
+def _has_organization_retirements(db) -> bool:
+    present = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'",
+    ).fetchone() is not None
+    if present:
+        _verify_org_retirement_schema(db)
+    return present
+
+
+def read_active_rail_stations(db, *, limit: int, offset: int = 0) -> list[tuple[int, str]]:
+    """Apply the caller's bound to active identities; retained rows stay in Static."""
+    query = "SELECT o.org_id,o.name FROM organizations o WHERE o.kind='station'"
+    if _has_organization_retirements(db):
+        query += " AND NOT EXISTS (SELECT 1 FROM organization_retirements r WHERE r.org_id=o.org_id)"
+    return db.execute(query + " ORDER BY o.org_id LIMIT ? OFFSET ?", (limit, offset)).fetchall()
 
 
 def _active_station_ids(db, identities: tuple[int,...]) -> set[int]:
     """The V2 optional retirement extension may be absent on existing roots."""
     active=set(identities)
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone():
-        # The normal schema extension supplies the exact validator; no
-        # unchecked guessing about retirement table shape or legacy names.
-        from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
-        _verify_org_retirement_schema(db)
+    if _has_organization_retirements(db):
         for offset in range(0,len(identities),500):
             batch=identities[offset:offset+500]
             placeholders=",".join("?" for _ in batch)
@@ -24,7 +37,7 @@ def _active_station_ids(db, identities: tuple[int,...]) -> set[int]:
 
 
 def _read_rail_placements_db(db) -> dict:
-    stations = db.execute("SELECT org_id,name FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?", (_MAX+1,)).fetchall()
+    stations = read_active_rail_stations(db, limit=_MAX+1)
     segments = db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?", (_MAX+1,)).fetchall()
     aps = db.execute("SELECT d.device_id,d.name,o.name,ac.name FROM devices d             LEFT JOIN organizations o ON o.org_id=d.org_id             LEFT JOIN fit_ap_ac link ON link.fit_ap_id=d.device_id             LEFT JOIN devices ac ON ac.device_id=link.ac_id             WHERE d.kind='fit_ap' AND d.retired=0 ORDER BY d.device_id LIMIT ?", (_MAX+1,)).fetchall()
     assignments = db.execute("""SELECT f.fit_ap_id,f.segment_id FROM fit_ap_segments f
@@ -32,8 +45,7 @@ def _read_rail_placements_db(db) -> dict:
         ORDER BY f.fit_ap_id,f.segment_id LIMIT ?""", (_MAX*4+1,)).fetchall()
     if max(len(stations),len(segments),len(aps))>_MAX or len(assignments)>_MAX*4:
         raise ValueError("rail placement scope exceeds bounded engineering workspace")
-    station_ids=_active_station_ids(db,tuple(r[0] for r in stations))
-    stations=[r for r in stations if r[0] in station_ids]
+    station_ids={r[0] for r in stations}
     segment_ids={r[0] for r in segments}
     if any(a not in station_ids or b not in station_ids for _,a,b,_ in segments) or any(s not in segment_ids for _,s in assignments):
         raise ValueError("rail placement contains invalid references")
@@ -68,10 +80,11 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
             WHERE segment_id=?""",(segment_id,)).fetchone()
         if endpoints is None or _active_station_ids(db,endpoints)!=set(endpoints):
             raise ValueError("active registered station segment required")
-        if any(db.execute(sql).fetchone()[0]>limit for sql,limit in (
-            ("SELECT count(*) FROM organizations WHERE kind='station'",_MAX),
-            ("SELECT count(*) FROM rail_segments",_MAX),
-            ("SELECT count(*) FROM devices WHERE kind='fit_ap' AND retired=0",_MAX),
+        if read_active_rail_stations(db, limit=1, offset=_MAX):
+            raise ValueError("rail placement workspace limit exceeded")
+        if any(db.execute(sql).fetchone()[0]>_MAX for sql in (
+            "SELECT count(*) FROM rail_segments",
+            "SELECT count(*) FROM devices WHERE kind='fit_ap' AND retired=0",
         )):
             raise ValueError("rail placement workspace limit exceeded")
         if db.execute("SELECT 1 FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",(device_id,segment_id)).fetchone():
@@ -164,7 +177,7 @@ def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, dire
             raise ValueError("equivalent directed station segment already registered")
         if db.execute("SELECT count(*) FROM rail_segments").fetchone()[0]>=_MAX:
             raise ValueError("rail placement workspace limit exceeded")
-        if db.execute("SELECT count(*) FROM organizations WHERE kind='station'").fetchone()[0]>_MAX:
+        if read_active_rail_stations(db, limit=1, offset=_MAX):
             raise ValueError("rail placement workspace limit exceeded")
         if db.execute("SELECT count(*) FROM devices WHERE kind='fit_ap' AND retired=0").fetchone()[0]>_MAX:
             raise ValueError("rail placement workspace limit exceeded")
