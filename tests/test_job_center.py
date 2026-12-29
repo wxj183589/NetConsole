@@ -188,6 +188,17 @@ def test_ac_station_overview_value_save_uses_native_handler_not_legacy_dispatch(
         )
 
 
+def test_ac_devices_refresh_is_replaced_by_native_ac_info_refresh() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+
+    assert "ac_devices_refresh" not in ac_jobs.HANDLERS
+    assert "ac_info_refresh" in ac_jobs.HANDLERS
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="ac_devices_refresh", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),
