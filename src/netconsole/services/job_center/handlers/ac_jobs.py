@@ -665,6 +665,7 @@ HANDLERS = {
     name: globals()[name]
     for name in (
         "fit_ap_metadata_import",
+        "fit_ap_metadata_save",
         "fit_ap_extension_preview",
         "fit_ap_extension_commit",
         "ac_overview_refresh",
