@@ -53,6 +53,7 @@ class ResidentPlanIntent:
     mr_cycle: dict | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
+        """Check the recovery shape before the append verifies owner evidence."""
         return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
                 and _recoverable_prior(self.action, self.plan, self.mr_cycle))
 
@@ -60,8 +61,14 @@ class ResidentPlanIntent:
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None) -> bool:
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
-        _is_periodic_probe_plan(plan) or (mr_cycle is not None and not plan["syslog_enabled"])
+        _is_periodic_probe_plan(plan) or _is_mixed_syslog_probe_plan(plan)
+        or (mr_cycle is not None and not plan["syslog_enabled"])
     )
+
+
+def _is_mixed_syslog_probe_plan(plan: dict) -> bool:
+    return (plan["syslog_enabled"] and plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"])
+            and not (plan.get(AC_PLAN_FIELD) or plan.get("mr_mesh_link")))
 
 
 def _is_periodic_probe_plan(plan: dict) -> bool:
@@ -285,8 +292,12 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if mr_targets is not None:
             binding = {"cycle_id": token_hex(16), "targets": mr_targets}
             _validate_mr_cycle(binding, plan)
-        if action == "RECOVERY_CLAIM" and latest is not None and (latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link")):
-            _require_resident_terminal(runtime, site, control, held, latest)
+        if action == "RECOVERY_CLAIM" and latest is not None:
+            if latest["action"] == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(latest["plan"]):
+                # The interrupted launch could already own an active Syslog writer.
+                _require_retired_close(runtime, control, held, latest["launch_id"])
+            elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link"):
+                _require_resident_terminal(runtime, site, control, held, latest)
         if action == "ACTIVE" and plan["mr_mesh_link"]:
             from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 
