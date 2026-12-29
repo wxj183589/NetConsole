@@ -46,6 +46,7 @@ export function assertFitApOpticalPage(scope: FitApOpticalScope, page: FitApOpti
     || String(page.fit_ap_id) !== String(scope.fitApId) || String(page.address_id) !== String(scope.addressId)
     || !Array.isArray(page.items) || page.items.length > FIT_AP_OPTICAL_PAGE_SIZE
     || page.items.some(row => (
+      ![row.ac_id, row.source_id, row.generation_id].every(validOpticalHistoryId) ||
       typeof row.interface !== 'string' || !row.interface
       || typeof row.observed_at_ns !== 'string' || !/^\d+$/.test(row.observed_at_ns)
       || (row.rx_dbm !== null && !Number.isFinite(row.rx_dbm))
@@ -126,6 +127,7 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
   const validPower=(value:unknown)=>value===null||typeof value==='number'&&Number.isFinite(value)
   const validStatus = (value: unknown) => value == null
     || (typeof value === 'string' && value.length <= 80 && /^[^\s\u0000-\u001f\u007f]+$/u.test(value))
+  const seenTasks = new Set<bigint>([previousId])
   for(const row of page.items){
     const location = row.observation_location
     if (location !== undefined) {
@@ -149,6 +151,8 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
           || (o.rx_dbm === null && o.tx_dbm === null && !statuses.some(status => status && status !== 'unknown'))
       }))fail()
     const time=BigInt(row.completed_at_ns),task=BigInt(row.task_id)
+    if (seenTasks.has(task)) fail()
+    seenTasks.add(task)
     if(time<previousTime||time===previousTime&&task<=previousId||time>=BigInt(range.beforeNs))fail()
     previousTime=time;previousId=task
   }
