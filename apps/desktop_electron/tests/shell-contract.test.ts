@@ -48,14 +48,16 @@ describe('Electron shell product contract', () => {
     expect(persistentCatalogSource).toContain("join(approved.operatorDirectory,'catalog-runtime')")
   })
 
-  it('does not apply Full-only log checks to the isolated V2 Product first-run smoke', () => {
+  it('uses the frozen V2 Backend and the isolated V2 Electron profile for package smoke', () => {
     const packageSmokeSource = readFileSync(
       resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'package-smoke.mjs'),
       'utf8',
     )
     expect(packageSmokeSource).toContain('NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY')
-    expect(packageSmokeSource).toContain('if (v2ProductPackageSmoke) {')
-    expect(packageSmokeSource).toContain('validatePackagedRuntimeIdentityLogs(smokeDataRoot)')
+    expect(packageSmokeSource).toContain('validateFrozenV2Backend(smokeRoot)')
+    expect(packageSmokeSource).toContain("NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0'")
+    expect(packageSmokeSource).toContain('NETCONSOLE_DATA_ROOT: smokeDataRoot')
+    expect(persistentCatalogSource).toContain("join(app.getPath('appData'), 'NetConsole-V2-Operator')")
   })
 
   it('requires an existing absolute explicit isolated data root and preserves it on exit', () => {

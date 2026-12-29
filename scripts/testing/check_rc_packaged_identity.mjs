@@ -27,8 +27,8 @@ test('install and portable metadata share a manifest but no legacy or peer names
     assert.notEqual(installed[field], portable[field], field)
   }
   for (const [artifact, kind] of [[installed, 'installed'], [portable, 'portable']]) {
-    assert.notEqual(artifact.appId, legacy.build.appId)
-    assert.notEqual(artifact.executableName, legacy.build.win.executableName)
+    assert.notEqual(artifact.appId, 'com.loveok.netconsole')
+    assert.notEqual(artifact.executableName, 'NetConsole')
     assert.equal(artifact.packageMetadata.name, artifact.packageName)
     assert.equal(artifact.packageMetadata.netconsoleRcTestIdentity.appId, artifact.appId)
     assert.equal(artifact.packageMetadata.netconsoleRcTestIdentity.artifactKind, kind)

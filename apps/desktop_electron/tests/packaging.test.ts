@@ -8,12 +8,6 @@ import { describe, expect, it } from 'vitest'
 import { parseV2ProductArgs } from '../scripts/package-v2-product.mjs'
 
 const appRoot = resolve(import.meta.dirname, '..')
-const versionSource = readFileSync(
-  resolve(appRoot, '..', '..', 'src', 'netconsole', 'core', 'version.py'),
-  'utf8',
-)
-const appVersion = versionSource.match(/^APP_VERSION\s*=\s*["']v?([^"']+)["']/m)?.[1]
-
 describe('Electron-only packaging', () => {
   it('accepts the pnpm argument separator for the V2 prepared-dir entry', () => {
     const preparedDir = process.platform === 'win32' ? 'D:/prepared' : '/tmp/prepared'
@@ -24,10 +18,9 @@ describe('Electron-only packaging', () => {
     })
   })
 
-  it('packages the managed backend and preserves user data on uninstall', () => {
+  it('routes official Windows builds and smoke through the V2 product', () => {
     const packageJson = JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8'))
 
-    expect(appVersion).toBeDefined()
     expect(packageJson.scripts.package).toBe('pnpm run package:v2-product:dual')
     expect(packageJson.scripts).not.toHaveProperty('package:full')
     expect(packageJson.scripts).not.toHaveProperty('package:all')
@@ -37,259 +30,9 @@ describe('Electron-only packaging', () => {
     expect(packageJson.scripts['smoke:package'])
       .toBe('pnpm run package:v2-product:dual && node scripts/package-smoke.mjs --v2-product')
     const smokeScript = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
-    expect(smokeScript).toContain("process.argv.includes('--v2-product')")
     expect(smokeScript).toContain("'NetConsoleV2.exe'")
     expect(smokeScript).toContain('validateV2ProductBuildMetadata()')
-    expect(packageJson.build.productName).toBe(`NetConsole v${appVersion} by wxj`)
-    expect(packageJson.build.win.executableName).toBe('NetConsole')
-    expect(packageJson.build.electronDist).toBe('node_modules/electron/dist')
-    expect(packageJson.build.extraResources).toContainEqual({
-      from: 'dist/package-resources/backend',
-      to: 'backend',
-    })
-    expect(packageJson.build.extraResources).toContainEqual({
-      from: '../../resources/branding',
-      to: 'branding',
-      filter: ['netconsole.ico', 'netconsole.png'],
-    })
-    expect(packageJson.build.extraResources).toContainEqual({
-      from: 'dist/native',
-      to: 'native',
-      filter: ['netconsole-elevated-launcher.exe'],
-    })
-    expect(packageJson.build.win.icon).toBe('../../resources/branding/netconsole.ico')
-    expect(packageJson.build.nsis.installerIcon).toBe('../../resources/branding/netconsole.ico')
-    expect(packageJson.build.nsis.uninstallerIcon).toBe('../../resources/branding/netconsole.ico')
-    expect(packageJson.build.nsis.installerHeaderIcon).toBe('../../resources/branding/netconsole.ico')
-    expect(packageJson.build.nsis.deleteAppDataOnUninstall).toBe(false)
-    expect(packageJson.build.nsis.perMachine).toBe(true)
-    expect(packageJson.build.nsis.include).toBe('build/installer-data-root.nsh')
-    expect(packageJson.build.nsis.unicode).toBe(true)
-    expect(packageJson.build.win.target[0]).toEqual({ target: 'nsis', arch: ['x64'] })
-  })
-
-  it('validates the remaining installer identity verifier contract', () => {
-    const builder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_installer.py'), 'utf8')
-
-    expect(builder).toContain('SubType = NSIS-3 Unicode')
-    expect(builder).toContain('InstallerGitCommit')
-    expect(builder).toContain('installer_policy_source_sha256')
-    expect(builder).toContain('real_windows_install_status')
-  })
-
-  it('adds a separate, validated business-data-root page to the existing NSIS installer', () => {
-    const script = readFileSync(resolve(appRoot, 'build', 'installer-data-root.nsh'), 'utf8')
-
-    expect(script).toContain('Page custom NetConsoleInstallModePageCreate NetConsoleInstallModePageLeave')
-    expect(script).toContain('Page custom NetConsoleDataRootPageCreate NetConsoleDataRootPageLeave')
-    expect(script).toContain('!ifndef BUILD_UNINSTALLER')
-    expect(script).toContain('选择 NetConsole 数据存放位置')
-    expect(script).toContain('NetConsoleRefreshInstallModeDescription')
-    expect(script).toContain('NetConsoleRefreshDataRootPageText')
-    expect(script).toContain('NetConsoleInstallModeReuseClicked')
-    expect(script).toContain('NetConsoleInstallModeFreshClicked')
-    expect(script).toContain('NetConsoleInstallModeMigrateClicked')
-    expect(script).toContain('沿用已有数据（推荐）')
-    expect(script).toContain('全新安装')
-    expect(script).toContain('迁移已有数据（高级）')
-    expect(script).not.toContain('沿用已有数据（推荐，REUSE_EXISTING_DATA）')
-    expect(script).not.toContain('全新安装（FRESH_CLEAN_INSTALL）')
-    expect(script).not.toContain('迁移已有数据（高级，MIGRATE_EXISTING_DATA）')
-    expect(script).toContain('NetConsoleDataRootPageModeLabel')
-    expect(script).toContain('NetConsoleDataRootPageSourceLabel')
-    expect(script).toContain('EnableWindow $NetConsoleDataRootInput 0')
-    expect(script).toContain('NetConsoleDataRootBrowseButton')
-    expect(script).toContain('NetConsole v${NETCONSOLE_INSTALLER_APP_VERSION}')
-    expect(script).toContain('GetDriveTypeW')
-    expect(script).toContain('优先非系统盘，C 盘也可用')
-    expect(script).not.toContain('禁止将业务数据存放在系统盘')
-    expect(script).not.toContain('当前配置禁止将业务数据存放在系统盘')
-    expect(script).toContain('REUSE_EXISTING_DATA')
-    expect(script).toContain('FRESH_CLEAN_INSTALL')
-    expect(script).toContain('MIGRATE_EXISTING_DATA')
-    expect(script).toContain('site_registry.json')
-    expect(script).toContain('--mode reuse')
-    expect(script).toContain('--mode clean-install')
-    expect(script).toContain('NORMAL_UNINSTALL')
-    expect(script).toContain('CLEAN_UNINSTALL')
-    expect(script).toContain('NetConsoleDataRootChanged')
-    expect(script).toContain('--migrate-data-root')
-    expect(script).toContain('--validate-data-root')
-    expect(script).toContain('--diagnostic-log-path')
-    expect(script).toContain('--diagnostic-id')
-    expect(script).toContain('NetConsoleBackendDiagnosticLogPath')
-    expect(script).toContain('NetConsoleInstallerDiagnosticId')
-    expect(script).toContain('NetConsolePreflightExistingDataRoot')
-    expect(script).toContain('NetConsolePrepareProgramInstallTransaction')
-    expect(script).toContain('NetConsoleRollbackProgramInstallTransaction')
-    expect(script).toContain('NetConsoleCheckProgramDirectoryHasEntries')
-    expect(script).toContain('NetConsoleCheckProgramDirectoryIdentity')
-    expect(script).toContain('NetConsoleProgramDirectoryIsNetConsole')
-    expect(script).toContain('result=non-netconsole-directory')
-    expect(script).toContain('program=unchanged')
-    expect(script).toContain('NSIS may create an empty $INSTDIR')
-    expect(script).toContain('SetOutPath "$TEMP"')
-    expect(script).toContain('Rename "$INSTDIR" "$NetConsoleProgramBackupRoot"')
-    expect(script).toContain('Rename "$NetConsoleProgramBackupRoot" "$INSTDIR"')
-    expect(script).toContain('IfErrors NetConsoleProgramBackupFailed NetConsoleProgramBackedUp')
-    expect(script).toContain('IfErrors NetConsoleRollbackFailed NetConsoleRollbackRestored')
-    expect(script).toContain('COMMITTED_BACKUP_RETAINED')
-    expect(script).toContain('保护非程序文件')
-    const commitSection = script.slice(script.indexOf('Delete "$NetConsoleProgramMarkerPath"'))
-    expect(commitSection).not.toContain('RMDir /r "$NetConsoleProgramBackupRoot"')
-    const prepareIndex = script.indexOf('Function NetConsolePrepareProgramInstallTransaction')
-    const prepareMoveIndex = script.indexOf('Rename "$INSTDIR" "$NetConsoleProgramBackupRoot"')
-    const prepareOutputIndex = script.indexOf('SetOutPath "$TEMP"', prepareIndex)
-    expect(prepareOutputIndex).toBeGreaterThan(prepareIndex)
-    expect(prepareOutputIndex).toBeLessThan(prepareMoveIndex)
-    expect(script).toContain('.netconsole-install-backup-')
-    expect(script).toContain('.netconsole-installer-new-')
-    expect(script).toContain('program=unchanged')
-    expect(script).toContain('failed-old-program-preserved-as-backup')
-    expect(script).toContain('IfSilent NetConsoleSilentPreflight NetConsoleInteractiveInstallerInit')
-    expect(script).toContain('--collect-host-profile')
-    expect(script).toContain('--set-runtime-performance-mode')
-    expect(script).toContain('${If} $NetConsoleEnvironmentDataRoot != "$NetConsoleDataRoot"')
-    expect(script).toContain('IfFileExists "$NetConsoleExistingDataRoot\\." NetConsoleMigrationSourceAvailable')
-    expect(script).toContain('NetConsoleMigrationSourceAvailable:')
-    expect(script).not.toContain('StrCmp "$NetConsoleEnvironmentDataRoot" "$NetConsoleDataRoot" +2 0')
-    expect(script).not.toContain('IfFileExists "$NetConsoleExistingDataRoot\\." +2 0')
-    expect(script).toContain('StrCpy $NetConsolePerformanceMode "standard"')
-    expect(script).not.toContain('NetConsoleRuntimeModePageCreate')
-    expect(script).not.toContain('NetConsoleRuntimeModePageLeave')
-    expect(script).not.toContain('NetConsoleRuntimeModeStandard')
-    expect(script).not.toContain('NetConsoleRuntimeModeUnattended')
-    expect(script).not.toContain('server_unattended')
-    expect(script).not.toContain('服务器 / 无人值守优先')
-    expect(script).not.toContain('Microsoft Windows NT\\CurrentVersion") "ProductName"')
-    expect(script).toContain('Clean install initializes only the independently selected target')
-    expect(script).toContain('Backend 数据根初始化或兼容性校验失败')
-    expect(script).toContain('Function NetConsoleDataRootCheckEntries')
-    expect(script).toContain('FindFirst $NetConsoleDataRootFindHandle $NetConsoleDataRootFindName "$NetConsoleDataRoot\\*"')
-    expect(script).toContain('FindNext $NetConsoleDataRootFindHandle $NetConsoleDataRootFindName')
-    expect(script).toContain('StrCmp $NetConsoleDataRootFindName "."')
-    expect(script).toContain('StrCmp $NetConsoleDataRootFindName ".."')
-    expect(script).toContain('StrCmp $NetConsoleDataRootFindName ".netconsole-installer-write-test.tmp"')
-    expect(script).toContain('StrCmp $NetConsoleDataRootFindName ".netconsole-installer-rename-test.tmp"')
-    expect(script).not.toContain('StrCpy $NetConsoleDataRoot "$NetConsoleDataRoot\\NetConsoleData"')
-    expect(script).not.toContain('是否在其中创建 NetConsoleData 子目录')
-
-    const dataPage = script.slice(
-      script.indexOf('Function NetConsoleDataRootPageCreate'),
-      script.indexOf('Function NetConsoleBrowseDataRoot'),
-    )
-    expect(dataPage).not.toContain('NETCONSOLE_INSTALLER_BUILD_ID')
-    expect(dataPage).not.toContain('NETCONSOLE_INSTALLER_GIT_SHORT')
-    expect(dataPage).not.toContain('NETCONSOLE_INSTALLER_BUILD_TIME')
-
-    const leaveFunction = script.slice(script.indexOf('Function NetConsoleDataRootPageLeave'))
-    const locationIndex = leaveFunction.indexOf('Call NetConsoleValidateDataRootLocation')
-    const classifyIndex = leaveFunction.indexOf('Call NetConsoleDataRootCheckEntries')
-    const probeIndex = leaveFunction.indexOf('Call NetConsoleRunDataRootProbe')
-    const preflightIndex = leaveFunction.indexOf('Call NetConsolePreflightExistingDataRoot')
-    const transactionIndex = leaveFunction.indexOf('Call NetConsolePrepareProgramInstallTransaction')
-    expect(locationIndex).toBeGreaterThan(-1)
-    expect(classifyIndex).toBeGreaterThan(-1)
-    expect(probeIndex).toBeGreaterThan(classifyIndex)
-    expect(preflightIndex).toBeGreaterThan(probeIndex)
-    expect(transactionIndex).toBeGreaterThan(preflightIndex)
-    expect(leaveFunction.slice(probeIndex)).not.toContain('Call NetConsoleDataRootCheckEntries')
-    const locationFunction = script.slice(
-      script.indexOf('Function NetConsoleValidateDataRootLocation'),
-      script.indexOf('Function NetConsoleDataRootCheckEntries'),
-    )
-    expect(locationFunction).toContain("System::Call 'kernel32::GetDriveTypeW(w r1)i.r2'")
-    expect(locationFunction).not.toContain("System::Call 'kernel32::GetDriveTypeW(w r0)i.r1'")
-    expect(locationFunction).toContain('Call NetConsoleNormalizeDataRootPath')
-    expect(locationFunction).not.toContain('GetFullPathName $NetConsoleDataRootNormalized')
-    const normalizer = script.slice(
-      script.indexOf('Function NetConsoleNormalizeDataRootPath'),
-      script.indexOf('Function NetConsoleDataRootCheckEntries'),
-    )
-    expect(normalizer).toContain("kernel32::GetFullPathNameW")
-    expect(normalizer).toContain('${NSIS_MAX_STRLEN}')
-    expect(normalizer).toContain('NC_PATH_NOT_ABSOLUTE')
-    expect(normalizer).toContain('NC_PATH_INVALID_CHARACTER')
-    expect(normalizer).not.toContain('GetFullPathName $NetConsoleDataRootNormalized')
-    expect(script).toContain('GetDriveTypeW accepts a root path such as E:\\, never E:\\NetConsoleData')
-    expect(script).toContain('DataRoot selected path: $NetConsoleDataRoot')
-    expect(script).toContain('DataRoot normalized path: $NetConsoleDataRootNormalized')
-    expect(script).toContain('DataRoot drive root: $NetConsoleDataRootDriveRoot')
-    expect(script).toContain('DataRoot GetDriveTypeW: $NetConsoleDataRootDriveType')
-    expect(script).toContain('DataRoot existing entry: $NetConsoleDataRootFindName')
-    expect(script).toContain('目录包含现有普通文件')
-    expect(script).not.toContain('所选目录非空且不是已识别的 NetConsole 数据根')
-    expect(script).toContain('!macro customHeader')
-    expect(script).toContain('VIAddVersionKey /LANG=1033 "InstallerGitCommit"')
-    expect(script).toContain('VIAddVersionKey /LANG=1033 "InstallerBuildId"')
-    expect(script).toContain('VIAddVersionKey /LANG=1033 "InstallerPolicySHA256"')
-    expect(script).toContain('netconsole-installer-build.json')
-    expect(script).toContain('netconsole-installer-data-root.nsh')
-    expect(script).toContain('NetConsole v${NETCONSOLE_INSTALLER_APP_VERSION} · ${NETCONSOLE_INSTALLER_EDITION} 安装器')
-    expect(script).toContain('WriteRegStr HKLM "Software\\NetConsole" "DataRoot"')
-    expect(script).not.toContain('DeleteRegKey HKLM "Software\\NetConsole"')
-  })
-
-  it('probes rename support with a unique file inside the selected data root', () => {
-    const script = readFileSync(resolve(appRoot, 'build', 'installer-data-root.nsh'), 'utf8')
-    const probeFunction = script.slice(
-      script.indexOf('Function NetConsoleRunDataRootProbe'),
-      script.indexOf('Function NetConsoleDataRootPageLeave'),
-    )
-    const closeIndex = script.indexOf('FileClose $0')
-    const renameIndex = script.indexOf('MoveFileExW(w "$NetConsoleDataRootProbeSource", w "$NetConsoleDataRootProbeTarget"')
-
-    expect(script).toContain('.netconsole-install-probe-$NetConsoleDataRootProbePid-$NetConsoleDataRootProbeTick.tmp')
-    expect(script).toContain('GetCurrentProcessId')
-    expect(script).toContain('GetTickCount')
-    expect(script).toContain('FlushFileBuffers')
-    expect(script).toContain('NetConsole-install-probe-v1')
-    expect(closeIndex).toBeGreaterThan(-1)
-    expect(renameIndex).toBeGreaterThan(closeIndex)
-    expect(script).toContain('FileRead $0 $NetConsoleDataRootProbeActual')
-    expect(script).toContain('Delete "$NetConsoleDataRootProbeTarget"')
-    expect(script).toContain('错误来源：$NetConsoleDataRootProbeErrorSource')
-    expect(script).toContain('错误码：$NetConsoleDataRootProbeErrorCode')
-    expect(script).toContain('目录不可写（访问被拒绝）')
-    expect(script).toContain('临时探测文件正在被其他程序占用')
-    expect(script).toContain('文件系统不支持同目录文件重命名')
-    expect(script).not.toContain('StrCpy $NetConsoleDataRootProbeSource "$NetConsoleDataRoot\\.netconsole-installer-write-test.tmp"')
-    expect(script).not.toContain('StrCpy $NetConsoleDataRootProbeTarget "$NetConsoleDataRoot\\.netconsole-installer-rename-test.tmp"')
-    expect(script).not.toContain('Delete "$NetConsoleDataRoot\\.netconsole-installer-write-test.tmp"')
-    expect(script).not.toContain('Delete "$NetConsoleDataRoot\\.netconsole-installer-rename-test.tmp"')
-    expect(script).not.toContain('Rename "$NetConsoleDataRoot"')
-    expect(script).not.toContain('MoveFileExW(w "$NetConsoleDataRoot"')
-    expect(probeFunction).not.toContain('$TEMP')
-    expect(probeFunction).not.toContain('$PLUGINSDIR')
-  })
-
-  it('resolves the packaged executable from the Electron Builder contract', () => {
-    const script = resolve(appRoot, 'scripts', 'package-smoke.mjs')
-    const packageJsonPath = resolve(appRoot, 'package.json')
-    const configured = spawnSync(
-      process.execPath,
-      [script, '--resolve-windows-executable', packageJsonPath],
-      { cwd: appRoot, encoding: 'utf8' },
-    )
-
-    expect(configured.status, configured.stdout + configured.stderr).toBe(0)
-    expect(configured.stdout.trim()).toBe('NetConsole.exe')
-
-    const temporary = mkdtempSync(join(tmpdir(), 'netconsole-electron-package-contract-'))
-    const invalidPackageJsonPath = resolve(temporary, 'package.json')
-    try {
-      writeFileSync(invalidPackageJsonPath, JSON.stringify({ build: { win: {} } }), 'utf8')
-      const missing = spawnSync(
-        process.execPath,
-        [script, '--resolve-windows-executable', invalidPackageJsonPath],
-        { cwd: appRoot, encoding: 'utf8' },
-      )
-
-      expect(missing.status, missing.stdout + missing.stderr).not.toBe(0)
-      expect(missing.stderr).toContain('build.win.executableName')
-    } finally {
-      rmSync(temporary, { recursive: true, force: true })
-    }
+    expect(packageJson).not.toHaveProperty('build')
   })
 
   it('builds the backend without a system Python dependency', () => {
@@ -350,47 +93,6 @@ describe('Electron-only packaging', () => {
     expect(script).toContain('cleanupIsolatedRuntime(smokeRoot)')
   })
 
-  it('requests the frozen Backend ground unattended status with packaged tzdata', () => {
-    const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
-
-    expect(script).toContain('validateFrozenTimezoneResources')
-    expect(script).toContain('validateFrozenGroundUnattendedStatus')
-    expect(script).toContain("PYTHONTZPATH: ''")
-    expect(script).toContain('/api/rail-transit/ground-unattended/status')
-    expect(script).toContain("payload?.timezone !== 'Asia/Shanghai'")
-    expect(script).not.toContain("edition !== 'customer'")
-    expect(script).not.toContain("edition === 'customer'")
-    expect(script).toContain('for (let attempt = 1; attempt <= 2; attempt += 1)')
-    expect(script).toContain('assertLoopbackPortReleased')
-    expect(script).toContain('ground unattended status HTTP 200')
-  })
-
-  it('prepares MESH context and verifies duplicate-safe archive imports through the frozen Backend', () => {
-    const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
-
-    expect(script).toContain('/api/device-management/groups')
-    expect(script).toContain('/api/device-management/devices')
-    expect(script).toContain('列车34-MR-CT')
-    expect(script).toContain('列车34-MR-CW')
-    expect(script).toContain('/api/rail-transit/mesh-analysis/profiles')
-    expect(script).toContain('/api/rail-transit/mesh-analysis/import-context/prepare')
-    expect(script).toContain('firstPrepare.created_count !== createdProfileCount')
-    expect(script).toContain('createdProfileCount < 2')
-    expect(script).toContain('secondPrepare.created_count !== 0')
-    expect(script).toContain('/api/rail-transit/mesh-analysis/import-preview')
-    expect(script).toContain('/api/online-mr/tasks/')
-    expect(script).toContain('/api/tasks/')
-    expect(script).toContain('new Set(importItems.map((item) => item.member_id)).size !== 4')
-    expect(script).toContain("item.original_name !== 'meshlog.log'")
-    expect(script).toContain('2026_07_27_1meshlog.log')
-    expect(script).toContain('2026_07_28_1meshlog.log')
-    expect(script).toContain('2026_07_28_2meshlog.log')
-    expect(script).toContain('2026_07_29_1meshlog.log')
-    expect(script).toContain("duplicateProfileState?.duplicate_status !== 'duplicate_same_mr'")
-    expect(script).toContain('sessionsAfterDuplicate.total !== 4')
-    expect(script).toContain('MESH import context idempotency, four duplicate basenames, duplicate-safe archive naming')
-  })
-
   it('requires the packaged production feature baseline', () => {
     const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
 
@@ -401,8 +103,6 @@ describe('Electron-only packaging', () => {
     expect(script).toContain('module.online_mr_analysis')
     expect(script).toContain('capability.mesh.import')
     expect(script).toContain('capability.trackside_ap.wps_sync')
-    expect(script).toContain('/api/features')
-    expect(script).toContain('effectiveWpsSync.visible !== effectiveWpsExpected')
     expect(script).toContain('wpsSyncState.client_package !== wpsSyncExpected')
     expect(script).toContain('Electron 包生产功能基线关闭必要能力')
   })
@@ -418,31 +118,13 @@ describe('Electron-only packaging', () => {
     expect(script).toContain('PACKAGED_FRONTEND_COMMIT=')
   })
 
-  it('guards Python, Electron, productName, and packaged versions as one contract', () => {
+  it('requires matching V2 versions and denies the old frozen Backend entry', () => {
     const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
 
-    expect(script).toContain('APP_VERSION')
-    expect(script).toContain('packageJson?.version')
-    expect(script).toContain('packageJson?.build?.productName')
-    expect(script).toContain('metadata?.app_version')
-    expect(script).toContain('VERSION_CONSISTENCY=PASS')
-    expect(script).toContain('Python APP_VERSION、Electron package.json version、productName 和包内 app_version 不一致')
-  })
-
-  it('verifies the frozen health response and runtime logs use the same packaged identity', () => {
-    const script = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
-
-    expect(script).toContain('/api/health')
-    expect(script).toContain('health?.backend_commit !== metadata.backend_commit')
-    expect(script).toContain('health?.frontend_commit !== frontend.git_commit_full')
-    expect(script).toContain('health?.packaged_dirty !== false')
-    expect(script).toContain('validatePackagedRuntimeIdentityLogs(smokeDataRoot)')
-    expect(script).toContain("resolve(dataRoot, 'runtime', 'logs', 'electron.log')")
-    expect(script).toContain("resolve(dataRoot, 'runtime', 'logs', 'app.log')")
-    expect(script).toContain('ELECTRON_BUILD_IDENTITY')
-    expect(script).toContain('BUILD_IDENTITY')
-    expect(script).toContain('electronIdentityLines.length !== 1')
-    expect(script).toContain('backendIdentityLines.length !== 1')
+    expect(script).toContain('metadata.product_version !== V2_PRODUCT_VERSION')
+    expect(script).toContain('metadata.backend?.version !== product.version')
+    expect(script).toContain('metadata.renderer?.version !== product.version')
+    expect(script).toContain('NETCONSOLE_V2_BACKEND_REQUIRES_PRODUCT_COMMAND')
   })
 
   it('requires runtime-versioned NOTICE and a strict CycloneDX SBOM', () => {

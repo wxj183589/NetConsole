@@ -23,7 +23,6 @@ def test_release_version_matches_desktop_metadata() -> None:
 
     assert APP_VERSION == "v1.5.29"
     assert package["version"] == APP_VERSION.removeprefix("v")
-    assert package["build"]["productName"] == f"NetConsole {APP_VERSION} by wxj"
     assert f"<title>NetConsole {APP_VERSION} by wxj</title>" in renderer
 
 
