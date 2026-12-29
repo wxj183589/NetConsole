@@ -13,7 +13,7 @@ from threading import BoundedSemaphore, Event, Lock, Semaphore, Thread
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import decode_id
-from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
+from netconsole.services.job_center.process_budget import ProcessBudget, ProcessBudgetExceeded
 
 
 class IntegerManagedTask(str, Enum):

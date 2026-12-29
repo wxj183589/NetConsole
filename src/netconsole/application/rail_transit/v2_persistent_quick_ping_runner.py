@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
     ClaimedQuickPingDispatch, _claim_dispatch_under_held_pins,
 )
-from netconsole.services.job_center.local_process_adapter import ProcessBudgetExceeded
+from netconsole.services.job_center.process_budget import ProcessBudgetExceeded
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RUN_SECONDS = 5.0

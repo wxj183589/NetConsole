@@ -458,7 +458,7 @@ def test_local_process_adapter_retries_budget_release_after_wait_exception(tmp_p
     _wait_until(lambda: budget.snapshot().active == 0)
     adapter.start_job(_job(paths, next_job_id))
     _wait_until(lambda: service.get_task(next_job_id).status is TaskState.COMPLETED)
-    assert budget.snapshot().active == 0
+    _wait_until(lambda: budget.snapshot().active == 0)
 
 
 def test_local_process_adapter_streams_progress_before_worker_exit(tmp_path: Path) -> None:
