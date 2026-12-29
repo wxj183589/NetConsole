@@ -1,6 +1,7 @@
 from contextlib import closing,contextmanager
 from io import StringIO
 import json
+from shutil import copyfile
 
 import pytest
 from threading import Event
@@ -11,12 +12,90 @@ from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 
 from netconsole.application.rail_transit import v2_config_snapshot_capture as capture
 from netconsole.backend import v2_product_runtime_config_snapshot as owner_module
+from netconsole.backend import v2_product_runtime_config_snapshot_recovery as recovery
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_config_snapshot_capture import _RUNNING,_SAVED
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
+
+
+@pytest.mark.parametrize("operation", ("CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"))
+def test_config_read_address_correction_rejects_stale_target_without_binding(admitted, monkeypatch, tmp_path, operation):
+    from netconsole.backend import v2_product_local_source as local_source
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
+
+    runtime = admitted.owner
+    device, address = admitted.device, 1
+
+    def register_anchor(site):
+        anchor = site.save_device("Source anchor", kind="switch", org_id=admitted.line, primary_address="192.0.2.2")
+        with closing(site._open("static")) as db:
+            anchor_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (anchor,)).fetchone()
+        return anchor, anchor_address
+
+    with runtime.metadata_writer().open(runtime=runtime) as writer:
+        anchor = writer.mutate(register_anchor)
+    for module in (local_source, admission):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
+    monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
+    runtime.register_local_source(*anchor)
+    assert runtime.preview_target(device, address).address == "192.0.2.1"
+    if operation == "DEVICE_DIAGNOSTIC":
+        from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
+
+        site = admitted.site
+        backup = tmp_path / "diagnostic-schema-backup"
+        backup.mkdir()
+        for name in ("tasks.sqlite3", "history.sqlite3", "dynamic.sqlite3"):
+            copyfile(site.directory / name, backup / name)
+        upgrade_stopped_config_schema(
+            _ReadOnlySite(site.directory, site.site_id, Event()), backup_root=backup,
+            recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+        )
+
+    def correct_address(ip):
+        source = f"名称\t类型\t主地址\t备用地址\nbefore\tswitch\t{ip}\t\n"
+        destination = (admitted.line, "line", "line", None)
+        with runtime.hold_site() as (site, _, __):
+            preview = preview_device_import(site, source, destination, "DEVICE_NAME", "UPDATE_ONLY")
+        assert not preview["errors"]
+        with runtime.metadata_writer().open(runtime=runtime) as writer:
+            writer.mutate(lambda site: create_device_import(
+                site, source, destination, preview["preview_digest"], "DEVICE_NAME", "UPDATE_ONLY",
+            ))
+
+    def stored_evidence():
+        directory = admitted.site.directory
+        indexes = tuple((directory / f"{name}.sqlite3").read_bytes() for name in ("tasks", "history", "dynamic"))
+        return indexes, tuple(sorted((directory / "raw").rglob("*")))
+
+    original_evidence = stored_evidence()
+    allocate = runtime.allocate_target
+
+    def correct_before_binding(*args, **kwargs):
+        correct_address("192.0.2.4")
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(owner_module, "_open_direct", lambda *_a, **_kw: pytest.fail("stale request opened SSH"))
+    budget = ResourceBudget()
+    coordinator = owner_module.ProductRuntimeConfigSnapshotCoordinator(
+        runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "allocate_target", correct_before_binding)
+        with pytest.raises(PermissionError, match="target.*(differs|changed)"):
+            coordinator.prepare(device, address, "b" * 32)
+
+    assert runtime.preview_target(device, address).address == "192.0.2.4"
+    with runtime.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT 1 FROM source_device_bindings WHERE device_id=?", (device,)).fetchone() is None
+    assert stored_evidence() == original_evidence
+    correct_address("192.0.2.5")
+    assert runtime.preview_target(device, address).address == "192.0.2.5"
 
 
 def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_scope(monkeypatch,tmp_path):
