@@ -20,7 +20,7 @@ from netconsole.backend.v2_product_site_create import _canonical,_write_verified
 from netconsole.backend.v2_product_native_launch_prepare import stage_fixed_product_native_launch
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory,pin_persistent_windows_root
+from netconsole.storage.v2_persistent_bootstrap import _V2_MARKER,pin_selected_windows_directory,pin_persistent_windows_root
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile,read_fixed_catalog_selection,read_approved_catalog_receipt
 from netconsole.storage.v2_operator_evidence_profile import _create_native_directory
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
@@ -33,6 +33,19 @@ def _absent(path):
     except FileNotFoundError:
         return
     raise FileExistsError("existing or incomplete first-run path; do not overwrite")
+
+
+def _create_catalog_runtime(authority):
+    directory=authority.canonical_root/"catalog-runtime"
+    try:
+        _create_native_directory(directory,authority.acl._owner)
+    except FileExistsError:
+        # Another startup can create the same protected child first.
+        pass
+    with _protected_profile(directory) as runtime:
+        if (runtime.canonical_root!=directory or runtime.volume_id!=authority.volume_id
+                or runtime.file_id==authority.file_id):
+            raise PermissionError("Catalog runtime directory identity differs")
 
 
 def _line(control):
@@ -141,6 +154,7 @@ def _construct_first(operator,offer,raw,op_parent,data_parent,target):
             "kind":"netconsole-v2-site-create-highwater","schema":1,
             "root_volume_id":result.root_volume_id,"root_file_id":result.root_file_id,
             "last_site_id":encode_id(site_id)}),forbidden)
+        _create_catalog_runtime(authority)
         # The user explicitly confirmed creating and opening this first new
         # product. Only the ordinary single native launch ticket is staged.
         stage_fixed_product_native_launch(operator,review=lambda *_:None,confirm=lambda:True)
@@ -148,12 +162,14 @@ def _construct_first(operator,offer,raw,op_parent,data_parent,target):
                         existing=(pending_id,_canonical(scope)))
 
 
-def verify_first_run_completion(operator,receipt):
-    """An independently present incomplete first run never admits normal product."""
+@contextmanager
+def _verified_first_run_completion(operator,receipt):
     from netconsole.backend.v2_product_site_create import _read_optional
     pending_path=operator/"first-run-pending.json"
     try: pending_path.lstat()
-    except FileNotFoundError: return  # Existing pre-first-run enrollments.
+    except FileNotFoundError:
+        yield None  # Existing pre-first-run enrollments.
+        return
     with _protected_profile(operator) as authority:
         pending=_read_optional(authority,pending_path)
         if pending is None:
@@ -167,6 +183,33 @@ def verify_first_run_completion(operator,receipt):
             or value["source_snapshot_sha256"] is None and (receipt.site_id!=1 or value["devices"]!=0 or value["organizations"]!=1)
             or _canonical(value)!=pending[1]):
             raise PermissionError("first-run completion was not confirmed; preserve existing evidence")
+        yield authority
+
+
+def verify_first_run_completion(operator,receipt):
+    """An independently present incomplete first run never admits normal product."""
+    with _verified_first_run_completion(operator,receipt):
+        pass
+
+
+def provision_committed_first_run_runtime(operator,receipt) -> bool:
+    """Supply a missing Chromium profile and report confirmed first-run authority."""
+    from netconsole.backend.v2_product_site_create import _read_optional
+    with _verified_first_run_completion(operator,receipt) as authority:
+        if authority is None:
+            return False
+        try:
+            (operator/"catalog-runtime").lstat()
+        except FileNotFoundError:
+            with pin_persistent_windows_root(receipt.root) as root:
+                if (root.canonical_root!=receipt.root
+                        or (root.volume_id,root.file_id)!=(receipt.root_volume_id,receipt.root_file_id)):
+                    raise PermissionError("Catalog runtime recovery requires the enrolled DATA root identity")
+                ready=_read_optional(root,receipt.root/_V2_MARKER)
+                if ready is None or sha256(ready[1]).hexdigest()!=receipt.ready_marker_sha256:
+                    raise PermissionError("Catalog runtime recovery requires the enrolled READY DATA root")
+                _create_catalog_runtime(authority)
+        return True
 
 
 def serve_first_run(control,output,*,operator):

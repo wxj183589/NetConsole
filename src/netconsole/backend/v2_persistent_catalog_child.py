@@ -1107,6 +1107,7 @@ def serve_from_parent(
     syslog_reporter_role_schema_upgrade_available = False
     vehicle_quality_export_schema_upgrade_available = False
     copy_reader_scope = None
+    product_runtime_directory = ExitStack()
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -1155,6 +1156,10 @@ def serve_from_parent(
                 read_control=_read_control, event=_event,
                 mount_renderer=lambda app: _mount_fixed_renderer(app, bundled_root=bundled_renderer_root),
             )
+        token = request["session_token"]
+        valid_native_session = (type(token) is str and 32 <= len(token) <= 256
+                                and re.fullmatch("[A-Za-z0-9_-]+", token) is not None)
+        first_run_receipt = None
         site_choices: list[str] = []
         if is_fixed:
             operator = _path(request["operator_directory"])
@@ -1165,8 +1170,7 @@ def serve_from_parent(
                 additive=selection.additive,
             )
             if product_approval_provider is not None and not selection.additive:
-                from netconsole.backend.v2_product_first_run import verify_first_run_completion
-                verify_first_run_completion(operator,receipt)
+                first_run_receipt = receipt
             if selection.additive:
                 additive_runtime_selection = selection
             roster = {}
@@ -1219,6 +1223,19 @@ def serve_from_parent(
         from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
 
         enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
+        hold_product_runtime = False
+        if first_run_receipt is not None:
+            from netconsole.backend.v2_product_first_run import (
+                provision_committed_first_run_runtime, verify_first_run_completion,
+            )
+            if valid_native_session:
+                hold_product_runtime = provision_committed_first_run_runtime(operator, first_run_receipt)
+            else:
+                verify_first_run_completion(operator, first_run_receipt)
+        if hold_product_runtime:
+            from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+
+            product_runtime_directory.enter_context(pin_operator_private_windows_profile(operator / "catalog-runtime"))
         host_approval: CatalogHostApproval | None = None
         if host_approval_supplier is not None and site_id == selection.site_id:
             host_approval = host_approval_supplier.supply(selection)
@@ -1230,13 +1247,8 @@ def serve_from_parent(
             renewed_identity = False
             # Do not spend one-use launch authority on a malformed parent
             # session. The ordinary owner still enforces its session contract.
-            token = request["session_token"]
-            approved_launch = (
-                consume_product_native_launch(selection, receipt)
-                if type(token) is str and 32 <= len(token) <= 256
-                and re.fullmatch("[A-Za-z0-9_-]+", token) else None
-            )
-            if approved_launch is None and is_fixed and type(token) is str and 32 <= len(token) <= 256 and re.fullmatch("[A-Za-z0-9_-]+", token):
+            approved_launch = consume_product_native_launch(selection, receipt) if valid_native_session else None
+            if approved_launch is None and is_fixed and valid_native_session:
                 # Explicit normal Product startup of the already protected
                 # fixed site can renew only session identity. It does not
                 # inherit or create collection authorization. A pending/failed
@@ -1409,10 +1421,9 @@ def serve_from_parent(
             from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
             from netconsole.backend.v2_product_launch_rotation import stage_first_additive_runtime_launch
 
-            token = request["session_token"]
             anchor_options = ({"verified_primary_anchor": verified_primary_anchor}
                               if verified_primary_anchor is not None else {})
-            if type(token) is str and 32 <= len(token) <= 256 and re.fullmatch("[A-Za-z0-9_-]+", token):
+            if valid_native_session:
                 try:
                     launch = consume_product_native_launch(additive_runtime_selection, receipt)
                     if launch is None:
@@ -1638,9 +1649,10 @@ def serve_from_parent(
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     pass
             if is_fixed:
-                from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+                if not hold_product_runtime:
+                    from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
-                held.enter_context(pin_operator_private_windows_profile(_path(request["operator_directory"]) / "catalog-runtime"))
+                    held.enter_context(pin_operator_private_windows_profile(operator / "catalog-runtime"))
                 if bundled_renderer_root is None:
                     _mount_fixed_renderer(app)
                 else:
@@ -2240,6 +2252,7 @@ def serve_from_parent(
             runtime_terminal.request_shutdown()
         for owner in runtime_finite_owners.values():
             owner.request_shutdown()
+        product_runtime_directory.close()
 
 
 def main() -> int:
