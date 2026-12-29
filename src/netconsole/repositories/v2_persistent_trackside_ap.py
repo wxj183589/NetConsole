@@ -335,9 +335,11 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
     ips = sorted({row[2] for row in page_addresses})
     owners = defaultdict(set)
     if ips:
+        # A retired identity still owns evidence collected at its former address.
+        # LLDP verifies the reporting switch but cannot prove which device used a shared IP.
         for ip, device in _bounded(static.execute(
             f"""SELECT DISTINCT a.address,d.device_id FROM management_addresses a JOIN devices d USING(device_id)
-                WHERE d.retired=0 AND a.address IN ({_placeholders(ips)}) LIMIT ?""",
+                WHERE a.address IN ({_placeholders(ips)}) LIMIT ?""",
             (*ips, _MAX_EVIDENCE + 1),
         ), _MAX_EVIDENCE):
             owners[ip].add(device)
