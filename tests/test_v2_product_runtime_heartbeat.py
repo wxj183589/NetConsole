@@ -29,25 +29,27 @@ from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog,
 
 def test_heartbeat_parked_native_release_does_not_wait_for_task_readback():
     released = []
-    batch = ProductHeartbeatBatch.__new__(ProductHeartbeatBatch)
-    batch._runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=9))
-    batch._scheduler = SimpleNamespace(
-        owns_parked_device=lambda key, owner: True,
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=9))
+    scheduler = SimpleNamespace(
         release_parked_device=lambda key, owner: released.append((key, owner)) or True,
     )
-    batch._owners = {}
-    batch._drained_runs = set()
-    batch._lock = __import__("threading").Lock()
+    batch = ProductHeartbeatBatch(runtime, scheduler, lambda: True)
     batch._record = lambda row, owner: False
-    batch._update = lambda row, **values: row.update(values)
     owner = object()
-    row = {"run_id": 17, "reason": "NATIVE_EXIT_UNCONFIRMED"}
+    row = {"run_id": "17", "reason": "NATIVE_EXIT_UNCONFIRMED"}
     batch._owners[(4, 5)] = (owner, row)
-    assert batch._finish_parked((4, 5), owner, row) is True
+    assert batch._finish_parked((4, 5), owner, row) is False
     assert released == [("9:4", owner)]
-    assert batch._owners == {}
+    assert batch._owners == {(4, 5): (owner, row)}
+    assert not batch._drained_runs
+    assert row == {"run_id": "17", "reason": "TASK_READBACK_UNCONFIRMED", "state": "DRAIN_UNCONFIRMED"}
+    assert batch.shutdown_drained() is False
+    batch._record = lambda row, owner: True
+    assert batch.shutdown_drained() is True
+    assert released == [("9:4", owner)]
+    assert not batch._owners
     assert batch._drained_runs == {17}
-    assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
+    assert row["reason"] is None
 
 
 def test_quick_ping_stop_cannot_be_lost_before_scheduled_launch(monkeypatch, tmp_path, enrolled):  # noqa: F811
