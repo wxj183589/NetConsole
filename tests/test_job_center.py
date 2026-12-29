@@ -128,6 +128,16 @@ def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
         )
 
 
+def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
+    from netconsole.services.job_center.handlers import legacy_tasks
+
+    assert "file_management_navigation_refresh" not in set(registered_task_types())
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="file_management_navigation_refresh", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

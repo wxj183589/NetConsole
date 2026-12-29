@@ -111,8 +111,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _online_mr_mark_stale_sessions(params, progress_callback, should_cancel)
     if job.task_type == "mesh_mr_profiles_refresh":
         return _mesh_mr_profiles_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "file_management_navigation_refresh":
-        return _file_management_navigation_refresh(params, progress_callback, should_cancel)
     if job.task_type == "device_mutation":
         return _device_mutation(params, progress_callback, should_cancel)
     if job.task_type == "device_lookup":
@@ -1647,31 +1645,6 @@ def _mesh_mr_profiles_refresh(params: dict[str, Any], progress: ProgressCallback
     else:
         profiles = MeshCatalogRepository(paths.mesh_catalog_path(site_name)).list_profiles()
     return {"profiles": [dataclass_to_json_dict(profile) for profile in profiles]}
-
-
-def _file_management_navigation_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.device_group_service import group_filter_to_repository_value
-    from netconsole.services.device_scope import filter_current_debug_devices
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    site_name = str(params.get("site_name") or "")
-    groups = DeviceGroupRepository(database, site_name).list()
-    repository = DeviceRepository(database)
-    try:
-        devices = repository.list(
-            search=str(params.get("search") or "").strip() or None,
-            group_filter=group_filter_to_repository_value(params.get("group_filter")),
-        )
-    except TypeError:
-        devices = repository.list()
-    devices = filter_current_debug_devices(devices)
-    return {
-        "groups": [{"id": group.id, "name": group.name} for group in groups],
-        "devices": [device.to_record() for device in devices],
-    }
 
 
 def _device_mutation(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
