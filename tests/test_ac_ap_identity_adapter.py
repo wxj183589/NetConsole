@@ -382,6 +382,39 @@ def test_refresh_job_uses_native_repository_reader_and_identity_shadow(monkeypat
     assert result["identity_shadow"]["matched"] == 1
 
 
+def test_station_overview_save_uses_native_repository_writer(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    calls: list[tuple[str, str, object]] = []
+
+    def fake_remark(_repository, station, value):
+        calls.append(("remark", station, value))
+
+    def fake_capacity(_repository, station, value):
+        calls.append(("capacity", station, value))
+
+    monkeypatch.setattr(AcRepository, "upsert_station_ap_remark", fake_remark)
+    monkeypatch.setattr(AcRepository, "upsert_station_ap_capacity", fake_capacity)
+
+    remark = ac_jobs.ac_station_overview_value_save(
+        make_context(
+            tmp_path,
+            "ac_station_overview_value_save",
+            {"db_path": str(repository.database.path), "station": "S1", "kind": "remark", "value": "ok"},
+        )
+    )
+    capacity = ac_jobs.ac_station_overview_value_save(
+        make_context(
+            tmp_path,
+            "ac_station_overview_value_save",
+            {"db_path": str(repository.database.path), "station": "S1", "kind": "capacity", "value": "12"},
+        )
+    )
+
+    assert remark == {"station": "S1", "kind": "remark"}
+    assert capacity == {"station": "S1", "kind": "capacity"}
+    assert calls == [("remark", "S1", "ok"), ("capacity", "S1", 12)]
+
+
 def test_ac_identity_adapter_has_no_ui_database_or_repository_dependency():
     path = Path(__file__).parents[1] / "src" / "netconsole" / "services" / "ac" / "ac_identity_adapter.py"
     text = path.read_text(encoding="utf-8")
