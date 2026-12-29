@@ -22,7 +22,8 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories import v2_product_export_tasks as tasks
 from netconsole.services.export.export_job import ExportCancelled, ExportJob
-from netconsole.services.job_center.local_process_adapter import _windows_process_tree_factory, default_process_budget
+from netconsole.services.job_center.process_budget import default_process_budget
+from netconsole.services.job_center.windows_process_tree import windows_process_tree_factory
 
 _PATH = "/api/v2/integer/vehicle-quality/exports"
 _HEADERS = {"Cache-Control": "no-store"}
@@ -76,7 +77,7 @@ def _run_worker(job, work: Path, cancel: Event):
             guard = None
             try:
                 try:
-                    guard = _windows_process_tree_factory(process)
+                    guard = windows_process_tree_factory(process)
                 except OSError:
                     if process.poll() is None:
                         raise
