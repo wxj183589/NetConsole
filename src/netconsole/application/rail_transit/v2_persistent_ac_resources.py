@@ -268,7 +268,8 @@ def capture_approved_ac_resources(
         def capture_identity() -> str | None:
             if not archive or _read_fit_ap_archive_scope(site, slot.capture.ac_id) != archive:
                 return None
-            return json.dumps({key: record[0] for key, record in archive.items()},
+            return json.dumps({key: [identity, period] if period else identity
+                               for key, (identity, _, period) in archive.items()},
                               sort_keys=True, separators=(",", ":"))
 
         try:
@@ -585,12 +586,12 @@ def _verified_native_current_ac_payload(site,root,held,current,item,*,role,addre
     return payload
 
 
-def verify_native_ac_current(site,root,held,current,*,role,address):
+def verify_native_ac_current(site,root,held,current,*,role,address) -> bytes:
     """Reject an incomplete/RAW_ONLY projection without erasing its evidence."""
     item=_current_ac_history_item(site,current,role=role)
     if item is None:
         raise ValueError("AC Current terminal History is unavailable")
-    _verified_native_current_ac_payload(site,root,held,current,item,role=role,address=address)
+    return _verified_native_current_ac_payload(site,root,held,current,item,role=role,address=address)
 
 
 def read_current_ac_unauthenticated(site, root, held, *, ac_id, address_id, role, address,
