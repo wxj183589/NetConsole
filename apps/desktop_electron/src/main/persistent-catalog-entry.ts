@@ -1,6 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
 import {
   DESKTOP_IPC,
+  V2_MESH_PREVIEW_CHECKPOINT_KEY, V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, V2_MESH_PREVIEW_IPC,
   type V2NativeCollectionOperation,
   type V2NativeCollectionRequest,
   type V2NativeCollectionResult,
@@ -19,7 +20,7 @@ import {
   type V2MeshBatchTarget,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
-import { validateArtifactFileName, validateChooseSavePathOptions, validateClipboardText, validateRendererReadyReport, validateV2ConfigSaveForceRequest, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { validateArtifactFileName, validateChooseSavePathOptions, validateClipboardText, validateRendererReadyReport, validateSiteId, validateV2ConfigSaveForceRequest, validateV2MeshPreviewCheckpoint, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope, createPersistentNativeCollectionScope, finishPersistentNativeCollection } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
@@ -51,6 +52,7 @@ import { runConfirmedSwitchTarget, runSwitchBatchInWaves } from './switch-batch'
 import { requestDeviceDiagnosticBatch } from './device-diagnostic-batch'
 import { runMeshBatchAfterConfirmation } from './mesh-batch'
 import { runConfirmedConfigSaveForce } from './config-save-force'
+import { UiPreferenceStore } from './ui-preferences'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
@@ -1006,13 +1008,33 @@ async function presentPersistentCatalog(
     }
   })
   let workspaceSnapshot: WorkspaceWindowSnapshot | null = null
-  const shellChannels = [
+  const shellChannels: string[] = [
     DESKTOP_IPC.getAppInfo, DESKTOP_IPC.getBackendStatus,
     DESKTOP_IPC.getWorkspaceWindowState, DESKTOP_IPC.saveWorkspaceWindowState,
     DESKTOP_IPC.rendererReady,
   ]
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
+  }
+  let meshPreviewWrite: Promise<void> | undefined
+  if (surface === 'product' && !owned.copyReadonly) {
+    const meshPreviewStore = new UiPreferenceStore(join(app.getPath('userData'), 'mesh-preview', validateSiteId(owned.siteId)))
+    shellChannels.push(V2_MESH_PREVIEW_IPC.load, V2_MESH_PREVIEW_IPC.save)
+    ipcMain.handle(V2_MESH_PREVIEW_IPC.load, async event => {
+      requireShell(event)
+      const value = await meshPreviewStore.get(V2_MESH_PREVIEW_CHECKPOINT_KEY)
+      requireShell(event)
+      return validateV2MeshPreviewCheckpoint(value)
+    })
+    ipcMain.handle(V2_MESH_PREVIEW_IPC.save, async (event, value: unknown) => {
+      requireShell(event)
+      const checkpoint = validateV2MeshPreviewCheckpoint(value)
+      if (checkpoint && checkpoint.expiresAt > Date.now() + V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS) {
+        throw new TypeError('invalid V2 MESH preview checkpoint expiration')
+      }
+      meshPreviewWrite = meshPreviewStore.set(V2_MESH_PREVIEW_CHECKPOINT_KEY, checkpoint)
+      await meshPreviewWrite
+    })
   }
   ipcMain.handle(DESKTOP_IPC.writeClipboardText,(event,value:unknown)=>{
     requireShell(event)
@@ -1826,7 +1848,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     workspaceSnapshot = null
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
-    await Promise.allSettled([nativeArtifactDownloads.shutdown(),fileActionPending, nativeCollectionScope.drainHttp()])
+    await Promise.allSettled([nativeArtifactDownloads.shutdown(), fileActionPending, nativeCollectionScope.drainHttp(), meshPreviewWrite])
     artifactPaths.clear()
     await partition.clearStorageData()
     await partition.closeAllConnections()

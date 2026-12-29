@@ -2,7 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2NativeTerminalSnapshotRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest, type V2MeshCycleRequest, type V2DeviceDiagnosticBatchTarget } from '../shared/bridge'
 
-import { validateChooseSavePathOptions, validateClipboardText, validateV2ConfigSaveForceRequest } from '../shared/validation'
+import { V2_MESH_PREVIEW_IPC, type V2MeshPreviewCheckpoint } from '../shared/bridge'
+import { validateChooseSavePathOptions, validateClipboardText, validateV2ConfigSaveForceRequest, validateV2MeshPreviewCheckpoint } from '../shared/validation'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -25,6 +26,9 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   cancelV2SwitchBatch: (requestId:string) => ipcRenderer.invoke('netconsole:v2-catalog:switch-batch-cancel',requestId),
   startV2MeshBatch: (request: V2MeshBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:mesh-batch', request),
   cancelV2MeshBatch: () => ipcRenderer.invoke('netconsole:v2-catalog:mesh-batch-cancel'),
+  loadV2MeshPreviewCheckpoint: () => ipcRenderer.invoke(V2_MESH_PREVIEW_IPC.load) as Promise<V2MeshPreviewCheckpoint | null>,
+  saveV2MeshPreviewCheckpoint: (value: V2MeshPreviewCheckpoint | null) =>
+    ipcRenderer.invoke(V2_MESH_PREVIEW_IPC.save, validateV2MeshPreviewCheckpoint(value)) as Promise<void>,
   configureV2Ssh: (request: {deviceId:string,addressId:string}) =>
     ipcRenderer.invoke('netconsole:v2-catalog:configure-ssh',request),
   exportV2ConfigSnapshot: (request:V2ConfigExportRequest) => ipcRenderer.invoke('netconsole:v2-catalog:config-export',request),

@@ -1,13 +1,14 @@
 // @vitest-environment happy-dom
 
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { V2MeshPreviewCheckpoint } from '../../../../desktop_electron/src/shared/bridge'
 
 const mocks = vi.hoisted(() => ({
   inspect: vi.fn(),
   analyze: vi.fn(),
   download: vi.fn(),
-  runtime: { hostType: 'electron', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
+  runtime: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:39041', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
 vi.mock('../../api/v2LocalMeshLog', () => ({
   inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze, MAX_LOCAL_MESH_BYTES: 100 * 1024 * 1024,
@@ -45,9 +46,11 @@ describe('V2 local MR log preview', () => {
     mocks.inspect.mockReset()
     mocks.analyze.mockReset()
     mocks.download.mockReset()
+    mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39041'
     mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
     setActiveSiteContext({ site_id: '41' })
   })
+  afterEach(() => vi.unstubAllGlobals())
 
   it('does not read on chooser cancel and displays a readable preview without making observations', async () => {
     const wrapper = mount(V2LocalMeshLogView)
@@ -273,6 +276,84 @@ describe('V2 local MR log preview', () => {
     expect(reopened.get('[role="status"]').text()).toContain('查找已到文件末尾')
     expect(localStorage.length).toBe(0)
     reopened.unmount()
+  })
+
+  it('resumes after the Electron origin and backend launch change even when page storage is empty', async () => {
+    const stored = new Map<string, V2MeshPreviewCheckpoint | null>()
+    function replaceBridge(siteId: string) {
+      const bridge = {
+        loadV2MeshPreviewCheckpoint: vi.fn(async () => stored.get(siteId) ?? null),
+        saveV2MeshPreviewCheckpoint: vi.fn(async (value: V2MeshPreviewCheckpoint | null) => { stored.set(siteId, value) }),
+      }
+      vi.stubGlobal('netconsoleDesktop', bridge)
+      return bridge
+    }
+
+    const bridge = replaceBridge('41')
+    const first = mount(V2LocalMeshLogView)
+    await choose(first, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce({ ...readable, next_preview_offset: 64, preview_truncated: true })
+    await first.get('form').trigger('submit')
+    await flushPromises()
+    expect(bridge.saveV2MeshPreviewCheckpoint).toHaveBeenCalledExactlyOnceWith({
+      version: 1, expiresAt: expect.any(Number), gzip: false, raw_sha256: readable.raw_sha256,
+      content_sha256: readable.content_sha256, raw_size: 4, expanded_size: 256, next_preview_offset: 64,
+    })
+    first.unmount()
+    localStorage.clear()
+
+    mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39042'
+    mocks.runtime.integerPersistentReadOnly = { siteId: '42', launchId: 'b'.repeat(32) }
+    setActiveSiteContext({ site_id: '42' })
+    replaceBridge('42')
+    const otherSite = mount(V2LocalMeshLogView)
+    await choose(otherSite, new File(['test'], 'mr.log'))
+    await flushPromises()
+    expect(otherSite.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    otherSite.unmount()
+
+    mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39043'
+    mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'c'.repeat(32) }
+    setActiveSiteContext({ site_id: '41' })
+    const reopenedBridge = replaceBridge('41')
+    const reopened = mount(V2LocalMeshLogView)
+    await flushPromises()
+    expect(localStorage.length).toBe(0)
+    expect(reopened.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    const file = new File(['test'], 'renamed.log')
+    await choose(reopened, file)
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', verification: 'MATCHED_EXPECTED_RAW_SHA256',
+      preview_search: 'EOF_WITHOUT_OBSERVATIONS' })
+    await reopened.get('[data-testid="resume-mesh-preview"]').trigger('click')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, file,
+      readable.raw_sha256, expect.any(AbortSignal), 64)
+    expect(reopenedBridge.saveV2MeshPreviewCheckpoint).toHaveBeenCalledExactlyOnceWith(null)
+    reopened.unmount()
+  })
+
+  it('does not replace a new successful checkpoint with a late disk read', async () => {
+    let finishLoad!: (value: V2MeshPreviewCheckpoint) => void
+    vi.stubGlobal('netconsoleDesktop', {
+      loadV2MeshPreviewCheckpoint: () => new Promise(resolve => { finishLoad = resolve }),
+      saveV2MeshPreviewCheckpoint: vi.fn(async () => undefined),
+    })
+    const first = mount(V2LocalMeshLogView)
+    const file = new File(['test'], 'mr.log')
+    await choose(first, file)
+    mocks.inspect.mockResolvedValueOnce({ ...readable, next_preview_offset: 128, preview_truncated: true })
+    await first.get('form').trigger('submit')
+    await flushPromises()
+    finishLoad({ ...readable, version: 1, expiresAt: Date.now() + 1000, gzip: false, next_preview_offset: 64 })
+    await flushPromises()
+    await choose(first, file)
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', verification: 'MATCHED_EXPECTED_RAW_SHA256',
+      preview_search: 'EOF_WITHOUT_OBSERVATIONS' })
+    await first.get('[data-testid="resume-mesh-preview"]').trigger('click')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, file,
+      readable.raw_sha256, expect.any(AbortSignal), 128)
+    first.unmount()
   })
 
   it.each([{ version: 0 }, { expiresAt: 0 }])('isolates sites and discards an unusable checkpoint: %j', async (invalid) => {

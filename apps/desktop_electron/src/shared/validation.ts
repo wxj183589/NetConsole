@@ -15,6 +15,7 @@ import type {
   WorkspaceWindowSnapshot,
   WorkspaceTabSnapshot,
   UiPreferenceKey,
+  V2MeshPreviewCheckpoint,
   SettingsActionId, SettingsDirectoryId, SettingsToolId,
   SiteStorageRestartRequest,
   ExternalToolCreateRequest,
@@ -397,8 +398,30 @@ export function validateUiPreferenceKey(value: unknown): UiPreferenceKey {
     throw new TypeError('restart settings and results are managed by Main')
   }
   if (value === 'console.sftp-download-directory') throw new TypeError('SFTP directory is private to Main')
-  if (!UI_PREFERENCE_KEYS.includes(value as UiPreferenceKey)) throw new TypeError('UI preference key is invalid')
+  if (!UI_PREFERENCE_KEYS.includes(value as typeof UI_PREFERENCE_KEYS[number])) throw new TypeError('UI preference key is invalid')
   return value as UiPreferenceKey
+}
+
+export function validateV2MeshPreviewCheckpoint(value: unknown): V2MeshPreviewCheckpoint | null {
+  if (value === null) return null
+  const record = asRecord(value, 'V2 MESH preview checkpoint')
+  rejectUnknownKeys(record, [
+    'version', 'expiresAt', 'gzip', 'raw_sha256', 'content_sha256', 'raw_size', 'expanded_size', 'next_preview_offset',
+  ])
+  const { version, expiresAt, gzip, raw_sha256, content_sha256, raw_size, expanded_size, next_preview_offset } = record
+  const digest = /^[a-f0-9]{64}$/
+  const byteLimit = 100 * 1024 * 1024
+  if (version !== 1 || typeof gzip !== 'boolean'
+    || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0
+    || typeof raw_sha256 !== 'string' || !digest.test(raw_sha256)
+    || typeof content_sha256 !== 'string' || !digest.test(content_sha256)
+    || typeof raw_size !== 'number' || !Number.isSafeInteger(raw_size) || raw_size <= 0 || raw_size > byteLimit
+    || typeof expanded_size !== 'number' || !Number.isSafeInteger(expanded_size) || expanded_size > byteLimit
+    || typeof next_preview_offset !== 'number' || !Number.isSafeInteger(next_preview_offset)
+    || next_preview_offset < 0 || next_preview_offset >= expanded_size) {
+    throw new TypeError('invalid V2 MESH preview checkpoint')
+  }
+  return { version, expiresAt, gzip, raw_sha256, content_sha256, raw_size, expanded_size, next_preview_offset }
 }
 
 export function validateDailyRestartSettings(value: unknown): { enabled: boolean; time: string } {

@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { startSelectedPersistentCatalog } from '../src/main/persistent-catalog-entry'
+import { V2_MESH_PREVIEW_IPC } from '../src/shared/bridge'
 
 const { launchApprovedCatalog, handlers, appExit, render } = vi.hoisted(() => ({
   launchApprovedCatalog: vi.fn(),
@@ -12,7 +14,10 @@ const { launchApprovedCatalog, handlers, appExit, render } = vi.hoisted(() => ({
 vi.mock('../scripts/persistent-catalog-launch.mjs', () => ({ launchApprovedCatalog }))
 
 vi.mock('electron', () => ({
-  app: Object.assign(new EventEmitter(), { setName: vi.fn(), whenReady: vi.fn(), isReady: () => true, exit: appExit }),
+  app: Object.assign(new EventEmitter(), {
+    setName: vi.fn(), whenReady: vi.fn(), isReady: () => true, exit: appExit,
+    getPath: () => join(process.env.NETCONSOLE_DATA_ROOT!, 'mesh-preview-user-data'),
+  }),
   dialog: { showMessageBox: async () => ({ response: 0 }) },
   Menu: { buildFromTemplate: (items: Electron.MenuItemConstructorOptions[]) => items },
   ipcMain: {
@@ -54,16 +59,17 @@ vi.mock('electron', () => ({
   },
 }))
 
-it('routes AC resource batches to the new Owner after a same-process site switch', async () => {
+it('rebinds AC resource batches and isolates MESH checkpoints when product windows switch sites and ports', async () => {
   const sites = ['1', '2']
+  const visits = ['1', '2', '1']
   const targets = [{ ac_id: '12', address_id: '34', role: 'PRIMARY', address: '192.0.2.12' }]
   const closed = vi.fn()
   const startBatch = vi.fn<(siteId: string, targets: unknown) => 'cancelled'>(() => 'cancelled')
   launchApprovedCatalog.mockImplementation(async (_, { requestedSiteId = sites[0] }) => ({
     siteId: requestedSiteId,
     siteChoices: sites,
-    launchId: requestedSiteId,
-    baseUrl: 'http://127.0.0.1:8711',
+    launchId: String(launchApprovedCatalog.mock.calls.length),
+    baseUrl: 'http://127.0.0.1:' + (8710 + launchApprovedCatalog.mock.calls.length),
     token: 'test-session',
     copyReadonly: false,
     startAcResourceBatch: (value: unknown) => startBatch(requestedSiteId, value),
@@ -72,7 +78,10 @@ it('routes AC resource batches to the new Owner after a same-process site switch
   }))
 
   let retiredSender: unknown
+  let pendingCheckpointWrite: unknown
   const visited: string[] = []
+  const checkpoint = { version: 1, expiresAt: Date.now() + 60_000, gzip: false, raw_size: 9, expanded_size: 9,
+    next_preview_offset: 4, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64) }
   render.mockImplementation(async window => {
     const sender = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
     const runtime = handlers.get('netconsole:v2-catalog:runtime')!(sender) as {
@@ -80,14 +89,30 @@ it('routes AC resource batches to the new Owner after a same-process site switch
     }
     const { siteId } = runtime.integerPersistentReadOnly
     const start = handlers.get('netconsole:v2-catalog:ac-resource-batch')!
-    if (retiredSender) await expect(start(retiredSender, targets)).rejects.toThrow('Untrusted V2 product shell')
+    const load = handlers.get(V2_MESH_PREVIEW_IPC.load)!
+    const save = handlers.get(V2_MESH_PREVIEW_IPC.save)!
+    if (retiredSender) {
+      await expect(start(retiredSender, targets)).rejects.toThrow('Untrusted V2 product shell')
+      await expect(load(retiredSender)).rejects.toThrow('Untrusted V2 product shell')
+      await expect(save(retiredSender, null)).rejects.toThrow('Untrusted V2 product shell')
+    }
     await expect(start(sender, targets)).resolves.toEqual({ status: 'cancelled' })
     visited.push(siteId)
-    if (siteId === sites[0]) {
+    expect(new URL(window.webContents.mainFrame.url).port).toBe(String(8710 + visited.length))
+    if (visited.length < visits.length) {
+      await expect(load(sender)).resolves.toBeNull()
+      if (siteId === sites[0]) {
+        await expect(save(sender, { ...checkpoint, path: 'mr.log' })).rejects.toThrow()
+        pendingCheckpointWrite = save(sender, checkpoint)
+      }
       retiredSender = sender
       window.menu.find((item: Electron.MenuItemConstructorOptions) => item.label === '局点').submenu
-        .find((item: Electron.MenuItemConstructorOptions) => item.id === 'site-choice-2').click()
+        .find((item: Electron.MenuItemConstructorOptions) => item.id === 'site-choice-' + visits[visited.length]).click()
     } else {
+      await expect(pendingCheckpointWrite).resolves.toBeUndefined()
+      await expect(load(sender)).resolves.toEqual(checkpoint)
+      await expect(save(sender, null)).resolves.toBeUndefined()
+      await expect(load(sender)).resolves.toBeNull()
       window.close()
     }
   })
@@ -98,8 +123,8 @@ it('routes AC resource batches to the new Owner after a same-process site switch
   }), 'product')
 
   expect(appExit).toHaveBeenCalledWith(0)
-  expect(visited).toEqual(sites)
-  expect(startBatch.mock.calls).toEqual(sites.map(site => [site, targets]))
-  expect(closed.mock.calls).toEqual(sites.map(site => [site]))
+  expect(visited).toEqual(visits)
+  expect(startBatch.mock.calls).toEqual(visits.map(site => [site, targets]))
+  expect(closed.mock.calls).toEqual(visits.map(site => [site]))
   expect(handlers.size).toBe(0)
 })
