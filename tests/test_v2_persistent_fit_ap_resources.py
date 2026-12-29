@@ -50,7 +50,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
                 reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True,
                 record_override=None, capture_connection_record=True, name="AP-01", serial="SN-01",
-                duplicate_ap_mac=False):
+                duplicate_ap_mac=False, extra_address_rows=""):
         session = index + 100
         observed = index * 1_000
         endpoint = reused_address_id or address_ids[role]
@@ -69,7 +69,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         outputs = {
             "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
                                   f"{name} 7 {inventory_state} WA6624X {serial} default 1:00:00\n",
-            "display wlan ap all address": f"AP name IP address MAC address\n{name} 192.0.2.41 {mac}\n",
+            "display wlan ap all address": f"AP name IP address MAC address\n{extra_address_rows}{name} 192.0.2.41 {mac}\n",
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
                                         f"{name} 1 Up 149 40 27 17 0\n",
         }
@@ -335,6 +335,34 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
                 "task_id": int(current_row["task_id"]), "apid": 7, "reason": "AP_MAC_CONFLICT",
             }]
 
+        conflicting_row = "AP-01 192.0.2.41 0011-2233-4466\n"
+        repeated_row = "AP-01 192.0.2.41 00:11:22:33:44:55\n"
+        hidden_shared_mac = ("Other AP 192.0.2.42 0011-2233-4455\n"
+                             "Other AP 192.0.2.42 0011-2233-4466\n")
+        for index, previous_extra, current_extra, expect_event in (
+            (27, conflicting_row, "", False),
+            (29, "", conflicting_row, False),
+            (31, repeated_row, repeated_row, True),
+            (33, hidden_shared_mac, "", False),
+        ):
+            publish(index, **new_capture, serial="-", extra_address_rows=previous_extra)
+            current_raw = publish(index + 1, **new_capture, serial="-", offline=True,
+                                  extra_address_rows=current_extra)
+            stamp = (index + 1) * 1000
+            response = client.get(events_path, params=event_scope | {
+                "from_ns": str(stamp), "before_ns": str(stamp + 1),
+            }, headers=headers)
+            assert response.status_code == 200, response.text
+            if expect_event:
+                event, = response.json()["events"]
+                assert (event["event_kind"], event["ap_mac"]) == ("AP_OFFLINE", "001122334455")
+                assert event["raw_sha256"] == sha256(current_raw.read_bytes()).hexdigest()
+                assert response.json()["unresolved"] == []
+            else:
+                assert response.json()["events"] == []
+                issue, = [item for item in response.json()["unresolved"] if item.get("apid") == 7]
+                assert issue["reason"] == "AP_MAC_CONFLICT"
+
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
@@ -388,7 +416,7 @@ def test_snapshot_events_need_inventory_state_to_infer_a_transition():
     ]
     endpoint = capture.IntegerAcResourceCapture(1, 3, 4, 1, 2, "PRIMARY", "192.0.2.13")
     captures = dict.fromkeys((row["task_id"] for row in snapshots), endpoint)
-    assert project_fit_ap_snapshot_events(snapshots, captures=captures)["events"] == []
+    assert project_fit_ap_snapshot_events(snapshots, captures=captures, address_conflicts={})["events"] == []
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])

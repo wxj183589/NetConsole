@@ -3,7 +3,6 @@
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import json
 
 from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
@@ -45,12 +44,11 @@ def _unique_rows_by_name(rows: list[dict]) -> dict[str, dict | None]:
 
 
 def read_verified_connection_times(
-    snapshot: dict, payload: bytes, capture: IntegerAcResourceCapture | None,
+    snapshot: dict, outputs: dict, capture: IntegerAcResourceCapture | None,
 ) -> AcConnectionTimeSnapshot | None:
     """Use only snapshots already reconciled against original Raw and Facts."""
     if capture is None:
         return None
-    outputs = json.loads(payload)
     raw_records = outputs.get(CONNECTION_RECORD_COMMAND)
     if not raw_records:
         return None
