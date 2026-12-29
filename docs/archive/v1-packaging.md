@@ -118,7 +118,7 @@ pnpm package
 `package.mjs` 只接受项目 `.venv` Python 来生成 Backend，安装包通过 `extraResources` 固定放在 `resources/backend/`，运行时不依赖客户机系统 Python。`package-smoke.mjs` 只按安装包相对路径和精确 basename/目录规则扫描 Qt 残留，阻断 PySide/PyQt、shiboken、QFluentWidgets、SIP、Qt5/6 库、Qt WebEngine 进程、Qt plugin DLL 和 `qt.conf`，不会因为构建机父目录名或普通 `plugins/imageformats` 目录误报。
 
 Package smoke 还会在最终冻结的 `resources/backend/NetConsoleBackend.exe`
-上运行 `scripts/build/smoke_frozen_device_database.py`：脚本在独立测试数据根创建旧
+上运行冻结分支 `nc-v1:scripts/build/smoke_frozen_device_database.py` 中的脚本。该脚本在独立测试数据根创建旧
 `devices` schema，启动冻结 Backend 请求 `/api/device-management/devices`，确认旧设备
 仍可读取且默认分类为 `unspecified / included`，正常停止后再次启动并确认没有
 重复迁移备份。该 smoke 不读取机器级数据根，也不修改真实局点数据库。若构建机没有可用
