@@ -66,6 +66,7 @@ from netconsole.backend.v2_persistent_history_index import (
 )
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, install_runtime_syslog_settings_route
+from netconsole.core.v2_unattended_plan_contract import is_unattended_switch_ac_plan
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, VerifiedQuickPingPriorHistory, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
@@ -4327,14 +4328,15 @@ def open_v2_persistent_catalog(
                             return "SOURCE_UNAVAILABLE"
                         return None
 
-                    def run_ac_resource_round():
+                    def run_ac_resource_round(batch_id, *, bind_switch_round):
                         nonlocal aggregate_ac_batch_id
-                        batch_id = token_hex(16)
                         batch = runtime_ac_resources.batch
                         try:
                             with quick_ping_scope_lock:
                                 if round_stopping():
                                     return "CANCELLED"
+                                if bind_switch_round:
+                                    switch_cycle.begin_ac_round(batch_id, activation_sha256=resident_active.record_sha256)
                                 try:
                                     runtime_ac_resources.start_batch(
                                         batch_id, ac_targets, cycle_owner=ac_cycle_owner, resident=resident_active,
@@ -4347,7 +4349,8 @@ def open_v2_persistent_catalog(
                                 state = batch.snapshot(summary=True, group=batch_id)["status"]
                                 if state == "completed":
                                     rows = batch.snapshot(group=batch_id)["items"]
-                                    return "COMPLETED" if all(row["state"] == "observed" for row in rows) else "PARTIAL"
+                                    observed = len(rows) == len(ac_targets) and all(row["state"] == "observed" for row in rows)
+                                    return "COMPLETED" if observed else "PARTIAL"
                                 if state not in {"preflight", "running"}:
                                     return {"partial": "PARTIAL", "cancelled": "CANCELLED"}.get(state, "UNCONFIRMED")
                                 plan_stop.wait(.1)
@@ -4462,13 +4465,18 @@ def open_v2_persistent_catalog(
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                                 fault = fault or "HEARTBEAT_WINDOW_FAILED"
+                        switch_ac_batch_id = None
                         if ac_targets and fault is None and not round_stopping():
-                            status = run_ac_resource_round()
+                            batch_id = token_hex(16)
+                            bind_switch_round = resident_active is not None and is_unattended_switch_ac_plan(resident_active.plan)
+                            status = run_ac_resource_round(batch_id, bind_switch_round=bind_switch_round)
                             outcomes.append({"owner": "ac_fit_ap_resources", "status": status})
+                            if bind_switch_round and status == "COMPLETED":
+                                switch_ac_batch_id = batch_id
                             if status != "COMPLETED" and not round_stopping():
                                 fault = "AC_RESOURCE_ROUND_INCOMPLETE"
                         if switch_cycle is not None and fault is None and not round_stopping():
-                            switch_results, fault = switch_cycle.run_round()
+                            switch_results, fault = switch_cycle.run_round(ac_batch_id=switch_ac_batch_id)
                             outcomes.extend(switch_results)
                         # Keep the finite siblings' evidence, but a selected
                         # listener that never started makes this round ineligible

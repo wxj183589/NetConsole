@@ -9,6 +9,7 @@ from time import time_ns
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import validate_unattended_switch_targets
 from netconsole.repositories.v2_integer_foundation import (
+    _ground_switch_ac_round_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -121,7 +122,7 @@ def create_ground_switch_cycle_origin(site, *, launch_id, cycle_id, source_id, g
     return origin
 
 
-def _write_cycle_progress(site, origin, updated, members=None):
+def _write_cycle_progress(site, origin, updated, members=None, *, ac_round=None):
     with _tasks_transaction(site) as db:
         key = origin.launch_id, origin.cycle_id
         if _read_cycle_origin(db, site.site_id, *key) != origin or origin.closed_at_ns is not None:
@@ -136,15 +137,65 @@ def _write_cycle_progress(site, origin, updated, members=None):
                WHERE launch_id=? AND cycle_id=?""",
             (updated.rounds_started, updated.rounds_completed, updated.closed_at_ns, *key),
         )
+        if ac_round is not None:
+            _ground_switch_ac_round_schema_ready(db, create=True)
+            db.execute("INSERT INTO ground_switch_ac_round_batches VALUES(?,?,?,?,?)",
+                       (*key, updated.rounds_started, *ac_round))
         if _read_cycle_origin(db, site.site_id, *key) != updated:
             raise PermissionError("Ground switch cycle progress readback differs")
     return updated
 
 
-def start_ground_switch_round(site, origin):
+def start_ground_switch_round(site, origin, *, ac_batch_id=None, activation_sha256=None):
     if origin.rounds_started != origin.rounds_completed:
         raise PermissionError("prior Ground switch round is incomplete")
-    return _write_cycle_progress(site, origin, replace(origin, rounds_started=origin.rounds_started + 1))
+    ac_round = None
+    if ac_batch_id is not None or activation_sha256 is not None:
+        if not _hex(ac_batch_id, 32) or not _hex(activation_sha256, 64):
+            raise ValueError("exact Ground switch AC batch and activation required")
+        ac_round = activation_sha256, ac_batch_id
+    return _write_cycle_progress(site, origin, replace(origin, rounds_started=origin.rounds_started + 1), ac_round=ac_round)
+
+
+def require_ground_switch_ac_batch_admission(db, activation, batch_id):
+    """Admit AC Tasks only against the currently open, bound Ground round."""
+    if not _ground_switch_ac_round_schema_ready(db) or db.execute(
+        """SELECT 1 FROM ground_switch_ac_round_batches AS b
+           JOIN ground_switch_cycle_origins AS c USING(launch_id,cycle_id)
+           WHERE b.batch_id=? AND b.activation_sha256=? AND b.launch_id=? AND b.cycle_id=?
+             AND c.source_id=? AND c.generation_id=? AND c.closed_at_ns IS NULL
+             AND c.rounds_started=b.round_number AND c.rounds_completed=b.round_number-1""",
+        (batch_id, activation.record_sha256, activation.launch_id, activation.switch_cycle_id,
+         activation.source_id, activation.generation_id),
+    ).fetchone() is None:
+        raise PermissionError("resident AC resource batch differs from the original open Ground round")
+
+
+def read_ground_switch_ac_round_batch(site, origin, *, activation_sha256):
+    """Read the predecessor's exact last AC batch and require a binding for each round."""
+    _require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        key = origin.launch_id, origin.cycle_id
+        if (_read_cycle_origin(db, site.site_id, *key) != origin
+                or not _ground_switch_ac_round_schema_ready(db)):
+            raise PermissionError("resident switch AC recovery lacks the original Ground round bindings")
+        rounds = db.execute(
+            """SELECT COUNT(*),MAX(round_number),COUNT(CASE WHEN activation_sha256=? THEN 1 END)
+               FROM ground_switch_ac_round_batches WHERE launch_id=? AND cycle_id=?""",
+            (activation_sha256, *key),
+        ).fetchone()
+        if rounds != (origin.rounds_started,) * 3:
+            raise PermissionError("resident switch AC round bindings differ from the original activation")
+        row = db.execute(
+            """SELECT batch_id FROM ground_switch_ac_round_batches
+               WHERE launch_id=? AND cycle_id=? AND round_number=?""",
+            (*key, origin.rounds_completed),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("resident switch AC recovery lacks the original completed round batch")
+        return row[0]
 
 
 def complete_ground_switch_round(site, origin, members):

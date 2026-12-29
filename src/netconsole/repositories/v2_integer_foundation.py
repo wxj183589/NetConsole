@@ -495,6 +495,15 @@ _GROUND_SWITCH_CYCLE_ORIGINS_DDL = """CREATE TABLE ground_switch_cycle_origins (
     PRIMARY KEY(launch_id, cycle_id),
     CHECK(rounds_started - rounds_completed <= 1)
 ) STRICT, WITHOUT ROWID"""
+_GROUND_SWITCH_AC_ROUND_BATCHES_DDL = """CREATE TABLE ground_switch_ac_round_batches (
+    launch_id TEXT NOT NULL,
+    cycle_id TEXT NOT NULL,
+    round_number INTEGER NOT NULL CHECK(round_number > 0),
+    activation_sha256 TEXT NOT NULL CHECK(length(activation_sha256) = 64 AND activation_sha256 NOT GLOB '*[^0-9a-f]*'),
+    batch_id TEXT NOT NULL UNIQUE CHECK(length(batch_id) = 32 AND batch_id NOT GLOB '*[^0-9a-f]*'),
+    PRIMARY KEY(launch_id, cycle_id, round_number),
+    FOREIGN KEY(launch_id, cycle_id) REFERENCES ground_switch_cycle_origins(launch_id, cycle_id)
+) STRICT, WITHOUT ROWID"""
 
 _MR_ONLINE_SESSION_TABLES = {
     "mr_online_sessions": """CREATE TABLE mr_online_sessions (
@@ -657,6 +666,24 @@ def _ground_switch_cycle_origin_schema_ready(db: sqlite3.Connection, *, create: 
     elif objects != [("table", table)]:
         raise ValueError("Ground switch cycle origin schema has unexpected objects")
     _verify_exact_table(db, table, _GROUND_SWITCH_CYCLE_ORIGINS_DDL, "Ground switch cycle origin")
+    return True
+
+
+def _ground_switch_ac_round_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    table = "ground_switch_ac_round_batches"
+    objects = db.execute(
+        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
+        (table, table),
+    ).fetchall()
+    if not objects:
+        if not create:
+            return False
+        db.execute(_GROUND_SWITCH_AC_ROUND_BATCHES_DDL)
+    elif objects != [("table", table)]:
+        raise ValueError("Ground switch AC round schema has unexpected objects")
+    _verify_exact_table(db, table, _GROUND_SWITCH_AC_ROUND_BATCHES_DDL, "Ground switch AC round")
+    if not _ground_switch_cycle_origin_schema_ready(db):
+        raise ValueError("Ground switch AC round schema lacks its native cycle")
     return True
 
 
@@ -1290,6 +1317,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
+        "ground_switch_ac_round_batches": "SELECT 1 FROM ground_switch_ac_round_batches LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
@@ -1389,6 +1417,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _config_read_runtime_origin_schema_ready(db)
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
+                _ground_switch_ac_round_schema_ready(db)
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         for table, query in proofs.items():

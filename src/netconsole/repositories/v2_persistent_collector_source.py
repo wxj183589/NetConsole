@@ -15,6 +15,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_ENGINEERING_DDL,
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
+    _ground_switch_ac_round_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL,
     _organization_retirement_triggers,
 )
@@ -105,6 +106,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ground_switch_dispatch_origins")
             if _ground_switch_cycle_origin_schema_ready(db):
                 expected.add("ground_switch_cycle_origins")
+            if _ground_switch_ac_round_schema_ready(db):
+                expected.add("ground_switch_ac_round_batches")
         except ValueError as exc:
             raise ValueError("collector source registration found unexpected optional native schema") from exc
     if domain == "static":

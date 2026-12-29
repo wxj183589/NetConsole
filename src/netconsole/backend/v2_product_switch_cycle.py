@@ -82,6 +82,7 @@ class SwitchCollectionCycle:
         self._last_round_evidence = ()
         self._origin_runtime = None
         self._origin = None
+        self._pending_ac_batch_id = None
 
     @property
     def devices(self):
@@ -115,24 +116,45 @@ class SwitchCollectionCycle:
             )
             self._origin_runtime = runtime
 
-    def run_round(self) -> tuple[ParentChildEvidence, ...]:
+    def begin_ac_round(self, batch_id, *, activation_sha256):
+        """Start the exact mixed round before the AC batch can admit a Task."""
+        with self._lock:
+            self._require_available_round()
+            if self._origin is None or self._pending_ac_batch_id is not None:
+                raise PermissionError("mixed Ground round requires an exact available switch cycle")
+            self._start_origin_round(ac_batch_id=batch_id, activation_sha256=activation_sha256)
+            self._last_round_evidence = ()
+            self._pending_ac_batch_id = batch_id
+
+    def _require_available_round(self):
+        self._service._require_cycle(self)
+        if self._running or self._stopped or self._attempt is not None:
+            raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
+
+    def _start_origin_round(self, *, ac_batch_id=None, activation_sha256=None):
+        runtime = self._origin_runtime
+        with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
+            if (source.source_id, source.generation_id) != (self._origin.source_id, self._origin.generation_id):
+                raise PermissionError("Ground switch cycle source changed before its round")
+            self._origin = start_ground_switch_round(
+                site, self._origin, ac_batch_id=ac_batch_id, activation_sha256=activation_sha256,
+            )
+            self._round_number = self._origin.rounds_started
+
+    def run_round(self, *, ac_batch_id=None) -> tuple[ParentChildEvidence, ...]:
         """Return terminal evidence in target order and keep the reservation between rounds."""
         with self._lock:
-            self._service._require_cycle(self)
-            if self._running or self._stopped or self._attempt is not None:
-                raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
+            self._require_available_round()
+            if ac_batch_id != self._pending_ac_batch_id:
+                raise PermissionError("switch round differs from its original AC batch")
+            self._pending_ac_batch_id = None
             self._running = True
             self._last_round_evidence = ()
         try:
             if self._origin is None:
                 self._round_number += 1
-            else:
-                runtime = self._origin_runtime
-                with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
-                    if (source.source_id, source.generation_id) != (self._origin.source_id, self._origin.generation_id):
-                        raise PermissionError("Ground switch cycle source changed before its round")
-                    self._origin = start_ground_switch_round(site, self._origin)
-                    self._round_number = self._origin.rounds_started
+            elif ac_batch_id is None:
+                self._start_origin_round()
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
                     if self._stopped:

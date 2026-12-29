@@ -3,7 +3,8 @@
 from contextlib import closing
 from time import time_ns
 
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
+from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, is_unattended_switch_ac_plan, plan_digest
+from netconsole.repositories.v2_ground_switch_dispatch_origins import require_ground_switch_ac_batch_admission
 from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_RESOURCE_FACTS_DDL, _verify_collection_schema, _verify_exact_table,
 )
@@ -70,6 +71,8 @@ def admit_resident_ac_resource(site, *, capture, launch_id, activation, batch_id
         raise PermissionError("AC resource target is outside the exact resident activation")
     values = _validate_scope(site, _OPERATION, None, capture.source_id, capture.generation_id, *endpoint[:3])
     with _tasks_transaction(site) as db:
+        if is_unattended_switch_ac_plan(activation.plan):
+            require_ground_switch_ac_batch_admission(db, activation, batch_id)
         _origin_schema(db, create=True)
         admission = _insert_collection_admission(db, values, _OPERATION, endpoint[2], time_ns())
         db.execute(
@@ -94,6 +97,25 @@ def matches_resident_ac_origin(origin, owner, activation_sha256, endpoints):
     return (owner["action"] == "ACTIVE" and (launch_id, sequence) == (owner["launch_id"], owner["sequence"])
             and event_sha == activation_sha256 and plan_sha == owner["plan_digest"]
             and _hex(batch_id, 32) and tuple(endpoint) in endpoints)
+
+
+def read_resident_ac_batch_origins(site, owner, *, activation_sha256, batch_id):
+    """Read exactly one origin per selected endpoint in the bound AC batch."""
+    _require_collection_domains(site, "tasks")
+    endpoints = {_endpoint(row) for row in owner["plan"][AC_PLAN_FIELD]}
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        if not _origin_schema(db):
+            raise PermissionError("resident Ground AC batch lacks its original Task origins")
+        origins = db.execute(
+            _ORIGIN_SELECT + " WHERE (activation_sequence=? OR activation_sha256=?) AND batch_id=? LIMIT ?",
+            (owner["sequence"], activation_sha256, batch_id, len(endpoints) + 1),
+        ).fetchall()
+        if (len(origins) != len(endpoints) or {row[7:] for row in origins} != endpoints
+                or any(not matches_resident_ac_origin(row, owner, activation_sha256, endpoints) for row in origins)):
+            raise PermissionError("resident Ground AC batch differs from the exact activation and selected endpoints")
+        return tuple(origins)
 
 
 def cancel_prior_resident_ac_origin(site, admission, origin):
