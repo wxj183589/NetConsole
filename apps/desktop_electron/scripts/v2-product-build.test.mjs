@@ -71,6 +71,7 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
       assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
       assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
       assert.equal(generated.build.win.executableName, 'NetConsoleV2')
+      assert.equal(generated.build.portable.unpackDirName, false)
       assert.deepEqual(generated.build.files, ['dist/main/**/*', 'dist/preload/**/*', 'package.json'])
       assert.equal(generated.build.forceCodeSigning, false)
       assert.match(generated.build.icon, /resources\/branding\/netconsole\.ico$/u)
