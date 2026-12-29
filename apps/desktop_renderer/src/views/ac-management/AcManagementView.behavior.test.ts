@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { defineComponent, h, reactive, useAttrs, type Component } from 'vue'
-import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { mount, flushPromises, RouterLinkStub, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ElMessage } from 'element-plus'
 
@@ -2017,6 +2017,51 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
     mocks.nativeBinding = undefined
     mocks.acResourceBatchSupported = false
     mocks.runtimeCollectionOperations = []
+    clearSiteContext()
+    setSiteContextMode('legacy')
+  }
+})
+
+it('opens the exact native FIT-AP archive only after confirming site and controller', async () => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const ac = { device_id: '9007199254740994', name: 'Controller', kind: 'ac', org_id: null, retired: false }
+  const ap = { ...ac, device_id: '9007199254740995', name: 'Registered FIT-AP', kind: 'fit_ap' }
+  const detail = { ...wire, device: ap, controller_id: ac.device_id, controller_name: ac.name,
+    ports: empty, addresses: empty, fit_aps: empty }
+  mocks.nativeBinding = scope
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'Fixture' })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [ac] })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockResolvedValueOnce({ ...detail, device: ac,
+    controller_id: null, fit_aps: { ...empty, items: [ap] },
+    fit_ap_summary: { total: 1, retired: 0, unassigned: 1, segment_unrecorded: 1 },
+  }).mockResolvedValueOnce({ ...detail, controller_id: '7' })
+    .mockResolvedValueOnce({ ...detail, site_id: '7' })
+    .mockResolvedValueOnce({ ...detail, device: { ...ap, kind: 'switch' } })
+    .mockResolvedValue(detail)
+  const wrapper = mountView(optical(), '', AcManagementView, { RouterLink: RouterLinkStub })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === ac.name)!.trigger('click')
+    await flushPromises()
+    for (const available of [false, false, false, true]) {
+      await wrapper.findAll('button').find(button => button.text() === '详情')!.trigger('click')
+      await flushPromises()
+      const link = wrapper.findComponent(RouterLinkStub)
+      expect(link.exists()).toBe(available)
+      if (available) expect(link.props('to')).toEqual({ name: 'device-detail',
+        params: { deviceId: ap.device_id }, query: { site_id: scope.siteId },
+      })
+    }
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(wrapper.findComponent(RouterLinkStub).exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+    mocks.nativeBinding = undefined
     clearSiteContext()
     setSiteContextMode('legacy')
   }

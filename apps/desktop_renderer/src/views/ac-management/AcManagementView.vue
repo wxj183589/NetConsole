@@ -44,6 +44,7 @@ import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../..
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 import NativeApConnectionEvidence from '../rail-transit/NativeApConnectionEvidence.vue'
 import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 import { acResourceBatchEvidenceLabel } from '../../i18n/acResourceBatchEvidence'
@@ -378,6 +379,15 @@ const nativeAcBatchCanStart = computed(() => nativeAcBatchSupported.value && nat
   && nativeAcBatchSelection.value.every(row => !!selectedNativeAcBatchAddress(row)))
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
+const nativeApArchiveRoute = computed(() => {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const detail = nativeApDetail.value
+  if (!scope || !controller || !detail || detail.device.kind !== 'fit_ap' || detail.controller_id === null
+    || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+    || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return undefined
+  return scopedDeviceArchiveRoute(scope.siteId, detail.device.device_id)
+})
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
 const nativeOpticalHistorySelection = ref<IntegerWireId>()
@@ -2462,6 +2472,7 @@ function formatBytes(value: number): string {
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <template v-if="nativeApDetail"><h3>{{ nativeApDetail.device.name }}</h3>
           <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
+          <RouterLink v-if="nativeApArchiveRoute" :to="nativeApArchiveRoute">查看 FIT-AP 档案</RouterLink>
           <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
             {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
             <el-button v-if="address.role === 'PRIMARY' || address.role === 'BACKUP'" link type="primary"
