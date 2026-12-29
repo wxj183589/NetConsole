@@ -96,12 +96,33 @@ def current_mr_mesh_scope(
     return address, status.state
 
 
+def _require_mr_device_dispatch_clear(db, *, source_id, generation_id, device_id) -> None:
+    pending = db.execute(
+        """SELECT 1 FROM collection_admissions ca JOIN tasks t ON t.task_id=ca.task_id
+           WHERE ca.source_id=? AND ca.generation_id=? AND ca.device_id=?
+             AND ca.operation IN ('MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY')
+             AND t.state IN ('DISPATCH_CLAIMED', 'RUNNING', 'DRAIN_UNCONFIRMED')
+           LIMIT 1""",
+        (source_id, generation_id, device_id),
+    ).fetchone()
+    if pending is not None:
+        raise PermissionError("device has an unconfirmed native MR dispatch")
+
+
+def require_mr_device_dispatch_clear(site: _ReadOnlySite, *, source_id, generation_id, device_id) -> None:
+    """Check persistent MR device ownership before creating a local preparation."""
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        _require_mr_device_dispatch_clear(db, source_id=source_id, generation_id=generation_id, device_id=device_id)
+
+
 def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission) -> None:
     """Commit the one-use MR dispatch claim and start together before opening SSH."""
     _require_admission_identity(site, admission)
     if admission.operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
         raise ValueError("unsupported MR dispatch operation")
     with _tasks_transaction(site) as db:
+        _require_mr_device_dispatch_clear(db, source_id=admission.source_id,
+                                          generation_id=admission.generation_id, device_id=admission.device_id)
         _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
         _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
 

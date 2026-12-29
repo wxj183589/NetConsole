@@ -36,6 +36,7 @@ from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
+from netconsole.repositories.v2_persistent_mr_mesh_link import require_mr_device_dispatch_clear
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
@@ -452,6 +453,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             live={self._prepared[k].device_id for k in self._unresolved_preparations}
             if live&devices or len(live|devices)>2:
                 raise RuntimeError("runtime Mesh-Link cycle group budget occupied")
+            if self.operation != "AC_MESH_LINK":
+                with self._admission.hold_site() as (site, _, __), self._admission.hold_local_source(site) as identity:
+                    for device in devices:
+                        require_mr_device_dispatch_clear(
+                            site, source_id=identity.source_id, generation_id=identity.generation_id, device_id=device,
+                        )
             self._cycle_reservations=dict(entries)
 
     def release_cycle(self,token):
@@ -596,6 +603,10 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                                               generation_id=identity.generation_id)
             if selected != allocated or selected.kind != preview.kind:
                 raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
+            if not ac:
+                require_mr_device_dispatch_clear(
+                    site, source_id=identity.source_id, generation_id=identity.generation_id, device_id=device_id,
+                )
             with site.transaction_guard(), closing(site._open("history")) as db:
                 (qualify_ac if ac else qualify_mr)(db, site.site_id, **({} if ac else {"operation":self.operation}))
             target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
