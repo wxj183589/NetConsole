@@ -1,5 +1,6 @@
 """Native MR projection: real Raw pair/SQLite with emulated Windows handle pins."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
@@ -2118,7 +2119,6 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert first_page["items"][0]["observations"]==second_page["items"][0]["observations"]
             # Reopened product page can read the actual persisted switch-history
             # Task while its command is blocked, then stop exactly that owner.
-            from concurrent.futures import ThreadPoolExecutor
             entered=Event();released=Event()
             class BlockingSwitchHistory:
                 host=old_slot.address
@@ -2440,7 +2440,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert failed_round["raw_receipt_sha256"] is None and failed_round["task_id"]==failed["last"]["task_id"]
 
         # A reader holding History open can prevent the failed preparation's
-        # terminal write. Stop must close the original round after it releases.
+        # terminal write. The product status poll must reconcile the original round.
         blocked_cycle_id = "a1" * 16
         with monkeypatch.context() as isolated, TestClient(app) as client:
             isolated.setattr(runtime, "provision_finite_raw", fail_provision)
@@ -2452,6 +2452,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 stop_params = cycle_params | {"cycle_id": blocked_cycle_id}
                 assert client.post(cycle_path + "/stop", params=stop_params).status_code == 202
                 assert not owner.cycle.shutdown_drained
+                assert client.get(cycle_path, params=cycle_params).json()["state"] == "drain_unconfirmed"
                 original_url = f"{cycle_path}/sessions/{parked['online_session_id']}"
                 pending, = client.get(original_url, params=cycle_params).json()["items"]
                 assert pending["state"] == "ADMITTED" and not pending["confirmed"]
@@ -2460,10 +2461,21 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert client.post(cycle_path + "/stop", params=stop_params | {"cycle_id": "a3" * 16}).status_code == 409
             assert client.post(cycle_path + "/stop", params=stop_params | {"requested_launch_id": "a4" * 16}).status_code == 409
             assert client.get(original_url, params=cycle_params).json()["items"] == [pending]
-            stopped = client.post(cycle_path + "/stop", params=stop_params)
-            assert stopped.status_code == 200, stopped.text
-            assert stopped.json()["rounds_started"] == stopped.json()["rounds_completed"] == 1
-            assert client.post(cycle_path + "/stop", params=stop_params).json() == stopped.json()
+            gate = admission.pins.reservation.runtime_guard.transaction_gate
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                for lock in (owner._lock, gate):
+                    with lock:
+                        polled = worker.submit(client.get, cycle_path, params=cycle_params).result(timeout=3)
+                        assert polled.status_code == 200 and polled.json()["state"] == "drain_unconfirmed"
+            reconciled = client.get(cycle_path, params=cycle_params)
+            assert reconciled.status_code == 200, reconciled.text
+            status = reconciled.json()
+            assert status["cycle_id"] == blocked_cycle_id
+            assert status["state"] == "failed"
+            assert status["failure_reason"] == "TASK_PREPARATION_FAILED"
+            assert status["rounds_started"] == status["rounds_completed"] == 1
+            assert client.get(cycle_path, params=cycle_params).json() == status
+            assert client.post(cycle_path + "/stop", params=stop_params).json() == status
             finished = client.get(original_url, params=cycle_params).json()
             recovered, = finished["items"]
             assert finished["state"] == "FAILED" and recovered["confirmed"] and recovered["outcome"] == "FAILED"
@@ -2827,7 +2839,6 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         # Two simultaneously active, independently selected MR devices use the
         # same native Scheduler; cancelling one exact Task never stops the other.
         from threading import Barrier
-        from concurrent.futures import ThreadPoolExecutor
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
         alternate=site.register_device("second-mr",kind="mr")
         alternate_address=site.register_management_address(alternate,"PRIMARY","192.0.2.45")
