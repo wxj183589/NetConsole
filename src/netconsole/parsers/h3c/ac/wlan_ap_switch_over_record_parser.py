@@ -1,6 +1,7 @@
 """Parse the H3C WX3800X R1210P01 AP switch-over report."""
 
 import re
+from calendar import monthrange
 
 
 _HEADER = re.compile(
@@ -35,6 +36,12 @@ def parse_wlan_ap_switch_over_record(output: str) -> tuple[list[dict[str, str]],
             continue
         match = _ROW.fullmatch(line) if header else None
         if match is None:
+            complete = False
+            continue
+        device_time = match["device_time"]
+        month, day = int(device_time[:2]), int(device_time[3:5])
+        # The report has no year. Use a leap year only to validate possible dates.
+        if day > monthrange(2000, month)[1]:
             complete = False
             continue
         records.append(match.groupdict())

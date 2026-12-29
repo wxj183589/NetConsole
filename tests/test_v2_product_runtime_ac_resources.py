@@ -224,6 +224,8 @@ _OUTPUTS={
     ("empty", True, "unparseable"),
     ("malformed", True, "unparseable"),
     ("partial", True, "partial"),
+    ("invalid_calendar_day", True, "unparseable"),
+    ("partial_with_leap_day", True, "partial"),
     ("ambiguous", True, "observed"),
 ])
 def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch, tmp_path, variant, command_sent, status):
@@ -278,15 +280,21 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         result = diagnostic_owner.run_scheduled(scheduler, ac, diagnostic_address_id, token, lambda: True)
     assert result["outcome"] == "OBSERVED"
 
+    device_time = "02-29/15:51:27" if variant == "partial_with_leap_day" else "01-10/15:51:27"
     output = ("<AC>display wlan ap statistics switch-over-record\r\n"
               "AP name     Switch-over at   Switch-over Reason  Switch-over result   Tunnel Down Reason\r\n"
-              "AP-01       01-10/15:51:27\u00a0VSRP                Operation failed     Backup AC closed the backup tunnel\r\n<AC>\r\n")
+              f"AP-01       {device_time}\u00a0VSRP                Operation failed     Backup AC closed the backup tunnel\r\n<AC>\r\n")
     if variant == "rejected":
         output = "% Unrecognized command found at '^' position."
     elif variant == "malformed":
         output = output.replace("01-10/15:51:27", "01-10/15:")
     elif variant == "partial":
         output = output.replace("\r\n<AC>", "\r\nAP-02     01-10/15:\r\n<AC>")
+    elif variant == "invalid_calendar_day":
+        output = output.replace(device_time, "02-30/15:51:27")
+    elif variant == "partial_with_leap_day":
+        invalid_row = "AP-02       04-31/15:51:28 VSRP                Operation failed     No reason\r\n"
+        output = output.replace("\r\n<AC>", "\r\n" + invalid_row + "<AC>")
     elif variant == "empty":
         output = "<AC>display wlan ap statistics switch-over-record\r\n<AC>\r\n"
     calls = []
@@ -349,7 +357,7 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         assert client.get(path + "/switch-over-report", params=report_params | {"receipt_sha256": "0" * 64},
                           headers=headers).status_code == 404
         expected = [{"reported_ap_name": "AP-01", "ap_mac": None if variant == "ambiguous" else "001122334455",
-                     "device_time": "01-10/15:51:27", "reason": "VSRP", "result": "Operation failed",
+                     "device_time": device_time, "reason": "VSRP", "result": "Operation failed",
                      "tunnel_down_reason": "Backup AC closed the backup tunnel"}] if status in {"observed", "partial"} else []
         assert report["records"] == expected
         item = proof.item
