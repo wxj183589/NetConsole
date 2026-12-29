@@ -183,8 +183,6 @@ class CatalogAcFitApParentChildAdapter:
                     raise PermissionError("unconfirmed AC/FIT-AP drain cannot claim Facts")
                 if digest is None and refs == ():
                     return
-                if operation != "AC_FIT_AP_RESOURCES":
-                    raise PermissionError("unconfirmed FIT-AP optical drain cannot claim persisted Raw")
             if (type(digest) is not str or len(digest) != 64
                     or any(character not in "0123456789abcdef" for character in digest)
                     or type(refs) is not tuple or len(refs) != 2
