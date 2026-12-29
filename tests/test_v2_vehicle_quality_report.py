@@ -253,6 +253,10 @@ def test_export_worker_uses_only_the_verified_snapshot(tmp_path, one_probe):
     source.write_bytes(source_bytes)
     completed = run(command, capture_output=True, timeout=30, check=False)
     assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
+    terminal = json.loads(completed.stdout.splitlines()[-1])
+    assert (terminal["type"], terminal["job_id"]) == ("finished", job.job_id)
+    assert terminal["result"] == {"row_count": 1, "size_bytes": output.stat().st_size,
+                                  "sha256": sha256(output.read_bytes()).hexdigest()}
     assert not temporary_output.exists()
     with closing(load_workbook(output)) as workbook:
         assert dict(workbook["报告范围"].values)["已核验观测数"] == 1
