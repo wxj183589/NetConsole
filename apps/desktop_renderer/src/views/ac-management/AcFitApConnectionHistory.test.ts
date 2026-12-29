@@ -51,13 +51,15 @@ describe('FIT-AP connection history consumer', () => {
   it('keeps only the active backend page instead of accumulating all history rows', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(86_400_000)
     vi.mocked(getAcFitApConnectionHistoryPage).mockReset()
-      .mockResolvedValueOnce(page([observation('10', '1000', 'AP-01')], { observed_at_ns: '1000', task_id: '10' }))
+      .mockResolvedValueOnce(page([{ ...observation('10', '1000', 'AP-01'), fit_ap_id: '9223372036854775807' }],
+        { observed_at_ns: '1000', task_id: '10' }))
       .mockResolvedValueOnce(page([observation('11', '2000', 'AP-01-next')], null))
     const wrapper = mountHistory()
     try {
       await flushPromises()
       expect(wrapper.findAll('tbody tr')).toHaveLength(1)
-      expect(wrapper.text()).toContain('AP-01')
+      expect(wrapper.get('tbody tr').text()).toContain('AP-01 / 7 · FIT-AP ID 9223372036854775807')
+      expect(wrapper.get('tbody tr').text()).toContain('12-28 15:00:01')
       await wrapper.get('.history-pagination button').trigger('click')
       await flushPromises()
       expect(getAcFitApConnectionHistoryPage).toHaveBeenCalledTimes(2)
@@ -67,6 +69,7 @@ describe('FIT-AP connection history consumer', () => {
       expect(wrapper.findAll('tbody tr')).toHaveLength(1)
       expect(wrapper.text()).toContain('AP-01-next')
       expect(wrapper.text()).not.toContain('AP-01 /')
+      expect(wrapper.get('tbody tr').text()).not.toContain('FIT-AP ID')
     } finally {
       wrapper.unmount()
       vi.restoreAllMocks()

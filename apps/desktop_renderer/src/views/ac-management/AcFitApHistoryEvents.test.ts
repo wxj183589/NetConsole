@@ -111,7 +111,7 @@ describe('AC FIT-AP history events consumer', () => {
       address: '192.0.2.23', ap_mac: event.ap_mac, from_ns: event.observed_at_ns, before_ns: '1780040000001',
       observations: [{
         task_id: event.task_id, session_id: event.session_id, observed_at_ns: event.observed_at_ns,
-        reason: null, raw_receipt_sha256: event.raw_receipt_sha256, fact_count: 1,
+        reason: null, raw_receipt_sha256: event.raw_receipt_sha256, fact_count: 1, fit_ap_id: 42,
         record: { ap_name: 'AP-01', apid: event.apid, state: 'Offline', ip: '192.0.2.31', device_time: '12-28 15:00:01' },
       }],
       next_cursor: null,
@@ -129,7 +129,9 @@ describe('AC FIT-AP history events consumer', () => {
         fromNs: event.observed_at_ns, beforeNs: '1780040000001',
         after: { observed_at_ns: event.observed_at_ns, task_id: '30' }, signal: expect.any(AbortSignal),
       })
-      expect(wrapper.get('[data-testid="ac-fit-ap-history-connection-observation"]').text()).toContain('12-28 15:00:01')
+      const displayed = wrapper.get('[data-testid="ac-fit-ap-history-connection-observation"]').text()
+      expect(displayed).toContain('APID 8 · Offline · FIT-AP ID 42')
+      expect(displayed).toContain('12-28 15:00:01')
 
       const observation = connectionPage.observations[0]!
       read.mockResolvedValueOnce({ ...connectionPage, observations: [{ ...observation, record: {
@@ -139,6 +141,7 @@ describe('AC FIT-AP history events consumer', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="ac-fit-ap-history-connection-observation"]').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('12-28 15:01:01')
+      expect(wrapper.text()).not.toContain('FIT-AP ID 42')
 
       let finishRead!: (page: AcFitApConnectionHistoryPage) => void
       read.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
