@@ -1,4 +1,4 @@
-"""Ephemeral direct H3C SSH session owned by an explicitly approved V2 Host."""
+"""Ephemeral H3C SSH session owned by an explicitly approved V2 Host."""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,6 +15,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
 from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, ConnectionTarget, build_netmiko_params, encoding_for_vendor
+from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration, SiteSshRelayTransport, SiteSshRelayUnavailable
 
 _SETUP_SECONDS = 40
 _CLOSE_SECONDS = 2
@@ -100,33 +101,44 @@ def _check_start(stop: Event, budget: ResourceBudget, sample: Callable[[], Resou
         raise InterruptedError("FIT-AP SSH setup cancelled")
 
 
-def _close_socket(owned: socket.socket) -> None:
+def _tcp_socket(owned):
+    return owned.socket if isinstance(owned, SiteSshRelayTransport) else owned
+
+
+def _close_socket(owned: socket.socket | SiteSshRelayTransport) -> None:
+    tcp = _tcp_socket(owned)
     try:
-        owned.shutdown(socket.SHUT_RDWR)
+        tcp.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
-    owned.close()
+    tcp.close()
 
 
 def _verify_closed_handles(owned, channel, transport) -> bool:
     # The socket is independently created by this owner. No credentials,
     # connection factory or Netmiko resolver participates in this retry.
     try:
-        if owned.fileno() != -1:
+        tcp = _tcp_socket(owned)
+        if tcp.fileno() != -1:
             _close_socket(owned)
+        relayed = isinstance(owned, SiteSshRelayTransport)
+        relay_closed = not relayed or owned.confirm_closed(timeout=_CLOSE_SECONDS)
         if transport is not None and (transport.is_active() or transport.is_alive()):
-            transport.close()
+            # A relayed transport reads from the forwarding channel. Once that
+            # stream closes, wait for EOF to drain SSH without sending on it.
+            if not relayed:
+                transport.close()
             transport.join(_CLOSE_SECONDS)
         if channel is not None and not channel.closed:
             channel.close()
-        return (owned.fileno() == -1
+        return (tcp.fileno() == -1 and relay_closed
                 and (transport is None or not transport.is_active() and not transport.is_alive())
                 and (channel is None or bool(channel.closed)))
     except Exception:
         return False
 
 
-def _close_owned(session, owned: socket.socket) -> None:
+def _close_owned(session, owned: socket.socket | SiteSshRelayTransport) -> None:
     # Netmiko's disconnect clears its references even when internal cleanup
     # fails. Preserve only the actual native handles in the retry proof.
     try:
@@ -138,7 +150,9 @@ def _close_owned(session, owned: socket.socket) -> None:
     except Exception:
         try:
             _close_socket(owned)
-        except OSError:
+            if isinstance(owned, SiteSshRelayTransport):
+                owned.confirm_closed(timeout=_CLOSE_SECONDS)
+        except Exception:
             pass
         # Native resource identity was never established. No later callback
         # can truthfully assert that an unknown transport has exited.
@@ -166,10 +180,14 @@ def _verify_setup_monitor(watcher) -> bool:
 
 
 def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIKO_DEVICE_TYPE):
-    # Reuse verified vendor type/encoding and bounded connection parameters,
-    # but do not invoke the legacy Site Registry/Device/SSH relay resolver.
+    return _open_target_ssh(address, credential, stop, connector=connector, device_type=device_type)
+
+
+def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NETMIKO_DEVICE_TYPE, relay=None):
     if device_type not in (H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE):
         raise PermissionError("unsupported native switch SSH driver")
+    if relay is not None and type(relay) is not SiteSshRelayConfiguration:
+        raise PermissionError("V2 SSH relay requires an approved configuration")
     params = build_netmiko_params(ConnectionTarget(
         "SSH", device_type, address, credential.port,
         credential.username, credential.password,
@@ -180,7 +198,10 @@ def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIK
     done, interrupted = Event(), Event()
     watcher = None
     try:
-        owned = socket.create_connection((address, credential.port), timeout=params["conn_timeout"])
+        endpoint = (address, credential.port) if relay is None else (relay.host, relay.port)
+        owned = socket.create_connection(endpoint, timeout=params["conn_timeout"])
+        if relay is not None:
+            owned = SiteSshRelayTransport(owned)
         deadline = monotonic() + _SETUP_SECONDS
 
         def watch_setup():
@@ -198,7 +219,10 @@ def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIK
         watcher.start()
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled")
-        params.update(sock=owned, auto_connect=False, blocking_timeout=5, session_timeout=15,
+        channel = owned if relay is None else owned.open_target(relay, address, credential.port, deadline=deadline, stop=stop)
+        if stop.is_set():
+            raise InterruptedError("FIT-AP SSH setup cancelled")
+        params.update(sock=channel, auto_connect=False, blocking_timeout=5, session_timeout=15,
                       read_timeout_override=12, allow_agent=False, use_keys=False)
         session = connector(**params)
         # Establish and prepare this fixed Comware session with the actual
@@ -237,6 +261,8 @@ def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIK
         if interrupted.is_set():
             raise TimeoutError("FIT-AP SSH setup exceeded its bounded window") from None
         # Do not let underlying transport/credential text escape this boundary.
+        if relay is not None:
+            raise SiteSshRelayUnavailable("V2 SSH relay session unavailable") from None
         raise ConnectionError("FIT-AP SSH setup unavailable") from None
     finally:
         params.clear()
@@ -259,14 +285,12 @@ def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIK
 def open_native_fit_ap_ssh_session(
     approval: ApprovedFitApOpticalSlot, *, credential_provider: HostFitApCredentialProvider,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
-    connector=None,
+    connector=None, relay: SiteSshRelayConfiguration | None = None,
 ) -> Iterator[H3cOpticalSession]:
-    """Open one authorized direct session; caller runs native Raw-first capture.
+    """Open one authorized session; caller runs native Raw-first capture.
 
-    The Host supplies credentials in memory and holds this context through the
-    finite operation. No renderer inputs, credentials store, or fallback target
-    is consulted. Stop during acquisition is handled by the existing Raw
-    drain owner; only setup is interrupted here.
+    The Host supplies the approved credentials and route in memory. Stop during
+    acquisition is handled by the Raw drain owner. This context interrupts setup.
     """
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedFitApOpticalSlot:
         raise PermissionError("FIT-AP SSH requires independently approved Desktop scope")
@@ -297,7 +321,14 @@ def open_native_fit_ap_ssh_session(
                 raise PermissionError("FIT-AP SSH credential scope differs from approved target")
             _check_start(stop, budget, sample)
             try:
-                session, owned = _open_direct(approval.target.approved_address, credential, stop, connector=connector)
+                if relay is None:
+                    session, owned = _open_direct(
+                        approval.target.approved_address, credential, stop, connector=connector,
+                    )
+                else:
+                    session, owned = _open_target_ssh(
+                        approval.target.approved_address, credential, stop, connector=connector, relay=relay,
+                    )
             finally:
                 del credential
         # The capture runner independently re-acquires the same Static guard.
