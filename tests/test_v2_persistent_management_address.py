@@ -7,6 +7,9 @@ import json
 
 import pytest
 
+from netconsole.application.rail_transit.v2_integer_trackside_switch import (
+    IntegerTracksideSwitchRequest, _read_current_switch_address,
+)
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade
 from netconsole.backend import v2_persistent_catalog_writer as writer
 from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -22,6 +25,10 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
+from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, read_switch_lldp_current
+from netconsole.repositories.v2_persistent_switch_ports import (
+    publish_switch_port_snapshot, read_switch_port_current, read_switch_port_facts,
+)
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target, resolve_runtime_target
 from test_v2_runtime_metadata_write import admitted as runtime_fixture
 
@@ -207,3 +214,74 @@ def test_snapshot_validation_rejects_rebinding_a_successor(admitted):
     tampered = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     with pytest.raises(ValueError, match="exact successor"):
         preflight_static_snapshot(tampered, expected_site_id=8)
+
+
+def test_closed_switch_target_keeps_facts_but_drops_current_and_neighbor_mapping(admitted):
+    owner = admitted.owner
+    target = admitted.device
+
+    def enroll_reporter(site):
+        source_id = site.register_source("simulated collector")
+        generation_id = site.enroll_source_generation(source_id)
+        reporter = site.save_device("reporter", kind="switch", org_id=admitted.line, primary_address="192.0.2.3")
+        with closing(site._open("static")) as db:
+            reporter_address = db.execute(
+                "SELECT address_id FROM management_addresses WHERE device_id=?", (reporter,),
+            ).fetchone()[0]
+        site.bind_source_device(SourceDeviceKey(source_id, generation_id, 41), target)
+        site.bind_source_device(SourceDeviceKey(source_id, generation_id, 42), reporter)
+        return source_id, generation_id, reporter, reporter_address
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        source, generation, reporter, reporter_address = session.mutate(enroll_reporter)
+
+    old_target = {"device_id": target, "address_id": 1}
+    old_request = IntegerTracksideSwitchRequest(8, source, generation, 41, target, 1)
+    reporter_query = {"device_id": reporter, "address_id": reporter_address, "limit": 10, "cursor": None}
+    neighbors = [{"local_interface": "GigabitEthernet1/0/1", "neighbor_ip": "192.0.2.1"}]
+    target_row = (target, 1, source, generation, 100, "a" * 64, "[]")
+    report_row = (reporter, reporter_address, source, generation, 101, "b" * 64, json.dumps(neighbors))
+    port_scope = {**old_target, "source_id": source, "generation_id": generation, "evidence": "c" * 64,
+                  "ports": ({"interface_name": "GigabitEthernet1/0/1", "link_status": "UP"},)}
+    with owner.hold_site() as (site, _, __):
+        with closing(site._open("static")) as db:
+            assert _read_current_switch_address(db, old_request) == ("192.0.2.1",)
+        _publish_verified_switch_lldp(site, target_row)
+        _publish_verified_switch_lldp(site, report_row)
+        observed = read_switch_lldp_current(site, **reporter_query)
+        assert observed["neighbor_associations"] == [
+            {"state": "MAPPED", "device_id": target, "address_id": 1, "role": "PRIMARY"},
+        ]
+        publish_switch_port_snapshot(site, task_id=1, session_id=1, observed_at_ns=102, **port_scope)
+        original = read_switch_port_facts(site, task_id=1)
+
+    new_id = _change(admitted)
+    with admitted.admission().hold_site() as (site, _, __):
+        with closing(site._open("static")) as db:
+            assert _read_current_switch_address(db, old_request) is None
+            assert _read_current_switch_address(
+                db, IntegerTracksideSwitchRequest(8, source, generation, 41, target, new_id),
+            ) == ("192.0.2.2",)
+        with pytest.raises(LookupError, match="target is not enrolled"):
+            read_switch_lldp_current(site, **old_target, limit=10, cursor=None)
+        with pytest.raises(LookupError, match="target is not enrolled"):
+            read_switch_port_current(site, **old_target)
+        with pytest.raises(LookupError, match="target is not enrolled"):
+            _publish_verified_switch_lldp(site, target_row)
+        with pytest.raises(LookupError, match="target is not enrolled"):
+            publish_switch_port_snapshot(site, task_id=2, session_id=2, observed_at_ns=103, **port_scope)
+        new_target = {"device_id": target, "address_id": new_id}
+        assert read_switch_lldp_current(site, **new_target, limit=10, cursor=None)["status"] == "absent"
+        assert read_switch_port_current(site, **new_target)["status"] == "absent"
+        assert read_switch_port_facts(site, task_id=1) == original
+        observed_after = read_switch_lldp_current(site, **reporter_query)
+        assert observed_after["items"] == neighbors
+        assert observed_after["evidence"] == observed["evidence"]
+        assert observed_after["neighbor_associations"] == [
+            {"state": "UNMAPPED", "device_id": None, "address_id": None, "role": None},
+        ]
+        with closing(site._open("dynamic")) as db:
+            assert db.execute("SELECT address_id FROM switch_port_current").fetchall() == [(1,)]
+            assert db.execute("SELECT address_id FROM switch_lldp_current ORDER BY address_id").fetchall() == [
+                (1,), (reporter_address,),
+            ]

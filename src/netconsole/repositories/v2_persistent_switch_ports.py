@@ -15,6 +15,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CURRENT_COLUMNS = frozenset({
@@ -77,13 +78,14 @@ def _port_transaction_guard(site):
 
 def _target_is_current(site, device_id: int, address_id: int, source_id: int, generation_id: int, *, role=None) -> None:
     with _port_transaction_guard(site), closing(site._open("static")) as static:
+        static.execute("BEGIN")
         row = static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?
                  AND (? IS NULL OR a.role=?)""",
             (device_id, address_id, role, role),
         ).fetchone()
-        if row is None:
+        if row is None or management_address_is_closed(static, address_id):
             raise LookupError("switch port target is not enrolled")
         if not _has_current_source_binding(static, device_id, source_id, generation_id):
             raise PermissionError("switch port source generation is not current")
@@ -241,7 +243,7 @@ def read_switch_port_current(site, *, device_id: int, address_id: int) -> dict[s
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?""",
             (device_id, address_id),
-        ).fetchone() is None:
+        ).fetchone() is None or management_address_is_closed(static, address_id):
             raise LookupError("switch port target is not enrolled")
         with closing(site._open("dynamic")) as dynamic:
             _qualify(dynamic, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic")

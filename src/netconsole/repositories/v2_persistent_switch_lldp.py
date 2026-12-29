@@ -11,6 +11,9 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _SWITCH_LLDP_CURRENT_DDL
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
 from netconsole.repositories import v2_persistent_collection_tasks as collection
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_is_closed, management_address_period_schema_present,
+)
 
 _READ = """SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json
            FROM switch_lldp_current WHERE device_id=? AND address_id=?"""
@@ -78,6 +81,10 @@ def _publish_verified_switch_lldp(site, row: tuple) -> None:
     with _lldp_transaction_guard(site):
         if not site.active():
             raise ValueError("Switch LLDP Dynamic lease ended")
+        with closing(site._open("static")) as static:
+            static.execute("BEGIN")
+            if management_address_is_closed(static, row[1]):
+                raise LookupError("switch LLDP target is not enrolled")
         dynamic = site.directory / "dynamic.sqlite3"
         _no_live_journals(dynamic)
         with closing(sqlite3.connect(dynamic.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
@@ -134,14 +141,19 @@ def _page_associations(static, rows):
     distinct = tuple(sorted({key for key in keys if key is not None}))
     matches = {}
     if distinct:
+        has_periods = management_address_period_schema_present(static)
+        closed = "AND p.address_id IS NULL" if has_periods else ""
+        join = ("LEFT JOIN management_address_periods p ON p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL"
+                if has_periods else "")
         for addr, total_count, active_count, device, address, role in static.execute(
-            f"""SELECT a.address,count(*),sum(CASE WHEN d.retired=0 THEN 1 ELSE 0 END),
-                       min(CASE WHEN d.retired=0 THEN d.device_id END),
-                       min(CASE WHEN d.retired=0 THEN a.address_id END),
-                       min(CASE WHEN d.retired=0 THEN a.role END)
-                FROM management_addresses a JOIN devices d USING(device_id)
-                WHERE a.address IN ({','.join('?' for _ in distinct)})
-                GROUP BY a.address""", distinct,
+            f"""WITH matches AS (
+                    SELECT a.address, a.address_id, d.device_id, a.role, (d.retired=0 {closed}) AS active
+                    FROM management_addresses a JOIN devices d USING(device_id) {join}
+                    WHERE a.address IN ({','.join('?' for _ in distinct)})
+                )
+                SELECT address,count(*),sum(active),min(device_id) FILTER (WHERE active),
+                       min(address_id) FILTER (WHERE active),min(role) FILTER (WHERE active)
+                FROM matches GROUP BY address""", distinct,
         ):
             if active_count == 1 and total_count == 1:
                 if role not in {"PRIMARY", "BACKUP"}:
@@ -179,7 +191,7 @@ def read_switch_lldp_current(
                WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND a.address_id=?""",
             (device_id, address_id),
         ).fetchone()
-        if address is None:
+        if address is None or management_address_is_closed(static, address_id):
             raise LookupError("switch LLDP target is not enrolled")
         row = dynamic.execute(_READ, (device_id, address_id)).fetchone()
         if row is not None and static.execute(
