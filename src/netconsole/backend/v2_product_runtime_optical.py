@@ -16,6 +16,7 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_product_site_ssh_relay import ProductSiteSshRelayStore
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
@@ -122,7 +123,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         super().__init__(
             admission._selection, admission._receipt, admission.launch_id,
             credential_provider=PendingFitApCredential(admission.launch_id, binding.slot.target),
-            budget=budget, sample=sample,
+            budget=budget, sample=sample, relay_provider=ProductSiteSshRelayStore(admission).resolve,
         )
         self._last_task_id = binding.admission.task_id
 

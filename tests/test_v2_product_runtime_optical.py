@@ -144,6 +144,9 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(admission_module, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(profile, "_protected_profile", protected)
     monkeypatch.setattr(profile, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
+    from netconsole.backend import v2_product_site_ssh_relay as site_relay
+    monkeypatch.setattr(site_relay, "_protected_profile", protected)
+    monkeypatch.setattr(site_relay, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
     monkeypatch.setattr(optical, "pin_persistent_windows_root", root_pin)
     monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
@@ -178,6 +181,7 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
         b"43       3.31       6.10     -7.55         -6.09\r\n"
     )
     calls = []
+    relay_routes = []
     class Host:
         host = old.approved_address
         output = payload
@@ -192,6 +196,7 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     def open_session(slot, *, credential_provider, **_kw):
         credential = credential_provider(slot.target)
         assert credential.target == slot.target
+        relay_routes.append(_kw.get("relay"))
         try:
             yield host
         finally:
@@ -211,10 +216,38 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
         return json.loads(output.getvalue().splitlines()[-1])
     yield SimpleNamespace(site=site, runtime=runtime, coordinator=coordinator, calls=calls,
         payload=payload, host=host, private=private, launch=launch, ap=old.request.fit_ap_id,
-        backup=backup, other_address=other_address, output=output, profile_path=profile_path)
+        backup=backup, other_address=other_address, output=output, profile_path=profile_path,
+        relay_routes=relay_routes)
 
 
-def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordinary):
+@pytest.fixture
+def optical_relay(ordinary, monkeypatch):
+    from netconsole.backend import v2_product_site_ssh_relay as relay_store
+    from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration
+
+    vault = {}
+
+    def protect(raw, entropy):
+        cipher = sha256(raw + entropy).digest()
+        vault[cipher, entropy] = raw
+        return cipher
+
+    def unprotect(cipher, entropy):
+        try:
+            return vault[cipher, entropy]
+        except KeyError:
+            raise OSError("fixture ciphertext authentication failed") from None
+
+    monkeypatch.setattr(relay_store, "protect_windows_data", protect)
+    monkeypatch.setattr(relay_store, "unprotect_windows_data", unprotect)
+    config = SiteSshRelayConfiguration("jump.example", 2222, "SHA256:" + "A" * 43, "relay-user", "relay-secret")
+    relay_store.ProductSiteSshRelayStore(ordinary.runtime).save(ordinary.site.site_id, config)
+    return config
+
+
+@pytest.mark.parametrize("use_relay", [False, True])
+def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordinary, request, use_relay):
+    relay = request.getfixturevalue("optical_relay") if use_relay else None
     f = ordinary
     dispatch = "d" * 32
     def prepare(token, address):
@@ -255,6 +288,7 @@ def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordina
             assert result.json()["status"] == "observed" and result.json()["count"] == 1
             task_id = int(result.json()["task_id"])
             assert f.calls == ["display transceiver diagnosis interface", "closed"]
+            assert f.relay_routes == [relay]
             evidence = f.coordinator.read_collection_evidence(task_id)
             assert evidence.payload == f.payload and evidence.item.role == "BACKUP" and evidence.task.state == "COMPLETED"
             assert evidence.task.session_id == result.json()["session_id"]
@@ -575,9 +609,15 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
     })["status"] == "prepared"
 
 
-@pytest.mark.parametrize("cancelled", [False, True], ids=["connection_failure", "cancelled"])
-def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, monkeypatch, cancelled):
+@pytest.mark.parametrize("setup", ["connection_failure", "cancelled", "corrupt_relay"])
+def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, monkeypatch, request, setup):
     f = ordinary
+    if setup == "corrupt_relay":
+        request.getfixturevalue("optical_relay")
+        path = f.profile_path.parent / f"site-ssh-relay-{f.site.site_id}.json"
+        record = json.loads(path.read_bytes())
+        record["ciphertext"] = "AA=="
+        path.write_bytes(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
     dispatch = "f" * 32
     prepared = f.private({
         "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
@@ -592,7 +632,8 @@ def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, mon
 
     @contextmanager
     def failed_setup(_slot, **kwargs):
-        if cancelled:
+        assert setup != "corrupt_relay", "unauthenticated relay record attempted a device connection"
+        if setup == "cancelled":
             kwargs["stop"].set()
             raise InterruptedError("synthetic optical cancellation during SSH setup")
         raise ConnectionError("synthetic optical connection failure")
@@ -609,10 +650,10 @@ def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, mon
         headers = {DESKTOP_SESSION_HEADER: "b"*32, "x-netconsole-optical-request": dispatch}
         with TestClient(app) as client:
             response = client.post("/api/v2/integer/catalog/fit-ap-optical/collect", params=params, headers=headers)
-            assert response.status_code == 503
+            assert response.status_code == (403 if setup == "corrupt_relay" else 503)
 
     task = f.coordinator.task_snapshot()["tasks"][0]
-    expected = "CANCELLED" if cancelled else "FAILED"
+    expected = "CANCELLED" if setup == "cancelled" else "FAILED"
     assert task["state"] == task["outcome"] == expected
     assert task["fact_count"] is None
     assert not f.calls
@@ -813,7 +854,9 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
     assert f.coordinator.shutdown_drained
 
 
-def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_relay", [False, True])
+def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch, tmp_path, request, use_relay):
+    relay = request.getfixturevalue("optical_relay") if use_relay else None
     import sqlite3
     from time import sleep, monotonic
     from test_v2_config_read_runtime_origin import _upgrade_diagnostic
@@ -846,6 +889,7 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
     @contextmanager
     def open_current(slot,**kwargs):
         f.host.host=slot.target.approved_address
+        assert kwargs.get("relay") == relay
         with original_open(slot,**kwargs) as session: yield session
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",open_current)
     @contextmanager

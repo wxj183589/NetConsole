@@ -40,6 +40,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task, read_collection_history_task, read_collection_task,
     read_failed_optical_raw_binding, transition_collection_task,
 )
+from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
@@ -132,6 +133,7 @@ class ProductFitApOpticalOwner:
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
         *, session=None, credential_provider: HostFitApCredentialProvider | None = None,
         budget: ResourceBudget, sample: Callable[[], ResourceSample],
+        relay_provider: Callable[[int], SiteSshRelayConfiguration | None] | None = None,
     ) -> None:
         if (session is None) == (credential_provider is None) or (
             credential_provider is not None and not callable(credential_provider)
@@ -139,6 +141,8 @@ class ProductFitApOpticalOwner:
             raise ValueError("FIT-AP optical needs exactly one independently authorized Host session or credential provider")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("FIT-AP optical requires typed Host resource evidence")
+        if relay_provider is not None and (session is not None or not callable(relay_provider)):
+            raise ValueError("FIT-AP optical relay requires a Host-owned credential provider")
         with self._hold_grant(selection, receipt, launch_id) as grant:
             self._grant = grant
         self._selection, self._receipt = selection, receipt
@@ -148,6 +152,7 @@ class ProductFitApOpticalOwner:
             if session.host != grant.slot.target.approved_address:
                 raise PermissionError("FIT-AP optical Host session differs from grant endpoint")
         self._credential_provider = credential_provider
+        self._relay_provider = relay_provider
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
@@ -389,9 +394,11 @@ class ProductFitApOpticalOwner:
                         )
                     else:
                         try:
+                            relay = self._relay_provider(admission.site_id) if self._relay_provider is not None else None
+                            route = {"relay": relay} if relay is not None else {}
                             with open_native_fit_ap_ssh_session(
                                 grant.slot, credential_provider=self._credential_provider,
-                                budget=self._budget, sample=self._sample, stop=self._stop,
+                                budget=self._budget, sample=self._sample, stop=self._stop, **route,
                             ) as session:
                                 drain_witness = capture_native_fit_ap_optical(
                                     grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
