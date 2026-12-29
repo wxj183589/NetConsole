@@ -231,7 +231,7 @@ it('keeps a verified Current snapshot when optional History comparison is unavai
   wrapper.unmount()
 })
 
-it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
+it('distinguishes absent, observed zero with exact time, and preserves a failed refresh', async () => {
   mocks.getSwitchLldpPage.mockResolvedValueOnce(absent)
     .mockResolvedValueOnce(observed).mockRejectedValueOnce(new Error('unavailable'))
   const wrapper = mount(Panel, { props })
@@ -246,7 +246,8 @@ it('distinguishes absent, observed zero with exact time, and unavailable', async
   expect(wrapper.text()).toContain(observed.evidence)
   await wrapper.get('button').trigger('click')
   await flushPromises()
-  expect(wrapper.get('[role=alert]').text()).toContain('数据不可用')
+  expect(wrapper.get('[role=alert]').text()).toContain('已保留上次已核证')
+  expect(wrapper.text()).toContain(observed.observed_at_ns)
   wrapper.unmount()
 })
 
@@ -310,6 +311,26 @@ it('preserves the verified LLDP page when a continuation request fails', async (
   await flushPromises()
   expect(wrapper.text()).toContain('verified second-page peer')
   expect(wrapper.text()).not.toContain('verified first-page peer')
+  wrapper.unmount()
+})
+
+it('preserves the verified LLDP page when a first-page refresh fails', async () => {
+  const firstPage = {
+    ...observed,
+    next_cursor: 'e'.repeat(64) + ':1',
+    items: [{ local_interface: 'GE1/0/5', neighbor_sysname: 'verified refresh peer' }],
+  }
+  mocks.getSwitchLldpPage.mockResolvedValueOnce(firstPage)
+    .mockRejectedValueOnce(new Error('refresh unavailable'))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '返回首页')!.trigger('click')
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('verified refresh peer')
+  expect(wrapper.get('[role=alert]').text()).toContain('已保留上次已核证')
+  expect(wrapper.find('[data-testid="switch-lldp-next-page"]').exists()).toBe(true)
   wrapper.unmount()
 })
 

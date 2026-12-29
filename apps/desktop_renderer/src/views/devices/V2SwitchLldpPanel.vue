@@ -34,6 +34,7 @@ const addressRole = computed(() => selectedAddress.value?.role)
 const page = ref<SwitchLldpPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const continuationFailed = ref(false)
+const refreshFailed = ref(false)
 const collectionAvailable = ref(false)
 const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
 const collecting = ref(false)
@@ -129,6 +130,7 @@ function reset() {
   portChanges.value = []
   page.value = undefined
   continuationFailed.value = false
+  refreshFailed.value = false
   state.value = 'idle'
 }
 
@@ -470,11 +472,13 @@ watch(() => props.refreshToken, (token, previous) => {
 
 async function load(cursor?: string) {
   if (props.portsOnly || !hasAddress() || collecting.value) return
+  const previousPage = page.value
   request?.abort()
   const current = new AbortController()
   request = current
   state.value = 'loading'
   continuationFailed.value = false
+  refreshFailed.value = false
   if (cursor === undefined) page.value = undefined
   collectionAvailable.value = false
   availabilityState.value = 'checking'
@@ -513,6 +517,10 @@ async function load(cursor?: string) {
       if (cursor !== undefined && page.value?.status === 'observed') {
         state.value = 'ready'
         continuationFailed.value = true
+      } else if (cursor === undefined && previousPage) {
+        page.value = previousPage
+        state.value = 'ready'
+        refreshFailed.value = true
       } else {
         state.value = 'error'
       }
@@ -692,7 +700,8 @@ onUnmounted(reset)
       <button v-if="collectionUnconfirmed && state === 'idle'" type="button" @click="load()">刷新状态与当前记录</button>
     </div>
     <p v-if="state === 'loading'" role="status">正在读取交换机 LLDP…</p>
-    <template v-else-if="state === 'error'">
+    <p v-if="refreshFailed" role="alert">刷新失败，已保留上次已核证的 LLDP 页面。可重试刷新。</p>
+    <template v-if="state === 'error'">
       <p role="alert">当前 LLDP 数据不可用。</p>
       <button type="button" :disabled="collecting" @click="load()">从首页重试</button>
     </template>
