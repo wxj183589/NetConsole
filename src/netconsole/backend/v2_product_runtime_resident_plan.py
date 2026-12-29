@@ -412,13 +412,14 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                     raise PermissionError("resident Syslog stop differs from its active launch")
             else:
                 owner_launch = owner["launch_id"]
-                probe_plan = _is_periodic_probe_plan(latest["plan"])
-                if probe_plan and owner_launch != latest["launch_id"]:
-                    raise PermissionError("resident stop owner differs from its active plan")
-                if latest["launch_id"] != runtime.launch_id:
-                    if prior is None or not probe_plan:
-                        raise PermissionError("prior resident stop requires an exact periodic probe plan")
+                if _is_periodic_probe_plan(latest["plan"]) and owner_launch != runtime.launch_id:
+                    if prior is None:
+                        raise PermissionError("prior resident probe stop requires the exact stop request")
+                    # STOP_REQUESTED can come from the current launch after renewal
+                    # is refused. Only the original collector's close proves its drain.
                     _require_retired_close(runtime, control, held, owner_launch)
+                elif latest["launch_id"] != runtime.launch_id:
+                    raise PermissionError("resident stop differs from its active launch")
         metadata = _site_metadata(runtime)
         event = {**metadata, "source_id": source_id, "generation_id": generation_id, "plan": plan,
                  "plan_digest": digest, "syslog_revision": syslog_revision,
