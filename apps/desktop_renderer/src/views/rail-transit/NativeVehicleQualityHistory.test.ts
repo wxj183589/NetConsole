@@ -6,9 +6,13 @@ import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleH
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleQualityHistory from './NativeVehicleQualityHistory.vue'
 
-const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn() }))
+const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), chooseExport: vi.fn() }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: api.catalog }))
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: api.history }))
+vi.mock('../../composables/useUserSelectedExport', async importOriginal => ({
+  ...await importOriginal<typeof import('../../composables/useUserSelectedExport')>(),
+  submitExportAfterDestinationSelected: api.chooseExport,
+}))
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const catalog = {
@@ -69,16 +73,16 @@ const select = defineComponent({
     return () => h('select', { value: props.modelValue, onChange: event => emit('update:modelValue', (event.target as HTMLSelectElement).value) }, slots.default?.())
   },
 })
-const datePicker = defineComponent({
-  props: { modelValue: Array },
-  emits: ['update:modelValue'],
-  setup(_props, { emit }) {
-    return () => h('button', { type: 'button', 'data-testid': 'set-32-day-range', onClick: () => {
-      const start = new Date('2026-01-01T00:00:00Z')
-      emit('update:modelValue', [start, new Date(start.getTime() + 32 * 86_400_000)])
-    } })
-  },
-})
+function datePicker(selectedRange: [string, string]) {
+  return defineComponent({
+    props: { modelValue: Array },
+    emits: ['update:modelValue'],
+    setup(_props, { emit }) {
+      return () => h('button', { type: 'button', 'data-testid': 'set-range',
+        onClick: () => emit('update:modelValue', selectedRange.map(value => new Date(value))) })
+    },
+  })
+}
 const table = defineComponent({
   props: { data: { type: Array, default: () => [] }, columns: { type: Array, default: () => [] } },
   setup(props, { slots }) {
@@ -88,13 +92,16 @@ const table = defineComponent({
   },
 })
 
-function mountPage() {
-  api.catalog.mockResolvedValue(catalog)
+function mountPage(options: { range?: [string, string]; effectiveUntil?: string } = {}) {
+  api.catalog.mockResolvedValue(options.effectiveUntil ? { ...catalog, vehicle_assignments: [
+    { ...catalog.vehicle_assignments[0], effective_until: options.effectiveUntil },
+  ] } : catalog)
   return mount(NativeVehicleQualityHistory, {
     props: binding,
     global: { stubs: {
       ElSelect: select, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
-      ElDatePicker: datePicker, ElButton: button, ElAlert: { props: ['title'], template: '<p role="alert">{{ title }}</p>' },
+      ElDatePicker: datePicker(options.range ?? ['2026-01-01T00:00:00Z', '2026-02-02T00:00:00Z']),
+      ElButton: button, ElAlert: { props: ['title'], template: '<p role="alert">{{ title }}</p>' },
       NcDataTable: table,
     } },
   })
@@ -168,7 +175,7 @@ it('invalidates stale pages and refuses a requested window longer than 31 days',
     await flushPromises()
     expect(api.history.mock.calls[1]?.[0].kind).toBe('HEARTBEAT')
     expect(wrapper.text()).toContain('第 1 页 · 本页核验证据 1 条')
-    await wrapper.get('[data-testid="set-32-day-range"]').trigger('click')
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.get('[role="alert"]').text()).toContain('不超过 31 天')
     expect(api.history).toHaveBeenCalledTimes(2)
@@ -189,5 +196,53 @@ it('never publishes partial statistics when the continuation repeats', async () 
     expect(api.history).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[role="alert"]').text()).toContain('重复样本')
     expect(wrapper.find('[data-testid="quality-summary"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it.each([
+  ['2026-12-21T23:00:00Z', '2026-12-22T00:00:00Z'],
+  ['2026-12-22T02:00:00Z', '2026-12-22T03:00:00Z'],
+])('rejects a window that only touches the assignment boundary (%s to %s)', async (from, before) => {
+  api.history.mockImplementation(async query => page(query, []))
+  const wrapper = mountPage({ range: [from, before], effectiveUntil: '2026-12-22T02:00:00.000Z' })
+  try {
+    await flushPromises()
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('没有交集')
+    expect(api.history).not.toHaveBeenCalled()
+    const exportButton = wrapper.findAll('button').find(element => element.text() === '导出 XLSX')!
+    await exportButton.trigger('click')
+    expect(api.chooseExport).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[role="alert"]').at(-1)?.text()).toContain('没有交集')
+  } finally { wrapper.unmount() }
+})
+
+it.each([true, false])('requires exactly the assignment intersection (exact %s)', async exact => {
+  const from = '2026-12-22T00:00:00.000Z'
+  const before = '2026-12-22T02:00:00.000Z'
+  api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => page({ ...query,
+    receivedFrom: exact ? from : '2026-12-22T00:01:00.000Z', receivedBefore: before,
+  }, []))
+  const wrapper = mountPage({ range: ['2026-12-21T23:00:00Z', '2026-12-22T03:00:00Z'], effectiveUntil: before })
+  try {
+    await flushPromises()
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.history).toHaveBeenCalledWith(expect.objectContaining({
+      receivedFrom: '2026-12-21T23:00:00.000Z', receivedBefore: '2026-12-22T03:00:00.000Z',
+    }), expect.anything())
+    if (exact) {
+      expect(wrapper.get('.scope').text()).toContain(from + ' 至 ' + before)
+      expect(wrapper.text()).toContain('完整窗口核验证据 0 条')
+      const exportButton = wrapper.findAll('button').find(element => element.text() === '导出 XLSX')!
+      await exportButton.trigger('click')
+      expect(api.chooseExport).toHaveBeenCalledOnce()
+    } else {
+      expect(wrapper.get('[role="alert"]').text()).toContain('窗口')
+      expect(wrapper.text()).not.toContain('完整窗口核验证据')
+    }
   } finally { wrapper.unmount() }
 })

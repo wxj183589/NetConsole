@@ -107,17 +107,38 @@ async function loadCatalog(): Promise<void> {
   }
 }
 
-async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Promise<void> {
-  const target = assignment.value
-  if (!target || loadingPage.value) return
-  const scan = !cursor && !first
-  if (scan) scanned.value = 0
+function receiveWindow(target: RailBaseData['vehicle_assignments'][number]):
+  { error: string } | { from: Date; before: Date; effectiveFrom: string; effectiveBefore: string } {
   const [from, before] = range.value ?? []
   const duration = (before?.getTime() ?? NaN) - (from?.getTime() ?? NaN)
   if (!from || !before || !Number.isFinite(duration) || duration <= 0 || duration > 31 * dayMillis) {
-    error.value = '请选择不超过 31 天且开始早于结束的接收时间。'
+    return { error: '请选择不超过 31 天且开始早于结束的接收时间。' }
+  }
+  const assignmentFrom = Date.parse(target.effective_from)
+  const assignmentBefore = target.effective_until === null ? Infinity : Date.parse(target.effective_until)
+  if (!Number.isFinite(assignmentFrom) || !(assignmentBefore > assignmentFrom)) {
+    return { error: '车辆地址分配的有效时段不可用，请重新选择。' }
+  }
+  const effectiveFrom = Math.max(from.getTime(), assignmentFrom)
+  const effectiveBefore = Math.min(before.getTime(), assignmentBefore)
+  if (effectiveFrom >= effectiveBefore) {
+    return { error: '所选接收时间与车辆地址分配的有效时段没有交集。' }
+  }
+  return { from, before, effectiveFrom: new Date(effectiveFrom).toISOString(),
+    effectiveBefore: new Date(effectiveBefore).toISOString() }
+}
+
+async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Promise<void> {
+  const target = assignment.value
+  if (!target || loadingPage.value) return
+  const selection = receiveWindow(target)
+  if ('error' in selection) {
+    error.value = selection.error
     return
   }
+  const { from, before } = selection
+  const scan = !cursor && !first
+  if (scan) resetPage()
   const query = { siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
     assignmentId: String(target.assignment_id), kind: kind.value, receivedFrom: from.toISOString(),
     receivedBefore: before.toISOString(), cursor, limit: 32 }
@@ -133,8 +154,7 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
       if (request.signal.aborted) return
       nativeVehicleHistoryTimelineResult(result, query)
       initial ??= result
-      const window = scan ? initial : page.value
-      if (!window || result.received_from !== window.received_from || result.received_before !== window.received_before
+      if (result.received_from !== selection.effectiveFrom || result.received_before !== selection.effectiveBefore
         || result.items.some(item => String(item.device_id) !== String(target.device_id)
           || String(item.address_id) !== String(target.address_id) || item.role !== target.role
           || !sources.some(source => source.id === item.fact.origin))) {
@@ -164,13 +184,13 @@ function milliseconds(value: number | null): string {
 
 async function startQualityExport(): Promise<void> {
   const target = assignment.value
-  const [from, before] = range.value ?? []
   if (!target || exportSaving.value) return
-  const duration = (before?.getTime() ?? NaN) - (from?.getTime() ?? NaN)
-  if (!from || !before || !Number.isFinite(duration) || duration <= 0 || duration > 31 * dayMillis) {
-    exportError.value = '请选择不超过 31 天且开始早于结束的接收时间。'
+  const selection = receiveWindow(target)
+  if ('error' in selection) {
+    exportError.value = selection.error
     return
   }
+  const { from, before } = selection
   const scope = currentScope()
   const selectedKind = kind.value
   exportSaving.value = true
