@@ -2,8 +2,6 @@ from contextlib import contextmanager
 
 import pytest
 
-pytest_plugins = ("test_v2_product_runtime_heartbeat",)
-
 from netconsole.backend.v2_product_runtime_resident_plan import (
     ResidentPlanIntent,
     _canonical,
@@ -11,6 +9,8 @@ from netconsole.backend.v2_product_runtime_resident_plan import (
     _verify_transitions,
 )
 from netconsole.core.v2_unattended_plan_contract import plan_digest
+
+pytest_plugins = ("test_v2_product_runtime_heartbeat",)
 
 _METADATA = {
     "kind": "netconsole-v2-resident-unattended-plan",
@@ -86,13 +86,31 @@ def test_largest_ac_resident_selection_fits_the_journal_limit():
     assert _parse_event(encoded, _METADATA, sequence=1, previous_sha256="0" * 64) == event
 
 
-def test_resident_consumer_rejects_a_valid_saved_plan_with_switch_targets():
-    plan = _PLAN | {"switch_targets": [{
+@pytest.mark.parametrize("with_syslog", [False, True])
+def test_resident_switch_intent_requires_original_cycle_and_rejects_cold_recovery(with_syslog):
+    plan = _PLAN | {"syslog_enabled": with_syslog, "switch_targets": [{
         "operation": "SWITCH_LLDP", "device_id": 12, "address_id": 13, "role": "BACKUP", "address": "192.0.2.2",
     }]}
-    event = _event("START_PENDING", 1, "0" * 64, plan=plan)
-    with pytest.raises(ValueError, match="resident plan"):
-        _parse_event(_canonical(event), _METADATA, sequence=1, previous_sha256="0" * 64)
+    cycle = "b" * 32
+    pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    for malformed in (pending, pending | {"switch_cycle_id": True}, pending | {"switch_cycle_id": "other"},
+                      _event("START_PENDING", 1, "0" * 64) | {"switch_cycle_id": cycle}):
+        with pytest.raises(ValueError, match="exact native switch cycle"):
+            _parse_event(_canonical(malformed), _METADATA, sequence=1, previous_sha256="0" * 64)
+    pending["switch_cycle_id"] = cycle
+    assert _parse_event(_canonical(pending), _METADATA, sequence=1, previous_sha256="0" * 64) == pending
+    active = _event("ACTIVE", 2, "1" * 64, plan=plan) | {"switch_cycle_id": cycle}
+    request = _event("STOP_REQUESTED", 3, "2" * 64, plan=plan) | {"switch_cycle_id": cycle}
+    revoked = _event("REVOKED", 4, "3" * 64, plan=plan) | {"switch_cycle_id": cycle}
+    _verify_transitions([pending, active, request, revoked])
+    with pytest.raises(PermissionError, match="native|switch cycle changed"):
+        _verify_transitions([pending, active, request, revoked | {"switch_cycle_id": "f" * 32}])
+    claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="f" * 32, plan=plan) | {"switch_cycle_id": "e" * 32}
+    with pytest.raises(PermissionError, match="recoverable prior owner"):
+        _verify_transitions([pending, active, claim])
+    intent = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), active["syslog_revision"],
+                                _SOURCE_ID, _GENERATION_ID, _LAUNCH_ID, "2" * 64, switch_cycle_id=cycle)
+    assert not intent.can_recover_in("f" * 32)
 
 
 def test_resident_plan_transition_requires_drain_gated_revocation():

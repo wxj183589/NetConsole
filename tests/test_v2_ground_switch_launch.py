@@ -51,6 +51,23 @@ def _wait(read, predicate):
         sleep(.02)
 
 
+def enable_resident_journal(monkeypatch):
+    monkeypatch.setattr(resident_plan, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    create, pin = resident_plan._create_file, resident_plan._pin_raw_object
+
+    def create_event(control, path, held, forbidden):
+        handle, _ = create(control, path, held, forbidden)
+        return handle, "d" * 32
+
+    def pin_event(control, path, held):
+        handle, _ = pin(control, path, held)
+        return handle, "d" * 32
+
+    # The fixture driver derives identity from a path. Keep event identity stable across that fake rename.
+    monkeypatch.setattr(resident_plan, "_create_file", create_event)
+    monkeypatch.setattr(resident_plan, "_pin_raw_object", pin_event)
+
+
 @pytest.fixture
 def switch_runtime(ordinary, monkeypatch):  # noqa: F811
     f = ordinary
@@ -356,8 +373,9 @@ def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_ru
 
 
 @pytest.mark.parametrize("delayed_switch_exit", [False, True], ids=["observed", "switch_stop_retry"])
-def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches(
-    switch_runtime, monkeypatch, tmp_path, delayed_switch_exit,
+@pytest.mark.parametrize("resident", [False, True], ids=["explicit", "saved_resident"])
+def test_ground_http_checks_mr_and_heartbeat_while_running_switches(
+    switch_runtime, monkeypatch, tmp_path, delayed_switch_exit, resident,
 ):
     import json
 
@@ -372,6 +390,7 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
         v2_product_mr_mesh_dispatch as dispatch,
         v2_product_runtime_admission as admission,
         v2_product_runtime_heartbeat as runtime_hb,
+        v2_product_ssh_credentials as ssh_credentials,
     )
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
     from netconsole.core.runtime_mode import RuntimeMode
@@ -391,12 +410,17 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
     saved = {"site_id": f.site.site_id, "quick_ping": [], "syslog_enabled": False,
              "mr_mesh_link": [{"device_id": mr, "address_id": mr_address}],
              "heartbeat": [{"device_id": hb_device, "address_id": hb_address}], "period_seconds": 3600}
+    switch_target = payload["switch_targets"][-1]
+    if resident:
+        switch_target = switch_target | {"role": "BACKUP", "address": "192.0.2.69"}
+        saved["switch_targets"] = [switch_target | {key: int(switch_target[key]) for key in ("device_id", "address_id")}]
+        enable_resident_journal(monkeypatch)
     with closing(f.site._open("history", writable=True)) as db, db:
         for schema in (foundation._MR_MESH_LINK_DDL, foundation._MR_MESH_HISTORY_RANGE_DDL,
                        foundation._HEARTBEAT_FACTS_DDL, foundation._HEARTBEAT_HISTORY_RANGE_DDL):
             db.execute(schema)
     save_unattended_plan(f.site, saved, None)
-    payload = {**payload, "switch_targets": [payload["switch_targets"][-1]],
+    payload = {**payload, "switch_targets": [switch_target],
                "mr_mesh_targets": [{key: str(value) for key, value in saved["mr_mesh_link"][0].items()}],
                "heartbeat_targets": [{key: str(value) for key, value in saved["heartbeat"][0].items()}]}
     for module in (hb, mesh, mr_approval, dispatch):
@@ -422,6 +446,7 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
     monkeypatch.setattr(local_source, "_protected_profile", profile)
     monkeypatch.setattr(runtime_hb, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     monkeypatch.setattr(mesh_cycles, "ProductSshCredentialStore", credentials)
+    monkeypatch.setattr(ssh_credentials, "ProductSshCredentialStore", credentials)
     heartbeat_observed = Event()
     mr_entered, release_mr = Event(), Event()
 
@@ -470,7 +495,11 @@ def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches
             _wait(status, lambda _: bool(guard.connections))
             assert status()["cycle"]["rounds_completed"] == 0
             assert set(status()["aggregate_reserved_owners"]) == {"mr_mesh_link", "heartbeat", "switch_lldp"}
-            assert f.runtime.read_resident_plan_intent() is None
+            intent = f.runtime.read_resident_plan_intent()
+            if resident:
+                assert intent.action == "ACTIVE" and intent.mr_cycle is not None and intent.switch_cycle_id is not None
+            else:
+                assert intent is None
             release_mr.set()
             completed = _wait(status, lambda state: state["cycle"]["state"] in {"WAITING", "FAILED"})
             hb_result, sw_result = completed["cycle"]["last_results"]
