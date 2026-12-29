@@ -19,7 +19,8 @@ def is_unattended_switch_ac_plan(plan):
 
 def is_unattended_switch_syslog_plan(plan):
     return (plan.get("period_seconds") is not None and bool(plan.get(SWITCH_PLAN_FIELD) and plan.get("syslog_enabled"))
-            and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link")))
+            and not any(plan.get(field) for field in ("quick_ping", "heartbeat"))
+            and not (plan.get(AC_PLAN_FIELD) and plan.get("mr_mesh_link")))
 
 
 def validate_unattended_ac_target(target):
