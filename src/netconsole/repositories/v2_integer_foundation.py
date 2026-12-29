@@ -2216,6 +2216,8 @@ class IntegerSite:
             if duplicate is not None:
                 raise ValueError("duplicate organization under the same parent")
             connection.execute("UPDATE organizations SET name=? WHERE org_id=?", (name, org_id))
+            if isinstance(self, PersistentIntegerSite):
+                self._export_complete_static_snapshot(connection=connection)
         return org_id
 
     def retire_unused_organization(
