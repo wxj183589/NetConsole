@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_trackside_switch import Inte
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
 from netconsole.backend.v2_product_finite_collection_readback import (
-    ExactFiniteCollectionReadback, read_exact_finite_collection,
+    ExactFiniteCollectionReadback, pin_collection_indexes, read_exact_finite_collection,
 )
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import (
@@ -24,9 +24,10 @@ from netconsole.backend.v2_product_runtime_ssh_drain import (
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_ground_switch_dispatch_origins import admit_ground_switch_dispatch
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    read_collection_task,
     read_collection_history, read_collection_history_task, read_collection_raw_evidence,
-    validate_collection_history_tasks_binding, _read_completed_raw_binding,
+    validate_collection_history_tasks_binding, _read_completed_raw_binding, _require_raw_tasks_history_binding,
 )
 from netconsole.repositories.v2_persistent_switch_ports import (
     _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, read_switch_port_facts, _port_transaction_guard,
@@ -58,11 +59,21 @@ class _PendingSwitchPortIndex:
     error_code: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingSwitchPortNoRawIndex:
+    admission: CollectionAdmission
+    index_ids: tuple[str, str]
+    outcome: str
+    error_code: str
+    observed_at_ns: int
+
+
 class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner):
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
         self._pending_closed_index: _PendingSwitchPortIndex | None = None
+        self._pending_no_raw_index: _PendingSwitchPortNoRawIndex | None = None
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchPortCredential(runtime.launch_id, binding.host_slot),
@@ -149,6 +160,50 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
                 self._exit_probe = confirm_exit_and_index
             raise
 
+    def _record_closed_no_raw(self, grant, admission, index_ids, outcome, *, error_code, observed_at_ns):
+        try:
+            super()._record_closed_no_raw(
+                grant, admission, index_ids, outcome, error_code=error_code, observed_at_ns=observed_at_ns,
+            )
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            # The capture's SSH context has exited or failed before opening.
+            self._pending_no_raw_index = _PendingSwitchPortNoRawIndex(
+                admission, index_ids, outcome, error_code, observed_at_ns,
+            )
+            raise
+
+    def _recover_closed_no_raw(self, pending: _PendingSwitchPortNoRawIndex) -> bool:
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            runtime.hold_local_source(site),
+            site.transaction_guard(),
+        ):
+            item = grant.admission
+            if (pending.admission, pending.index_ids) != (item, self._expected_index_ids()):
+                return False
+            pin_collection_indexes(root, site, held, forbidden_ids=grant.data_ids, expected=pending.index_ids)
+            if _read_switch_port_pair(root, site, grant.slot, held) != (b"", b""):
+                return False
+
+            expected = CollectionHistoryItem(
+                item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                item.generation_id, item.device_id, item.address_id, item.role, pending.observed_at_ns,
+                pending.outcome, None, None, None, None, None,
+            )
+            history = read_collection_history_task(site, item.task_id)
+            if history is None:
+                running = CollectionTaskStatus(item.task_id, item.session_id, item.operation, "RUNNING", None, None, None)
+                if read_collection_task(site, item.task_id) != running:
+                    return False
+                finish_collection_task(
+                    site, item, outcome=expected.outcome, error_code=pending.error_code,
+                    observed_at_ns=expected.observed_at_ns,
+                )
+                history = read_collection_history_task(site, item.task_id)
+            return history == expected and _require_raw_tasks_history_binding(site, history) == pending.error_code
+
     def _recover_close_index(self, original_grant, admission, index_ids, witness, observed_at_ns):
         runtime = self._runtime_admission
         with (
@@ -200,6 +255,8 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
         return True
 
     def _recover_closed_terminal(self):
+        if self._pending_no_raw_index is not None:
+            return self._recover_closed_no_raw(self._pending_no_raw_index)
         pending = self._pending_closed_index
         if pending is None:
             return False
