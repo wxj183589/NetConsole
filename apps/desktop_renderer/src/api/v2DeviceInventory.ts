@@ -184,9 +184,9 @@ export function changeDeviceBackupAddress(siteId: string, launchId: string, devi
   )
 }
 
-export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
+export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string|null;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
-export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:string|null }
+export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:IntegerWireId|null }
 export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportPreviewRow[];errors:DeviceImportError[];preview_digest:string|null}
 export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File,sheetName?:string) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,filename:file.name})

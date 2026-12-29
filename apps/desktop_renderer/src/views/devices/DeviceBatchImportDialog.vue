@@ -101,6 +101,7 @@ const inputKey=computed(()=>{
 let inputRevision=0
 watch(inputKey,()=>{inputRevision++;result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''},{flush:'sync'})
 const canConfirm=computed(()=>Boolean(snapshot.value&&snapshot.value.inputKey===inputKey.value&&result.value?.rows.length&&!result.value.errors.length&&!busy.value))
+const actionLabels={CREATE:'新增',UPDATE:'更新',UNCHANGED:'保留'}
 async function loadWorkbook(event:Event){
   const input=event.currentTarget as HTMLInputElement,file=input.files?.item(0)
   if(!file||busy.value)return
@@ -150,8 +151,13 @@ async function preview(){
     if(inputRevision!==revision||inputKey.value!==key){error.value='表格或目标组织已变化，请重新预览。';return}
     if(identity(data.site_id)!==site||data.launch_id!==launch||!Array.isArray(data.rows)||!Array.isArray(data.errors)||data.rows.length>100)throw Error('导入预览范围未核实')
     result.value=data
-    if(!data.errors.length&&data.rows.length&&typeof data.preview_digest==='string'&&/^[0-9a-f]{64}$/.test(data.preview_digest))
+    if(!data.errors.length&&data.rows.length&&typeof data.preview_digest==='string'&&/^[0-9a-f]{64}$/.test(data.preview_digest)){
+      if(data.rows.some(row=>row.action==='CREATE'
+        ? row.device_id!==null||writeMode.value==='UPDATE_ONLY'
+        : (row.action!=='UPDATE'&&row.action!=='UNCHANGED')||!identity(row.device_id)||writeMode.value==='CREATE_ONLY'))
+        throw Error('导入预览设备身份未核实')
       snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest,inputKey:key,matchStrategy:matchStrategy.value,writeMode:writeMode.value}
+    }
   }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
   finally{if(active(site,launch,stamp))busy.value=false}
 }
@@ -159,8 +165,15 @@ async function submit(){
   const saved=snapshot.value,prior=result.value,stamp=generation
   if(!saved||!prior||!canConfirm.value||!active(saved.site,saved.launch,stamp))return
   busy.value=true;error.value='';let dispatched=false
+  const createOnly=saved.writeMode==='CREATE_ONLY'
   try{
-    if(!await confirm({type:'WARNING',title:'确认批量新建设备',message:`将预览的 ${prior.rows.length} 台全新设备一次性登记至「${saved.label}」？任何错误整批不写入、不覆盖。`+prior.rows.map(r=>`\n${r.name}（${r.primary_address}）`).join(''),confirmText:'确认新建'}))return
+    const operations=prior.rows.map(row=>{
+      const target=row.device_id===null?'':`，设备 ID ${identity(row.device_id)}`
+      return `\n${actionLabels[row.action]}：${row.name}（${row.primary_address??row.backup_address??'无单一管理地址'}${target}）`
+    }).join('')
+    if(!await confirm({type:'WARNING',title:createOnly?'确认批量新建设备':'确认批量导入设备',
+      message:`将以下 ${prior.rows.length} 条记录应用到「${saved.label}」？任一记录校验失败时整批不写入。`+operations,
+      confirmText:createOnly?'确认新建':'确认写入'}))return
     if(!active(saved.site,saved.launch,stamp))return
     if(snapshot.value!==saved||inputKey.value!==saved.inputKey)throw Error('表格或目标组织已变化，请重新预览。')
     const ready=await getIntegerRuntimeReady()
@@ -171,9 +184,16 @@ async function submit(){
     confirmed.value=undefined
     const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest,saved.matchStrategy,saved.writeMode)
     if(!active(saved.site,saved.launch,stamp))return
-    if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||!Array.isArray(receipt.rows)||receipt.rows.length!==prior.rows.length)throw Error('新增设备回执未核实')
-    const rows=receipt.rows.map(r=>({...r,device_id:identity(r.device_id)}))
-    if(new Set(rows.map(r=>r.device_id)).size!==rows.length||rows.some((r,i)=>!r.device_id||r.line!==prior.rows[i].line||r.name!==prior.rows[i].name||r.kind!==prior.rows[i].kind||r.primary_address!==prior.rows[i].primary_address||r.backup_address!==prior.rows[i].backup_address))throw Error('新增设备回执未核实')
+    if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||!Array.isArray(receipt.rows)||receipt.rows.length!==prior.rows.length)throw Error('设备导入回执未核实')
+    const rows=receipt.rows.map((row,index):ReceiptRow=>{
+      const expected=prior.rows[index]!
+      const deviceId=identity(row.device_id)
+      if(!deviceId||row.action!==expected.action||row.line!==expected.line||row.name!==expected.name||row.kind!==expected.kind
+         ||row.primary_address!==expected.primary_address||row.backup_address!==expected.backup_address
+         ||(expected.device_id!==null&&deviceId!==identity(expected.device_id)))throw Error('设备导入回执未核实')
+      return {line:row.line,device_id:deviceId,name:row.name,kind:row.kind,primary_address:row.primary_address,backup_address:row.backup_address}
+    })
+    if(new Set(rows.map(row=>row.device_id)).size!==rows.length)throw Error('设备导入回执未核实')
     confirmed.value={label:saved.label,rows}
     notice.value=`已独立读回 ${receipt.rows.length} 条设备导入结果。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
@@ -181,7 +201,11 @@ async function submit(){
       error.value='表格或局点资料变化，整批未写入，请重新预览。'
       if(snapshot.value===saved&&inputKey.value===saved.inputKey)
         result.value={...prior,errors:cause.details.errors.filter((item):item is DeviceImportError=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
-    }else error.value=(dispatched?'新增结果未确认，刷新核对后重新预览，不要重复提交。':'未执行新建。')+' '+String(cause)
+    }else{
+      const action=createOnly?'新增':'导入'
+      const status=dispatched?`${action}结果未确认，刷新核对后重新预览，不要重复提交。`:`未执行${action}。`
+      error.value=status+' '+String(cause)
+    }
     if(dispatched)snapshot.value=undefined
   }}finally{if(active(saved.site,saved.launch,stamp))busy.value=false}
 }
@@ -213,7 +237,7 @@ async function exportReceipt(){
     <label>写入方式 <el-select v-model="writeMode" data-testid="batch-import-mode" :disabled="busy"><el-option label="只新增" value="CREATE_ONLY"/><el-option label="只更新" value="UPDATE_ONLY"/><el-option label="匹配则更新，否则新增" value="UPSERT"/></el-select></label>
     <el-input ref="textInput" v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
-    <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
+    <template v-if="result"><p>预览 {{result.rows.length}} 条，错误 {{result.errors.length}} 条。</p>
       <ul><li v-for="(e,i) in result.errors" :key="i"><el-button link data-testid="batch-import-error-location" :disabled="busy||!errorLineRange(e)" :title="t('devices.batch.locate_error_line','定位并选中当前表格中的错误文本行')" @click="locateError(e)">{{errorLocation(e)}}{{e.message}}</el-button></li></ul>
       <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="action" label="操作"/><el-table-column prop="match_basis" label="匹配依据"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
@@ -223,6 +247,6 @@ async function exportReceipt(){
       <el-button data-testid="batch-import-export-receipt" :disabled="busy||hasActiveExportAction('devices.batch_import_receipt')" @click="exportReceipt">{{t('devices.batch.receipt_export','导出回执')}}</el-button>
       <NcDataTable table-id="v2-device-import-receipt" route-key="/devices/batch-import-receipt" :data="confirmed.rows" :columns="receiptColumns" row-key="device_id" :max-height="240" />
     </section>
-    <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||inputKey===null" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>
+    <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||inputKey===null" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">{{writeMode==='CREATE_ONLY'?'确认新建':'确认写入'}}</el-button></template>
   </el-dialog>
 </template>

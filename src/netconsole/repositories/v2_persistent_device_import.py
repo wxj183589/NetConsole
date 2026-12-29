@@ -438,7 +438,10 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
 
 
 def _public_row(row):
-    return {key: value for key, value in row.items() if key not in {"_expected_name", "_preserved_addresses"}}
+    public = {key: value for key, value in row.items() if key not in {"_expected_name", "_preserved_addresses"}}
+    if public["device_id"] is not None:
+        public["device_id"] = encode_id(public["device_id"])
+    return public
 
 
 def preview_device_import(site, text, destination, match_strategy="SITE_PRIMARY_IP", write_mode="CREATE_ONLY"):
@@ -566,5 +569,5 @@ def readback_device_import(site, destination, results):
                     raise BatchScopeChanged("device import engineering readback mismatch") from exc
                 if any(getattr(actual, key) != attributes.get(key) for key in (*_DEFAULTS, "work_scope_reason")):
                     raise BatchScopeChanged("device import engineering readback mismatch")
-            readback.append({**_public_row(expected), "device_id": encode_id(identity)})
+            readback.append(_public_row(expected))
     return readback

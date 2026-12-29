@@ -103,7 +103,8 @@ def test_receipt_request_rejects_duplicate_ids_and_oversized_integer_ids() -> No
         DeviceBatchImportReceiptExportRequest.model_validate(base | {"rows": [_row("9223372036854775808")]})
 
 
-def test_receipt_export_route_returns_a_task_center_task() -> None:
+@pytest.mark.parametrize("addresses", [{}, {"primary_address": None, "backup_address": "192.0.2.12"}])
+def test_receipt_export_route_returns_a_task_center_task(addresses: dict[str, str | None]) -> None:
     app = FastAPI()
     app.include_router(router, prefix="/api")
     app.state.paths = _Paths()
@@ -114,7 +115,7 @@ def test_receipt_export_route_returns_a_task_center_task() -> None:
         "site_id": "8",
         "requested_launch_id": "a" * 32,
         "destination_label": "Line A",
-        "rows": [_row()],
+        "rows": [_row() | addresses],
     }
 
     with TestClient(app) as client:
@@ -123,3 +124,6 @@ def test_receipt_export_route_returns_a_task_center_task() -> None:
     assert response.status_code == 202
     assert response.json()["type"] == "web_export_device_csv"
     assert response.json()["id"].startswith("device-export-")
+    assert app.state.system_maintenance_service.export_adapter.job.params["payload"]["source"]["rows"] == [
+        {"destination": "Line A", **(_row() | addresses)},
+    ]

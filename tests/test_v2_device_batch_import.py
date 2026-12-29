@@ -987,6 +987,51 @@ def test_v1_continuation_import_previews_and_atomically_updates_by_site_primary_
         assert "V1 CSV 设备ID不属于V2整数身份域" in rejected_id_create["errors"][0]["message"]
 
 
+def test_native_update_preview_and_static_readback_keep_large_device_id_exact(admitted):
+    owner = admitted.owner
+    device_id = 9007199254740993
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    payload = {
+        "text": "名称\t类型\t主地址\t备用地址\nLarge switch\tswitch\t__CLEAR__\t192.0.2.12\n",
+        "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+        "match_strategy": "DEVICE_NAME",
+        "write_mode": "UPDATE_ONLY",
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def seed(site):
+            with closing(site._open("static", writable=True)) as db, db:
+                db.execute("INSERT INTO devices(device_id,name,kind,org_id) VALUES (?,?,?,?)",
+                           (device_id, "Large switch", "switch", admitted.line))
+                db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (?, 'PRIMARY', ?)",
+                           (device_id, "192.0.2.11"))
+
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            writer.mutate(seed)
+        response = client.post(path + "/preview", params=scope, headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+        preview = response.json()
+        assert not preview["errors"]
+        assert preview["rows"][0]["device_id"] == str(device_id)
+
+        response = client.post(path, params=scope, headers=headers,
+                               json=payload | {"preview_digest": preview["preview_digest"]})
+        assert response.status_code == 200, response.text
+        row, = response.json()["rows"]
+        assert (row["device_id"], row["action"], row["primary_address"], row["backup_address"]) == (
+            str(device_id), "UPDATE", None, "192.0.2.12",
+        )
+
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=?", (device_id,)).fetchall() == [
+            ("BACKUP", "192.0.2.12"),
+        ]
+
+
 def test_device_import_readback_rejects_organization_mismatch(admitted):
     from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
     from netconsole.repositories.v2_persistent_device_import import (
