@@ -279,7 +279,9 @@ it('reads both exact original reports for a reconnect across scan pages and acqu
   m.api.mockResolvedValueOnce({...header,items:[down],scanned_count:32,has_more:true,next_cursor:firstCursor})
   m.api.mockResolvedValueOnce({...header,items:[],scanned_count:32,has_more:true,next_cursor:emptyCursor})
   m.api.mockResolvedValueOnce({...header,items:[{...row(up.raw_sha256),received_ns:String(BigInt(received)+1n)},
-    {...up,source_id:99,sequence:30},{...up,peer_mac:'0200-0000-0022',sequence:31},up],scanned_count:4,has_more:false,next_cursor:null})
+    {...up,source_ip:'192.0.2.23',task_session_id:90,sequence:28},
+    {...up,origin:'MACHINE_RETURN',raw_locator:'machine-transfer/aaaaaaaaaaaaaaaa-1.raw',task_session_id:91,sequence:29},
+    {...up,source_id:99,sequence:30},{...up,peer_mac:'0200-0000-0022',sequence:31},up],scanned_count:6,has_more:false,next_cursor:null})
   const fetchRaw=vi.fn(async(input:RequestInfo|URL)=>{
     const q=new URL(String(input)).searchParams
     const isDown=q.get('raw_task_id')==='31'
