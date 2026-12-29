@@ -37,6 +37,7 @@ const rawError = ref('')
 const days = ref(1)
 const fromNs = ref<number>()
 const beforeNs = ref<number>()
+const loadedDays = ref<number>()
 let controller: AbortController | undefined
 let rawController: AbortController | undefined
 let requestVersion = 0
@@ -54,6 +55,11 @@ const timeLabel = (value: string) => {
 }
 
 async function load(next = false) {
+  const previousPages = pages.value
+  const previousPage = page.value
+  const previousFromNs = fromNs.value
+  const previousBeforeNs = beforeNs.value
+  const sameWindowRefresh = !next && previousPages.length > 0 && loadedDays.value === days.value
   controller?.abort()
   controller = new AbortController()
   const activeController = controller
@@ -63,7 +69,7 @@ async function load(next = false) {
   try {
     const prior = next ? pages.value.at(-1) : undefined
     if (!next) {
-      clearRaw()
+      if (!sameWindowRefresh) clearRaw()
       pages.value = []
       page.value = undefined
       beforeNs.value = Date.now()
@@ -79,8 +85,16 @@ async function load(next = false) {
     if (version !== requestVersion) return
     pages.value.push(result)
     page.value = result
+    loadedDays.value = days.value
+    if (!next) clearRaw()
   } catch (cause) {
     if (version === requestVersion && !activeController.signal.aborted) {
+      if (sameWindowRefresh) {
+        pages.value = previousPages
+        page.value = previousPage
+        fromNs.value = previousFromNs
+        beforeNs.value = previousBeforeNs
+      }
       error.value = 'AC FIT-AP 状态历史读取失败。请确认当前 AC 管理地址和采集数据。'
       ElMessage.error(error.value)
     }
