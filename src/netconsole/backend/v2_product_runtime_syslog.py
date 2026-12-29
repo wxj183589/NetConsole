@@ -85,6 +85,11 @@ class ProductRuntimeSyslog:
     def receive_errors(self):
         return self._owner.receive_errors if self._owner is not None else {}
 
+    def _require_capture_budget(self):
+        from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
+        if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
+            raise RuntimeError("new Syslog capture paused by disk safety budget")
+
     def retry_missing_listener(self):
         with self._lock:
             if self._owner is None or self._held is None or self._stopping.is_set():
@@ -92,6 +97,7 @@ class ProductRuntimeSyslog:
             # Retain the existing runtime and collector ownership. The same
             # approved owner uses its original immutable listener settings.
             self._runtime._check_receipt()
+            self._require_capture_budget()
             return self._owner.retry_missing_listener()
 
     @property
@@ -342,9 +348,7 @@ class ProductRuntimeSyslog:
         with self._lock:
             if self._stopping.is_set() or self._held is not None:
                 raise RuntimeError("Syslog prior run not confirmed stopped")
-            from netconsole.backend.v2_persistent_collection_admission import catalog_disk_resource_status
-            if catalog_disk_resource_status(self._runtime.enrollment.root)["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
-                raise RuntimeError("new Syslog capture paused by disk safety budget")
+            self._require_capture_budget()
             from netconsole.backend.v2_product_runtime_syslog_history import (
                 _read_recovery_checkpoint, _save_recovery_checkpoint,
                 recover_latest_closed_syslog_finalization, recover_latest_unclosed_syslog_tasks,
