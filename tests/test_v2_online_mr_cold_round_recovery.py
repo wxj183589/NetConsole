@@ -1,7 +1,10 @@
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from sqlite3 import OperationalError, connect
+import subprocess
+import sys
 from time import time_ns
 
 import pytest
@@ -26,6 +29,38 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarg
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_persistent_mr_mesh_link import _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
+
+
+def test_native_mr_mesh_parse_does_not_load_legacy_ap_identity_storage():
+    source = Path(__file__).resolve().parents[1] / "src"
+    check = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from netconsole.application.rail_transit.v2_mr_mesh_host_session import open_native_mr_mesh_ssh_session
+from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows
+
+active, standby = parse_native_mr_mesh_rows(sys.stdin.buffer.read())
+assert active[1:3] == ("bc5a-3457-755f", "74ad-cb9d-3321")
+assert standby[1:3] == ("4ce9-e4ef-aae0", "5cf7-9605-960f")
+legacy = {
+    "netconsole.core.database",
+    "netconsole.repositories.ap_identity_repository",
+    "netconsole.services.ap_identity.query_service",
+}
+assert not legacy.intersection(sys.modules), sorted(legacy.intersection(sys.modules))
+
+from netconsole.services.ap_identity import ApIdentityMapService, ApIdentityQueryService
+from netconsole.services.ap_identity import query_service
+
+assert ApIdentityMapService is query_service.ApIdentityMapService
+assert ApIdentityQueryService is query_service.ApIdentityQueryService
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(source)],
+        input=_RESPONSE, capture_output=True, timeout=15,
+    )
+    assert child.returncode == 0, child.stderr.decode("utf-8", errors="replace")
 
 
 @pytest.mark.parametrize(("outcome", "proof", "confirmed"), [
