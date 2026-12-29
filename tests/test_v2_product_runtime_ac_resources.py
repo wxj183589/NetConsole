@@ -1984,7 +1984,7 @@ def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path, exit_
 
         @contextmanager
         def hold_local_source(_site):
-            yield SimpleNamespace(source_id=1, generation_id=1)
+            yield SimpleNamespace(source_id=state["source_id"], generation_id=state["generation_id"])
 
         runtime = SimpleNamespace(hold_site=hold_site, hold_local_source=hold_local_source)
         recovered, unconfirmed = recover_prior_ac_resource_tasks(runtime)
@@ -2146,13 +2146,15 @@ def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):  # no
     owner, request_id = _prepare_recovery_test_owner(f, enrolled_fit_ap, monkeypatch, ordinary_origin=origin)
 
     def hard_exit(*_args, **_kwargs):
-        with f.runtime.hold_site() as (native_site, _, __):
+        with f.runtime.hold_site() as (native_site, _, __), f.runtime.hold_local_source(native_site) as identity:
             task = collection_tasks.read_collection_task(native_site, owner.last_task_id)
             assert task.state == exit_state
+            source_id, generation_id = identity.source_id, identity.generation_id
         state_path = Path(os.environ["NETCONSOLE_AC_OWNER_HARD_EXIT_STATE"])
         state_path.write_text(json.dumps({
             "site_directory": str(site.directory), "site_id": str(site.site_id),
             "task_id": str(owner.last_task_id), "launch_id": f.launch,
+            "source_id": source_id, "generation_id": generation_id,
             "batch_id": origin.batch_id if origin is not None else None,
         }), encoding="utf-8")
         os._exit(79)
