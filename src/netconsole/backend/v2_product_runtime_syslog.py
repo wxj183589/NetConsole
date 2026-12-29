@@ -161,6 +161,7 @@ class ProductRuntimeSyslog:
         }
 
     def collection_tasks_preview(self):
+        self._runtime._check_receipt()
         owner = self._owner
         return owner.collection_tasks_preview() if owner is not None else ((), 0)
 
