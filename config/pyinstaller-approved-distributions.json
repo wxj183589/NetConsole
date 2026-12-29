@@ -2,6 +2,7 @@
   "schema": "netconsole.pyinstaller-approved-distributions.v1",
   "platform": "windows-x64",
   "python_version": "3.13",
+  "v2_product_excluded_distributions": ["pyasynchat", "pyasyncore", "pyftpdlib"],
   "distributions": [
     {
       "name": "annotated-doc",

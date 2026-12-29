@@ -213,6 +213,8 @@ def load_approved_distributions(
     *,
     platform: str,
     python_version: str,
+    profile: str = "v1",
+    required: Iterable[str] = (),
 ) -> dict[str, str]:
     """Load the immutable, human-reviewed distribution approval baseline."""
 
@@ -231,12 +233,16 @@ def load_approved_distributions(
         )
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ArtifactInventoryError("Cannot read approved distribution JSON") from exc
-    if not isinstance(payload, dict) or set(payload) != {
+    common_fields = {
         "schema",
         "platform",
         "python_version",
         "distributions",
-    }:
+    }
+    exclusion_field = "v2_product_excluded_distributions"
+    if not isinstance(payload, dict) or set(payload) not in (
+        common_fields, common_fields | {exclusion_field},
+    ):
         raise ArtifactInventoryError("Approval must contain only the exact v1 fields")
     if payload.get("schema") != APPROVAL_SCHEMA_ID:
         raise ArtifactInventoryError("Unsupported distribution approval schema")
@@ -269,6 +275,22 @@ def load_approved_distributions(
         raise ArtifactInventoryError(
             "Approved distributions must be canonical and deterministically sorted"
         )
+    excluded = payload.get(exclusion_field, [])
+    if (
+        not isinstance(excluded, list)
+        or any(not isinstance(name, str) or name not in approved for name in excluded)
+        or excluded != sorted(set(excluded))
+    ):
+        raise ArtifactInventoryError("V2 exclusions must be sorted, unique approved distributions")
+    missing = sorted(set(required) - approved.keys())
+    if missing:
+        raise ArtifactInventoryError(
+            "Approved artifact omits direct or packaged components: " + ", ".join(missing)
+        )
+    if profile == "v2-product":
+        return {name: version for name, version in approved.items() if name not in excluded}
+    if profile != "v1":
+        raise ArtifactInventoryError(f"Unknown distribution approval profile: {profile!r}")
     return approved
 
 
