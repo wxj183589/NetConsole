@@ -165,33 +165,41 @@ test('AC resource batch start preserves the exact batch identity for accepted an
   }, requestId), /Invalid AC resource batch start response/)
 })
 
-test('defaults to the V2 Product and keeps TEST runtime behind an explicit opt-in', async () => {
-  const calls = []
+test('selects V2 Product and Catalog and rejects retired or invalid startup modes', () => {
   const entries = {
-    test: () => calls.push('test'),
-    catalog: () => { calls.push('catalog'); throw new Error('unavailable') },
-    product: () => calls.push('product'),
-    blocked: () => calls.push('blocked'),
+    catalog: () => 'catalog',
+    product: () => 'product',
+    blocked: () => 'blocked',
   }
-  dispatchCatalogDesktopEntry(['application'], false, entries)
-  assert.deepEqual(calls, ['product'])
-  calls.length = 0
-  assert.equal(selectCatalogDesktopEntry(['application'], true), 'product')
-  assert.throws(() => dispatchCatalogDesktopEntry(['application', flag], false, entries), /unavailable/)
-  assert.deepEqual(calls, ['catalog'])
-  assert.equal(selectCatalogDesktopEntry(['application', '--v2-integer-runtime'], false), 'test')
-  assert.equal(selectCatalogDesktopEntry(['application', '--v2-product'], false), 'product')
-  assert.equal(selectCatalogDesktopEntry(['application', '--v2-product'], true), 'blocked')
-  assert.equal(selectCatalogDesktopEntry(['application', flag], true), 'blocked')
-  assert.equal(selectCatalogDesktopEntry(['application', '--some-existing-legacy-control'], false), 'blocked')
-  for (const args of [[flag, flag], [flag, '--data-root', 'invalid'], [flag + '=fixture'],
-    ['--v2-integer-runtime', flag], ['--v2-product', '--v2-persistent-catalog'], ['--v2-product=fixture']]) {
-    assert.equal(selectCatalogDesktopEntry(['application', ...args], false), 'blocked')
+  const integerRuntime = '--v2-integer-runtime'
+  const product = '--v2-product'
+  const fixture = ['--integer-site-root', 'fixture']
+  const cases = [
+    [[], false, 'product'],
+    [[], true, 'product'],
+    [[product], false, 'product'],
+    [[flag], false, 'catalog'],
+    [[product], true, 'blocked'],
+    [[flag], true, 'blocked'],
+    [[integerRuntime], false, 'blocked'],
+    [[integerRuntime], true, 'blocked'],
+    [[integerRuntime + '=fixture'], false, 'blocked'],
+    [[integerRuntime, ...fixture], false, 'blocked'],
+    [[...fixture, integerRuntime], false, 'blocked'],
+    [[integerRuntime, flag], false, 'blocked'],
+    [[product, integerRuntime], false, 'blocked'],
+    [[flag, flag], false, 'blocked'],
+    [[flag, '--data-root', 'invalid'], false, 'blocked'],
+    [[flag + '=fixture'], false, 'blocked'],
+    [[product, flag], false, 'blocked'],
+    [[product + '=fixture'], false, 'blocked'],
+    [['--some-existing-legacy-control'], false, 'blocked'],
+  ]
+  for (const [args, packaged, expected] of cases) {
+    const argv = ['application', ...args]
+    assert.equal(selectCatalogDesktopEntry(argv, packaged), expected, JSON.stringify({ args, packaged }))
+    assert.equal(dispatchCatalogDesktopEntry(argv, packaged, entries), expected)
   }
-  dispatchCatalogDesktopEntry(['application', '--v2-product'], false, entries)
-  assert.deepEqual(calls, ['catalog', 'product'])
-  dispatchCatalogDesktopEntry(['app','--some-existing-legacy-control'], false, entries)
-  assert.deepEqual(calls, ['catalog', 'product', 'blocked'])
 })
 
 test('readiness requires existing session header, no-store, exact persistent scope and precise IDs', async () => {

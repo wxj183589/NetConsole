@@ -2,7 +2,6 @@ import { app } from 'electron'
 import { dispatchCatalogDesktopEntry } from '../../scripts/persistent-catalog-launch.mjs'
 
 dispatchCatalogDesktopEntry<void>(process.argv.slice(1), app.isPackaged, {
-  test: () => { require('./index') },
   product: () => {
     void import('./v2-product-entry')
       .then(({ startSelectedV2Product }) => startSelectedV2Product())

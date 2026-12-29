@@ -3,7 +3,27 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
 import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
+
+test('the common main entry bundles the V2 hosts without the legacy desktop', async () => {
+  const { metafile } = await build({
+    absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
+    entryPoints: ['src/main/entry.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    external: ['electron'],
+    metafile: true,
+    write: false,
+  })
+  const inputs = Object.keys(metafile.inputs)
+  assert.ok(inputs.includes('src/main/v2-product-entry.ts'))
+  assert.ok(inputs.includes('src/main/persistent-catalog-entry.ts'))
+  assert.ok(!inputs.includes('src/main/index.ts'))
+  assert.ok(!inputs.includes('src/main/integer-runtime-test-window.ts'))
+})
 
 test('builds the isolated V2 product bundle with its startup identity', async () => {
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-product-build-'))
