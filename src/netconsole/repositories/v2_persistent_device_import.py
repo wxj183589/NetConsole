@@ -23,6 +23,7 @@ from netconsole.repositories.v2_persistent_device_batch import (
     _validate_destination,
 )
 from netconsole.repositories.v2_persistent_device_engineering import _DEFAULTS, _project, _record, _table_reason
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 _HEADER = ("名称", "类型", "主地址", "备用地址")
 _V1_HEADER = _HEADER + ("设备ID", "原主用地址", "建设阶段", "当前工作状态", "投运状态")
@@ -200,9 +201,16 @@ def _find_target(db, source, match_strategy):
     address = _management_address(raw_address)
     if address is None:
         raise ValueError("按主地址匹配时原主用地址或主地址必填")
+    active = active_management_address_filter(db)
+    if active and db.execute(
+        """SELECT 1 FROM management_address_periods p JOIN management_addresses a USING(address_id)
+           WHERE a.role='PRIMARY' AND a.address=? AND p.closed_at_ns IS NOT NULL LIMIT 1""",
+        (address,),
+    ).fetchone():
+        raise ValueError("主地址存在已关闭的历史身份，请按设备名称核对后匹配")
     matches = db.execute(
         "SELECT d.device_id,d.name,d.kind,d.org_id,d.retired FROM devices d JOIN management_addresses a USING(device_id) "
-        "WHERE d.retired=0 AND a.role='PRIMARY' AND a.address=? ORDER BY d.device_id", (address,),
+        f"WHERE d.retired=0 AND a.role='PRIMARY' AND a.address=?{active} ORDER BY d.device_id", (address,),
     ).fetchall()
     if len(matches) > 1:
         raise ValueError("当前局点主地址匹配多条设备")
@@ -212,8 +220,10 @@ def _find_target(db, source, match_strategy):
 
 def _current_addresses(db, device_id):
     addresses = {role: [] for role, _ in _ADDRESS_FIELDS}
+    active = active_management_address_filter(db)
     for role, address_id, address in db.execute(
-        "SELECT role,address_id,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (device_id,),
+        f"SELECT role,address_id,address FROM management_addresses a WHERE device_id=?{active} ORDER BY address_id",
+        (device_id,),
     ):
         addresses[role].append((address_id, address))
     return addresses
@@ -380,8 +390,10 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
     if errors:
         return rows, errors, None, False
     final_primary = {}
+    active = active_management_address_filter(db)
     for device_id, address in db.execute(
-            "SELECT a.device_id,a.address FROM management_addresses a JOIN devices d USING(device_id) WHERE a.role='PRIMARY' AND d.retired=0",
+            "SELECT a.device_id,a.address FROM management_addresses a JOIN devices d USING(device_id) "
+            f"WHERE a.role='PRIMARY' AND d.retired=0{active}",
     ):
         final_primary.setdefault(device_id, set()).add(address)
     assigned_primary = set()
@@ -485,12 +497,14 @@ def _write_device(db, row):
     else:
         device_id = row["device_id"]
         db.execute("UPDATE devices SET name=? WHERE device_id=?", (row["name"], device_id))
+    active = active_management_address_filter(db)
     for role, key in _ADDRESS_FIELDS:
         if role in row.get("_preserved_addresses", {}):
             continue
         address = row[key]
         current = db.execute(
-            "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role=?", (device_id, role),
+            f"SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?{active}",
+            (device_id, role),
         ).fetchone()
         if address is None:
             if current is not None:

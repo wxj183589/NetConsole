@@ -29,6 +29,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_persistent_collector_source import (
     ensure_local_collector_binding, initialize_local_collector_binding, review_peer_device,
 )
+from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
+from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, read_switch_lldp_current
 from netconsole.repositories.v2_persistent_switch_ports import (
@@ -360,3 +362,58 @@ def test_device_catalog_archive_and_collector_binding_use_the_replacement_addres
         with pytest.raises(LookupError, match="not a current registered pair"):
             ensure_local_collector_binding(db, 8, address_id=1, **scope)
         assert ensure_local_collector_binding(db, 8, address_id=new_id, **scope) == binding
+
+
+def test_legacy_correctors_preserve_both_addresses_and_replacement_uses_the_last_primary(admitted):
+    owner = admitted.owner
+    device = admitted.device
+    new_id = _change(admitted)
+    current_ip = "192.0.2.2"
+    backup = "192.0.2.10"
+    edit = {"kind": "switch", "org_id": admitted.line}
+    with owner.metadata_writer().open(runtime=owner) as session:
+        assert session.mutate(lambda site: site.add_managed_device_backup(
+            device, "before", **edit, primary_address=current_ip, backup_address=backup,
+        )) == device
+        before = owner.static_receipt
+        for stale_ip in ("192.0.2.1", "192.0.2.3"):
+            with pytest.raises(DeviceEditConflict, match="closed management address|recorded lifecycle"):
+                session.mutate(lambda site: site.register_management_address(device, "PRIMARY", stale_ip))
+        with pytest.raises(ValueError, match="used addresses require a new identity"):
+            session.mutate(lambda site: site.save_device(
+                "before", **edit, device_id=device, primary_address="192.0.2.3", backup_address=backup,
+            ))
+        assert owner.static_receipt == before
+        assert session.mutate(lambda site: site.save_device(
+            "edited", **edit, device_id=device, primary_address=current_ip, backup_address=backup,
+            expected_addresses=(current_ip, backup),
+        )) == device
+
+        destination = (admitted.line, "line", "line", None)
+        header = "名称\t类型\t主地址\t备用地址\n"
+        closed = preview_device_import(admitted.site, header + "edited\tswitch\t192.0.2.1\t\n", destination,
+                                       "SITE_PRIMARY_IP", "UPDATE_ONLY")
+        assert not closed["preview_digest"] and "已关闭的历史身份" in closed["errors"][0]["message"]
+        changed = preview_device_import(admitted.site, header + "edited\tswitch\t192.0.2.3\t\n", destination,
+                                        "DEVICE_NAME", "UPDATE_ONLY")
+        assert not changed["preview_digest"] and "used addresses require a new identity" in changed["errors"][0]["message"]
+        metadata = header + "updated\tswitch\t192.0.2.2\t\n"
+        ready = preview_device_import(admitted.site, metadata, destination, "SITE_PRIMARY_IP", "UPDATE_ONLY")
+        imported, = session.mutate(lambda site: create_device_import(
+            site, metadata, destination, ready["preview_digest"], "SITE_PRIMARY_IP", "UPDATE_ONLY",
+        ))
+        assert imported["device_id"] == device
+
+        assert session.mutate(lambda site: site.retire_managed_device(device))
+        replacement = partial(register_device_replacement, old_device_id=device, name="updated", **edit,
+                              primary_address=current_ip, backup_address=backup)
+        with pytest.raises(DeviceEditConflict, match="exact management address binding"):
+            session.mutate(partial(replacement, expected_primary_address_id=1), device_replacement=True)
+        replacement_device = session.mutate(partial(replacement, expected_primary_address_id=new_id), device_replacement=True)
+        assert replacement_device > device
+
+    snapshot = preflight_static_snapshot(_static_state(admitted), expected_site_id=8)
+    rows = {row["address_id"]: row for row in snapshot.records["management_addresses"]}
+    assert rows[1]["device_id"] == rows[new_id]["device_id"] == device
+    assert (rows[1]["address"], rows[new_id]["address"]) == ("192.0.2.1", current_ip)
+    assert snapshot.records["device_replacements"] == ({"old_device_id": device, "new_device_id": replacement_device},)
