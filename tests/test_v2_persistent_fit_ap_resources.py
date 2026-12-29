@@ -49,7 +49,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
 
     def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
                 reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True,
-                record_override=None, capture_connection_record=True):
+                record_override=None, capture_connection_record=True, name="AP-01", serial="SN-01"):
         session = index + 100
         observed = index * 1_000
         endpoint = reused_address_id or address_ids[role]
@@ -62,15 +62,15 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
         inventory_state = "Idle" if index == 1 or offline else "R/M"
         record_state = "Offline" if inventory_state == "Idle" else "Run"
-        records = f"AP name IP address State Time\nAP-01 192.0.2.41 {record_state} 12-28 15:00:{index:02d}\n"
+        records = f"AP name IP address State Time\n{name} 192.0.2.41 {record_state} 12-28 15:00:{index:02d}\n"
         if duplicate:
-            records += "AP-01 192.0.2.99 Offline 12-28 15:00:00\n"
+            records += f"{name} 192.0.2.99 Offline 12-28 15:00:00\n"
         outputs = {
             "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
-                                  f"AP-01 7 {inventory_state} WA6624X SN-01 default 1:00:00\n",
-            "display wlan ap all address": f"AP name IP address MAC address\nAP-01 192.0.2.41 {mac}\n",
+                                  f"{name} 7 {inventory_state} WA6624X {serial} default 1:00:00\n",
+            "display wlan ap all address": f"AP name IP address MAC address\n{name} 192.0.2.41 {mac}\n",
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
-                                        "AP-01 1 Up 149 40 27 17 0\n",
+                                        f"{name} 1 Up 149 40 27 17 0\n",
         }
         if capture_connection_record:
             outputs[capture.CONNECTION_RECORD_COMMAND] = records if record_override is None else record_override
@@ -282,6 +282,33 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         ]
         for row, raw in zip(rows, (no_command, empty_output, rejected_output), strict=True):
             verify_download(row, raw)
+
+        # APID 7 can be reused by a different AP. Neither an unchanged AC
+        # endpoint nor an Offline connection record attributes the other AP's MAC.
+        reused_apid_raw = publish(18, **new_capture, name="Other AP", offline=True, mac="-", serial="-")
+        window = {"from_ns": "18000", "before_ns": "18001"}
+        response = client.get(events_path, params=event_scope | window, headers=headers)
+        assert response.status_code == 200, response.text
+        reused_apid, = read(primary | new_scope | window)["observations"]
+        assert response.json()["events"] == []
+        assert response.json()["unresolved"] == [{
+            "task_id": int(reused_apid["task_id"]), "apid": 7, "reason": "AP_IDENTITY_UNPROVEN",
+        }]
+        assert (reused_apid["record"], reused_apid["reason"]) == (None, "AP_IDENTITY_UNPROVEN")
+        verify_download(reused_apid, reused_apid_raw, attributed=False)
+
+        for index, mac, serial in ((19, "0011-2233-4455", "-"), (21, "-", "SN-02")):
+            publish(index, **new_capture, name="Old AP name", mac=mac, serial=serial)
+            renamed_raw = publish(index + 1, **new_capture, name="New AP name", mac=mac, serial=serial, offline=True)
+            stamp = (index + 1) * 1000
+            response = client.get(events_path, params=event_scope | {
+                "from_ns": str(stamp), "before_ns": str(stamp + 1),
+            }, headers=headers)
+            assert response.status_code == 200, response.text
+            event, = response.json()["events"]
+            assert response.json()["unresolved"] == []
+            assert (event["event_kind"], event["ap_name"]) == ("AP_OFFLINE", "New AP name")
+            assert event["raw_sha256"] == sha256(renamed_raw.read_bytes()).hexdigest()
 
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811

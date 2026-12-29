@@ -136,6 +136,15 @@ def project_fit_ap_snapshot_events(
                 before, after = _state(old_item), _state(item)
                 if before == "unknown" or after == "unknown" or before == after:
                     continue
+                name = item.get("ap_name")
+                same_name = isinstance(name, str) and bool(name) and name == old_item.get("ap_name")
+                same_mac = old_mac is not None and old_mac == new_mac
+                same_serial = bool(old_serial) and old_serial == new_serial
+                # An APID can be reused. A name change needs independent evidence of the same AP.
+                if not (same_name or same_mac or same_serial):
+                    unresolved.append({"task_id": encode_id(current["task_id"]),
+                                       "apid": encode_id(apid), "reason": "AP_IDENTITY_UNPROVEN"})
+                    continue
                 events.append({
                     "event_kind": "AP_ONLINE" if after == "online" else "AP_OFFLINE",
                     "ac_id": encode_id(current["ac_id"]),
@@ -146,7 +155,7 @@ def project_fit_ap_snapshot_events(
                     "address": capture.approved_address,
                     "apid": encode_id(apid),
                     "ap_mac": new_mac or old_mac,
-                    "ap_name": item.get("ap_name"),
+                    "ap_name": name,
                     "previous_state": before,
                     "state": after,
                     "observed_at_ns": str(current["observed_at_ns"]),
