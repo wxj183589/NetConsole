@@ -6,6 +6,8 @@ import { getRuntimeConfig } from '../../platform/runtime'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import V2DeviceDiagnosticTaskHistory from './V2DeviceDiagnosticTaskHistory.vue'
+import V2DeviceSoftwareVersionHistory from './V2DeviceSoftwareVersionHistory.vue'
 
 const props = defineProps<{ siteId: string; launchId: string; deviceId: string; deviceKind: string }>()
 const expanded = ref(false)
@@ -13,6 +15,7 @@ const loading = ref(false)
 const error = ref(false)
 const items = ref<ClosedManagementAddress[]>([])
 const selected = ref<ClosedManagementAddress>()
+const showDiagnosticHistory = ref(false)
 const next = ref<string | null>(null)
 const cursor = ref<string | null>(null)
 let pending: AbortController | undefined
@@ -88,6 +91,11 @@ function toggle() {
   expanded.value = true
   void load(null)
 }
+
+function select(row: ClosedManagementAddress) {
+  showDiagnosticHistory.value = false
+  selected.value = row
+}
 </script>
 
 <template>
@@ -102,7 +110,7 @@ function toggle() {
       <ul v-if="items.length" class="closed-address-list">
         <li v-for="row in items" :key="String(row.address_id)">
           <el-button link type="primary" :data-testid="'switch-closed-address-' + row.address_id" :disabled="loading || error"
-            :aria-pressed="selected?.address_id === row.address_id" @click="selected = row">
+            :aria-pressed="selected?.address_id === row.address_id" @click="select(row)">
             {{ row.role === 'PRIMARY' ? '主用' : '备用' }} · {{ row.address }}
           </el-button>
           <span>关闭于 {{ formatTime(row.closed_at_ns) }}</span>
@@ -124,6 +132,16 @@ function toggle() {
           <V2CollectionHistoryPanel v-for="operation in (['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)"
             :key="operation" :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
             :address-id="selected.address_id" :address-role="selected.role" :operation="operation" />
+        </template>
+        <el-button link type="primary" :aria-expanded="showDiagnosticHistory"
+          @click="showDiagnosticHistory = !showDiagnosticHistory">
+          {{ showDiagnosticHistory ? '收起诊断与软件版本历史' : '查看诊断与软件版本历史' }}
+        </el-button>
+        <template v-if="showDiagnosticHistory">
+          <V2DeviceDiagnosticTaskHistory :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="selected.address_id" :address-role="selected.role" :address="selected.address" />
+          <V2DeviceSoftwareVersionHistory :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="identity(selected.address_id)" />
         </template>
       </section>
     </template>

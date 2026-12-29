@@ -13,7 +13,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
   openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), changeBackupAddress: vi.fn(), addressHistory: vi.fn(), registerPort: vi.fn(),
-  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), softwareHistory: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
@@ -23,6 +23,10 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 }))
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory, readExactSwitchHistory: m.switchFacts,
+}))
+vi.mock('../../api/v2DeviceSoftwareVersion', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../api/v2DeviceSoftwareVersion')>()),
+  getDeviceSoftwareVersionHistory: m.softwareHistory,
 }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, changeDeviceBackupAddress: m.changeBackupAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
@@ -95,6 +99,7 @@ describe('mature persistent inventory', () => {
     m.persistedHistory.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, items: [], next_cursor: null, unknown_time_count: 0 })
     m.persistedRaw.mockReset()
     m.switchFacts.mockReset()
+    m.softwareHistory.mockReset().mockResolvedValue({ items: [], next_cursor: null })
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.createOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -555,6 +560,49 @@ describe('mature persistent inventory', () => {
     opened_at_ns: null, closed_at_ns: '1797916500000000000' }
   const oldAddressPage = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 8, launch_id: launch,
     device_id: highId, items: [oldAddressEntry], next_cursor: null }
+
+  it('reads diagnostic Raw and software Facts for the closed backup on a retired switch', async () => {
+    const closedBackup = { ...oldAddressEntry, role: 'BACKUP', address: '198.51.100.8' }
+    const retired = { ...device, retired: true }
+    m.list.mockResolvedValue(page([retired], null))
+    const fixture = await m.detail()
+    m.detail.mockResolvedValue({ ...fixture, device: retired, addresses: { ...fixture.addresses,
+      items: fixture.addresses.items.filter((row: { role: string }) => row.role !== 'BACKUP'),
+    } })
+    m.addressHistory.mockReset().mockResolvedValue({ ...oldAddressPage, items: [closedBackup] })
+    const task = { task_id: '32', session_id: '42', operation: 'DEVICE_DIAGNOSTIC', state: 'COMPLETED',
+      device_id: highId, address_id: oldAddressId, role: 'BACKUP', completed_at_ns: '1797916300000000000',
+      outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }
+    m.persistedHistory.mockResolvedValue({ items: [task], next_cursor: null })
+    m.persistedRaw.mockResolvedValue(new TextEncoder().encode('original backup diagnostic'))
+    m.softwareHistory.mockResolvedValue({ items: [{ ...task, observed_at_ns: task.completed_at_ns,
+      evidence: 'b'.repeat(64), software_version: 'Version 7.1.070' }], next_cursor: null })
+    m.lldp.mockClear()
+    const wrapper = open(false, false, false, true)
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+      const history = wrapper.get('.closed-address-history')
+      await history.get(`[data-testid="switch-closed-address-${oldAddressId}"]`).trigger('click')
+      expect(m.persistedHistory).not.toHaveBeenCalled()
+      await clickText(wrapper, '查看诊断与软件版本历史')
+      await flushPromises()
+      expect(m.persistedHistory).toHaveBeenCalledExactlyOnceWith({ siteId: '8', launchId: launch }, expect.objectContaining({
+        operation: 'DEVICE_DIAGNOSTIC', target: { deviceId: highId, addressId: oldAddressId, role: 'BACKUP' },
+      }))
+      expect(m.softwareHistory).toHaveBeenCalledExactlyOnceWith('8', launch, highId, oldAddressId, expect.any(Object))
+      expect(history.get('[data-testid="device-software-version-history"]').text()).toContain('Version 7.1.070')
+      await history.get('[data-testid="device-diagnostic-raw-replay-32"]').trigger('click'); await flushPromises()
+      expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: '8', launchId: launch }, '32', '42',
+        task.raw_receipt_sha256, expect.any(AbortSignal))
+      expect(history.get('[data-testid="device-diagnostic-raw-preview"]').text()).toBe('original backup diagnostic')
+      await wrapper.get('.device-detail-drawer').trigger('keydown.esc'); await flushPromises()
+      expect(wrapper.find('[data-testid="device-diagnostic-raw-preview"]').exists()).toBe(false)
+      expect(m.lldp).not.toHaveBeenCalled()
+      expect(m.nativeCollect).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
 
   it('opens MR history actions against the closed address from the same device detail', async () => {
     const mr = { ...device, kind: 'mr' }
