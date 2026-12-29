@@ -21,6 +21,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_online_mr_sessions as online
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_persistent_mr_mesh_link import _RESPONSE
@@ -41,6 +42,10 @@ from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # 
     ("exact_pair", "RUNNING", True),
     ("rollback_retry_pair", "RUNNING", True),
     ("changed_address_pair", "RUNNING", True),
+    ("retired_device_pair", "RUNNING", True),
+    ("retired_device_wrong_task_pair", "RUNNING", False),
+    ("retired_device_unbound_pair", "RUNNING", False),
+    ("retired_device_no_raw", "RUNNING", False),
     ("wrong_task_pair", "RUNNING", False),
     ("damaged_payload_pair", "RUNNING", False),
     ("pair_before_start", "RUNNING", False),
@@ -93,7 +98,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             target.address, admitted.task_id, admitted.session_id, 1, pin.static_file_id,
             pin.tasks_file_id, pin.history_file_id, *raw_files[admitted.task_id],
         )
-        if proof == "wrong_task_pair":
+        if proof in {"wrong_task_pair", "retired_device_wrong_task_pair"}:
             slot = replace(slot, task_id=ordinary.task_id)
         captured_at = 1 if proof == "pair_before_start" else time_ns()
         (folder / "1.receipt").write_bytes(canonical_mr_mesh_receipt(slot, _RESPONSE, captured_at))
@@ -115,6 +120,14 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     elif proof in {"changed_address", "changed_address_pair"}:
         with closing(connect(leaf / "static.sqlite3")) as db, db:
             db.execute("UPDATE management_addresses SET address='192.0.2.82' WHERE address_id=21")
+    elif proof.startswith("retired_device_"):
+        catalog_site = PersistentIntegerSite(leaf.parent, admitted.site_id)
+        assert catalog_site.retire_managed_device(admitted.device_id)
+        with closing(connect(leaf / "static.sqlite3")) as db, db:
+            db.execute("INSERT INTO devices(device_id,name,kind) VALUES(99,'replacement','mr')")
+            db.execute("INSERT INTO management_addresses VALUES(99,99,?,?)", (target.role, target.address))
+            if proof == "retired_device_unbound_pair":
+                db.execute("DELETE FROM source_device_bindings WHERE device_id=?", (admitted.device_id,))
     before_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
     before_current = (leaf / "dynamic.sqlite3").read_bytes()
     verified_launch = "8" * 32 if proof in {"other_launch", "other_launch_pair"} else prior.launch_id
@@ -199,7 +212,9 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             assert page["state"] == "INTERRUPTED"
             assert page["items"][0]["state"] == terminal and page["items"][0]["confirmed"]
             if has_pair:
-                assert page["target"]["address"] == target.address
+                assert (page["target"]["device_id"], page["target"]["address_id"], page["target"]["address"]) == (
+                    str(admitted.device_id), str(admitted.address_id), target.address,
+                )
                 saved = client.get(
                     f"/api/v2/integer/tasks/history/{admitted.task_id}/raw",
                     params={"site_id": str(admitted.site_id), "requested_launch_id": launch,
