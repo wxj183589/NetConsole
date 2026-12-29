@@ -61,6 +61,8 @@ class StaticCatalogImportPreview:
     fit_ap_assignment_periods: int | None = None
     unattended_plan_switch_targets: int | None = None
     fit_ap_segment_assignment_periods: int | None = None
+    management_address_periods: int | None = None
+    fit_ap_point_metadata: int | None = None
 
 
 def _read_approved_snapshot(
@@ -144,6 +146,8 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         len(records["fit_ap_assignment_periods"]) if "fit_ap_assignment_periods" in records else None,
         len(records["unattended_plan_switch_targets"]) if "unattended_plan_switch_targets" in records else None,
         len(records["fit_ap_segment_assignment_periods"]) if "fit_ap_segment_assignment_periods" in records else None,
+        len(records["management_address_periods"]) if "management_address_periods" in records else None,
+        len(records["fit_ap_point_metadata"]) if "fit_ap_point_metadata" in records else None,
     )
 
 

@@ -40,6 +40,7 @@ import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApResourceDetail, g
 import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
+import AcFitApPointMetadata from './AcFitApPointMetadata.vue'
 import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../../api/v2AcFitApConnectionHistory'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
@@ -386,7 +387,7 @@ const nativeApRouteTarget = computed(() => {
   if (!scope || !controller || !detail || detail.device.kind !== 'fit_ap' || detail.controller_id === null
     || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
     || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return undefined
-  return { ...scope, deviceId: nativeId(detail.device.device_id), retired: detail.device.retired }
+  return { ...scope, deviceId: nativeId(detail.device.device_id), acId: nativeId(controller.device_id), retired: detail.device.retired }
 })
 const nativeApArchiveRoute = computed(() => {
   const target = nativeApRouteTarget.value
@@ -2486,6 +2487,8 @@ function formatBytes(value: number): string {
           <RouterLink v-if="nativeApArchiveRoute" :to="nativeApArchiveRoute">查看 FIT-AP 档案</RouterLink>
           <el-divider v-if="nativeApPlacementRoute" direction="vertical" />
           <RouterLink v-if="nativeApPlacementRoute" :to="nativeApPlacementRoute">区间布点</RouterLink>
+          <AcFitApPointMetadata v-if="nativeApRouteTarget && !nativeApRouteTarget.retired && !nativeController?.retired"
+            :key="nativeKey + ':' + nativeApRouteTarget.acId + ':' + nativeApRouteTarget.deviceId" :target="nativeApRouteTarget" />
           <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
             {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
             <el-button v-if="address.role === 'PRIMARY' || address.role === 'BACKUP'" link type="primary"

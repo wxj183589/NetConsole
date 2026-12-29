@@ -1343,9 +1343,9 @@ def open_v2_persistent_catalog(
 
         from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False):
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
-                    or fit_ap_segment_periods or management_address_periods) and write_session is not runtime_metadata:
+                    or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1356,6 +1356,7 @@ def open_v2_persistent_catalog(
                                               device_replacement=device_replacement,
                                               **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
                                               **({"management_address_periods": True} if management_address_periods else {}),
+                                              **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -1383,6 +1384,68 @@ def open_v2_persistent_catalog(
             expected_keys=sorted(["requested_launch_id","site_id",*extra_query_keys])
             if requested_launch_id != launch_id or sorted(key for key,_ in request.query_params.multi_items()) != expected_keys:
                 raise HTTPException(409,"rail placement scope changed",headers=_NO_STORE)
+
+        from netconsole.repositories.v2_persistent_fit_ap_point_metadata import (
+            FitApPointConflict, read_fit_ap_point_metadata, write_fit_ap_point_metadata,
+        )
+        from netconsole.repositories.v2_persistent_device_batch import _id as _point_id
+
+        def point_metadata_view(ap, ac, *, writable):
+            if runtime_metadata is None:
+                value = read_fit_ap_point_metadata(site, ap, ac)
+            else:
+                with runtime_metadata.hold_site() as (current, _, __):
+                    value = read_fit_ap_point_metadata(current, ap, ac)
+            return {
+                **binding, "fit_ap_id": encode_id(ap), "ac_id": encode_id(ac),
+                "assignment_period": str(value.assignment_period),
+                "updated_at_ns": None if value.updated_at_ns is None else str(value.updated_at_ns),
+                "mileage": value.mileage, "location_note": value.location_note, "editable": writable,
+            }, value
+
+        @app.get("/api/v2/integer/catalog/devices/{device_id}/fit-ap-point-metadata")
+        def get_fit_ap_point_metadata(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                      device_id: str, ac_id: str):
+            rail_placement_scope(request, response, site_id, requested_launch_id, ("ac_id",))
+            try:
+                ap, ac = _point_id(device_id), _point_id(ac_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc), headers=_NO_STORE) from None
+            try:
+                result, _ = point_metadata_view(ap, ac, writable=metadata_ready())
+            except FitApPointConflict as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+            except (ValueError, RuntimeError, OSError, sqlite3.DatabaseError):
+                raise HTTPException(503, "FIT-AP point metadata unavailable", headers=_NO_STORE) from None
+            return result
+
+        if runtime_metadata is not None:
+            @app.patch("/api/v2/integer/catalog/devices/{device_id}/fit-ap-point-metadata")
+            def patch_fit_ap_point_metadata(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                            device_id: str, ac_id: str, payload: object = Body(...)):
+                rail_placement_scope(request, response, site_id, requested_launch_id, ("ac_id",))
+                writer = write_scope(site_id, response, metadata=True)
+                if type(payload) is not dict or set(payload) != {"expected_assignment_period", "expected_updated_at_ns", "fields"}:
+                    raise HTTPException(422, "exact FIT-AP point metadata revision and patch required", headers=_NO_STORE)
+                try:
+                    ap, ac = _point_id(device_id), _point_id(ac_id)
+                    period = payload["expected_assignment_period"]
+                    period = 0 if period == "0" else _point_id(period)
+                    revision = _point_id(payload["expected_updated_at_ns"], True)
+                    saved = mutate(writer, lambda current, **options: write_fit_ap_point_metadata(
+                        current, ap, ac, expected_assignment_period=period, expected_updated_at_ns=revision,
+                        fields=payload["fields"], **options,
+                    ), fit_ap_point_metadata=True)
+                    result, observed = point_metadata_view(ap, ac, writable=True)
+                    if saved != observed:
+                        raise FitApPointConflict("FIT-AP point metadata changed before readback")
+                except FitApPointConflict as exc:
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+                except (RuntimeError, OSError, sqlite3.DatabaseError):
+                    raise HTTPException(409, "FIT-AP point metadata write or readback unavailable", headers=_NO_STORE) from None
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc), headers=_NO_STORE) from None
+                return result
 
         @app.get("/api/v2/integer/catalog/rail-placement")
         def get_rail_placement(request: Request,response: Response,site_id: str,requested_launch_id: str):

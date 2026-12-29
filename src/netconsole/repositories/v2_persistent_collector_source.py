@@ -20,6 +20,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _mr_channel_busy_dispatch_radio_schema_ready, _mr_runtime_dispatch_origin_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL, fit_ap_segment_period_schema_present,
     _organization_retirement_triggers, _syslog_reporter_role_schema_present,
+    fit_ap_point_metadata_schema_present,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
@@ -137,6 +138,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
             expected.add("fit_ap_segment_assignment_periods")
         if management_address_period_schema_present(db):
             expected.add("management_address_periods")
+        if fit_ap_point_metadata_schema_present(db):
+            expected.add("fit_ap_point_metadata")
         # Schema 7 operator plan is a paired, exact and independently
         # validated Static extension. It must not prevent fresh native
         # source registration or authorize targets in its own right.

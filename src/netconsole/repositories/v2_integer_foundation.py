@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
+    FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
@@ -64,6 +64,25 @@ _DEVICE_ENGINEERING_REASON_DDL = """CREATE TABLE device_engineering_reasons (
     work_scope_reason TEXT NOT NULL CHECK(length(work_scope_reason) <= 2000 AND instr(work_scope_reason, char(0)) = 0),
     updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns > 0)
 ) STRICT"""
+FIT_AP_POINT_METADATA_DDL = """CREATE TABLE fit_ap_point_metadata (
+    fit_ap_id INTEGER PRIMARY KEY REFERENCES devices(device_id),
+    mileage TEXT CHECK(mileage IS NULL OR (length(mileage) BETWEEN 1 AND 64 AND instr(mileage, char(0)) = 0)),
+    location_note TEXT CHECK(location_note IS NULL OR (length(location_note) BETWEEN 1 AND 2000 AND instr(location_note, char(0)) = 0)),
+    updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns > 0)
+) STRICT"""
+FIT_AP_POINT_METADATA_PROJECTIONS = (
+    ("fit_ap_point_metadata", ("fit_ap_id", "mileage", "location_note", "updated_at_ns"), (0, 3)),
+)
+
+
+def fit_ap_point_metadata_schema_present(db: sqlite3.Connection) -> bool:
+    table = "fit_ap_point_metadata"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone() is None:
+        return False
+    _verify_exact_table(db, table, FIT_AP_POINT_METADATA_DDL, "Static FIT-AP point metadata")
+    return True
+
+
 _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL = """CREATE TABLE vehicle_device_address_assignments (
     assignment_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(assignment_id > 0),
     vehicle_id INTEGER NOT NULL REFERENCES vehicles(vehicle_id),
@@ -1884,6 +1903,9 @@ class IntegerSite:
             if management_address_period_schema_present(db):
                 schema = MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA
                 projections += MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
+            if fit_ap_point_metadata_schema_present(db):
+                schema = FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA
+                projections += FIT_AP_POINT_METADATA_PROJECTIONS
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2788,6 +2810,8 @@ def _build_integer_site(
                     connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
                 if "management_address_periods" in snapshot.records:
                     connection.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+                if "fit_ap_point_metadata" in snapshot.records:
+                    connection.execute(FIT_AP_POINT_METADATA_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
@@ -2814,6 +2838,7 @@ def _build_integer_site(
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
+                    + FIT_AP_POINT_METADATA_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 import json
 
+from netconsole.core.v2_fit_ap_point_metadata import validate_fit_ap_point_fields
 from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
@@ -38,6 +39,7 @@ FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA = 14
 SWITCH_UNATTENDED_SNAPSHOT_SCHEMA = 15
 FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA = 16
 MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA = 17
+FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA = 18
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -80,7 +82,11 @@ _FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS = {
 _MANAGEMENT_ADDRESS_PERIOD_FIELDS = {
     "management_address_periods": ("address_id", "opened_at_ns", "closed_at_ns", "successor_address_id"),
 }
+_FIT_AP_POINT_METADATA_FIELDS = {
+    "fit_ap_point_metadata": ("fit_ap_id", "mileage", "location_note", "updated_at_ns"),
+}
 _TABLE_ID_FIELD = {
+    "fit_ap_point_metadata": "fit_ap_id",
     "management_address_periods": "address_id",
     "fit_ap_segment_assignment_periods": "period_id",
     "fit_ap_assignment_periods": "fit_ap_id",
@@ -192,6 +198,12 @@ def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
 
 
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
+    if table == "fit_ap_point_metadata":
+        fields = {key: row[key] for key in ("mileage", "location_note")}
+        if validate_fit_ap_point_fields(fields) != fields:
+            raise ValueError("FIT-AP point metadata is not canonical")
+        return {"fit_ap_id": _id(row["fit_ap_id"], f"{table}.fit_ap_id"), **fields,
+                "updated_at_ns": _id(row["updated_at_ns"], f"{table}.updated_at_ns")}
     if table == "management_address_periods":
         return {
             key: None if row[key] is None and key != "address_id" else _id(row[key], f"{table}.{key}")
@@ -385,7 +397,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     has_independent_extensions = schema in (
         _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
         SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-        MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+        MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA,
     )
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
@@ -399,6 +411,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS)
     if schema == MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA:
         tables.update(_MANAGEMENT_ADDRESS_PERIOD_FIELDS)
+    if schema == FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA:
+        tables.update(_FIT_AP_POINT_METADATA_FIELDS)
     if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
@@ -414,8 +428,10 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             extensions += (_FIT_AP_ASSIGNMENT_TABLE_FIELDS,)
         if schema >= FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
             extensions += (_UNATTENDED_SWITCH_TABLE_FIELDS,)
-        if schema == MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA:
+        if schema >= MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA:
             extensions += (_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS,)
+        if schema == FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA:
+            extensions += (_MANAGEMENT_ADDRESS_PERIOD_FIELDS,)
         for extension in extensions:
             present = set(extension) & records.keys()
             if present and present != set(extension):
@@ -584,6 +600,10 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         raise ValueError("device metadata requires exact existing V2 device identity")
     if any(row["device_id"] not in devices for row in records.get("device_engineering_attributes",())):
         raise ValueError("device engineering attributes require exact existing V2 device identity")
+    if "fit_ap_point_metadata" in records:
+        points = records["fit_ap_point_metadata"]
+        if not points or any(devices.get(row["fit_ap_id"], {}).get("kind") != "fit_ap" for row in points):
+            raise ValueError("point metadata requires exact existing V2 FIT-AP identity")
 
     replacements = set()
     for row in records.get("device_replacements", ()):
@@ -800,7 +820,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
             _VEHICLE_ASSIGNMENT_SCHEMA, _MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA,
             _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
             SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-            MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+            MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA,
         )
     ):
         raise ValueError("unrecognized Static snapshot contract")
