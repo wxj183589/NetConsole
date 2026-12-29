@@ -1,12 +1,17 @@
 """Recover exact MR/MESH evidence left by an exited product owner."""
 
 from contextlib import ExitStack
+from itertools import islice
 from logging import getLogger
 from sqlite3 import DatabaseError
 
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.repositories.v2_online_mr_sessions import (
     ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
     confirm_recovered_online_mr_terminal_round,
+    finish_retired_online_mr_dispatched_round,
+    read_online_mr_dispatched_recovery_candidates,
     read_online_mr_pre_dispatch_recovery_candidates,
     read_online_mr_terminal_recovery_candidates,
     recover_online_mr_pre_dispatch_round,
@@ -17,11 +22,75 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task,
     read_unfinished_collection_admissions_page,
 )
+from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 from netconsole.services.online_mr.v2_native_mesh_projection import MAX_MR_MESH_RAW
+from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 _logger = getLogger(__name__)
 _OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
 _PAGE_SIZE = 64
+_DISPATCH_RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
+
+
+def _require_empty_dispatched_mr_raw(runtime, site, root, held, session_id):
+    base = site.directory / "raw" / "mr_mesh_link"
+    directory = base / f"session-{session_id}"
+    pins = runtime.pins
+    ids = {root.file_id, pins.reservation.guard_file_id, pins.static_file_id, pins.dynamic_file_id,
+           pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id}
+    for path in (base, directory):
+        _, file_id = _pin_raw_object(root, path, held, directory=True)
+        if file_id in ids:
+            raise PermissionError("dispatched Online MR Raw directory aliases protected evidence")
+        ids.add(file_id)
+    expected = {"1.raw", "1.receipt"}
+    if {path.name for path in islice(directory.iterdir(), len(expected) + 1)} != expected:
+        raise PermissionError("dispatched Online MR Raw slots differ from the original pair")
+    for name in sorted(expected):
+        handle, file_id = _pin_raw_object(root, directory / name, held)
+        if file_id in ids or root.api.snapshot_length(handle, 0) != 0:
+            raise PermissionError("dispatched Online MR has retained Raw evidence")
+        ids.add(file_id)
+
+
+def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
+    after_task_id = recovered = unconfirmed = 0
+    while True:
+        try:
+            page = read_online_mr_dispatched_recovery_candidates(
+                site, current_launch_id=runtime.launch_id, source_id=source.source_id, generation_id=source.generation_id,
+                after_task_id=after_task_id, limit=_PAGE_SIZE,
+            )
+        except _DISPATCH_RECOVERY_ERRORS as exc:
+            _logger.warning("Online MR dispatched recovery page unavailable: %s", type(exc).__name__)
+            break
+        for candidate in page:
+            admitted = candidate.admission
+            after_task_id = admitted.task_id
+            try:
+                target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
+                                                source_id=admitted.source_id, generation_id=admitted.generation_id)
+                if (target.kind, target.role, target.address) != ("mr", admitted.role, candidate.address):
+                    raise PermissionError("dispatched Online MR target differs from the original session")
+                location = runtime._selection.location
+                with _protected_profile(location.directory) as control, ExitStack() as held:
+                    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+                        raise PermissionError("Online MR recovery CONTROL identity changed")
+                    require_retired_launch_closed(
+                        runtime._selection, runtime._receipt, control, held,
+                        launch_id=candidate.launch_id, static_file_id=runtime.pins.static_file_id,
+                    )
+                    _require_empty_dispatched_mr_raw(runtime, site, root, held, admitted.session_id)
+                    finish_retired_online_mr_dispatched_round(site, candidate, current_launch_id=runtime.launch_id)
+                recovered += 1
+            except _DISPATCH_RECOVERY_ERRORS as exc:
+                unconfirmed += 1
+                _logger.warning("Online MR dispatched round unconfirmed task_id=%s reason=%s",
+                                admitted.task_id, type(exc).__name__)
+        if len(page) < _PAGE_SIZE:
+            break
+    if unconfirmed or recovered:
+        _logger.info("Online MR dispatched round recovery recovered=%d unconfirmed=%d", recovered, unconfirmed)
 
 
 def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_id, generation_id):
@@ -71,8 +140,8 @@ def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_
 def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
     """Cancel exact local MR/MESH admissions left before dispatch by an exited owner.
 
-    Confirm separately any already committed Online MR evidence. Return the
-    pre-dispatch cancellation counts used by the existing startup caller.
+    Confirm already committed Online MR evidence and settle old dispatched
+    rounds with exact launch and Raw proof. Return pre-dispatch cancellation counts.
     """
     recovered = unconfirmed = 0
     try:
@@ -81,6 +150,7 @@ def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
                 site, root, current_launch_id=runtime.launch_id, source_id=identity.source_id,
                 generation_id=identity.generation_id,
             )
+            _recover_online_mr_dispatched_rounds(runtime, site, root, identity)
             after_task_id = 0
             while True:
                 candidates = read_online_mr_pre_dispatch_recovery_candidates(
