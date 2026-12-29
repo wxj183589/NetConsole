@@ -29,6 +29,7 @@ from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, Targe
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.lldp_parser import _is_interface, parse_lldp_neighbors
 from netconsole.repositories.v2_integer_foundation import IntegerSite
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories.v2_integer_switch_lldp_test import (
     SwitchLldpPortCursor,
     SwitchLldpPortPage,
@@ -163,6 +164,7 @@ def resolve_integer_trackside_switch_target(
     if request.site_id != site.site_id:
         raise PermissionError("trackside switch request is bound to another integer site")
     with closing(site._open("static")) as connection:
+        connection.execute("BEGIN")
         row = _read_current_switch_address(connection, request)
     if row is None:
         raise PermissionError(
@@ -183,7 +185,7 @@ def resolve_integer_trackside_switch_target(
 def _read_current_switch_address(
     connection: Connection, request: IntegerTracksideSwitchRequest,
 ) -> tuple[str] | None:
-    return connection.execute(
+    row = connection.execute(
         """SELECT a.address
            FROM devices d
            JOIN management_addresses a ON a.device_id=d.device_id
@@ -209,6 +211,7 @@ def _read_current_switch_address(
             request.local_device_id,
         ),
     ).fetchone()
+    return None if row is not None and management_address_is_closed(connection, request.address_id) else row
 
 
 def _link_local_port_facts(
