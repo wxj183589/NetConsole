@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.services.netmiko_params import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE
 
 
 class H3cSwitchSession(Protocol):
@@ -54,7 +55,6 @@ def open_native_switch_ssh_session(
         or type(budget) is not ResourceBudget or not callable(sample) or type(stop) is not Event
     ):
         raise PermissionError("switch SSH requires exact native Host scope")
-    from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE
     device_type = {"H3C": H3C_NETMIKO_DEVICE_TYPE, "ZTE": ZTE_NETMIKO_DEVICE_TYPE}.get(vendor)
     if device_type is None:
         raise PermissionError("switch SSH vendor is unsupported")
