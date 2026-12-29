@@ -193,7 +193,7 @@ def _recover_ordinary_mr_dispatch(runtime, site, root, source):
                 with _hold_retired_mr_launch(runtime, origin.launch_id) as held:
                     raw, raw_id, receipt, receipt_id, directory_id = _hold_mr_raw_pair(
                         runtime, site, root, held, admitted.session_id,
-                        domain_name=mr_command_contract(admitted.operation)[0],
+                        domain_name=mr_command_contract(admitted.operation, origin.radio)[0],
                     )
                     pins = runtime.pins
                     slot = ApprovedMrMeshRawSlot(
@@ -203,7 +203,7 @@ def _recover_ordinary_mr_dispatch(runtime, site, root, source):
                                             admitted.device_id, admitted.address_id, admitted.role),
                         target.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
                         pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
-                        operation=admitted.operation,
+                        operation=admitted.operation, radio=origin.radio,
                     )
                     require_mr_runtime_dispatch_scope(origin, slot)
                     raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)

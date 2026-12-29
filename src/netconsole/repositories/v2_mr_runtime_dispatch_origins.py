@@ -6,7 +6,9 @@ from hashlib import sha256
 import json
 from time import time_ns
 
-from netconsole.repositories.v2_integer_foundation import _mr_runtime_dispatch_origin_schema_ready
+from netconsole.repositories.v2_integer_foundation import (
+    _mr_channel_busy_dispatch_radio_schema_ready, _mr_runtime_dispatch_origin_schema_ready,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish,
     _require_collection_domains, _require_committed_admission, _tasks_history_transaction,
@@ -15,13 +17,15 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import _observation_cont
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
-_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY")
+_CHANNEL_BUSY = "MR_CHANNEL_BUSY"
+_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", _CHANNEL_BUSY)
 _RUNNING_ORIGIN = """SELECT a.task_id,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
                             o.launch_id,o.address,o.local_device_id,o.directory_id,o.raw_file_id,o.receipt_file_id,
-                            o.scope_sha256,a.started_at_ns
+                            o.scope_sha256,a.started_at_ns,r.radio
                      FROM mr_runtime_dispatch_origins o JOIN collection_admissions a USING(task_id,session_id)
                      JOIN tasks t USING(task_id)
-                     WHERE t.state='RUNNING' AND a.operation IN (?,?)
+                     LEFT JOIN ({radios}) r ON r.task_id=o.task_id AND a.operation='MR_CHANNEL_BUSY'
+                     WHERE t.state='RUNNING' AND (a.operation IN (?,?) OR (a.operation=? AND r.radio IS NOT NULL))
                        AND a.started_at_ns IS NOT NULL AND a.completed_at_ns IS NULL"""
 
 
@@ -36,6 +40,13 @@ class MrRuntimeDispatchOrigin:
     receipt_file_id: str
     scope_sha256: str
     started_at_ns: int
+    radio: int | None
+
+
+def _running_origin_sql(db):
+    radios = ("SELECT task_id,radio FROM mr_channel_busy_dispatch_radios"
+              if _mr_channel_busy_dispatch_radio_schema_ready(db) else "SELECT NULL AS task_id,NULL AS radio WHERE 0")
+    return _RUNNING_ORIGIN.format(radios=radios)
 
 
 def _scope_digest(slot, launch_id):
@@ -49,6 +60,8 @@ def _scope_digest(slot, launch_id):
         slot.static_file_id, slot.tasks_file_id, slot.history_file_id, slot.directory_id,
         slot.raw_file_id, slot.receipt_file_id,
     )
+    if slot.operation == _CHANNEL_BUSY:
+        values += (slot.radio,)
     return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
@@ -66,6 +79,9 @@ def record_mr_runtime_dispatch_origin(db, admission, slot, launch_id):
         (slot.task_id, slot.session_id, launch_id, slot.address, target.source.local_device_id,
          slot.directory_id, slot.raw_file_id, slot.receipt_file_id, _scope_digest(slot, launch_id)),
     )
+    if slot.operation == _CHANNEL_BUSY:
+        _mr_channel_busy_dispatch_radio_schema_ready(db, create=True)
+        db.execute("INSERT INTO mr_channel_busy_dispatch_radios VALUES (?,?)", (slot.task_id, slot.radio))
 
 
 def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, generation, after_task_id, limit):
@@ -74,7 +90,7 @@ def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, ge
         if not _mr_runtime_dispatch_origin_schema_ready(db):
             return ()
         rows = db.execute(
-            _RUNNING_ORIGIN + " AND o.launch_id<>? AND a.source_id=? AND a.generation_id=? AND a.task_id>?"
+            _running_origin_sql(db) + " AND o.launch_id<>? AND a.source_id=? AND a.generation_id=? AND a.task_id>?"
             " ORDER BY a.task_id LIMIT ?", (*_OPERATIONS, current_launch, source, generation, after_task_id, limit),
         ).fetchall()
     return tuple(MrRuntimeDispatchOrigin(CollectionAdmission(site.site_id, *row[:8]), *row[8:]) for row in rows)
@@ -83,7 +99,7 @@ def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, ge
 def require_mr_runtime_dispatch_scope(origin, slot):
     if ((slot.address, slot.target.source.local_device_id, slot.directory_id, slot.raw_file_id, slot.receipt_file_id)
             != (origin.address, origin.local_device_id, origin.directory_id, origin.raw_file_id, origin.receipt_file_id)
-            or _scope_digest(slot, origin.launch_id) != origin.scope_sha256):
+            or slot.radio != origin.radio or _scope_digest(slot, origin.launch_id) != origin.scope_sha256):
         raise PermissionError("ordinary MR dispatch storage or target changed")
 
 
@@ -108,7 +124,7 @@ def finish_retired_mr_runtime_dispatch(site, origin, slot, projection):
         _require_committed_admission(db, admission)
         if not _mr_runtime_dispatch_origin_schema_ready(db):
             raise PermissionError("ordinary MR dispatch origin disappeared")
-        row = db.execute(_RUNNING_ORIGIN + " AND a.task_id=?", (*_OPERATIONS, admission.task_id)).fetchone()
+        row = db.execute(_running_origin_sql(db) + " AND a.task_id=?", (*_OPERATIONS, admission.task_id)).fetchone()
         if row is None or MrRuntimeDispatchOrigin(CollectionAdmission(site.site_id, *row[:8]), *row[8:]) != origin:
             raise PermissionError("ordinary MR dispatch origin changed before recovery")
         observation_table, _, _ = _observation_contract(admission.operation)

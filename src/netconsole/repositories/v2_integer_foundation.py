@@ -501,6 +501,10 @@ _MR_RUNTIME_DISPATCH_ORIGINS_DDL = """CREATE TABLE mr_runtime_dispatch_origins (
     receipt_file_id TEXT NOT NULL CHECK(length(receipt_file_id) = 32 AND receipt_file_id NOT GLOB '*[^0-9a-f]*'),
     scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256) = 64 AND scope_sha256 NOT GLOB '*[^0-9a-f]*')
 ) STRICT"""
+_MR_CHANNEL_BUSY_DISPATCH_RADIOS_DDL = """CREATE TABLE mr_channel_busy_dispatch_radios (
+    task_id INTEGER PRIMARY KEY REFERENCES mr_runtime_dispatch_origins(task_id),
+    radio INTEGER NOT NULL CHECK(radio IN (1,2,3))
+) STRICT"""
 # Stopped collector upgrades rebuild collection_admissions. The Ground reader
 # verifies the original admission against this origin and its stable Task and Session.
 _GROUND_SWITCH_DISPATCH_ORIGINS_DDL = """CREATE TABLE ground_switch_dispatch_origins (
@@ -675,6 +679,13 @@ def _config_read_runtime_origin_schema_ready(db: sqlite3.Connection) -> bool:
 def _mr_runtime_dispatch_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
     return _finite_batch_origin_schema_ready(
         db, "mr_runtime_dispatch_origins", _MR_RUNTIME_DISPATCH_ORIGINS_DDL, "ordinary MR dispatch origin", create=create,
+    )
+
+
+def _mr_channel_busy_dispatch_radio_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    return _finite_batch_origin_schema_ready(
+        db, "mr_channel_busy_dispatch_radios", _MR_CHANNEL_BUSY_DISPATCH_RADIOS_DDL,
+        "MR Channel Busy dispatch radio", create=create,
     )
 
 
@@ -1390,6 +1401,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "ac_resource_batch_origins": "SELECT 1 FROM ac_resource_batch_origins LIMIT 1",
         "fit_ap_optical_batch_origins": "SELECT 1 FROM fit_ap_optical_batch_origins LIMIT 1",
         "mr_runtime_dispatch_origins": "SELECT 1 FROM mr_runtime_dispatch_origins LIMIT 1",
+        "mr_channel_busy_dispatch_radios": "SELECT 1 FROM mr_channel_busy_dispatch_radios LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "ground_switch_ac_round_batches": "SELECT 1 FROM ground_switch_ac_round_batches LIMIT 1",
@@ -1491,6 +1503,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
             try:
                 _config_read_runtime_origin_schema_ready(db)
                 _mr_runtime_dispatch_origin_schema_ready(db)
+                _mr_channel_busy_dispatch_radio_schema_ready(db)
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
                 _ground_switch_ac_round_schema_ready(db)

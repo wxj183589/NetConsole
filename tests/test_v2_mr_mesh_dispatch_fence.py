@@ -1,6 +1,8 @@
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from shutil import copyfile
 from sqlite3 import connect
+from threading import Event
 from time import time_ns
 from types import SimpleNamespace
 
@@ -17,6 +19,10 @@ from netconsole.backend import v2_product_runtime_mr_mesh_recovery as recovery
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories import v2_mr_runtime_dispatch_origins as mr_origins
+from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     _tasks_transaction,
     confirm_collection_drain, finish_collection_task, read_collection_history_task, read_collection_task,
@@ -24,12 +30,14 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import start_mr_mesh_dispatch
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
+from test_v2_integer_catalog import isolated  # noqa: F401
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
 @pytest.fixture
 def mr_admission(monkeypatch, tmp_path, enrolled, request):
-    operation = getattr(request, "param", "MR_MESH_LINK")
+    selection = getattr(request, "param", "MR_MESH_LINK")
+    operation, radio = selection if isinstance(selection, tuple) else (selection, None)
     runtime, leaf, _, pin, _ = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, channel_busy=True, switch_history=operation == "MR_MESH_SWITCH_HISTORY",
     )
@@ -61,13 +69,12 @@ def mr_admission(monkeypatch, tmp_path, enrolled, request):
 
     old = owner(runtime, operation)
     request_id = "d" * 32
-    old.prepare(11, 21, request_id)
+    old.prepare(11, 21, request_id, radio=radio)
     prior = old.exact_dispatch_owner(11, 21, request_id)._drain_admission()
     return runtime, owner, prior, calls, old
 
 
-@pytest.mark.parametrize("mr_admission", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"], indirect=True)
-@pytest.mark.parametrize(("proof", "expected"), [
+_ORDINARY_MR_RECOVERY_CASES = (
     ("empty", "FAILED"),
     ("sealed", "RAW_ONLY"),
     ("partial-pair", "RUNNING"),
@@ -80,8 +87,24 @@ def mr_admission(monkeypatch, tmp_path, enrolled, request):
     ("tasks-trigger", "RUNNING"),
     ("sessions-trigger", "RUNNING"),
     ("terminal-rollback", "FAILED"),
-])
-def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admission, monkeypatch, proof, expected):
+)
+
+
+@pytest.mark.parametrize(("mr_admission", "proof", "expected"), [
+    (operation, proof, expected)
+    for operation in ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY")
+    for proof, expected in _ORDINARY_MR_RECOVERY_CASES
+] + [
+    pytest.param(("MR_CHANNEL_BUSY", radio), proof, expected, id=f"channel-busy-radio-{radio}-{proof}")
+    for radio in (1, 2, 3)
+    for proof, expected in (("empty", "FAILED"), ("sealed", "RAW_ONLY"))
+] + [
+    pytest.param(("MR_CHANNEL_BUSY", 1), proof, "RUNNING", id=f"channel-busy-{proof}")
+    for proof in ("wrong-radio", "missing-origin", "missing-radio", "changed-radio", "radio-trigger")
+] + [
+    pytest.param(("MR_CHANNEL_BUSY", 2), "stopped-schema-upgrade", "RAW_ONLY", id="channel-busy-stopped-schema-upgrade"),
+], indirect=["mr_admission"])
+def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admission, monkeypatch, tmp_path, proof, expected):
     old_runtime, owner, prior, calls, old = mr_admission
     monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
     ticket = "d" * 32
@@ -104,20 +127,38 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
     old_dispatch._parked_guard.close()
     assert old_runtime.collector_guard_drained
     payload = b"original ordinary MR capture"
-    domain_name = mesh.mr_command_contract(prior.operation)[0]
+    domain_name = mesh.mr_command_contract(prior.operation, slot.radio)[0]
     switch_history = prior.operation == "MR_MESH_SWITCH_HISTORY"
     other_operation = "MR_MESH_LINK" if switch_history else "MR_MESH_SWITCH_HISTORY"
-    facts_table = "mr_mesh_switch_history_facts" if switch_history else "mr_mesh_link_observations"
+    facts_table, route = {
+        "MR_MESH_LINK": ("mr_mesh_link_observations", "mr-mesh"),
+        "MR_MESH_SWITCH_HISTORY": ("mr_mesh_switch_history_facts", "mr-mesh-switch-history"),
+        "MR_CHANNEL_BUSY": ("mr_channel_busy_facts", "mr-channel-busy"),
+    }[prior.operation]
     with old_runtime.hold_site() as (site, root, _):
         assert read_collection_task(site, prior.task_id).state == "RUNNING"
+        site_directory = site.directory
         raw = site.directory / "raw" / domain_name / f"session-{prior.session_id}" / "1.raw"
-        if proof in {"sealed", "partial-pair", "wrong-task", "wrong-operation"}:
+        complete_pair = proof in {"sealed", "wrong-task", "wrong-operation", "wrong-radio", "stopped-schema-upgrade"}
+        if complete_pair or proof == "partial-pair":
             raw.write_bytes(payload)
-        if proof in {"sealed", "wrong-task", "wrong-operation"}:
+        if complete_pair:
             receipt_slot = replace(slot, task_id=slot.task_id + 1) if proof == "wrong-task" else slot
             if proof == "wrong-operation":
                 receipt_slot = replace(slot, operation=other_operation)
+            if proof == "wrong-radio":
+                receipt_slot = replace(slot, radio=2)
             raw.with_suffix(".receipt").write_bytes(mesh.canonical_mr_mesh_receipt(receipt_slot, payload, time_ns()))
+        if proof in {"missing-radio", "changed-radio", "radio-trigger"}:
+            with _tasks_transaction(site) as db:
+                table = "mr_channel_busy_dispatch_radios"
+                assert db.execute(f"SELECT radio FROM {table} WHERE task_id=?", (prior.task_id,)).fetchone() == (1,)
+                if proof == "missing-radio":
+                    db.execute(f"DELETE FROM {table} WHERE task_id=?", (prior.task_id,))
+                elif proof == "changed-radio":
+                    db.execute(f"UPDATE {table} SET radio=2 WHERE task_id=?", (prior.task_id,))
+                else:
+                    db.execute(f"CREATE TRIGGER unexpected_radio_writer AFTER UPDATE ON {table} BEGIN SELECT 1; END")
         if proof in {"tasks-trigger", "sessions-trigger"}:
             table = proof.removesuffix("-trigger")
             with _tasks_transaction(site) as db:
@@ -142,6 +183,19 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
 
         monkeypatch.setattr(type(root.api), "open_checked", replaced_file)
     _write_closed_launch_fixture(old_runtime, "8" * 32 if proof == "different-launch" else old_runtime.launch_id)
+    if proof == "stopped-schema-upgrade":
+        backup = tmp_path / "stopped-backup"
+        backup.mkdir()
+        for name in ("tasks.sqlite3", "history.sqlite3", "dynamic.sqlite3"):
+            copyfile(site_directory / name, backup / name)
+        upgrade_stopped_config_schema(
+            _ReadOnlySite(site_directory, prior.site_id, Event()), backup_root=backup,
+            recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+        )
+        with closing(connect(site_directory / "tasks.sqlite3")) as db, closing(connect(backup / "tasks.sqlite3")) as old_db:
+            for table in ("mr_runtime_dispatch_origins", "mr_channel_busy_dispatch_radios"):
+                assert db.execute(f"SELECT * FROM {table}").fetchall() == old_db.execute(f"SELECT * FROM {table}").fetchall()
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
     def restart(launch_id):
         return admission.ProductRuntimeAdmission(old_runtime._selection, old_runtime._receipt, launch_id)
@@ -183,7 +237,6 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
             current.enrollment, session_token="a" * 32, launch_id=current.launch_id,
             runtime_admission=current, live_static_enrollment=current.live_static_enrollment,
         ) as app, TestClient(app) as client:
-            route = "mr-mesh-switch-history" if switch_history else "mr-mesh"
             history_url = f"/api/v2/integer/history-index/{route}"
             result_url = f"{history_url}/{prior.task_id}/result"
             scope = {
@@ -220,6 +273,45 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
         scope = fresh.prepare(11, 21, "5" * 32)
         assert scope["device_id"] == "11" and fresh.cancel("5" * 32)
     assert not calls
+
+
+@pytest.mark.parametrize("mr_admission", [("MR_CHANNEL_BUSY", 2)], indirect=True)
+def test_channel_busy_dispatch_rolls_back_when_radio_evidence_cannot_be_written(mr_admission, monkeypatch):
+    runtime, _, prior, calls, owner = mr_admission
+    dispatch_owner = owner.exact_dispatch_owner(11, 21, "d" * 32)
+    create_radio_table = mr_origins._mr_channel_busy_dispatch_radio_schema_ready
+
+    def fail_before_radio_insert(db, *, create):
+        create_radio_table(db, create=create)
+        raise OSError("fixture failure before durable radio evidence")
+
+    with runtime.hold_site() as (site, _, __):
+        with monkeypatch.context() as patch:
+            patch.setattr(mr_origins, "_mr_channel_busy_dispatch_radio_schema_ready", fail_before_radio_insert)
+            with pytest.raises(OSError, match="before durable radio evidence"):
+                dispatch_owner._start_dispatch(site, prior)
+        assert read_collection_task(site, prior.task_id).state == "ADMITTED"
+        assert read_collection_history_task(site, prior.task_id) is None
+        with closing(site._open("tasks")) as db:
+            assert db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN ('mr_runtime_dispatch_origins', 'mr_channel_busy_dispatch_radios')",
+            ).fetchall() == []
+
+        dispatch_owner._start_dispatch(site, prior)
+        assert read_collection_task(site, prior.task_id).state == "RUNNING"
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT task_id,radio FROM mr_channel_busy_dispatch_radios").fetchall() == [(prior.task_id, 2)]
+    assert not calls
+
+
+def test_unused_address_correction_rejects_malformed_channel_busy_dispatch_schema(isolated):  # noqa: F811
+    site = initialize_integer_site(isolated, 77)
+    device = site.save_device("mr", kind="mr", primary_address="192.0.2.10")
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("CREATE TABLE mr_channel_busy_dispatch_radios(task_id INTEGER, radio INTEGER)")
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device("mr", kind="mr", device_id=device, primary_address="192.0.2.11", backup_address=None)
+    assert IntegerCatalog(site).get_device(device).addresses.items[0].address == "192.0.2.10"
 
 
 @pytest.mark.parametrize("prior_state", ["DISPATCH_CLAIMED", "RUNNING", "DRAIN_UNCONFIRMED"])
