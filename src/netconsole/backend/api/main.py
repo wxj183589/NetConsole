@@ -145,7 +145,6 @@ from netconsole.services.traffic.application_service import TrafficTestApplicati
 from netconsole.services.traffic.errors import TrafficErrorCode, TrafficTestError
 from netconsole.services.traffic.web_application_service import TrafficWebApplicationService
 from netconsole.services.settings_application_service import SettingsApplicationService
-from netconsole.services.database_upgrade.management_service import DatabaseUpgradeManagementService
 from netconsole.services.database_upgrade.journal import (
     record_startup_recovery_block,
     recover_incomplete_upgrades,
@@ -1444,7 +1443,6 @@ def create_app(
     app.state.site_process_adapter = web_process_adapter
     app.state.web_artifact_store = web_artifact_store
     app.state.desktop_action_service = desktop_action_service
-    app.state.database_upgrade_management_service = DatabaseUpgradeManagementService(paths)
     app.state.feature_gate = feature_gate
     settings_application_service = SettingsApplicationService(paths, feature_gate, site_name)
     runtime_self_check_service = RuntimeSelfCheckService(
