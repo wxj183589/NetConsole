@@ -66,10 +66,18 @@ def _wire(task, launch_id):
 
 def _wire_history_record(task, launch_id):
     request = task.request
-    return _wire(task, launch_id) | {"selection": {
+    record = _wire(task, launch_id) | {"selection": {
         "vehicle_id": str(request.vehicle_id), "assignment_id": str(request.assignment_id),
         "kind": request.kind, "received_from": request.received_from, "received_before": request.received_before,
     }}
+    if task.artifact is not None:
+        # Snapshot preparation verified the persisted assignment before clipping the window.
+        record["artifact_evidence"] = {
+            "received_from": max(request.received_from, request.effective_from),
+            "received_before": min(request.received_before, request.effective_until or request.received_before),
+            "observation_count": task.artifact.row_count,
+        }
+    return record
 
 
 def _run_worker(job, work: Path, cancel: Event):

@@ -126,13 +126,23 @@ const exportRecord = {
   selection: { vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING',
     received_from: '2026-12-22T01:00:00.000Z', received_before: '2026-12-22T02:00:00.000Z' },
 }
+const exportEvidence = {
+  received_from: '2026-12-22T01:10:00.000Z', received_before: '2026-12-22T01:50:00.000Z', observation_count: 0,
+}
 
-it('distinguishes saved exports by their persisted selection and re-saves the chosen exact artifact', async () => {
+it('distinguishes verified empty exports from older records and re-saves the chosen exact artifact', async () => {
   const second = { ...exportRecord, task_id: '91', artifact_download: { ...exportArtifact, artifact_id: '91',
     api_path: `${exportRoute}/91/artifacts/91`, sha256: 'e'.repeat(64) }, selection: { ...exportRecord.selection,
     vehicle_id: '70', assignment_id: '80', kind: 'HEARTBEAT', received_from: '2026-12-23T01:00:00.000Z',
     received_before: '2026-12-23T02:00:00.000Z' } }
-  api.request.mockResolvedValue({ ...exportScope, items: [exportRecord, second], next_before_task_id: null })
+  const legacy = { ...exportRecord, task_id: '90', artifact_download: { ...exportArtifact, artifact_id: '90',
+    api_path: `${exportRoute}/90/artifacts/90`, sha256: 'f'.repeat(64) } }
+  api.request.mockResolvedValue({ ...exportScope, items: [
+    { ...exportRecord, artifact_evidence: exportEvidence },
+    { ...second, artifact_evidence: { received_from: second.selection.received_from,
+      received_before: second.selection.received_before, observation_count: 7 } },
+    legacy,
+  ], next_before_task_id: null })
   api.download.mockResolvedValue({ status: 'saved' })
   const wrapper = mountPage()
   try {
@@ -142,16 +152,36 @@ it('distinguishes saved exports by their persisted selection and re-saves the ch
     const rows = wrapper.get('[aria-label="车辆探测报告导出记录"]').findAll('li')
     expect(rows[0]?.text()).toContain('车辆 #71 · 地址分配 #81')
     expect(rows[0]?.text()).toContain('Quick Ping')
-    expect(rows[0]?.text()).toContain('2026-12-22T01:00:00.000Z')
+    expect(rows[0]?.text()).toContain('请求接收时间 UTC 2026-12-22T01:00:00.000Z')
+    expect(rows[0]?.text()).toContain('实际接收时间 UTC 2026-12-22T01:10:00.000Z 至 2026-12-22T01:50:00.000Z')
+    expect(rows[0]?.text()).toContain('已核验观测 0 条')
     expect(rows[1]?.text()).toContain('车辆 #70 · 地址分配 #80')
     expect(rows[1]?.text()).toContain('Heartbeat')
     expect(rows[1]?.text()).toContain('2026-12-23T02:00:00.000Z')
+    expect(rows[1]?.text()).toContain('实际接收时间同请求范围 · 已核验观测 7 条')
+    expect(rows[2]?.text()).toContain('实际接收时间与观测数未知')
     await rows[1]!.get('button').trigger('click')
     await flushPromises()
     expect(api.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       apiPath: second.artifact_download.api_path, query: second.artifact_download.query,
       expectedSha256: second.artifact_download.sha256, expectedSizeBytes: second.artifact_download.size_bytes,
     }))
+  } finally { wrapper.unmount() }
+})
+
+it.each([
+  { artifact_evidence: { ...exportEvidence, received_from: '2026-12-22T00:59:00.000Z' } },
+  { artifact_evidence: { ...exportEvidence, observation_count: -1 } },
+  { artifact_evidence: exportEvidence, status: 'FAILED', artifact_download: null },
+])('rejects invalid evidence for an export record (%j)', async fields => {
+  api.request.mockResolvedValue({ ...exportScope, items: [{ ...exportRecord, ...fields }], next_before_task_id: null })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(element => element.text() === '导出记录')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('报告制品的证据范围或条数无效')
+    expect(wrapper.find('[aria-label="车辆探测报告导出记录"]').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })
 

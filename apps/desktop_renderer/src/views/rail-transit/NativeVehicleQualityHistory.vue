@@ -335,6 +335,15 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
           <p>车辆 #{{ task.selection.vehicle_id }} · 地址分配 #{{ task.selection.assignment_id }} ·
             {{ task.selection.kind === 'QUICK_PING' ? 'Quick Ping' : 'Heartbeat' }}</p>
           <p>请求接收时间 UTC {{ task.selection.received_from }} 至 {{ task.selection.received_before }}（不含结束）</p>
+          <template v-if="task.artifact_evidence">
+            <p v-if="task.artifact_evidence.received_from !== task.selection.received_from
+              || task.artifact_evidence.received_before !== task.selection.received_before">
+              实际接收时间 UTC {{ task.artifact_evidence.received_from }} 至 {{ task.artifact_evidence.received_before }}（不含结束）
+              · 已核验观测 {{ task.artifact_evidence.observation_count }} 条
+            </p>
+            <p v-else>实际接收时间同请求范围 · 已核验观测 {{ task.artifact_evidence.observation_count }} 条</p>
+          </template>
+          <p v-else-if="task.status === 'COMPLETED'">实际接收时间与观测数未知</p>
         </li>
       </ul>
       <el-button v-if="exportCursor" @click="loadQualityExports(exportCursor)">更早的记录</el-button>

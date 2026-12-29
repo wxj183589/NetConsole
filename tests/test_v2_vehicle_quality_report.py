@@ -366,12 +366,16 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
         assert len(output.content) == artifact["size_bytes"]
         assert client.get(f"{route}/{task_id}/artifacts/{int(task_id) + 1}", params=scope, headers=headers).status_code == 404
         with closing(load_workbook(BytesIO(output.content))) as workbook:
-            assert dict(workbook["报告范围"].values)["已核验观测数"] == 0
+            report_scope = dict(workbook["报告范围"].values)
+            assert report_scope["已核验观测数"] == 0
         second_id, second_artifact = complete_export(client, second_request)
         assert second_id != task_id and second_artifact["sha256"] != artifact["sha256"]
     assert {path.name for path in (leaf / "artifacts" / "vehicle-quality").iterdir()} == {
         f"{task_id}.xlsx", f"{second_id}.xlsx",
     }
+    with closing(connect(leaf / "static.sqlite3")) as db, db:
+        db.execute("UPDATE vehicle_device_address_assignments SET effective_until=? WHERE assignment_id=17",
+                   ("2026-12-01T00:31:00.000Z",))
 
     next_launch = "9" * 32
     restarted = type(runtime)(runtime._selection, runtime._receipt, next_launch)
@@ -387,6 +391,12 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
             assert record["selection"] == {
                 key: payload[key] for key in ("vehicle_id", "assignment_id", "kind", "received_from", "received_before")
             }
+        assert records[1]["artifact_evidence"] == {
+            "received_from": report_scope["实际接收时间起点（含，UTC）"],
+            "received_before": report_scope["实际接收时间终点（不含，UTC）"],
+            "observation_count": report_scope["已核验观测数"],
+        }
+        assert records[0]["artifact_evidence"] == records[1]["artifact_evidence"]
         recovered_second = records[0]["artifact_download"]
         assert recovered_second == second_artifact | {"query": next_scope}
         second_output = client.get(recovered_second["api_path"], params=next_scope, headers=headers)
@@ -445,6 +455,9 @@ def test_native_vehicle_export_cancel_persists_before_worker_drains(monkeypatch,
                 break
             sleep(0.05)
         assert task["status"] == "CANCELLED" and task["artifact_download"] is None
+        records = client.get(route, params=scope, headers=headers).json()["items"]
+        assert len(records) == 1 and records[0]["task_id"] == task_id
+        assert "artifact_evidence" not in records[0]
     assert not list((leaf / "artifacts" / "vehicle-quality").iterdir())
 
 
