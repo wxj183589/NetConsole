@@ -19,6 +19,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_PLAN_FIELD,
+    SWITCH_PLAN_FIELD,
     plan_digest,
     validate_unattended_plan,
 )
@@ -77,8 +78,9 @@ def _is_periodic_probe_plan(plan: dict) -> bool:
 
 
 def _is_resident_plan(plan: dict) -> bool:
-    return plan["period_seconds"] is not None or (
-        plan["syslog_enabled"] and not (plan["quick_ping"] or plan["heartbeat"] or plan["mr_mesh_link"])
+    return SWITCH_PLAN_FIELD not in plan and (
+        plan["period_seconds"] is not None or
+        (plan["syslog_enabled"] and not (plan["quick_ping"] or plan["heartbeat"] or plan["mr_mesh_link"]))
     )
 
 

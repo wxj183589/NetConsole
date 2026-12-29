@@ -9,7 +9,8 @@ import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import type { IntegerSyslogSavedListener } from '../../api/v2IntegerSyslog'
 import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlanResponse,
-  IntegerSavedPlanReviewedTarget, IntegerUnattendedAcTarget, IntegerUnattendedSwitchTarget } from '../../api/v2IntegerUnattended'
+  IntegerSavedPlanReviewedTarget, IntegerUnattendedAcTarget, IntegerUnattendedSwitchTarget,
+  IntegerReviewedSwitchTarget } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean; acResourceAvailable?: boolean;
   switchLldpAvailable?: boolean; switchPortsAvailable?: boolean }>()
@@ -22,7 +23,7 @@ const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
 const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const meshTargets=ref<Selected[]>([])
 const acTargets=ref<Array<Selected & IntegerUnattendedAcTarget>>([])
-const switchTargets=ref<Array<Selected & IntegerUnattendedSwitchTarget>>([])
+const switchTargets=ref<Array<Selected & IntegerReviewedSwitchTarget>>([])
 const switchOperations = {
   SWITCH_LLDP: '交换机 LLDP',
   SWITCH_PORT_INVENTORY: '交换机端口库存',
@@ -55,13 +56,15 @@ function switchOperationAvailable(operation: IntegerUnattendedSwitchTarget['oper
 }
 function canAddSwitch(operation: IntegerUnattendedSwitchTarget['operation']) {
   const target = selected.value
-  if (!target || selectedDevice.value?.kind !== 'switch' || !switchOperationAvailable(operation)) return false
+  const endpoint = selectedAddress.value
+  if (!target || !endpoint || selectedDevice.value?.kind !== 'switch' || !switchOperationAvailable(operation)) return false
   const sameDevice = switchTargets.value.filter(row => row.device_id === target.device_id)
   return sameDevice.length
-    ? sameDevice.every(row => row.address_id === target.address_id && row.operation !== operation)
+    ? sameDevice.every(row => row.address_id === target.address_id && row.role === endpoint.role
+      && row.address === endpoint.address && row.operation !== operation)
     : new Set(switchTargets.value.map(row => row.device_id)).size < 2
 }
-const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value,...acTargets.value].filter(row=>row.unavailable).length)
+const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value,...acTargets.value,...switchTargets.value].filter(row=>row.unavailable).length)
 const canStart = computed(() => props.available && !starting.value && !planSaving.value && !reviewRequired.value && !unavailableTargets.value
   && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
   && (!useSyslog.value || !!listener.value && !listenerLoading.value)
@@ -150,9 +153,9 @@ function addAc(){
   repeat.value=true
 }
 function addSwitch(operation: IntegerUnattendedSwitchTarget['operation']) {
-  const target = selected.value
-  if (!target || !canAddSwitch(operation)) return
-  switchTargets.value.push({...target, operation})
+  const target = selected.value, endpoint = selectedAddress.value
+  if (!target || !endpoint || !canAddSwitch(operation)) return
+  switchTargets.value.push({...target, operation, role:endpoint.role, address:endpoint.address})
   repeat.value = true
 }
 function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
@@ -168,6 +171,9 @@ function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
 }
 function wireKey(target:Selected){return target.device_id+'/'+target.address_id}
 function wire(target: Selected) { return {device_id:target.device_id,address_id:target.address_id} }
+function switchWire(target: Selected & IntegerReviewedSwitchTarget): IntegerReviewedSwitchTarget {
+  return {...wire(target), operation:target.operation, role:target.role, address:target.address}
+}
 async function start() {
   const scope=props.scope
   if (!scope || !canStart.value) return
@@ -177,7 +183,7 @@ async function start() {
     const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
       heartbeat_targets:heartbeatTargets.value.map(wire),syslog:useSyslog.value,
       ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
-      ...(switchTargets.value.length ? {switch_targets:switchTargets.value.map(target=>({...wire(target),operation:target.operation}))} : {}),
+      ...(switchTargets.value.length ? {switch_targets:switchTargets.value.map(switchWire)} : {}),
       syslog_revision:useSyslog.value ? listener.value!.revision:null,
       ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
     if(startRequest!==request || !matches(scope,response)) return
@@ -213,8 +219,9 @@ async function readPlanInfo(){
 }
 function selectedFromReview(row:IntegerSavedPlanReviewedTarget):Selected{
   const label=row.device_name||'待核实设备'
-  if(row.state==='UNAVAILABLE')return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+' · 地址未核实',unavailable:true}
-  return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+' · '+(row.role==='PRIMARY'?'主 ':'备 ')+row.address}
+  const endpoint=row.role&&row.address ? ' · '+(row.role==='PRIMARY'?'主 ':'备 ')+row.address : ''
+  if(row.state==='UNAVAILABLE')return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+endpoint+' · 地址未核实',unavailable:true}
+  return {device_id:String(row.device_id),address_id:String(row.address_id),label:label+endpoint}
 }
 async function loadSavedPlan(){
   if(!props.available||starting.value||planSaving.value||planLoading.value)return
@@ -229,7 +236,9 @@ async function loadSavedPlan(){
   heartbeatTargets.value=plan.heartbeat_targets.map(selectedFromReview)
   meshTargets.value=(plan.mr_mesh_targets??[]).map(selectedFromReview)
   acTargets.value=(plan.ac_resource_targets??[]).map(row=>({...selectedFromReview(row),role:row.role,address:row.address}))
-  switchTargets.value=[]
+  switchTargets.value=(plan.switch_targets??[]).map(row=>({
+    ...selectedFromReview(row), operation:row.operation, role:row.role, address:row.address,
+  }))
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -239,7 +248,7 @@ async function loadSavedPlan(){
   if(plan.syslog)void loadListener()
 }
 const canSavePlan=computed(()=>planEnabled.value&&!!savedPlan.value&&!planLoading.value&&!planSaving.value
-  &&canStart.value&&!switchTargets.value.length)
+  &&canStart.value)
 async function savePlan(){
   const scope=props.scope,previous=savedPlan.value
   if(!scope||!previous||!canSavePlan.value)return
@@ -253,6 +262,7 @@ async function savePlan(){
   }
   const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
     ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
+    ...(switchTargets.value.length ? {switch_targets:switchTargets.value.map(switchWire)} : {}),
     syslog:useSyslog.value,period_seconds:finiteSelected.value&&repeat.value?periodSeconds.value:null}
   const syslogRevision=useSyslog.value?listener.value!.revision:null
   planRequest?.abort()
@@ -338,7 +348,6 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-button :disabled="!available || starting || planLoading || planSaving" @click="readPlanInfo">刷新已保存方案</el-button>
         <el-button :disabled="!available || starting || planLoading || planSaving || !savedPlan?.plan" data-testid="ground-plan-load" @click="loadSavedPlan">读取已保存方案</el-button>
         <el-button :disabled="!canSavePlan" :loading="planSaving" data-testid="ground-plan-save" @click="savePlan">保存当前方案</el-button>
-        <span v-if="switchTargets.length">交换机采集仅限本次运行。移除交换机选项后可以保存方案。</span>
         <span v-if="savedPlan && !savedPlan.plan">当前没有已保存方案。</span>
         <span v-if="savedPlan && !savedPlan.schema_ready">首次保存需要受控配置扩展及备份，不会自动停止采集。</span>
         <span v-if="planNotice" role="status">{{ planNotice }}</span>

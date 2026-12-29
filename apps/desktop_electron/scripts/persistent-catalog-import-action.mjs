@@ -20,7 +20,10 @@ const schemaKeys = value => [...keys,
   ...(value.snapshot_schema === 14 ? ['fit_ap_assignment_periods',
     ...['device_metadata', 'organization_retirements', 'device_engineering_attributes', 'device_replacements',
       'vehicle_device_address_assignments', 'unattended_plan_ac_targets'].filter(key => Object.hasOwn(value, key)),
-    ...(Object.hasOwn(value, 'unattended_plan_options') ? ['unattended_plan_options', 'unattended_plan_targets'] : [])] : [])
+    ...(Object.hasOwn(value, 'unattended_plan_options') ? ['unattended_plan_options', 'unattended_plan_targets'] : [])] : []),
+  ...(value.snapshot_schema === 15 ? ['unattended_plan_options', 'unattended_plan_targets', 'unattended_plan_switch_targets',
+    ...['device_metadata', 'organization_retirements', 'device_engineering_attributes', 'device_replacements',
+      'vehicle_device_address_assignments', 'unattended_plan_ac_targets', 'fit_ap_assignment_periods'].filter(key => Object.hasOwn(value, key))] : [])
 ].sort().join(',')
 const importResults = new Set(['imported', 'exists', 'failed', 'unconfirmed'])
 
@@ -38,7 +41,7 @@ export function validateStaticImportPreview(value, siteId) {
       || [...value.display_name].length > 255 || /\p{C}/u.test(value.display_name)
       || typeof value.filename !== 'string' || !/^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-](?:[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff -]{0,94}[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-])?\.json$/u.test(value.filename)
       || /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json$/i.test(value.filename)
-      || ![3, 4, 5, 6, 7, 8, 12, 13, 14].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
+      || ![3, 4, 5, 6, 7, 8, 12, 13, 14, 15].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
       || !/^[0-9a-f]{64}$/.test(value.snapshot_sha256)
       || typeof value.has_syslog_settings !== 'boolean' || (value.snapshot_schema === 3 && value.has_syslog_settings)
       || !counts.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000)
@@ -53,10 +56,14 @@ export function validateStaticImportPreview(value, siteId) {
         || !Number.isSafeInteger(value.unattended_plan_ac_targets)
         || value.unattended_plan_ac_targets < 0 || value.unattended_plan_ac_targets > Math.min(64, value.devices)
         || (value.unattended_plan_options === 0 && value.unattended_plan_ac_targets !== 0)))
-      || (value.snapshot_schema === 14 && (!Number.isSafeInteger(value.fit_ap_assignment_periods)
+      || (value.snapshot_schema === 15 && (!Number.isSafeInteger(value.unattended_plan_switch_targets)
+        || value.unattended_plan_switch_targets < 0
+        || value.unattended_plan_switch_targets > Math.min(4, 2 * value.devices, 2 * value.management_addresses)
+        || (value.unattended_plan_options === 0 && value.unattended_plan_switch_targets !== 0)))
+      || (Object.hasOwn(value, 'fit_ap_assignment_periods') && (!Number.isSafeInteger(value.fit_ap_assignment_periods)
         || value.fit_ap_assignment_periods < 1 || value.fit_ap_assignment_periods > value.fit_ap_ac))
       || (Object.hasOwn(value, 'vehicle_device_address_assignments') && (!Number.isSafeInteger(value.vehicle_device_address_assignments) || value.vehicle_device_address_assignments < 0))
-      || counts.reduce((sum, key) => sum + value[key], (value.device_metadata ?? 0) + (value.organization_retirements ?? 0) + (value.unattended_plan_options ?? 0) + (value.unattended_plan_targets ?? 0) + (value.unattended_plan_ac_targets ?? 0) + (value.device_engineering_attributes ?? 0) + (value.device_replacements ?? 0) + (value.vehicle_device_address_assignments ?? 0) + (value.fit_ap_assignment_periods ?? 0)) > 50000) {
+      || counts.reduce((sum, key) => sum + value[key], (value.device_metadata ?? 0) + (value.organization_retirements ?? 0) + (value.unattended_plan_options ?? 0) + (value.unattended_plan_targets ?? 0) + (value.unattended_plan_ac_targets ?? 0) + (value.unattended_plan_switch_targets ?? 0) + (value.device_engineering_attributes ?? 0) + (value.device_replacements ?? 0) + (value.vehicle_device_address_assignments ?? 0) + (value.fit_ap_assignment_periods ?? 0)) > 50000) {
     throw new Error('Invalid approved Static import preview')
   }
   return Object.freeze({ ...value })

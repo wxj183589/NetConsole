@@ -8,6 +8,8 @@ from netconsole.core.v2_integer_identity import require_id
 OPERATIONS = ("HEARTBEAT", "MR_MESH_LINK", "QUICK_PING")
 _PLAN_FIELDS={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat","mr_mesh_link"}
 AC_PLAN_FIELD = "ac_fit_ap_resources"
+SWITCH_PLAN_FIELD = "switch_targets"
+SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
 
 def validate_unattended_ac_target(target):
@@ -21,10 +23,42 @@ def validate_unattended_ac_target(target):
             "role": role, "address": address}
 
 
+def validate_unattended_switch_operations(targets):
+    by_device = {}
+    operations = set()
+    if len(targets) > 4:
+        raise ValueError("select at most two devices and four switch operations")
+    for operation, device_id, address_id in targets:
+        if (operation not in SWITCH_OPERATIONS or (device_id, operation) in operations
+                or by_device.setdefault(device_id, address_id) != address_id or len(by_device) > 2):
+            raise ValueError("switch cycle requires distinct operations and one address per device")
+        operations.add((device_id, operation))
+
+
+def validate_unattended_switch_targets(targets):
+    if type(targets) is not list or len(targets) > 4:
+        raise ValueError("select at most two devices and four switch operations")
+    selected = []
+    endpoints = {}
+    for target in targets:
+        if type(target) is not dict or set(target) != {"operation", "device_id", "address_id", "role", "address"}:
+            raise ValueError("unattended switch requires an exact operation and management endpoint")
+        device_id, address_id = require_id(target["device_id"]), require_id(target["address_id"])
+        role, address = target["role"], target["address"]
+        if (role not in ("PRIMARY", "BACKUP") or type(address) is not str or len(address) > 45
+                or "%" in address or str(ip := ip_address(address)) != address or ip.is_unspecified or ip.is_multicast):
+            raise ValueError("unattended switch requires a canonical management endpoint")
+        if endpoints.setdefault(device_id, (role, address)) != (role, address):
+            raise ValueError("switch cycle requires one reviewed endpoint per device")
+        selected.append(target.copy())
+    validate_unattended_switch_operations([(row["operation"], row["device_id"], row["address_id"]) for row in selected])
+    return selected
+
+
 def validate_unattended_plan(plan):
     """The stable saved plan uses internal positive integer identities."""
     legacy_fields=_PLAN_FIELDS-{"mr_mesh_link"}
-    if type(plan) is not dict or set(plan) - {AC_PLAN_FIELD} not in (legacy_fields,_PLAN_FIELDS):
+    if type(plan) is not dict or set(plan) - {AC_PLAN_FIELD, SWITCH_PLAN_FIELD} not in (legacy_fields,_PLAN_FIELDS):
         raise ValueError("complete unattended plan required")
     site=require_id(plan["site_id"])
     enabled=plan["syslog_enabled"]
@@ -59,7 +93,12 @@ def validate_unattended_plan(plan):
         if period is None:
             raise ValueError("unattended AC requires a finite round period")
         result[AC_PLAN_FIELD] = selected
-    probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"] or ac_targets)
+    switch_targets = validate_unattended_switch_targets(plan.get(SWITCH_PLAN_FIELD, []))
+    if switch_targets:
+        if period is None:
+            raise ValueError("unattended switch collection requires a finite round period")
+        result[SWITCH_PLAN_FIELD] = switch_targets
+    probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"] or ac_targets or switch_targets)
     if not (probes or enabled):
         raise ValueError("unattended plan requires at least one selected source")
     if result["mr_mesh_link"] and (type(period) is not int or not 5<=period<=3600):

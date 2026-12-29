@@ -5,7 +5,9 @@ import re
 from netconsole.backend.v2_product_ac_resource_batch import AcResourceBatchTarget, parse_targets as parse_ac_resource_targets
 from netconsole.backend.v2_product_quick_ping_batch import QuickPingBatchTarget, parse_quick_ping_batch
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest, validate_unattended_ac_target
+from netconsole.core.v2_unattended_plan_contract import (
+    AC_PLAN_FIELD, SWITCH_PLAN_FIELD, plan_digest, validate_unattended_ac_target, validate_unattended_switch_targets,
+)
 
 
 def ac_plan_target(target):
@@ -26,8 +28,20 @@ def parse_unattended_ac_targets(raw):
     return targets
 
 
-def ac_plan_wire(target):
+def endpoint_plan_wire(target):
     return target | {"device_id": str(target["device_id"]), "address_id": str(target["address_id"])}
+
+
+def parse_reviewed_switch_targets(raw):
+    if type(raw) is not list or len(raw) > 4:
+        raise ValueError("select at most two devices and four switch operations")
+    selected = []
+    for row in raw:
+        if type(row) is not dict or set(row) != {"operation", "device_id", "address_id", "role", "address"}:
+            raise ValueError("select an exact switch operation and reviewed endpoint")
+        target, = parse_quick_ping_batch({"targets": [{"device_id": row["device_id"], "address_id": row["address_id"]}]})
+        selected.append(row | {"device_id": target.device_id, "address_id": target.address_id})
+    return tuple(validate_unattended_switch_targets(selected))
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +52,7 @@ class SavedUnattendedPlan:
     syslog: bool
     period_seconds: int | None
     ac_resource_targets: tuple[AcResourceBatchTarget, ...] = ()
+    switch_targets: tuple[dict, ...] = ()
 
     def payload(self) -> dict:
         def targets(rows):
@@ -47,7 +62,9 @@ class SavedUnattendedPlan:
                 "mr_mesh_targets": targets(self.mr_mesh_targets),
                 "syslog": self.syslog, "period_seconds": self.period_seconds}
         if self.ac_resource_targets:
-            result["ac_resource_targets"] = [ac_plan_wire(ac_plan_target(row)) for row in self.ac_resource_targets]
+            result["ac_resource_targets"] = [endpoint_plan_wire(ac_plan_target(row)) for row in self.ac_resource_targets]
+        if self.switch_targets:
+            result[SWITCH_PLAN_FIELD] = [endpoint_plan_wire(row) for row in self.switch_targets]
         return result
 
     def repository_payload(self, site_id: int) -> dict:
@@ -58,6 +75,8 @@ class SavedUnattendedPlan:
                 "heartbeat": targets(self.heartbeat_targets),"mr_mesh_link":targets(self.mr_mesh_targets)}
         if self.ac_resource_targets:
             result[AC_PLAN_FIELD] = [ac_plan_target(row) for row in self.ac_resource_targets]
+        if self.switch_targets:
+            result[SWITCH_PLAN_FIELD] = [row.copy() for row in self.switch_targets]
         return result
 
     def revision(self, site_id: int) -> str:
@@ -66,7 +85,7 @@ class SavedUnattendedPlan:
 
 def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     """Same bounded integer target parser as the actual native start contract."""
-    if type(payload) is not dict or set(payload) - {"ac_resource_targets"} not in ({
+    if type(payload) is not dict or set(payload) - {"ac_resource_targets", SWITCH_PLAN_FIELD} not in ({
         "quick_ping_targets", "heartbeat_targets", "syslog", "period_seconds"
     },{"quick_ping_targets", "heartbeat_targets", "mr_mesh_targets", "syslog", "period_seconds"}):
         raise ValueError("exact saved unattended configuration required")
@@ -78,18 +97,21 @@ def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     quick_ping, heartbeat = targets("quick_ping_targets"), targets("heartbeat_targets")
     mesh=targets("mr_mesh_targets") if "mr_mesh_targets" in payload else ()
     ac = parse_unattended_ac_targets(payload.get("ac_resource_targets", []))
+    switches = parse_reviewed_switch_targets(payload.get(SWITCH_PLAN_FIELD, []))
     if len(mesh)>2 or len({target.device_id for target in mesh})!=len(mesh):raise ValueError("select at most two distinct MR Mesh devices")
     syslog, period = payload["syslog"], payload["period_seconds"]
-    if type(syslog) is not bool or not (quick_ping or heartbeat or mesh or ac or syslog):
+    if type(syslog) is not bool or not (quick_ping or heartbeat or mesh or ac or switches or syslog):
         raise ValueError("at least one saved source required")
     if period is not None and (type(period) is not int or not (5 if mesh else 1) <= period <= 3600
-                               or not (quick_ping or heartbeat or mesh or ac)):
+                               or not (quick_ping or heartbeat or mesh or ac or switches)):
         raise ValueError("bounded finite round period required")
     if mesh and (type(period) is not int or not 5<=period<=3600):
         raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
     if ac and period is None:
         raise ValueError("AC resource plans require a finite round period")
-    return SavedUnattendedPlan(quick_ping, heartbeat, mesh, syslog, period, ac)
+    if switches and period is None:
+        raise ValueError("switch collection plans require a finite round period")
+    return SavedUnattendedPlan(quick_ping, heartbeat, mesh, syslog, period, ac, switches)
 
 
 def parse_saved_unattended_write(payload: object) -> tuple[SavedUnattendedPlan, str | None, str | None]:
@@ -119,7 +141,7 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         return {"schema_ready": schema_ready, "revision": None, "plan": None}
     legacy_fields={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat"}
     current_fields=legacy_fields|{"mr_mesh_link"}
-    if (not schema_ready or type(plan) is not dict or set(plan) - {AC_PLAN_FIELD} not in (legacy_fields,current_fields)
+    if (not schema_ready or type(plan) is not dict or set(plan) - {AC_PLAN_FIELD, SWITCH_PLAN_FIELD} not in (legacy_fields,current_fields)
             or require_id(plan["site_id"]) != site.site_id):
         raise ValueError("saved plan scope unavailable")
 
@@ -132,11 +154,13 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         "quick_ping_targets":wire_targets(plan["quick_ping"]),
         "heartbeat_targets":wire_targets(plan["heartbeat"]),
         "mr_mesh_targets":wire_targets(plan.get("mr_mesh_link",[])),
-        "ac_resource_targets":[ac_plan_wire(row) for row in plan.get(AC_PLAN_FIELD, ())],
+        "ac_resource_targets":[endpoint_plan_wire(row) for row in plan.get(AC_PLAN_FIELD, ())],
+        SWITCH_PLAN_FIELD:[endpoint_plan_wire(row) for row in plan.get(SWITCH_PLAN_FIELD, ())],
         "syslog":plan["syslog_enabled"],"period_seconds":plan["period_seconds"],
     })
     ids=tuple(sorted({row.address_id for row in (*parsed.quick_ping_targets,*parsed.heartbeat_targets,*parsed.mr_mesh_targets)}
-                     | {int(row.address_id) for row in parsed.ac_resource_targets}))
+                     | {int(row.address_id) for row in parsed.ac_resource_targets}
+                     | {row["address_id"] for row in parsed.switch_targets}))
     evidence={}
     if ids:
         # The caller owns its native lease/transaction guard or the ordinary
@@ -178,31 +202,34 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         "mr_mesh_targets":review(parsed.mr_mesh_targets,require_mr=True),
         "syslog":parsed.syslog,"period_seconds":parsed.period_seconds,
     }
-    if parsed.ac_resource_targets:
-        reviewed_ac = []
-        for target in parsed.ac_resource_targets:
-            selected = ac_plan_target(target)
+    def review_exact(targets, kind):
+        output = []
+        for selected in targets:
             row = evidence.get((selected["device_id"], selected["address_id"]))
             reason = "TARGET_NOT_CURRENT"
             name = None
             if row is not None:
-                _, _, raw_name, retired, role, address, kind = row
+                _, _, raw_name, retired, role, address, device_kind = row
                 if type(raw_name) is str and 1 <= len(raw_name) <= 255:
                     name = raw_name
-                if kind != "ac":
+                if device_kind != kind:
                     reason = "TARGET_KIND_MISMATCH"
                 elif retired:
                     reason = "TARGET_RETIRED"
-                elif (role, address) != (target.role, target.address):
+                elif (role, address) != (selected["role"], selected["address"]):
                     reason = "ADDRESS_CHANGED"
                 elif name is not None and not (ip := ip_address(address)).is_unspecified and not ip.is_multicast:
                     reason = None
                 else:
                     reason = "ADDRESS_UNUSABLE"
-            reviewed_ac.append(selected | {
+            output.append(selected | {
                 "device_id": encode_id(selected["device_id"]), "address_id": encode_id(selected["address_id"]),
                 "state": "READY" if reason is None else "UNAVAILABLE", "device_name": name,
                 "reason": reason,
             })
-        reviewed["ac_resource_targets"] = reviewed_ac
+        return output
+    if parsed.ac_resource_targets:
+        reviewed["ac_resource_targets"] = review_exact(map(ac_plan_target, parsed.ac_resource_targets), "ac")
+    if parsed.switch_targets:
+        reviewed[SWITCH_PLAN_FIELD] = review_exact(parsed.switch_targets, "switch")
     return {"schema_ready": True, "revision": parsed.revision(site.site_id), "plan": reviewed}

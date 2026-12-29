@@ -47,7 +47,7 @@ const runtime = vi.hoisted(() => ({
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
   reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
-  planCapability:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,syslogStartResult:"PARTIAL",
+  planCapability:false, switchPlanMode:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,syslogStartResult:"PARTIAL",
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -116,6 +116,7 @@ function aggregateSnapshot() {
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
     ...(runtime.reservedOwners ? {aggregate_reserved_owners:runtime.reservedOwners} : {}),
+    ...(runtime.switchPlanMode ? {switch_cycle_operations:['SWITCH_LLDP','SWITCH_PORT_INVENTORY']} : {}),
     owners: {
       quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
@@ -176,12 +177,15 @@ function installTransport() {
         if(!runtime.planCapability)return response({detail:'unsupported'},404)
         if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
         runtime.savedPutBody=JSON.parse(String(options.body))
-        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;ac_resource_targets?:Array<{device_id:string;address_id:string;role:string;address:string}>;syslog:boolean;period_seconds:number|null}}
+        type Endpoint = {device_id:string;address_id:string;role:string;address:string}
+        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;ac_resource_targets?:Endpoint[];switch_targets?:Array<Endpoint & {operation:string}>;syslog:boolean;period_seconds:number|null}}
         const review=(rows:typeof body.plan.quick_ping_targets)=>rows.map(row=>({device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'已登记检测设备',role:'PRIMARY',address:'192.0.2.10',reason:null}))
         const reviewAc=(rows:NonNullable<typeof body.plan.ac_resource_targets>)=>rows.map(row=>({...row,
           device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'Ground AC',reason:null}))
         runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets),
-          ...(body.plan.ac_resource_targets ? {ac_resource_targets:reviewAc(body.plan.ac_resource_targets)} : {})}}
+          ...(body.plan.ac_resource_targets ? {ac_resource_targets:reviewAc(body.plan.ac_resource_targets)} : {}),
+          ...(body.plan.switch_targets ? {switch_targets:body.plan.switch_targets.map(row=>({...row,device_id:Number(row.device_id),
+            address_id:Number(row.address_id),state:'READY',device_name:device.name,reason:null}))} : {})}}
         return response(runtime.savedPlan)
       }
       case 'unattended/status': {
@@ -219,7 +223,10 @@ function installTransport() {
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
         await runtime.startGate
-        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];ac_resource_targets?:unknown[];syslog:boolean}
+        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];ac_resource_targets?:unknown[];switch_targets?:unknown[];syslog:boolean}
+        if (selected.switch_targets?.length) {
+          return response({...aggregateSnapshot(), start_results:[{owner:'switch_collection',status:'QUEUED'}]},202)
+        }
         if (selected.ac_resource_targets?.length) {
           runtime.cycle={active:true,state:'WAITING',period_seconds:5,rounds_started:1,rounds_completed:1,generation:21,
             local_stop_available:true,local_stop_pending:false,syslog_ownership:'NONE',
@@ -352,6 +359,7 @@ function assertNoLegacy() { expect(runtime.requests.every(request => request.pat
 
 beforeEach(() => {
   runtime.product = true
+  runtime.switchPlanMode = false
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
@@ -592,6 +600,47 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(countPath('/unattended/start')).toBe(0)
       assertNoLegacy()
     }finally{wrapper.unmount()}
+  })
+
+  it('saves and reloads ordered switch endpoints, blocks stale selections and starts only on click', async () => {
+    runtime.planCapability=true;runtime.aggregateAvailable=true;runtime.switchPlanMode=true
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
+    const wrapper=await openPage('heartbeat')
+    const load='[data-testid="ground-plan-load"]', save='[data-testid="ground-plan-save"]', start='[data-testid="ground-plan-start"]'
+    try {
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const button=(label:string)=>wrapper.get('.ground-plan').findAll('button').find(row=>row.text()===label)!
+      await button('统一采集配置').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(save).exists()).toBe(true))
+      wrapper.getComponent({name:'GroundNativeStartPlan'}).findComponent({name:'ElSelect'}).vm.$emit('update:modelValue','4')
+      await flushPromises()
+      await button('加入交换机端口库存').trigger('click')
+      await button('加入交换机 LLDP').trigger('click')
+      const endpoint={device_id:'4',address_id:'5',role:'PRIMARY',address:'192.0.2.10'}
+      const switchTargets=[{...endpoint,operation:'SWITCH_PORT_INVENTORY'},{...endpoint,operation:'SWITCH_LLDP'}]
+      await wrapper.get(save).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('采集方案已保存并确认回读'))
+      expect(runtime.savedPutBody).toMatchObject({plan:{switch_targets:switchTargets}})
+      expect(countPath('/unattended/start')).toBe(0)
+
+      const saved=runtime.savedPlan!, plan=saved.plan as {switch_targets:Array<Record<string,unknown>>}
+      runtime.savedPlan={...saved,plan:{...plan,switch_targets:plan.switch_targets.map(row=>({...row,state:'UNAVAILABLE',reason:'ADDRESS_CHANGED'}))}}
+      await wrapper.get(load).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('2 个目标未通过当前局点核实'))
+      expect(wrapper.text()).toContain('主 192.0.2.10 · 地址未核实')
+      expect(wrapper.get(start).attributes('disabled')).toBeDefined()
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+      expect(countPath('/unattended/start')).toBe(0)
+
+      runtime.savedPlan=saved
+      await wrapper.get(load).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(start).attributes('disabled')).toBeUndefined())
+      expect(countPath('/unattended/start')).toBe(0)
+      await wrapper.get(start).trigger('click')
+      await vi.waitFor(()=>expect(runtime.planBody).toMatchObject({switch_targets:switchTargets}))
+      expect(countPath('/unattended/start')).toBe(1)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
   })
 
   it('shows persisted Heartbeat, Syslog and AC resource task outcomes returned by the formal V2 Tasks caller', async () => {

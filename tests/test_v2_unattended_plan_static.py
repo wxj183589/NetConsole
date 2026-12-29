@@ -111,18 +111,117 @@ def test_mr_mesh_plan_requires_mr_identity_and_exports_exact_mesh_targets(admitt
         with pytest.raises(ValueError):save_unattended_plan(site,invalid,plan_digest(plan))
 
 
-def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted,monkeypatch):
+def test_switch_plan_survives_static_export_import_upgrade_and_first_source_gate(admitted, tmp_path):
+    from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+    from netconsole.core.v2_static_snapshot_validation import SWITCH_UNATTENDED_SNAPSHOT_SCHEMA
+    from netconsole.repositories.v2_persistent_collector_source import _validate
+
+    site = admitted.site
+    base = writer._static_snapshot(site)
+    with closing(site._open("static")) as db:
+        address_id, role, address = db.execute(
+            "SELECT address_id,role,address FROM management_addresses WHERE device_id=?", (admitted.device,),
+        ).fetchone()
+    endpoint = {"device_id": admitted.device, "address_id": address_id, "role": role, "address": address}
+    targets = [endpoint | {"operation": operation} for operation in ("SWITCH_PORT_INVENTORY", "SWITCH_LLDP")]
+    plan = {"site_id": site.site_id, "syslog_enabled": False, "period_seconds": 17, "quick_ping": [], "heartbeat": [],
+            "mr_mesh_link": [], "switch_targets": targets}
+    source_root = tmp_path / "switch-plan-source"
+    source_root.mkdir()
+    source = foundation.initialize_integer_site_from_snapshot(source_root, site.site_id, base)
+    save_unattended_plan(source, plan, None)
+    target = writer._static_snapshot(source)
+    assert json.loads(target)["schema"] == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA
+    preflight = preflight_static_snapshot(target, expected_site_id=site.site_id)
+    assert preflight.records["unattended_plan_switch_targets"] == tuple(
+        row | {"position": pos} for pos, row in enumerate(targets)
+    )
+    preview = _snapshot_preview(target, preflight, "Static.json")
+    assert preview.snapshot_schema == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA and preview.unattended_plan_switch_targets == 2
+    bad = json.loads(target)
+    bad["records"]["unattended_plan_switch_targets"][1]["position"] = 3
+    with pytest.raises(ValueError, match="positions are not continuous"):
+        preflight_static_snapshot(json.dumps(bad, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
+                                  expected_site_id=site.site_id)
+
+    package = upgrade.create_static_upgrade(base, target, site_id=site.site_id)
+    for label, data in (("cold-import", target), ("upgrade", base)):
+        root = tmp_path / label
+        root.mkdir()
+        replica = foundation.initialize_integer_site_from_snapshot(root, site.site_id, data)
+        if data == base:
+            assert upgrade.apply_static_upgrade(replica, package, expected_base=sha256(base).hexdigest()) == {
+                "unattended_plan_changes": 1,
+            }
+        assert writer._static_snapshot(replica) == target
+        assert read_unattended_plan(replica) == plan
+        with closing(replica._open("static")) as db:
+            _validate(db, site.site_id, "static")
+
+
+@pytest.mark.parametrize("with_assignment_period", [False, True])
+def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted, monkeypatch, with_assignment_period):
     owner=admitted.owner
     site=admitted.site
+    plan=_plan(site,admitted.device)
+    previous = None
+    if with_assignment_period:
+        from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+        from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+        with owner.metadata_writer().open(runtime=owner) as session:
+            session.mutate(lambda current: write_device_metadata(
+                current, admitted.device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None,
+            ), device_metadata=True)
+            old_ac = session.mutate(lambda current: current.save_device("Old AC", kind="ac", primary_address="192.0.2.10"))
+            ac = session.mutate(lambda current: current.save_device("Current AC", kind="ac", primary_address="192.0.2.20"))
+            ap = session.mutate(lambda current: current.save_device("AP", kind="fit_ap"))
+            mr = session.mutate(lambda current: current.save_device("MR", kind="mr", primary_address="192.0.2.30"))
+            session.mutate(lambda current: current.enroll_fit_ap(ap, old_ac))
+            session.mutate(lambda current: replace_fit_ap_controller(
+                current, ap, "AP", None, ac, "Current AC", None, "192.0.2.20", None, expected_ac_id=old_ac,
+            ))
+            with closing(site._open("static")) as db:
+                ac_address = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ac,)).fetchone()[0]
+                mr_address = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (mr,)).fetchone()[0]
+                switch_id = admitted.device
+                switch_address, role, address = db.execute(
+                    "SELECT address_id,role,address FROM management_addresses WHERE device_id=?", (switch_id,),
+                ).fetchone()
+            previous = plan | {"period_seconds": 17,
+                               "ac_fit_ap_resources": [{"device_id": ac, "address_id": ac_address,
+                                                        "role": "PRIMARY", "address": "192.0.2.20"}],
+                               "mr_mesh_link": [{"device_id": mr, "address_id": mr_address}]}
+            session.mutate(lambda current: save_unattended_plan(current, previous, None),
+                           unattended_plan=True, unattended_ac_plan=True)
+        switch = {"device_id": switch_id, "address_id": switch_address, "role": role, "address": address}
+        plan = previous | {"switch_targets": [switch | {"operation": op} for op in ("SWITCH_PORT_INVENTORY", "SWITCH_LLDP")]}
+
     before={p:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
     base=writer._static_snapshot(site)
     source_root=admitted.root.parent/"source-plan";source_root.mkdir()
     source=foundation.initialize_integer_site_from_snapshot(source_root,site.site_id,base)
-    plan=_plan(source,admitted.device)
-    save_unattended_plan(source,plan,None)
+    save_unattended_plan(source,plan,plan_digest(previous) if previous else None)
     target=writer._static_snapshot(source)
     package=upgrade.create_static_upgrade(base,target,site_id=site.site_id)
-    assert json.loads(package)["schema"]==2
+    assert json.loads(package)["schema"] == (15 if with_assignment_period else 2)
+    if with_assignment_period:
+        from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+        from netconsole.repositories.v2_persistent_collector_source import _validate
+
+        assert json.loads(base)["schema"] == 14
+        preflight = preflight_static_snapshot(target, expected_site_id=site.site_id)
+        assert preflight.records["fit_ap_assignment_periods"] == ({"fit_ap_id": ap, "assignment_period": 1},)
+        preview = _snapshot_preview(target, preflight, "Static.json")
+        assert (preview.snapshot_schema, preview.fit_ap_assignment_periods,
+                preview.unattended_plan_ac_targets, preview.unattended_plan_switch_targets) == (15, 1, 1, 2)
+        replica_root = admitted.root.parent / "plan-schema15-first-import"
+        replica_root.mkdir()
+        replica = foundation.initialize_integer_site_from_snapshot(replica_root, site.site_id, target)
+        assert writer._static_snapshot(replica) == target
+        assert read_unattended_plan(replica) == plan
+        with closing(replica._open("static")) as db:
+            _validate(db, site.site_id, "static")
     with pytest.raises(ValueError,match="schema|extension"):
         upgrade.compare_static_upgrade(base,target,site_id=site.site_id,allow_existing=False)
     downloads=admitted.root.parent/"selected-plan";downloads.mkdir()
@@ -147,15 +246,21 @@ def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted,
     review=command("preview-selected-static-upgrade",path=str(package_path))
     assert review["status"]=="preview",review
     assert review["preview"]["counts"]=={"unattended_plan_changes":1}
-    assert "未设置" in review["preview"]["review"][0][1] and "Heartbeat 1" in review["preview"]["review"][0][2]
-    assert not unattended_plan_schema_present(site)
+    assert "Heartbeat 1" in review["preview"]["review"][0][2]
+    if not with_assignment_period:
+        assert "未设置" in review["preview"]["review"][0][1]
+    assert unattended_plan_schema_present(site) is with_assignment_period
+    if with_assignment_period:
+        assert "LLDP" in review["preview"]["review"][0][2] and address in review["preview"]["review"][0][2]
     assert command("apply-selected-static-upgrade",preview_id=review["preview_id"])["status"]=="imported"
     assert command("preview-selected-static-upgrade",path=str(package_path))["status"]=="unchanged"
     assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(export))["status"]=="saved"
     assert export.read_bytes()==package
-    assert list(admitted.control.glob("unattended-plan-before-*.sqlite3"))
+    backup_prefix = "unattended-switch-plan-before" if with_assignment_period else "unattended-plan-before"
+    backup, = admitted.control.glob(f"{backup_prefix}-*.sqlite3")
+    assert backup.read_bytes() == before[site.directory / "static.sqlite3"]
     assert read_unattended_plan(site)==plan
-    updated={**plan,"quick_ping":[],"heartbeat":[],"period_seconds":None}
+    updated={**plan,"quick_ping":[],"heartbeat":[],"period_seconds":23 if with_assignment_period else None}
     save_unattended_plan(source,updated,plan_digest(plan))
     later=writer._static_snapshot(source)
     package_two=downloads/"更新方案.json"
@@ -167,6 +272,103 @@ def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted,
         assert read_unattended_plan(scope)==updated
         assert export_static_catalog(scope,site_id=site.site_id)==later
     assert all(p.read_bytes()==data for p,data in before.items() if p.name!="static.sqlite3")
+
+    if with_assignment_period:
+        _run_first_switch_round_from_imported_plan(admitted, monkeypatch, updated)
+
+
+def _run_first_switch_round_from_imported_plan(admitted, monkeypatch, plan):
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import v2_persistent_switch_ports as port_commands
+    from netconsole.backend import v2_catalog_switch_parent_child_adapter as switch_adapter
+    from netconsole.backend import v2_ground_switch_cycle as ground, v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_local_source as local_source
+    from netconsole.backend import v2_product_switch_lldp_approval as lldp, v2_product_switch_ports_approval as ports
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+    from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_ground_switch_cycle import _use_native_fixture
+    from test_v2_ground_switch_launch import _GROUND, _TOKEN, _wait
+    from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
+    from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+
+    receipt = admitted.admission().static_receipt
+    cold = ProductRuntimeAdmission(admitted.selection, receipt, "b" * 32)
+    _use_native_fixture(monkeypatch)
+    monkeypatch.setattr(local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    import netconsole.backend.v2_product_runtime_admission as admission
+    monkeypatch.setattr(admission, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    connections = []
+
+    class Credentials:
+        def __init__(self, runtime):
+            assert runtime is cold
+
+        def status(self, device_id, address_id):
+            target = cold.preview_target(device_id, address_id)
+            return {"configured": True, "unreadable": False, "role": target.role,
+                    "address": target.address, "scope_key": str(address_id)}
+
+        def resolve(self, device_id, address_id, *, expected_scope):
+            assert expected_scope == str(address_id)
+            return SimpleNamespace(port=22, username="fixture", password="synthetic")
+
+    def session_for(operation, outputs):
+        @contextmanager
+        def open_session(slot, *, credential_provider, **_kwargs):
+            assert credential_provider(slot).slot is slot
+            connections.append((operation, slot.approved_address))
+            yield SimpleNamespace(host=slot.approved_address, send_command_timing=lambda command, **_: outputs(command))
+        return open_session
+
+    monkeypatch.setattr(ground, "ProductSshCredentialStore", Credentials)
+    monkeypatch.setattr(switch_adapter, "ProductSshCredentialStore", Credentials)
+    port_outputs = dict(zip(port_commands._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    monkeypatch.setattr(ports, "open_native_switch_ssh_session", session_for("SWITCH_PORT_INVENTORY", port_outputs.__getitem__))
+    monkeypatch.setattr(lldp, "open_native_switch_ssh_session", session_for("SWITCH_LLDP", lambda _: (_HEADER + _ROW + _END).decode()))
+    budget = ResourceBudget()
+    sample = lambda: ResourceSample(budget.disk_soft_bytes + 1)
+    owners = {
+        "SWITCH_PORT_INVENTORY": ProductRuntimeSwitchPortCoordinator(cold, "SWITCH_PORT_INVENTORY", budget=budget, sample=sample),
+        "SWITCH_LLDP": ProductRuntimeSwitchLldpCoordinator(cold, "SWITCH_LLDP", budget=budget, sample=sample),
+    }
+
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token=_TOKEN, launch_id=cold.launch_id, live_static_enrollment=cold.live_static_enrollment,
+        runtime_admission=cold, runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, suffix, **kwargs):
+            return client.request(method, _GROUND + suffix, params={"site_id": str(admitted.site.site_id), "launch_id": cold.launch_id},
+                                  headers={"x-netconsole-session": _TOKEN}, **kwargs)
+
+        response = request("GET", "/plan")
+        assert response.status_code == 200, response.text
+        reviewed = response.json()["plan"]["switch_targets"]
+        assert all(target["state"] == "READY" for target in reviewed)
+        assert not connections and cold.read_resident_plan_intent() is None
+        exact_targets = [{key: str(row[key]) for key in ("operation", "device_id", "address_id", "role", "address")} for row in reviewed]
+        assert exact_targets == [{key: str(value) for key, value in row.items()} for row in plan["switch_targets"]]
+        selected = exact_targets[0]
+        registered = client.post("/api/v2/integer/runtime/local-source", params={
+            "site_id": str(admitted.site.site_id), "launch_id": cold.launch_id,
+        }, headers={"x-netconsole-session": _TOKEN}, json={key: selected[key] for key in ("device_id", "address_id")})
+        assert registered.status_code == 200, registered.text
+        try:
+            started = request("POST", "/start", json={
+                "switch_targets": exact_targets, "period_seconds": plan["period_seconds"],
+                "quick_ping_targets": [], "heartbeat_targets": [], "syslog": False, "syslog_revision": None,
+            })
+            assert started.status_code == 202, started.text
+            result = _wait(lambda: request("GET", "/status").json(),
+                           lambda row: row["cycle"]["state"] in {"WAITING", "FAILED"})
+            assert result["cycle"]["state"] == "WAITING", result
+            first_round, = result["cycle"]["last_results"]
+            assert first_round["status"] == "COMPLETED"
+            assert [item["outcome"] for item in first_round["items"]] == ["OBSERVED", "OBSERVED"]
+            assert connections == [(target["operation"], target["address"]) for target in exact_targets]
+        finally:
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
 
 
 def test_invalid_plan_does_not_install_schema_or_change_site(admitted):

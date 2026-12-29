@@ -7,6 +7,7 @@ from netconsole.backend.v2_persistent_collection_admission import CatalogCollect
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import encode_id
+from netconsole.core.v2_unattended_plan_contract import validate_unattended_switch_operations
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
 
@@ -20,32 +21,33 @@ def parse_unattended_switch_targets(raw):
     if type(raw) is not list or len(raw) > 4:
         raise ValueError("select at most two devices and four switch operations")
     targets = []
-    by_device = {}
     for row in raw:
         if (type(row) is not dict or set(row) != {"operation", "device_id", "address_id"}
                 or type(row["operation"]) is not str or row["operation"] not in SWITCH_CYCLE_OWNERS):
             raise ValueError("select an exact switch operation and address")
         target, = parse_quick_ping_batch({"targets": [{"device_id": row["device_id"], "address_id": row["address_id"]}]})
-        selection = (row["operation"], target.device_id, target.address_id)
-        if (selection in targets or by_device.setdefault(target.device_id, target.address_id) != target.address_id
-                or len(by_device) > 2):
-            raise ValueError("switch cycle requires distinct operations and one address per device")
-        targets.append(selection)
+        targets.append((row["operation"], target.device_id, target.address_id))
+    validate_unattended_switch_operations(targets)
     return tuple(targets)
 
 
-def reserve_ground_switch_cycle(service, runtime, targets):
-    """Read current selection and credential status before taking the shared reservation."""
+def reserve_ground_switch_cycle(service, runtime, targets, *, expected_endpoints=None):
+    """Recheck the reviewed endpoints and current credentials before reserving."""
     if (service is None or not service.site.active() or service.site.site_id != runtime.enrollment.site_id
             or service.site.directory != runtime.enrollment.root / str(runtime.enrollment.site_id)):
         raise PermissionError("current Ground switch owner unavailable")
     credentials = ProductSshCredentialStore(runtime)
+    selected = dict.fromkeys((device, address) for _, device, address in targets)
+    if expected_endpoints is not None and expected_endpoints.keys() != selected.keys():
+        raise ValueError("each Ground switch selection requires its reviewed endpoint")
     previews = {}
     with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
-        for device, address in dict.fromkeys((device, address) for _, device, address in targets):
+        for device, address in selected:
             target = preview_runtime_target(site, device, address)
             if target.kind != "switch":
                 raise PermissionError("Ground switch selection requires a current switch")
+            if expected_endpoints is not None and expected_endpoints[device, address] != (target.role, target.address):
+                raise PermissionError("reviewed Ground switch endpoint changed")
             confirmed_switch_port_vendor(site, device)
             require_switch_device_available(site, source_id=source.source_id, generation_id=source.generation_id, device_id=device)
             previews[device, address] = target

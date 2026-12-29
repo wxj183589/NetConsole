@@ -81,6 +81,70 @@ def test_saved_plan_route_empty_first_write_cas_cold_read_and_retired_target(adm
     assert not any(item.is_file() for item in (admitted.site.directory/"raw").rglob("*"))
 
 
+def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewed_selection(admitted):
+    owner, site = admitted.owner, admitted.site
+    path = "/api/v2/integer/unattended/plan"
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(site.site_id), "launch_id": owner.launch_id}
+    with closing(site._open("static")) as db:
+        address_id, role, address = db.execute(
+            "SELECT address_id,role,address FROM management_addresses WHERE device_id=?", (admitted.device,),
+        ).fetchone()
+    endpoint = {"device_id": str(admitted.device), "address_id": str(address_id), "role": role, "address": address}
+    switch_targets = [endpoint | {"operation": op} for op in ("SWITCH_PORT_INVENTORY", "SWITCH_LLDP")]
+    legacy = {"quick_ping_targets": [{"device_id": str(admitted.device), "address_id": str(address_id)}],
+              "heartbeat_targets": [], "syslog": False, "period_seconds": None}
+    plan = legacy | {"quick_ping_targets": [], "period_seconds": 17, "switch_targets": switch_targets}
+    nonstatic = {file: file.read_bytes() for file in site.directory.glob("*.sqlite3") if file.name != "static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def save(selected, revision):
+            return client.put(path, params=scope, headers=headers, json={
+                "plan": selected, "expected_revision": revision, "syslog_revision": None,
+            })
+
+        initial = save(legacy, None)
+        assert initial.status_code == 200, initial.text
+        previous = initial.json()["revision"]
+        before = (site.directory / "static.sqlite3").read_bytes()
+        assert save(plan, None).status_code == 409
+        assert save(plan | {"switch_targets": [row | {"address": "192.0.2.99"} for row in switch_targets]}, previous).status_code == 409
+        assert list(admitted.control.glob("unattended-switch-plan-before-*")) == []
+        assert (site.directory / "static.sqlite3").read_bytes() == before
+        response = save(plan, previous)
+        assert response.status_code == 200, response.text
+        saved = response.json()
+        assert saved["revision"] != previous
+        assert saved["plan"]["switch_targets"] == [
+            row | {"device_id": admitted.device, "address_id": address_id, "state": "READY", "device_name": "before", "reason": None}
+            for row in switch_targets
+        ]
+        backup, = admitted.control.glob("unattended-switch-plan-before-*.sqlite3")
+        assert backup.read_bytes() == before
+        assert json.loads(backup.with_suffix(".json").read_bytes())["backup_sha256"] == sha256(before).hexdigest()
+        assert client.get(path, params=scope, headers=headers).json() == saved
+
+    cold = admitted.admission()
+    restarted = ProductRuntimeAdmission(admitted.selection, cold.static_receipt, "b" * 32)
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        new_scope = scope | {"launch_id": restarted.launch_id}
+        assert client.get(path, params=new_scope, headers=headers).json() == saved | {"launch_id": restarted.launch_id}
+        retired = client.delete(f"/api/v2/integer/catalog/devices/{admitted.device}", params={"site_id": str(site.site_id)}, headers=headers)
+        assert retired.status_code == 200, retired.text
+        changed = client.get(path, params=new_scope, headers=headers).json()
+        assert changed["revision"] == saved["revision"]
+        assert changed["plan"]["switch_targets"] == [
+            row | {"state": "UNAVAILABLE", "reason": "TARGET_RETIRED"} for row in saved["plan"]["switch_targets"]
+        ]
+    assert all(file.read_bytes() == before for file, before in nonstatic.items())
+    assert not any(file.is_file() for file in (site.directory / "raw").rglob("*"))
+
+
 def test_formal_plan_saves_fresh_syslog_revision_and_cold_launch_explicitly_runs_native_ping_heartbeat(monkeypatch,tmp_path,enrolled):
     from netconsole.application.rail_transit import (
         v2_persistent_heartbeat_desktop as adapter,

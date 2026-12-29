@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapResult,
 )
 from netconsole.core.v2_static_snapshot_validation import (
-    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
     MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
@@ -60,6 +60,7 @@ class StaticCatalogImportPreview:
     device_replacements: int | None = None
     unattended_plan_ac_targets: int | None = None
     fit_ap_assignment_periods: int | None = None
+    unattended_plan_switch_targets: int | None = None
 
 
 def _read_approved_snapshot(
@@ -124,6 +125,7 @@ def preview_approved_static_snapshot(
 def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: str) -> StaticCatalogImportPreview:
     records = snapshot.records
     schemas_by_extension = (
+        ("unattended_plan_switch_targets", SWITCH_UNATTENDED_SNAPSHOT_SCHEMA),
         ("fit_ap_assignment_periods", FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA),
         ("unattended_plan_ac_targets", AC_UNATTENDED_SNAPSHOT_SCHEMA),
         ("device_replacements", 12),
@@ -153,6 +155,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         len(records["device_replacements"]) if "device_replacements" in records else None,
         len(records["unattended_plan_ac_targets"]) if "unattended_plan_ac_targets" in records else None,
         len(records["fit_ap_assignment_periods"]) if "fit_ap_assignment_periods" in records else None,
+        len(records["unattended_plan_switch_targets"]) if "unattended_plan_switch_targets" in records else None,
     )
 
 
