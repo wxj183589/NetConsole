@@ -6,18 +6,20 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1887 行、72 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 57 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1860 行、71 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 56 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 57 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 56 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
 W038 已退役 7 个配置快照/比较旧分支：`config_jobs.py` 的 `JobContext` Handler 已接管正式查询、比较、读取、复制和删除入口；源码、Web Service、Renderer 和配置测试均不再引用 `legacy_tasks` 实现，旧兼容分支及其仅供旧实现使用的数据库/文本辅助函数已删除。
 
 W040 已退役 `device_csv_import` 的旧兼容分支和 `_device_csv_import` 实现：正式设备 CSV 导入由 `handlers/device_jobs.HANDLERS["device_csv_import"]` 的 `run_device_csv_import` 接管；V2 Renderer/API 使用原生整数身份导入链，源码中不再引用旧实现。
+
+W040 继续退役 `file_management_navigation_refresh`：正式文件管理页面使用 `FileManagementApplicationService.list_remote_devices()` 和 `/api/file-management/devices`，全仓无旧任务消费者；旧兼容分支、handler 和专属入口已删除。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -29,7 +31,7 @@ W040 已退役 `device_csv_import` 的旧兼容分支和 `_device_csv_import` �
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 57 个 Legacy task type
+## 56 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -79,7 +81,6 @@ W040 已退役 `device_csv_import` 的旧兼容分支和 `_device_csv_import` �
 | `online_mr_collection_devices_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线采集设备范围刷新 | HIGH |
 | `online_mr_mark_stale_sessions` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | Online MR 会话过期标记 | HIGH |
 | `mesh_mr_profiles_refresh` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | MESH/MR Profile 与设备资料同步 | HIGH |
-| `file_management_navigation_refresh` | `file_jobs.py` | `job_registry.dispatch_job` → `handlers/file_jobs.HANDLERS` | 文件管理目录读取 | LOW |
 | `device_mutation` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备资料本地写入 | MEDIUM |
 | `device_lookup` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备查询 | LOW |
 | `device_group_refresh` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备分组读取/刷新 | LOW |
