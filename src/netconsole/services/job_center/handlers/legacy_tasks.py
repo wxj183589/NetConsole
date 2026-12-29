@@ -93,8 +93,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _device_group_count_devices(params, progress_callback, should_cancel)
     if job.task_type == "device_group_delete":
         return _device_group_delete(params, progress_callback, should_cancel)
-    if job.task_type == "trackside_device_detail_resolve":
-        return _trackside_device_detail_resolve(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
         return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
@@ -1366,29 +1364,6 @@ def _device_group_delete(params: dict[str, Any], progress: ProgressCallback | No
     group_id = int(params.get("group_id") or 0)
     _device_group_repository(params).delete(group_id)
     return {"group_id": group_id}
-
-
-def _trackside_device_detail_resolve(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.models.device import Device
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    device_id = int(params.get("device_id") or 0)
-    device_uuid = str(params.get("device_uuid") or "").strip()
-    device_ip = str(params.get("device_ip") or "").strip()
-    device_name = str(params.get("device_name") or "").strip()
-    with database.connect() as conn:
-        row = None
-        if device_id > 0:
-            row = conn.execute("SELECT * FROM devices WHERE id = ? LIMIT 1", (device_id,)).fetchone()
-        if row is None and device_uuid:
-            row = conn.execute("SELECT * FROM devices WHERE device_uuid = ? LIMIT 1", (device_uuid,)).fetchone()
-        if row is None and device_ip:
-            row = conn.execute("SELECT * FROM devices WHERE primary_address = ? OR backup_address = ? LIMIT 1", (device_ip, device_ip)).fetchone()
-        if row is None and device_name:
-            row = conn.execute("SELECT * FROM devices WHERE name = ? OR system_name = ? LIMIT 1", (device_name, device_name)).fetchone()
-    device = Device.from_mapping(dict(row)) if row is not None else None
-    return {"device": device.to_record() if device is not None else None}
 
 
 def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

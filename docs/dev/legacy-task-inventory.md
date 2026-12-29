@@ -7,9 +7,9 @@
 | 项目 | 当前事实 |
 | --- | --- |
 | Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1491 行、55 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 39 个仍保留的 `job.task_type` 分支 |
+| Legacy 分支 | `run_background_task` 中 38 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
-| Legacy 兼容 handler | 当前有 36 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
+| Legacy 兼容 handler | 当前有 35 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
 | 本表覆盖 | 40 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
@@ -48,6 +48,8 @@ W051 迁移 `ac_fit_ap_delete_many`：正式 Handler 已使用当前局点 AC �
 W051 退役无消费者的 `fit_ap_detail_load`：全仓没有正式 Renderer、IPC、API 或 Service 调用方，FIT-AP 详情已由 `ac_fit_ap_detail_refresh` 原生任务链提供；旧 `device_jobs` Registry 项、legacy 分支/helper 和专属入口已删除。
 
 W055 退役无消费者的 `trackside_fit_ap_detail_resolve`：全仓没有正式 Renderer、IPC、API 或 Service 调用方；轨旁 AP 身份匹配已由 `TracksideApIdentityShadowService` 及轨旁业务查询/导出链直接提供。旧 `rail_transit_jobs` Registry 项、legacy 分支/helper 和仅覆盖该旧任务的测试已删除。
+
+W056 退役无消费者的 `trackside_device_detail_resolve`：全仓没有正式 Renderer、IPC、API、动态任务生产者或测试配置引用；V2 设备目录、整数身份 Catalog 和 `DeviceManagementInventory` 已提供正式设备详情读取链。旧 `rail_transit_jobs` Registry 项及 legacy 分支/helper 已删除。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -101,7 +103,6 @@ W055 退役无消费者的 `trackside_fit_ap_detail_resolve`：全仓没有正�
 | `device_group_rename` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备分组重命名 | MEDIUM |
 | `device_group_count_devices` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 分组设备计数 | LOW |
 | `device_group_delete` | `device_jobs.py` | `job_registry.dispatch_job` → `handlers/device_jobs.HANDLERS` | 设备分组删除 | MEDIUM |
-| `trackside_device_detail_resolve` | `rail_transit_jobs.py` | `job_registry.dispatch_job` → `handlers/rail_transit_jobs.HANDLERS` | 轨旁设备身份匹配 | MEDIUM |
 | `network_profile_store` | `network_jobs.py` | `job_registry.dispatch_job` → `handlers/network_jobs.HANDLERS` | 本地网络 Profile 文件读写 | LOW |
 
 ## 后续迁移排序
