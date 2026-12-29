@@ -190,12 +190,10 @@ def test_heartbeat_history_fact_reads_exact_task_binding_and_receipt(monkeypatch
     row[11], row[12], row[-1] = "NO_REPLY", None, "c" * 64
     binding = SimpleNamespace(task_id=51)
     selected = {}
-    monkeypatch.setattr(history, "read_enrolled_heartbeat_fact",
-                        lambda *args, **kwargs: (row, "NATIVE_CAPTURE"))
-    def read_binding(site, **kwargs):
+    def read_certified(_site, _root, _held, **kwargs):
         selected.update(kwargs)
-        return binding
-    monkeypatch.setattr(history, "read_completed_heartbeat_raw_binding", read_binding)
+        return (row, binding, b"raw", b"receipt"), "NATIVE_CAPTURE"
+    monkeypatch.setattr(history, "read_enrolled_heartbeat_fact", read_certified)
     item = SimpleNamespace(
         collection_id=61, sequence=2, source_id=31, generation_id=41, device_id=21, address_id=23,
         role="BACKUP", received_utc="2026-12-01T00:01:00.000Z", received_at="local display time",
@@ -205,7 +203,8 @@ def test_heartbeat_history_fact_reads_exact_task_binding_and_receipt(monkeypatch
 
     assert selected == {
         "run_id": 61, "sequence": 2, "source_id": 31, "generation_id": 41,
-        "device_id": 21, "address_id": 23, "role": "BACKUP", "receipt_sha256": "c" * 64,
+        "device_id": 21, "address_id": 23, "role": "BACKUP", "received_utc": item.received_utc,
+        "include_raw": True, "include_origin": True,
     }
     assert fact == {
         "kind": "HEARTBEAT", "outcome": "NO_REPLY", "rtt_ms": None,
