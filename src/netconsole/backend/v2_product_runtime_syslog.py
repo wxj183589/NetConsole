@@ -344,7 +344,7 @@ class ProductRuntimeSyslog:
             runtime.enrollment.site_id, run_id, config, revision, native,
         )), tuple(sorted(unclosed, reverse=True)), more_runs
 
-    def reopen(self):
+    def reopen(self, *, bind_before_start=None):
         with self._lock:
             if self._stopping.is_set() or self._held is not None:
                 raise RuntimeError("Syslog prior run not confirmed stopped")
@@ -379,6 +379,8 @@ class ProductRuntimeSyslog:
                     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                         abandoned.update(abandoned_recovery_state="UNCONFIRMED", abandoned_more_segments=True)
             self._finalization_recovery.update(abandoned)
+            if bind_before_start is not None:
+                bind_before_start(raw.scope.run_id)
             resources = ExitStack()
             try:
                 resources.enter_context(self._runtime.hold_identity(verify_exit=False))

@@ -251,7 +251,8 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert not replace(active, plan=syslog_plan).can_recover_in(other_launch)
         with_listener = replace(active, plan=syslog_plan, switch_syslog_run_id=1)
         assert with_listener.can_recover_in(other_launch)
-        assert not replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        assert replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        assert not replace(with_listener, action="RECOVERY_CLAIM", switch_syslog_run_id=None).can_recover_in(other_launch)
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
             assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
             assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
@@ -266,7 +267,8 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert not replace(with_listener, switch_syslog_run_id=None).can_recover_in(other_launch)
         assert replace(mixed, action="RECOVERY_CLAIM").can_recover_in(other_launch)
         assert not replace(mixed, action="RECOVERY_CLAIM", mr_cycle=None).can_recover_in(other_launch)
-        assert not replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        assert replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+        assert not replace(with_listener, action="RECOVERY_CLAIM", switch_syslog_run_id=None).can_recover_in(other_launch)
         for action in ("START_PENDING", "STOP_REQUESTED"):
             assert not replace(mixed, action=action).can_recover_in(other_launch)
             assert not replace(with_listener, action=action).can_recover_in(other_launch)

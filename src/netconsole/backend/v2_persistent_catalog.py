@@ -4471,7 +4471,16 @@ def open_v2_persistent_catalog(
                             raise ValueError("another Syslog run was admitted before Ground")
                         previous=application.current_scope
                         try:
-                            _syslog_address(application.reopen())
+                            if (resident_intent is not None and resident_intent.action == "RECOVERY_CLAIM"
+                                    and is_unattended_switch_syslog_plan(resident_intent.plan)):
+                                from netconsole.backend.v2_product_runtime_resident_plan import bind_resident_claim_syslog
+
+                                def bind_claim(run_id):
+                                    bind_resident_claim_syslog(runtime_admission, resident_intent, run_id)
+
+                                _syslog_address(application.reopen(bind_before_start=bind_claim))
+                            else:
+                                _syslog_address(application.reopen())
                             return syslog_status(application)
                         finally:
                             # Only this explicit Ground start may acquire
