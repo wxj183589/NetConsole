@@ -18,7 +18,7 @@ import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,typ
 import { listNativeConfigHistory,readNativeConfigContent,readNativeConfigRawReceipt,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
-import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { integerQuickPingIdText, validIntegerId } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 
 function configuredScope() {
@@ -501,11 +501,15 @@ async function compareSelected(){
 }
 const historyExportGuard=shallowRef<()=>boolean>()
 function completeHistoryRow(row:ConfigHistoryItem){
-  const validId=(value:string)=>/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
-  return row.outcome==='OBSERVED'&&row.fact_count===2&&validId(row.task_id)&&validId(row.session_id)
+  return row.outcome==='OBSERVED'&&row.fact_count===2&&validIntegerId(row.task_id)&&validIntegerId(row.session_id)
 }
 function downloadableHistory(row:ConfigHistoryItem){
   return histories.value.includes(row)&&completeHistoryRow(row)&&!!snapshotChoice(row)
+}
+
+function downloadableHistoryRaw(row: ConfigHistoryItem) {
+  return histories.value.includes(row) && (completeHistoryRow(row) || (row.outcome === 'RAW_ONLY' && row.fact_count === null
+    && validIntegerId(row.task_id) && validIntegerId(row.session_id)))
 }
 
 const rawHistoryGuard = shallowRef<() => boolean>()
@@ -524,20 +528,22 @@ watch(() => rawHistoryGuard.value?.(), valid => {
 
 async function openHistoryRaw(row: ConfigHistoryItem, action: 'preview' | 'save') {
   const scope = historyTarget()
-  if (!scope || rawHistoryPending.value || historyLoading.value || !downloadableHistory(row)) return
+  const selectedRole = () => addresses.value.find(item => String(item.address_id) === scope?.addressId)?.role
+  const role = selectedRole()
+  if (!scope || (role !== 'PRIMARY' && role !== 'BACKUP') || rawHistoryPending.value || historyLoading.value || !downloadableHistoryRaw(row)) return
   const frozen = { ...row }
   const kind = snapshotType.value
   const call = rawHistoryRequest = new AbortController()
   const bound = () => scopeSame(scope) && sameHistory(scope) && snapshotType.value === kind
-    && downloadableHistory(row) && row.task_id === frozen.task_id && row.session_id === frozen.session_id
-    && row.observed_at_ns === frozen.observed_at_ns
+    && selectedRole() === role && downloadableHistoryRaw(row) && row.task_id === frozen.task_id && row.session_id === frozen.session_id
+    && row.observed_at_ns === frozen.observed_at_ns && row.outcome === frozen.outcome && row.fact_count === frozen.fact_count
   const current = () => rawHistoryGuard.value === bound && bound() && !call.signal.aborted
   rawHistoryGuard.value = bound
   rawHistoryPending.value = true
   rawHistoryPreview.value = undefined
   rawHistoryNotice.value = ''
   try {
-    const receipt = await readNativeConfigRawReceipt(scope, frozen, call.signal)
+    const receipt = await readNativeConfigRawReceipt({ ...scope, role }, frozen, call.signal)
     if (!current()) return
     if (action === 'preview') {
       const bytes = await getV2PersistedTaskRawEvidence(scope, frozen.task_id, frozen.session_id, receipt, call.signal)
@@ -706,8 +712,8 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
         <template #cell-actions="{row}">
           <el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button>
-          <el-button link data-testid="config-history-raw-preview" :disabled="rawHistoryPending||historyLoading||!downloadableHistory(row)" @click="openHistoryRaw(row,'preview')">查看 Raw</el-button>
-          <el-button link data-testid="config-history-raw-save" :disabled="rawHistoryPending||historyLoading||!downloadableHistory(row)" @click="openHistoryRaw(row,'save')">保存 Raw</el-button>
+          <el-button link data-testid="config-history-raw-preview" :disabled="rawHistoryPending||historyLoading||!downloadableHistoryRaw(row)" @click="openHistoryRaw(row,'preview')">查看 Raw</el-button>
+          <el-button link data-testid="config-history-raw-save" :disabled="rawHistoryPending||historyLoading||!downloadableHistoryRaw(row)" @click="openHistoryRaw(row,'save')">保存 Raw</el-button>
         </template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>

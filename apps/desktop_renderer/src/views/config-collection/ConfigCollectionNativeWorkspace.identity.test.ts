@@ -1,22 +1,25 @@
 // @vitest-environment happy-dom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createHash, webcrypto } from 'node:crypto'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 
-const m = vi.hoisted(() => ({ api: vi.fn(), collect: vi.fn(), start: vi.fn(), exportFile: vi.fn() }))
+const m = vi.hoisted(() => ({ api: vi.fn(), collect: vi.fn(), start: vi.fn(), exportFile: vi.fn(), download: vi.fn() }))
 const site = '8', launch = 'a'.repeat(32)
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) },
     v2RuntimeCollectionOperations: ['config-snapshot'], v2ConfigBatch: true }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
-  getPlatformAdapter: () => ({ requestV2NativeCollection: m.collect, startV2ConfigBatch: m.start, exportV2ConfigSnapshot: m.exportFile }),
+  resolveApiUrl: (path: string) => 'http://localhost' + path,
+  getPlatformAdapter: () => ({ requestV2NativeCollection: m.collect, startV2ConfigBatch: m.start,
+    exportV2ConfigSnapshot: m.exportFile, downloadBackendResource: m.download }),
 }))
 vi.mock('../../api/client', () => ({ apiRequest: m.api }))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { name: 'ConfigDiffViewer', props: ['model'], template: '<div />' } }))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
 import { listNativeConfigHistory, readNativeConfigContent } from '../../api/v2ConfigSnapshot'
 
-afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
+afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 
 it('returns validated page metadata and accepts older responses without has_more', async () => {
   const { wrapper } = open()
@@ -77,6 +80,76 @@ it('opens retired devices only in a read-only history mode', async () => {
     await wrapper.findAll('button').find(button=>button.text()==='查看')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('archived running')
+  } finally { wrapper.unmount() }
+})
+
+it('replays original RAW_ONLY configuration evidence for a retired address after the IP is reused', async () => {
+  const { wrapper, devices, choose } = open()
+  try {
+    await flushPromises()
+    const retired = { ...devices[0]!, retired: true, name: 'Retired switch' }
+    const replacement = { ...devices[1]!, name: 'Replacement switch', primary_address: retired.primary_address }
+    const scope = { site_id: site, launch_id: launch }
+    const empty = { items: [], next_cursor: null, has_more: false }
+    const originalAddress = '9007199254740999', replacementAddress = '9007199254741001'
+    const row = { task_id: '31', session_id: '32', observed_at_ns: '1000000000000', outcome: 'RAW_ONLY', fact_count: null }
+    const receipt = 'c'.repeat(64), transcript = '{"commands":[{"output":"% Unrecognized command"}]}'
+    const rawResponse = vi.fn(async (_url: string, _options: RequestInit) => new Response(transcript, { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+      'x-netconsole-raw-payload-sha256': createHash('sha256').update(transcript).digest('hex'),
+    } }))
+    vi.stubGlobal('crypto', webcrypto)
+    vi.stubGlobal('fetch', rawResponse)
+    m.download.mockResolvedValue({ status: 'saved' })
+    m.api.mockImplementation(async (path: string) => {
+      const url = new URL(path, 'http://localhost'), query = url.searchParams
+      if (url.pathname.endsWith('/catalog/devices')) return { ...scope, ...empty, items: [retired, replacement] }
+      const device = [retired, replacement].find(item => url.pathname.endsWith('/catalog/devices/' + item.device_id))
+      if (device) return { ...scope, device, controller_id: null, controller_name: null, ports: empty, fit_aps: empty,
+        addresses: { ...empty, items: [{ address_id: device.retired ? originalAddress : replacementAddress,
+          role: 'PRIMARY', address: device.primary_address }] },
+      }
+      const deviceId = query.get('device_id'), addressId = query.get('address_id')
+      if (url.pathname.endsWith('/config-snapshot')) return { ...scope, ...empty, device_id: deviceId, address_id: addressId,
+        items: deviceId === retired.device_id && addressId === originalAddress ? [row] : [],
+      }
+      if (url.pathname.endsWith('/tasks/history')) {
+        expect(Object.fromEntries(query)).toEqual({ site_id: site, requested_launch_id: launch, limit: '50',
+          operation: 'CONFIG_SNAPSHOT', state: 'RAW_ONLY', before_session_id: '33', device_id: retired.device_id,
+          address_id: originalAddress, role: 'PRIMARY',
+        })
+        return { ...scope, next_cursor: null, unknown_time_count: 0, items: [{
+          task_id: 31, session_id: 32, operation: 'CONFIG_SNAPSHOT', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: null,
+          source_id: 1, generation_id: 1, device_id: retired.device_id, address_id: originalAddress, role: 'PRIMARY',
+          admitted_at_ns: 900000000000, completed_at_ns: 1000000000000, raw_receipt_sha256: receipt,
+          quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+        }] }
+      }
+      throw new Error('unexpected ' + path)
+    })
+    const toggle = wrapper.get('[data-testid="config-retired-history-toggle"]')
+    await toggle.trigger('click'); await flushPromises()
+    await choose(0)
+    expect(wrapper.text()).toContain('1 次采集')
+    const buttons = wrapper.findAll('button')
+    for (const label of ['查看', '下载 TXT', '设为左侧', '设为右侧']) {
+      expect(buttons.find(button => button.text() === label)?.attributes('disabled')).toBeDefined()
+    }
+    const preview = wrapper.get('[data-testid="config-history-raw-preview"]')
+    expect(preview.attributes('disabled')).toBeUndefined()
+    await preview.trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="config-history-raw-text"]').text()).toBe(transcript))
+    const apiPath = '/api/v2/integer/tasks/history/31/raw'
+    const query = { site_id: site, requested_launch_id: launch, session_id: '32', receipt_sha256: receipt }
+    expect(rawResponse).toHaveBeenCalledExactlyOnceWith('http://localhost' + apiPath + '?' + new URLSearchParams(query), expect.any(Object))
+    await wrapper.get('[data-testid="config-history-raw-save"]').trigger('click'); await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith({ apiPath, query, suggestedName: 'NetConsole-V2-CONFIG_SNAPSHOT-31.raw' })
+    await toggle.trigger('click'); await flushPromises()
+    await choose(1)
+    expect(wrapper.text()).toContain('0 次采集')
+    expect(wrapper.find('[data-testid="config-history-raw-preview"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="config-history-raw-text"]').exists()).toBe(false)
+    expect(m.exportFile).not.toHaveBeenCalled()
   } finally { wrapper.unmount() }
 })
 
