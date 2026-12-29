@@ -85,7 +85,8 @@ function scanReconnect(items:readonly ApConnectionEvent[],target:MrHistoryTarget
   const start=search.start.row,peer=reconnectPeer(start.peer_mac),apName=start.ap_name,apReports=start.event_kind==='AP_ONLINE'
   const match=items.find(row=>{
     if(String(row.source_id)!==String(start.source_id)||String(row.generation_id)!==String(start.generation_id))return false
-    if(apReports)return row.source_ip===start.source_ip&&row.origin===start.origin&&row.reported_event_type.startsWith('APMGR_')&&
+    if(row.source_ip!==start.source_ip||row.origin!==start.origin)return false
+    if(apReports)return row.reported_event_type.startsWith('APMGR_')&&
       (row.ap_name===apName||!row.ap_name?.trim())
     if(row.reported_event_type.startsWith('APMGR_')||row.reported_event_type==='MESH_ACTIVELINK_SWITCH')return false
     const reportedPeer=reconnectPeer(row.peer_mac)
