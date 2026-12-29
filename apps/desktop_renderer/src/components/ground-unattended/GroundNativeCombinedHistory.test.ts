@@ -76,6 +76,34 @@ function rawResponse(row: ApConnectionEvent, tampered = false) {
 beforeEach(() => { readLogs.mockResolvedValue({ items: [], next_cursor: null }) })
 afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals() })
 
+it('shows the device-reported AP time with its offset while the timeline follows receipt order', async () => {
+  const row = await event()
+  const firstDeviceTime = '2026-12-24T08:00:02.123456+08:00'
+  const secondDeviceTime = '2026-12-24T00:00:01.234567+00:00'
+  readEvents.mockResolvedValue({ items: [
+    { ...row, received_ns: '1798070400987654321', device_time_with_offset: firstDeviceTime },
+    { ...row, sequence: 12, received_ns: '1798070401987654321', device_time_with_offset: secondDeviceTime },
+    { ...row, sequence: 13, received_ns: '1798070402987654321', reported_time_text: 'Dec 24 08:00:03' },
+  ], next_cursor: null })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const rows = wrapper.findAll('.ap-lane li')
+    expect(rows).toHaveLength(3)
+    expect(rows[0]!.text()).toContain('接收时间：2026-12-24 08:00:00.987654321')
+    expect(rows[0]!.text()).toContain('设备自报时间：' + firstDeviceTime)
+    expect(rows[1]!.text()).toContain('设备自报时间：' + secondDeviceTime)
+    expect(rows[2]!.text()).toContain('设备自报时间：未确认')
+    expect(rows[2]!.text()).not.toContain('Dec 24 08:00:03')
+    const markers = wrapper.getComponent(HistoryV2TimeNavigator).props('events')
+    expect(markers?.map(({ timestamp, time_semantic }) => [timestamp, time_semantic])).toEqual([
+      ['2026-12-24T00:00:00.987Z', 'receive_time'],
+      ['2026-12-24T00:00:01.987Z', 'receive_time'],
+      ['2026-12-24T00:00:02.987Z', 'receive_time'],
+    ])
+  } finally { wrapper.unmount() }
+})
+
 it('reads Raw using the selected AP page cursor and displays only a verified packet', async () => {
   const row = await event()
   readEvents.mockResolvedValueOnce({ items: [], next_cursor: after }).mockResolvedValueOnce({ items: [row], next_cursor: null })

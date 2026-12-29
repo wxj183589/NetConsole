@@ -209,7 +209,8 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
       <p v-if="!apLoaded && !apLoading && !apError">尚未读取或已停止。</p>
       <ul>
         <li v-for="row in apRows" :key="apMarkerKey(row)" :class="{focused:focused===apMarkerKey(row)}">
-          {{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
+          接收时间：{{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
+          <span> · 设备自报时间：{{row.device_time_with_offset ?? '未确认'}}</span>
           <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
           <el-button link :disabled="apLoading || !!rawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
           <span v-if="rawController && focused === apMarkerKey(row)" role="status">正在核证原始报文</span>
