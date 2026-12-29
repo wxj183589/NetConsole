@@ -1206,7 +1206,7 @@ def open_v2_persistent_catalog(
         def signal_local_product_shutdowns():
             actions = [
                 ("local_diagnostic", local_host_diagnostic.request_shutdown),
-                ("local_mesh_reports", app.state.clear_local_mesh_reports),
+                ("local_mesh", app.state.request_local_mesh_shutdown),
             ]
             if runtime_terminal is not None:
                 actions.append(("terminal", runtime_terminal.request_shutdown))
@@ -5414,6 +5414,8 @@ def open_v2_persistent_catalog(
             if runtime_terminal is not None and not drain_confirmed(lambda: runtime_terminal.shutdown_drained):
                 return "pending"
             if not drain_confirmed(lambda: local_host_diagnostic.shutdown_drained):
+                return "pending"
+            if not drain_confirmed(app.state.local_mesh_shutdown_drained):
                 return "pending"
             if vehicle_quality_exports is not None and not drain_confirmed(lambda: vehicle_quality_exports.shutdown_drained):
                 return "pending"

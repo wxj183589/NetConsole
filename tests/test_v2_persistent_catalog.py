@@ -254,6 +254,62 @@ def test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening
     assert _snapshot(enrollment.root) == before
 
 
+@pytest.mark.parametrize("analysis", (False, True), ids=("preview", "staged-report"))
+def test_catalog_shutdown_fences_local_mesh_and_waits_for_active_work(enrolled, monkeypatch, analysis):
+    from netconsole.backend import v2_local_mesh_log as mesh
+
+    _, issue = enrolled
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    entered, release = Event(), Event()
+    operation = "analyze_report" if analysis else "result"
+    original = getattr(mesh.LocalMeshLogInspection, operation)
+    staged_reports = []
+
+    def blocked_result(scanner, **kwargs):
+        result = original(scanner, **kwargs)
+        if analysis:
+            staged_reports.append(result)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, operation, blocked_result)
+    responses = []
+    params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "format": "text"}
+    headers = {**_HEADERS, "Content-Type": "application/octet-stream"}
+    raw = b"[1] 2025/12/03 10:12:33.579 (3)\r\n"
+    preview_path = mesh.LOCAL_MESH_INSPECT_PATH
+    analyze_path = preview_path + "/analyze"
+    analyze_params = {**params, "source_name": "mesh.log"}
+    with _open(enrollment) as app, TestClient(app) as client:
+        def inspect():
+            path, query = (analyze_path, analyze_params) if analysis else (preview_path, params)
+            responses.append(client.post(path, content=raw, params=query, headers=headers))
+
+        worker = Thread(target=inspect)
+        worker.start()
+        try:
+            assert entered.wait(2)
+            app.state.request_quick_ping_shutdown()
+            assert app.state.probe_owned_shutdown() == "pending"
+            assert client.post(preview_path, content=raw, params=params, headers=headers).status_code == 503
+            assert client.post(analyze_path, content=raw, params=analyze_params, headers=headers).status_code == 503
+        finally:
+            release.set()
+            worker.join(5)
+        assert not worker.is_alive()
+        assert [response.status_code for response in responses] == [503]
+        if analysis:
+            report, payload = staged_reports[0]
+            assert payload.closed
+            report_path = preview_path + "/reports/" + report["report_id"]
+            report_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH}
+            assert client.get(report_path, params=report_params, headers=_HEADERS).status_code == 404
+        assert app.state.probe_owned_shutdown() == "closed"
+    assert _snapshot(enrollment.root) == before
+
+
 def test_site_profile_is_authenticated_scoped_read_and_missing_is_explicit(enrolled):
     site, issue = enrolled
     line = site.register_organization("SYNTHETIC LINE", "line")
