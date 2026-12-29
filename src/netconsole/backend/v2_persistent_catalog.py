@@ -4154,9 +4154,8 @@ def open_v2_persistent_catalog(
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         has_probes = bool(targets or heartbeat or heartbeat_targets)
                         mixed_syslog_probes = syslog_revision is not None and period is not None and has_probes
-                        probe_free_mr = resident_mr_targets is not None and not has_probes
                         if (resident_recovery is not None and not (ac_targets or switch_targets)
-                                and (mixed_syslog_probes or probe_free_mr)):
+                                and (mixed_syslog_probes or resident_mr_targets is not None)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
