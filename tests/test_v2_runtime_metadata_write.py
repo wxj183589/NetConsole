@@ -1719,6 +1719,10 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
             with closing(site._open("static")) as db:
                 assert db.execute("SELECT display_name,line_org_id FROM site_profile").fetchone()==(name,1)
                 assert db.execute("SELECT count(*) FROM devices").fetchone()==((4,) if key==20 else (0,))
+                has_assignment_schema = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
+                assert has_assignment_schema == (key in (9, 10))
+                if has_assignment_schema:
+                    assert db.execute("SELECT COUNT(*) FROM vehicle_device_address_assignments").fetchone() == (0,)
             for domain in ("dynamic","tasks","history"):
                 with closing(site._open(domain)): pass
         assert all((admitted.root/str(key)/layer).is_dir() for layer in ("raw","facts","archive","derived"))

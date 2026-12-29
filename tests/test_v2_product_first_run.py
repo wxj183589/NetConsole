@@ -157,11 +157,21 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
         assert read_unattended_plan(site)==(saved_plan if has_plan else None)
         for domain in ("dynamic","tasks","history"):
             with closing(site._open(domain)):pass
+        if empty:
+            from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+
+            initial = json.loads(export_static_catalog(site, site_id=site_id))
+            assert initial["schema"] == 9
+            assert initial["records"]["vehicle_device_address_assignments"] == []
+            with closing(site._open("tasks")) as db:
+                assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
         if has_plan:
             from netconsole.repositories.v2_static_catalog_export import export_static_catalog
             assert export_static_catalog(site,site_id=site_id)==raw
             with closing(site._open("tasks")) as db:
                 assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()==(0,)
+    if empty:
+        _assert_first_vehicle_assignment(operator, target, reopened, pin, parse, Native, Acl, monkeypatch)
     before={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}
     status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
     assert status!=0 and [e["event"] for e in events]==["failed"]
@@ -185,3 +195,70 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
     assert status!=0 and [e["event"] for e in events]==["failed"]
     assert all(path.read_bytes()==data for path,data in retained.items())
+
+
+def _assert_first_vehicle_assignment(operator, target, owner, pin, parse, native_handles, acl, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend import v2_persistent_catalog as catalog, v2_product_primary_anchor as primary_anchor
+    from netconsole.repositories import v2_persistent_catalog as repo_catalog
+    from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
+
+    monkeypatch.setattr(storage_bootstrap, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(primary_anchor, "_protected_profile", pin)
+    for module in (writer, repo_catalog):
+        monkeypatch.setattr(module, "_Win32", native_handles)
+        monkeypatch.setattr(module, "_PrivateCaptureAcl", acl)
+    for module in (writer, primary_anchor):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(writer, "_parse", parse)
+
+    headers = {"x-netconsole-session": "a" * 32}
+    rail = "/api/v2/integer/catalog/rail-base-data"
+    databases = [target / "1" / f"{domain}.sqlite3" for domain in ("dynamic", "tasks", "history")]
+    before = {path: path.read_bytes() for path in databases}
+
+    def open_catalog(admission):
+        return catalog.open_v2_persistent_catalog(
+            admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
+            runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment,
+        )
+
+    with open_catalog(owner) as app, TestClient(app) as client:
+        scope = {"site_id": "1", "requested_launch_id": owner.launch_id}
+        ready = client.get("/api/v2/integer/ready", headers=headers)
+        assert ready.status_code == 200, ready.text
+        assert ready.json()["rail_vehicle_assignment_write_enabled"]
+        device = client.post("/api/v2/integer/catalog/devices", params=scope, headers=headers, json={
+            "name": "First MR", "kind": "mr", "org_id": "1", "primary_address": "192.0.2.77", "backup_address": None,
+        })
+        assert device.status_code == 200, device.text
+        vehicle = client.post(f"{rail}/vehicles", params=scope, headers=headers, json={"fleet_code": "Train A", "home": None})
+        assert vehicle.status_code == 200, vehicle.text
+        base = client.get(rail, params=scope, headers=headers)
+        assert base.status_code == 200, base.text
+        assert base.json()["vehicle_assignment_schema_enabled"]
+        assert base.json()["vehicle_assignments"] == []
+        address, = base.json()["mr_addresses"]
+        assert address["device_id"] == device.json()["device_id"]
+        saved = client.post(f"{rail}/vehicle-assignments", params=scope, headers=headers, json={
+            "vehicle_id": str(vehicle.json()["vehicle_id"]), "device_id": str(address["device_id"]),
+            "address_id": str(address["address_id"]), "role": address["role"],
+            "expected_address": address["address"], "effective_from": "2026-12-21T00:00:00.000Z",
+        })
+        assert saved.status_code == 200, saved.text
+        assignment = {
+            "assignment_id": saved.json()["assignment_id"], "vehicle_id": vehicle.json()["vehicle_id"],
+            "fleet_code": "Train A", **address, "effective_from": "2026-12-21T00:00:00.000Z", "effective_until": None,
+        }
+        assert saved.json()["vehicle_assignments"] == [assignment]
+
+    selection = controls.read_fixed_catalog_selection(operator)
+    receipt = controls.read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=3)
+    first.verify_first_run_completion(operator, receipt)
+    restarted = runtime.ProductRuntimeAdmission(selection, receipt, "b" * 32)
+    with open_catalog(restarted) as app, TestClient(app) as client:
+        read = client.get(rail, params={"site_id": "1", "requested_launch_id": restarted.launch_id}, headers=headers)
+        assert read.status_code == 200, read.text
+        assert read.json()["vehicle_assignments"] == [assignment]
+    assert all(path.read_bytes() == snapshot for path, snapshot in before.items())

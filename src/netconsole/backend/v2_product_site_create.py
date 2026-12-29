@@ -46,12 +46,13 @@ def _canonical(value):
 
 def _snapshot(site_id,name):
     records={key:[] for key in ("organizations","devices","management_addresses","ports","fit_ap_ac",
-                                "rail_segments","fit_ap_segments","site_profile","vehicles","syslog_settings")}
+                                "rail_segments","fit_ap_segments","site_profile","vehicles","syslog_settings",
+                                "vehicle_device_address_assignments")}
     records["organizations"]=[{"org_id":1,"name":name,"kind":"line","parent_org_id":None}]
     records["site_profile"]=[{"site_id":encode_id(site_id),"display_name":name,"line_org_id":1}]
     records["syslog_settings"]=[{"site_id":encode_id(site_id),"bind_address":"0.0.0.0","port":514,
                                  "tcp_enabled":True,"udp_enabled":True}]
-    raw=_canonical({"kind":"netconsole-v2-static-snapshot","schema":4,"site_id":encode_id(site_id),"records":records})
+    raw=_canonical({"kind":"netconsole-v2-static-snapshot","schema":9,"site_id":encode_id(site_id),"records":records})
     preflight_static_snapshot(raw,expected_site_id=site_id)
     return raw
 
