@@ -71,8 +71,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _mesh_derived_rebuild(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_report_export":
         return _online_mr_report_export(params, progress_callback, should_cancel)
-    if job.task_type == "device_detail_load_all":
-        return _device_detail_load_all(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_collection_devices_refresh":
         return _online_mr_collection_devices_refresh(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_mark_stale_sessions":
@@ -1172,56 +1170,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _device_detail_load_all(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.core.sources.switch_source import build_switch_data_lookup
-    from netconsole.models.device import Device
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.repositories.device_fact_repository import DeviceFactRepository
-    from netconsole.services.trackside_ap_business import build_trackside_ap_business_rows
-    from netconsole.services.rail_transit.effective_trackside_ap_scope import resolve_effective_trackside_ap_scope_from_database
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    repository = DeviceFactRepository(database)
-    device = Device.from_mapping(dict(params.get("device") or {}))
-    device_uuid = str(device.device_uuid or "")
-    fact = repository.get_device_fact(device_uuid)
-    interfaces = repository.list_device_interfaces(device_uuid)
-    optical_modules = repository.list_optical_modules(device_uuid)
-    lldp = repository.list_lldp_neighbors(device_uuid)
-    latest_attempt = (
-        repository.get_collect_run(str(fact.get("collect_run_uuid") or ""))
-        if fact and fact.get("collect_run_uuid")
-        else None
-    )
-    _check_cancel(should_cancel)
-    ac_repository = AcRepository(database)
-    lookup = build_switch_data_lookup([device], {device_uuid: optical_modules})
-    resources = ac_repository.list_all_fit_ap_resources_with_metadata()
-    scope = resolve_effective_trackside_ap_scope_from_database(
-        database,
-        site_id=str(params.get("site_name") or ""),
-        resource_rows=resources,
-    )
-    trackside = build_trackside_ap_business_rows(
-        [device],
-        {device_uuid: interfaces},
-        {device_uuid: optical_modules},
-        ac_repository.list_all_fit_ap_optical(),
-        {device_uuid: lldp},
-        resources,
-        lookup,
-        station_names=scope.station_names,
-        latest_switch_collect_runs={
-            device_uuid: str((fact or {}).get("collect_run_uuid") or "")
-        },
-        latest_switch_collection_attempts=(
-            {device_uuid: latest_attempt} if latest_attempt else {}
-        ),
-    )
-    return {"fact": fact, "interfaces": interfaces, "optical_modules": optical_modules, "lldp": lldp, "trackside": trackside}
 
 
 def _online_mr_collection_devices_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
