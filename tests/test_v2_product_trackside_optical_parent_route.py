@@ -164,6 +164,80 @@ def test_catalog_parent_rejects_start_after_unified_stop(catalog_parent):
         assert db.execute("SELECT COUNT(*) FROM parent_task_journals").fetchone() == (0,)
 
 
+def test_unified_stop_drains_independent_recovered_parents(catalog_parent, ordinary, monkeypatch):  # noqa: F811
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+    from netconsole.repositories.v2_parent_child_journal import read_parent_journal
+
+    product = catalog_parent
+    service = route.TracksideOpticalParentService
+    dispatches = []
+
+    def leave_pending(self, site, parent, scope, *, request_id_factory):
+        dispatches.append(parent.parent_task_id)
+        return parent, ()
+
+    monkeypatch.setattr(service, "start_pending", leave_pending)
+    parent_ids = []
+    # Leave the journals as an interrupted launch would, skipping graceful shutdown.
+    with closing(TestClient(product.app)) as original:
+        for key in ("a" * 32, "b" * 32):
+            response = original.post(
+                f"{route._PATH}/start", params=product.parent_scope,
+                headers=product.headers | {"Idempotency-Key": key}, json={"role": "PRIMARY"},
+            )
+            assert response.status_code == 202, response.text
+            parent_ids.append(int(response.json()["parent_task_id"]))
+
+    first, second = parent_ids
+    original_dispatches = list(dispatches)
+    blocked = True
+    attempts = []
+    cancel = service.cancel
+
+    def cancel_with_failure(self, site, parent_id, **kwargs):
+        attempts.append(parent_id)
+        if blocked and parent_id == first:
+            raise RuntimeError("synthetic first parent drain failure")
+        return cancel(self, site, parent_id, **kwargs)
+
+    # Model startup reconciliation with no terminal evidence for either parent.
+    monkeypatch.setattr(service, "recover", lambda self, site, parent_id: read_parent_journal(site, parent_id))
+    monkeypatch.setattr(service, "cancel", cancel_with_failure)
+    runtime = admission.ProductRuntimeAdmission(ordinary.runtime._selection, ordinary.runtime._receipt, "b" * 32)
+    optical = ProductRuntimeOpticalCoordinator(
+        runtime, "FIT_AP_OPTICAL", budget=ordinary.coordinator._budget, sample=ordinary.coordinator._sample,
+    )
+    with product.open_product(runtime, optical) as cold, TestClient(cold.app) as client:
+        def stop():
+            return client.post("/api/v2/integer/unattended/stop", params=cold.stop_scope, headers=cold.headers)
+
+        try:
+            deadline = monotonic() + 5
+            stopped = stop()
+            while not attempts and monotonic() < deadline:
+                sleep(0.01)
+                stopped = stop()
+            assert (stopped.status_code, stopped.json()["state"]) == (202, "DRAIN_PENDING"), stopped.text
+            assert attempts == [first, second]
+            with runtime.hold_site() as (site, _, __):
+                assert read_parent_journal(site, first).aggregate_state == "PENDING"
+                assert read_parent_journal(site, second).aggregate_state == "CANCELLED"
+
+            retry = stop()
+            assert (retry.status_code, retry.json()["state"]) == (202, "DRAIN_PENDING"), retry.text
+            assert attempts == [first, second, first]
+        finally:
+            blocked = False
+            finished = stop()
+        assert (finished.status_code, finished.json()["state"]) == (200, "DRAINED"), finished.text
+        assert stop().json() == finished.json()
+        with runtime.hold_site() as (site, _, __):
+            assert read_parent_journal(site, first).aggregate_state == "CANCELLED"
+    assert dispatches == original_dispatches
+
+
 @pytest.mark.parametrize("paused_worker", ["dispatch_parent", "recover_unfinished_parents"])
 def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypatch, paused_worker):
     from netconsole.backend import v2_product_trackside_optical_parent_route as route

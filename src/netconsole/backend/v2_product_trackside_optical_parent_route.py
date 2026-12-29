@@ -385,7 +385,12 @@ def install_persistent_trackside_optical_parent_route(
         with held_site() as journal_site:
             # A previous process can leave an unresolved parent outside owned_parents.
             for pending in unfinished_parents(journal_site):
-                parent = service.cancel(journal_site, pending.parent_task_id)
+                try:
+                    parent = service.cancel(journal_site, pending.parent_task_id)
+                except (KeyError, ValueError, RuntimeError, OSError, DatabaseError):
+                    drained = False
+                    _LOG.exception("Persistent optical parent drain failed for task %s", pending.parent_task_id)
+                    continue
                 if parent.aggregate_state in _TERMINAL_STATES:
                     with lifetime_lock:
                         owned_parents.discard(parent.parent_task_id)
