@@ -241,6 +241,16 @@ def test_unused_ac_history_page_tasks_are_not_registered() -> None:
             legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
+def test_ac_fit_ap_delete_many_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+
+    assert ac_jobs.HANDLERS["ac_fit_ap_delete_many"] is ac_jobs.ac_fit_ap_delete_many
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="ac_fit_ap_delete_many", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

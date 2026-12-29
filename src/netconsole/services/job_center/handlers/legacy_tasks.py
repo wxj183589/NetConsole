@@ -71,8 +71,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _mesh_derived_rebuild(params, progress_callback, should_cancel)
     if job.task_type == "online_mr_report_export":
         return _online_mr_report_export(params, progress_callback, should_cancel)
-    if job.task_type == "ac_fit_ap_delete_many":
-        return _ac_fit_ap_delete_many(params, progress_callback, should_cancel)
     if job.task_type == "device_detail_load_all":
         return _device_detail_load_all(params, progress_callback, should_cancel)
     if job.task_type == "fit_ap_detail_load":
@@ -1180,25 +1178,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _ac_fit_ap_delete_many(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.ac.ac_models import is_ac_device_type
-    from netconsole.services.device_scope import require_current_debug_device
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    device = DeviceRepository(database).get_by_uuid(str(params.get("ac_uuid") or "").strip())
-    if device is None or not is_ac_device_type(
-        device.device_type,
-        vendor=device.device_vendor,
-    ):
-        raise ValueError("目标 AC 在当前局点不存在")
-    require_current_debug_device(device)
-    count = _ac_repository(params).delete_fit_aps(str(params.get("ac_uuid") or ""), [str(value) for value in params.get("names") or []])
-    _rebuild_ap_identity_index(params, "ac_fit_ap_deleted")
-    return {"count": count}
 
 
 def _device_detail_load_all(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
