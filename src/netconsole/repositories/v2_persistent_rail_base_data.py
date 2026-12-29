@@ -1,16 +1,59 @@
 """Native site-scoped rail base resources: no inferred station order or vehicle facts."""
 
 from contextlib import closing
+from datetime import UTC, datetime
 
+from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id
-from netconsole.repositories.v2_integer_foundation import _management_address, _name
+from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, _management_address, _name
 from netconsole.repositories.v2_persistent_device_batch import (
     BatchScopeChanged,
     _validate_destination,
 )
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter, read_management_address_period
 from netconsole.repositories.v2_persistent_rail_placement import _has_organization_retirements
 
 _MAX=5000
+
+def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, changed_at_ns):
+    """Keep the reviewed vehicle assignment on a successor to the same MR and role."""
+    from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='vehicle_device_address_assignments'").fetchone() is None:
+        return
+    _verify_vehicle_assignment_schema(db)
+    changed_ms, submillis = divmod(changed_at_ns, 1_000_000)
+
+    def utc_millis(epoch_ms):
+        seconds, millis = divmod(epoch_ms, 1000)
+        return datetime.fromtimestamp(seconds, UTC).replace(microsecond=millis * 1000).isoformat(
+            timespec="milliseconds",
+        ).replace("+00:00", "Z")
+
+    # At the cutover millisecond, exact address IDs distinguish old and new observations.
+    successor_start = utc_millis(changed_ms)
+    predecessor_end = utc_millis(changed_ms + bool(submillis))
+    affected = db.execute(
+        """SELECT assignment_id,vehicle_id,effective_from,effective_until FROM vehicle_device_address_assignments
+           WHERE device_id=? AND address_id=? AND role=? AND (effective_until IS NULL OR effective_until>?) LIMIT 2""",
+        (device_id, old_id, role, successor_start),
+    ).fetchall()
+    if not affected:
+        return
+    if len(affected) != 1 or affected[0][2] >= successor_start:
+        raise DeviceEditConflict("resolve future or conflicting vehicle assignments for this MR address before changing it")
+    assignment, vehicle, _, finish = affected[0]
+    if db.execute("SELECT 1 FROM vehicle_device_address_assignments LIMIT 1 OFFSET ?", (_MAX - 1,)).fetchone():
+        raise DeviceEditConflict("rail base-data workspace limit exceeded")
+    if finish is None or finish > predecessor_end:
+        db.execute("UPDATE vehicle_device_address_assignments SET effective_until=? WHERE assignment_id=?",
+                   (predecessor_end, assignment))
+    db.execute(
+        """INSERT INTO vehicle_device_address_assignments
+           (vehicle_id,device_id,address_id,role,effective_from,effective_until) VALUES (?,?,?,?,?,?)""",
+        (vehicle, device_id, new_id, role, successor_start, finish),
+    )
+
 
 def read_vehicle_device_address_assignments(
     site, *, device_id: int, address_id: int, role: str, first_received_utc: str, last_received_utc: str,
@@ -48,7 +91,6 @@ def add_vehicle_device_address_assignment(
         raise ValueError("exact MR address role required")
     if not expected_address or _management_address(expected_address) != expected_address:
         raise ValueError("canonical expected MR address required")
-    from datetime import datetime
     if type(effective_from) is not str or len(effective_from) != 24 or not effective_from.endswith("Z"):
         raise ValueError("vehicle assignment start must be canonical UTC milliseconds")
     try:
@@ -70,6 +112,10 @@ def add_vehicle_device_address_assignment(
             raise BatchScopeChanged("selected MR device retired; refresh before assigning its address")
         if target[3] != expected_address:
             raise BatchScopeChanged("selected MR address changed; refresh before assigning it")
+        period = read_management_address_period(db, address_id)
+        if period is not None and (period[1] is not None
+                or history_epoch_millis(effective_from) < period[0] // 1_000_000):
+            raise BatchScopeChanged("vehicle assignment requires a current MR address and its effective period")
         if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
             WHERE device_id=? AND address_id=? AND role=?
               AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
@@ -83,7 +129,6 @@ def add_vehicle_device_address_assignment(
         return cursor.lastrowid
 
 def close_vehicle_device_address_assignment(site, *, assignment_id: int, expected_effective_until: str | None, effective_until: str) -> None:
-    from datetime import datetime
     from netconsole.core.v2_integer_identity import require_id
     from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
     assignment_id = require_id(assignment_id)
@@ -108,6 +153,11 @@ def close_vehicle_device_address_assignment(site, *, assignment_id: int, expecte
         device_id,address_id,role,effective_from,_ = current
         if effective_until <= effective_from:
             raise ValueError("vehicle assignment interval must be non-empty")
+        period = read_management_address_period(db, address_id)
+        if period is not None and period[1] is not None and history_epoch_millis(effective_until) > (
+            period[1] + 999_999
+        ) // 1_000_000:
+            raise BatchScopeChanged("vehicle assignment end cannot follow MR address close")
         if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
             WHERE assignment_id<>? AND device_id=? AND address_id=? AND role=?
               AND effective_from < ? AND (effective_until IS NULL OR effective_until > ?) LIMIT 1""",
@@ -133,7 +183,10 @@ def read_rail_base_data(site):
         profile=db.execute("SELECT display_name FROM site_profile WHERE site_id=?",(site.site_id,)).fetchone()
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
         vehicles=db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id LIMIT ?",(_MAX+1,)).fetchall()
-        mr_addresses=db.execute("SELECT d.device_id,d.name,a.address_id,a.address,a.role FROM devices d JOIN management_addresses a ON a.device_id=d.device_id WHERE d.kind='mr' AND d.retired=0 ORDER BY d.device_id,a.address_id LIMIT ?",(_MAX+1,)).fetchall()
+        active_address = active_management_address_filter(db)
+        mr_addresses=db.execute("""SELECT d.device_id,d.name,a.address_id,a.address,a.role FROM devices d
+            JOIN management_addresses a ON a.device_id=d.device_id WHERE d.kind='mr' AND d.retired=0"""
+            + active_address + " ORDER BY d.device_id,a.address_id LIMIT ?", (_MAX+1,)).fetchall()
         assignment_table=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
         assignments=[]
         if assignment_table:

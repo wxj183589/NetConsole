@@ -380,7 +380,7 @@ def _install_catalog_device_reads(app, scope, binding):
     @app.get("/api/v2/integer/catalog/devices/{device_id}/management-address-history")
     def management_address_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
                                    device_id: str, before_address_id: str | None = None) -> dict:
-        from netconsole.repositories.v2_persistent_management_address import read_closed_switch_management_addresses
+        from netconsole.repositories.v2_persistent_management_address import read_closed_management_addresses
 
         catalog = scope(site_id, response)
         keys = [key for key, _ in request.query_params.multi_items()]
@@ -392,11 +392,11 @@ def _install_catalog_device_reads(app, scope, binding):
         identity, before = _optional_id(device_id), _optional_id(before_address_id)
         if identity is None or (before_address_id is not None and before is None):
             raise HTTPException(400, "management address history identities required", headers=_NO_STORE)
-        result = _read_catalog(lambda: read_closed_switch_management_addresses(catalog.site, identity, before_address_id=before))
+        result = _read_catalog(lambda: read_closed_management_addresses(catalog.site, identity, before_address_id=before))
         if not catalog.site.active():
             raise HTTPException(503, "management address history lease ended", headers=_NO_STORE)
         if result is None:
-            raise HTTPException(404, "persistent V2 switch not found", headers=_NO_STORE)
+            raise HTTPException(404, "persistent V2 switch or MR not found", headers=_NO_STORE)
         items, next_cursor = result
         return {**binding, "device_id": encode_id(identity), "next_cursor": None if next_cursor is None else encode_id(next_cursor),
                 "items": [{"address_id": encode_id(row.address_id), "role": row.role, "address": row.address,
@@ -2642,7 +2642,7 @@ def open_v2_persistent_catalog(
                 from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
                 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
                 from netconsole.repositories.v2_persistent_management_address import (
-                    change_switch_management_address, read_current_management_address_successor,
+                    change_management_address as write_management_address, read_current_management_address_successor,
                 )
 
                 writer = write_scope(site_id, response, metadata=True)
@@ -2681,7 +2681,7 @@ def open_v2_persistent_catalog(
                             raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
                         if local is not None and (local.device_id, local.address_id) == (selected_device, old_id):
                             raise DeviceEditConflict(f"the current {role.lower()} is the enrolled local collector source endpoint")
-                        return change_switch_management_address(current, selected_device, **addresses, **options)
+                        return write_management_address(current, selected_device, **addresses, **options)
 
                 try:
                     # Confirm a repeated request from the approved snapshot without creating another generation.

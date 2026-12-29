@@ -46,10 +46,16 @@ def management_address_period_schema_present(db) -> bool:
 
 def management_address_is_closed(db, address_id: int) -> bool:
     """Check eligibility of an already matched address in the caller's Static snapshot."""
-    return management_address_period_schema_present(db) and db.execute(
-        "SELECT 1 FROM management_address_periods WHERE address_id=? AND closed_at_ns IS NOT NULL",
-        (address_id,),
-    ).fetchone() is not None
+    period = read_management_address_period(db, address_id)
+    return period is not None and period[1] is not None
+
+
+def read_management_address_period(db, address_id: int) -> tuple[int | None, int | None] | None:
+    if not management_address_period_schema_present(db):
+        return None
+    return db.execute(
+        "SELECT opened_at_ns,closed_at_ns FROM management_address_periods WHERE address_id=?", (address_id,),
+    ).fetchone()
 
 
 def active_management_address_filter(db) -> str:
@@ -70,12 +76,13 @@ class ClosedManagementAddress:
 
 
 MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE = 20
+MANAGEMENT_ADDRESS_CHANGE_KINDS = frozenset({"switch", "mr"})
 
 
-def read_closed_switch_management_addresses(
+def read_closed_management_addresses(
     site: "CatalogReadScope", device_id: int, *, before_address_id: int | None = None,
 ) -> tuple[list[ClosedManagementAddress], int | None] | None:
-    """List old switch endpoints in one Static snapshot, newest address ID first."""
+    """List old endpoints in one Static snapshot, newest address ID first."""
     from netconsole.repositories.v2_integer_foundation import _management_address
 
     require_id(device_id)
@@ -83,7 +90,8 @@ def read_closed_switch_management_addresses(
         require_id(before_address_id)
     with closing(site._open("static")) as db:
         db.execute("BEGIN")
-        if db.execute("SELECT kind FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch",):
+        device = db.execute("SELECT kind FROM devices WHERE device_id=?", (device_id,)).fetchone()
+        if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS:
             return None
         if not management_address_period_schema_present(db):
             return [], None
@@ -129,7 +137,7 @@ def read_current_management_address_successor(
                JOIN management_addresses a ON a.address_id=old.successor_address_id
                JOIN management_address_periods new ON new.address_id=a.address_id
                JOIN devices d ON d.device_id=a.device_id
-               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0 AND p.device_id=d.device_id
+               WHERE d.device_id=? AND d.kind IN ('switch','mr') AND d.retired=0 AND p.device_id=d.device_id
                  AND p.address_id=? AND p.role=? AND p.address=? AND a.role=p.role AND a.address=?
                  AND old.closed_at_ns=new.opened_at_ns AND new.closed_at_ns IS NULL
                  AND NOT EXISTS (
@@ -217,13 +225,13 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
         raise DeviceEditConflict("management address change requires confirmed Quick Ping drain for this device")
 
 
-def change_switch_management_address(
+def change_management_address(
     site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
 ) -> int:
     """Write the Static change under the caller's exclusive Native Catalog guard."""
     from netconsole.repositories.v2_integer_foundation import (
-        DeviceEditConflict, _management_address, _validate_managed_device_addresses,
+        DeviceEditConflict, _management_address, _mr_online_session_schema_ready, _validate_managed_device_addresses,
     )
 
     device_id, expected_address_id = require_id(device_id), require_id(expected_address_id)
@@ -244,8 +252,9 @@ def change_switch_management_address(
         db,
     ):
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch", 0):
-            raise DeviceEditConflict("management address change requires an active switch")
+        device = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone()
+        if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS or device[1]:
+            raise DeviceEditConflict("management address change requires an active switch or MR")
         active_filter = active_management_address_filter(db)
         addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?"
                      + active_filter)
@@ -256,6 +265,11 @@ def change_switch_management_address(
         tasks.execute("ATTACH DATABASE ? AS history_db", ((site.directory / "history.sqlite3").as_uri() + "?mode=ro",))
         tasks.execute("BEGIN")
         _require_drained_management_address_tasks(tasks, device_id, site.site_id)
+        if device[0] == "mr" and _mr_online_session_schema_ready(tasks) and tasks.execute(
+            "SELECT 1 FROM mr_online_sessions WHERE device_id=? AND state IN ('RUNNING','DRAIN_UNCONFIRMED') LIMIT 1",
+            (device_id,),
+        ).fetchone():
+            raise DeviceEditConflict("management address change requires confirmed Online MR session drain")
         if not active_filter:
             if not allow_period_schema:
                 raise ManagementAddressPeriodSchemaRequired("first management address change requires an approved Static backup")
@@ -276,6 +290,9 @@ def change_switch_management_address(
             (expected_address_id, changed_at, new_id),
         )
         db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (new_id, changed_at))
+        if device[0] == "mr":
+            from netconsole.repositories.v2_persistent_rail_base_data import roll_vehicle_device_address_assignment
+            roll_vehicle_device_address_assignment(db, device_id, role, expected_address_id, new_id, changed_at)
         preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
         return new_id
 
@@ -284,7 +301,7 @@ def change_switch_primary_address(
     site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
 ) -> int:
-    return change_switch_management_address(
+    return change_management_address(
         site, device_id, role="PRIMARY", expected_address_id=expected_address_id,
         expected_address=expected_address, replacement_address=replacement_address, allow_period_schema=allow_period_schema,
     )

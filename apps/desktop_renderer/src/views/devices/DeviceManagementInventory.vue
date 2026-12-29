@@ -20,7 +20,7 @@ import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayo
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDetail, InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
-import { activeSwitchAddress, canonicalSwitchAddress, useDeviceInventoryWrite, type SwitchAddressRole } from './useDeviceInventoryWrite'
+import { activeManagementAddress, canonicalManagementAddress, useDeviceInventoryWrite, type ManagementAddressRole } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { identity } from './deviceInventoryIdentity'
@@ -94,22 +94,22 @@ const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 const { addressListRequired, addressListNotice, editorAddresses, replacementAllowed, replaceRetired } = writer
-const { changeSwitchAddress, addressChangeAllowed } = writer
-const addressEditor = ref<{ detail: InventoryDetail; role: SwitchAddressRole }>()
+const { changeManagementAddress, addressChangeAllowed } = writer
+const addressEditor = ref<{ detail: InventoryDetail; role: ManagementAddressRole }>()
 const replacementAddress = ref('')
 const addressDialog = computed({
   get: () => Boolean(addressEditor.value),
   set: (open: boolean) => { if (!open) addressEditor.value = undefined },
 })
-const activeAddress = (role: SwitchAddressRole) => computed(() => {
-  if (detail.value && !detailError.value && currentDetailScope()) return activeSwitchAddress(detail.value, role)
+const activeAddress = (role: ManagementAddressRole) => computed(() => {
+  if (detail.value && !detailError.value && currentDetailScope()) return activeManagementAddress(detail.value, role)
 })
 const selectedPrimary = activeAddress('PRIMARY')
 const selectedBackup = activeAddress('BACKUP')
-const editorCurrentAddress = computed(() => addressEditor.value && activeSwitchAddress(addressEditor.value.detail, addressEditor.value.role))
+const editorCurrentAddress = computed(() => addressEditor.value && activeManagementAddress(addressEditor.value.detail, addressEditor.value.role))
 const editorAddressLabel = computed(() => addressEditor.value?.role === 'BACKUP' ? '备用管理地址' : '主管理地址')
 const editorRoleName = computed(() => addressEditor.value?.role.toLowerCase() ?? 'primary')
-const canonicalReplacement = computed(() => canonicalSwitchAddress(replacementAddress.value))
+const canonicalReplacement = computed(() => canonicalManagementAddress(replacementAddress.value))
 const replacementError = computed(() => {
   if (!replacementAddress.value.trim()) return ''
   if (!canonicalReplacement.value) return '输入有效的 IPv4 或 IPv6 地址'
@@ -441,7 +441,7 @@ function replaceDetail() {
   const row = actionRow.value
   if (currentDetailScope() && !detailLoading.value && row) void presentWrite(() => replaceRetired(row))
 }
-function openAddressEditor(role: SwitchAddressRole) {
+function openAddressEditor(role: ManagementAddressRole) {
   const current = role === 'PRIMARY' ? selectedPrimary.value : selectedBackup.value
   if (!addressChangeAllowed(role) || !current || !detail.value || busy.value) return
   replacementAddress.value = ''
@@ -452,7 +452,7 @@ async function submitAddress() {
   if (!editor || !canonicalReplacement.value || replacementError.value) return
   const { detail: previous, role } = editor
   const isCurrent = () => detail.value === previous && !detailError.value && currentDetailScope()
-  const result = await changeSwitchAddress(previous, role, canonicalReplacement.value, isCurrent, () => load(false, undefined, true))
+  const result = await changeManagementAddress(previous, role, canonicalReplacement.value, isCurrent, () => load(false, undefined, true))
   if (!result || !isCurrent()) return
   addressDialog.value = false
   if (!result.detail) closeInventoryDetail()
@@ -749,9 +749,9 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
-                <SwitchManagementAddressHistory v-if="enrolledHistoryRead && detail.device.kind === 'switch' && currentDetailScope() && !detailError"
+                <SwitchManagementAddressHistory v-if="enrolledHistoryRead && ['switch', 'mr'].includes(detail.device.kind) && currentDetailScope() && !detailError"
                   :key="[selected, selectedPrimary?.address_id, selectedBackup?.address_id].join(':')" :site-id="expectedSiteId"
-                  :launch-id="expectedLaunchId" :device-id="selected" />
+                  :launch-id="expectedLaunchId" :device-id="selected" :device-kind="detail.device.kind" />
               </section>
               <section class="device-detail-section"><h3>端口</h3>
                 <p v-if="!detail.ports.items.length">暂无端口资料</p>

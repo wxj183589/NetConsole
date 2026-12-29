@@ -37,7 +37,7 @@ def install_native_mesh_latest(app,runtime,*,lease_active,verify_command):
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         try:
             with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
-                _require_enrolled_history_target(site,device,address,role)
+                _require_enrolled_history_target(site,device,address,role,current_only=True)
                 if operation == "MR_MESH_LINK":
                     current = read_native_mr_mesh_current(
                         site, device_id=device, address_id=address, role=role,
