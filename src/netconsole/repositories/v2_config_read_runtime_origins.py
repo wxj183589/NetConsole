@@ -7,14 +7,20 @@ from time import time_ns
 
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
 from netconsole.repositories.v2_integer_foundation import (
-    _CONFIG_READ_RUNTIME_ORIGINS_DDL, _CONFIG_SNAPSHOT_FACTS_DDL,
+    _CONFIG_READ_RUNTIME_ORIGINS_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _DEVICE_SOFTWARE_VERSION_FACTS_DDL,
     _config_read_runtime_origin_schema_ready, _verify_collection_schema, _verify_exact_table,
 )
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
+_ORIGIN_FACTS = {
+    "CONFIG_SNAPSHOT": ("config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL),
+    "DEVICE_DIAGNOSTIC": ("device_software_version_facts", _DEVICE_SOFTWARE_VERSION_FACTS_DDL),
+}
+
+
 @dataclass(frozen=True, slots=True)
-class ConfigSnapshotRuntimeOrigin:
+class ConfigReadRuntimeOrigin:
     admission: tasks.CollectionAdmission
     launch_id: str
     proof_sha256: str
@@ -46,7 +52,7 @@ def _require_origin_schema(db, *, create=False):
 
 def admit_runtime_config_read(site, *, operation, target, launch_id, scope_sha256):
     """Commit the exact local launch origin with its original Task and Session."""
-    if (operation not in {"CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"} or target.site_id != site.site_id
+    if (operation not in _ORIGIN_FACTS or target.site_id != site.site_id
             or not _hex(launch_id, 32) or launch_id == "0" * 32 or not _hex(scope_sha256, 64)):
         raise PermissionError("configuration read origin scope is invalid")
     values = tasks._validate_scope(
@@ -54,14 +60,15 @@ def admit_runtime_config_read(site, *, operation, target, launch_id, scope_sha25
     )
     with tasks._tasks_transaction(site) as db:
         _require_origin_schema(db, create=True)
-        if operation == "CONFIG_SNAPSHOT" and db.execute(
+        if db.execute(
             """SELECT 1 FROM config_read_runtime_origins AS origin
                JOIN collection_admissions AS admission USING(task_id) JOIN tasks USING(task_id)
-               WHERE origin.launch_id<>? AND admission.operation='CONFIG_SNAPSHOT' AND admission.device_id=?
+               WHERE origin.launch_id<>? AND admission.operation=? AND admission.device_id=?
                  AND tasks.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED') LIMIT 1""",
-            (launch_id, target.device_id),
+            (launch_id, operation, target.device_id),
         ).fetchone():
-            raise PermissionError("previous configuration snapshot for this device remains unresolved")
+            label = "configuration snapshot" if operation == "CONFIG_SNAPSHOT" else "device diagnostic"
+            raise PermissionError(f"previous {label} for this device remains unresolved")
         admission = tasks._insert_collection_admission(db, values, operation, target.role, time_ns())
         proof = _proof_digest(admission, launch_id, scope_sha256)
         db.execute(
@@ -72,7 +79,11 @@ def admit_runtime_config_read(site, *, operation, target, launch_id, scope_sha25
     return admission
 
 
-def read_unstarted_config_snapshot_origins(site, *, current_launch_id, source_id, generation_id, after_task_id, limit):
+def read_unstarted_config_read_origins(
+    site, *, operation, current_launch_id, source_id, generation_id, after_task_id, limit,
+):
+    if operation not in _ORIGIN_FACTS:
+        raise ValueError("configuration read recovery requires a supported operation")
     tasks._require_collection_domains(site, "tasks")
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         if not _require_origin_schema(db):
@@ -85,40 +96,41 @@ def read_unstarted_config_snapshot_origins(site, *, current_launch_id, source_id
                JOIN collection_admissions AS admission ON admission.task_id=origin.task_id
                  AND admission.session_id=origin.session_id
                WHERE origin.task_id>? AND origin.launch_id<>? AND tasks.state='ADMITTED'
-                 AND admission.operation='CONFIG_SNAPSHOT' AND admission.source_id=? AND admission.generation_id=?
+                 AND admission.operation=? AND admission.source_id=? AND admission.generation_id=?
                ORDER BY origin.task_id LIMIT ?""",
-            (after_task_id, current_launch_id, source_id, generation_id, limit),
+            (after_task_id, current_launch_id, operation, source_id, generation_id, limit),
         ).fetchall()
 
 
-def cancel_unstarted_config_snapshot_origin(site, origin: ConfigSnapshotRuntimeOrigin):
+def cancel_unstarted_config_read_origin(site, origin: ConfigReadRuntimeOrigin):
     admission = origin.admission
-    if admission.operation != "CONFIG_SNAPSHOT":
-        raise ValueError("configuration snapshot origin requires its original operation")
+    if admission.operation not in _ORIGIN_FACTS:
+        raise ValueError("configuration read origin requires a supported operation")
+    facts_table, facts_ddl = _ORIGIN_FACTS[admission.operation]
     error = "OWNER_EXITED_BEFORE_DISPATCH"
     finish = tasks._prepare_collection_finish(site, admission, outcome="CANCELLED", error_code=error)
+    # Diagnostic publication commits Current with its Task, History and Facts.
     with tasks._tasks_history_transaction(site) as db:
         tasks._require_committed_admission(db, admission)
         if not _require_origin_schema(db) or db.execute(
             "SELECT session_id,launch_id,proof_sha256 FROM config_read_runtime_origins WHERE task_id=?",
             (admission.task_id,),
         ).fetchone() != (admission.session_id, origin.launch_id, origin.proof_sha256):
-            raise PermissionError("configuration snapshot origin changed before recovery")
+            raise PermissionError("configuration read origin changed before recovery")
         if db.execute(
             """SELECT t.state,t.parent_task_id,a.started_at_ns,a.completed_at_ns
                FROM tasks AS t JOIN collection_admissions AS a USING(task_id) WHERE t.task_id=?""",
             (admission.task_id,),
         ).fetchone() != ("ADMITTED", None, None, None):
-            raise PermissionError("configuration snapshot has dispatch or terminal evidence")
-        _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
-                            "configuration snapshot Facts", schema="history_db")
+            raise PermissionError("configuration read has dispatch or terminal evidence")
+        _verify_exact_table(db, facts_table, facts_ddl, "configuration read Facts", schema="history_db")
         key = (admission.task_id, admission.session_id)
         if db.execute(
             "SELECT 1 FROM history_db.collection_history_index WHERE task_id=? OR session_id=? LIMIT 1", key,
         ).fetchone() or db.execute(
-            "SELECT 1 FROM history_db.config_snapshot_facts WHERE task_id=? OR session_id=? LIMIT 1", key,
+            f"SELECT 1 FROM history_db.{facts_table} WHERE task_id=? OR session_id=? LIMIT 1", key,
         ).fetchone():
-            raise PermissionError("configuration snapshot already has History or Facts")
+            raise PermissionError("configuration read already has History or Facts")
         tasks._commit_collection_finish(db, site, admission, **finish)
         if db.execute(
             """SELECT t.state,a.outcome,a.error_code,a.completed_at_ns,h.outcome,h.observed_at_ns
@@ -126,4 +138,4 @@ def cancel_unstarted_config_snapshot_origin(site, origin: ConfigSnapshotRuntimeO
                JOIN history_db.collection_history_index AS h USING(task_id,session_id) WHERE t.task_id=?""",
             (admission.task_id,),
         ).fetchone() != ("CANCELLED", "CANCELLED", error, finish["completed"], "CANCELLED", finish["completed"]):
-            raise PermissionError("configuration snapshot cancellation readback differs")
+            raise PermissionError("configuration read cancellation readback differs")
