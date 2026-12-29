@@ -51,6 +51,19 @@ describe('Electron-only packaging', () => {
     expect(script).not.toContain('scripts.build.build_installer')
   })
 
+  it('prepares V2 releases with type checking and Backend staging only', () => {
+    const manifest = JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8'))
+    expect(manifest.scripts['package:prepare:v2-product'])
+      .toBe('pnpm run typecheck && node scripts/package.mjs --v2-product')
+    expect(manifest.scripts['package:prepare'])
+      .toBe('pnpm run build:main && node scripts/package.mjs --v2-product')
+
+    const packager = readFileSync(resolve(appRoot, 'scripts', 'package-v2-product.mjs'), 'utf8')
+    expect(packager).toContain("'tsc'), ['--noEmit', '-p', 'tsconfig.json']")
+    expect(packager).toContain("'package.mjs'), ['--v2-product']")
+    expect(packager).not.toContain("'build.mjs'), []")
+  })
+
   it('uses the independent V2 portable packaging entry', () => {
     expect(JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8')).scripts['package:portable'])
       .toBe('node scripts/package-v2-product.mjs --target portable')

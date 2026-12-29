@@ -509,7 +509,6 @@ function runNodeScript(scriptPath, args, cwd) {
 
 function runPackagePrepare() {
   runNodeScript(join(appRoot, 'node_modules', 'typescript', 'bin', 'tsc'), ['--noEmit', '-p', 'tsconfig.json'], appRoot)
-  runNodeScript(join(appRoot, 'scripts', 'build.mjs'), [], appRoot)
   runNodeScript(join(appRoot, 'scripts', 'package.mjs'), ['--v2-product'], appRoot)
 }
 

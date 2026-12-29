@@ -24,7 +24,7 @@
     "start:v2-static": "pnpm run build:v2-static && electron ../../dist/v2-static-app",
     "build:renderer": "pnpm --dir ../desktop_renderer build",
     "build:renderer:v2-product": "pnpm --dir ../desktop_renderer build --mode v2-product",
-    "package:prepare:v2-product": "pnpm run build:main && node scripts/package.mjs --v2-product",
+    "package:prepare:v2-product": "pnpm run typecheck && node scripts/package.mjs --v2-product",
     "package:prepare": "pnpm run build:main && node scripts/package.mjs --v2-product",
     "package:dir": "pnpm run package:v2-product",
     "package:v2-product": "pnpm run package:prepare:v2-product && node scripts/build.mjs --v2-product && electron-builder --projectDir ../../dist/v2-product-app --dir --win --x64",
