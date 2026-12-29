@@ -264,8 +264,11 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     if (!snapshot || !selected) return
     const cursor = next ? historyCursor.value : null
     if (next && !cursor) return
+    historyRequest?.abort()
+    historyLoading.value = false
+    let window = historyRange
+    let label = historyRangeLabel.value
     if (!next) {
-      clearHistory()
       const preset = historyPreset.value
       const end = preset === 'custom' ? parseLocalHistoryTime(historyEnd.value) : Date.now() + 1
       const start = preset === 'custom' ? parseLocalHistoryTime(historyStart.value) : end - historyHours[preset] * 3_600_000
@@ -274,10 +277,9 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
         historyError.value = '请选择有效的历史时间范围（最长 31 天）。'
         return
       }
-      historyRange = { fromNs: String(BigInt(start) * 1_000_000n), beforeNs: String(BigInt(end) * 1_000_000n) }
-      historyRangeLabel.value = new Date(start).toLocaleString() + ' 至 ' + new Date(end).toLocaleString()
+      window = { fromNs: String(BigInt(start) * 1_000_000n), beforeNs: String(BigInt(end) * 1_000_000n) }
+      label = new Date(start).toLocaleString() + ' 至 ' + new Date(end).toLocaleString()
     }
-    const window = historyRange
     if (!window) return
     const controller = historyRequest = new AbortController()
     historyLoading.value = true; historyError.value = ''
@@ -305,26 +307,32 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       const pageObservations = page.items.flatMap(item => item.observations.map(observation => ({
         ...observation, received_ns: String(item.received_ns), task_id: String(item.task_id), session_id: String(item.session_id),
       })))
+      // Only the first page refreshes the separate all-source task list.
+      // Publish both views and their time window after both reads validate.
+      if (!next) {
+        const history = await getV2CollectionHistory({ siteId: snapshot.siteId, launchId: snapshot.launchId, operation: historyOperation,
+          deviceId: selected.deviceId, addressId: selected.addressId, role: selected.role }, {
+          afterObservedAtNs: window.fromNs, beforeObservedAtNs: window.beforeNs, limit: 100, signal: controller.signal,
+        })
+        if (!same(snapshot, revision) || controller.signal.aborted) return
+        if (String(history.site_id) !== snapshot.siteId || history.launch_id !== snapshot.launchId || history.operation !== historyOperation
+          || String(history.device_id) !== selected.deviceId || String(history.address_id) !== selected.addressId
+          || history.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(history.items) || history.items.length > 100
+          || history.items.some(item => !validCollectionHistoryItem(item, snapshot) || item.role !== selected.role
+            || !inHistoryRange(item.observed_at_ns, window))) {
+          throw new Error('MR Mesh-Link Tasks / Raw History 范围无效，未显示数据')
+        }
+        clearRaw()
+        historyRange = window
+        historyRangeLabel.value = label
+        historyItems.value = history.items
+        taskHistoryHasMore.value = Boolean(history.next_cursor)
+      }
       observations.value = next ? [...(observations.value ?? []), ...pageObservations] : pageObservations
       historyHasMore.value = page.has_more
       historyCursor.value = page.has_more && page.next_cursor
         ? { receivedNs: String(page.next_cursor.received_ns), taskId: String(page.next_cursor.task_id) } : null
       if (!runtimeMode.value && page.items.length > 0) consumed.value = true
-      if (next) return
-      const history = await getV2CollectionHistory({ siteId: snapshot.siteId, launchId: snapshot.launchId, operation: historyOperation,
-        deviceId: selected.deviceId, addressId: selected.addressId, role: selected.role }, {
-        afterObservedAtNs: window.fromNs, beforeObservedAtNs: window.beforeNs, limit: 100, signal: controller.signal,
-      })
-      if (!same(snapshot, revision) || controller.signal.aborted) return
-      if (String(history.site_id) !== snapshot.siteId || history.launch_id !== snapshot.launchId || history.operation !== historyOperation
-        || String(history.device_id) !== selected.deviceId || String(history.address_id) !== selected.addressId
-        || history.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(history.items) || history.items.length > 100
-        || history.items.some(item => !validCollectionHistoryItem(item, snapshot) || item.role !== selected.role
-          || !inHistoryRange(item.observed_at_ns, window))) {
-        throw new Error('MR Mesh-Link Tasks / Raw History 范围无效，未显示数据')
-      }
-      historyItems.value = history.items
-      taskHistoryHasMore.value = Boolean(history.next_cursor)
     } catch (cause) {
       if (same(snapshot, revision) && !controller.signal.aborted) historyError.value = String(cause)
     } finally {
