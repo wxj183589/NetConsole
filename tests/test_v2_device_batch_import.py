@@ -306,7 +306,7 @@ def test_import_detects_other_devices_secondary_primary_address(admitted, name, 
 
 @pytest.mark.parametrize("source_format", ["csv", "xlsx"])
 def test_uploaded_address_edit_cannot_bypass_formal_preview_and_commit(admitted, source_format):
-    from netconsole.services import v2_v1_device_csv_adapter as csv_adapter
+    from netconsole.services import v2_device_csv_import as csv_import
 
     owner = admitted.owner
     site = admitted.site
@@ -314,7 +314,7 @@ def test_uploaded_address_edit_cannot_bypass_formal_preview_and_commit(admitted,
     if source_format == "csv":
         buffer = StringIO(newline="")
         writer = csv.writer(buffer)
-        writer.writerow((csv_adapter._NAME, csv_adapter._KIND, csv_adapter._PRIMARY, csv_adapter._BACKUP, "原主用地址"))
+        writer.writerow((csv_import._NAME, csv_import._KIND, csv_import._PRIMARY, csv_import._BACKUP, "原主用地址"))
         writer.writerow(("before", "SW", "192.0.2.2", "", "192.0.2.1"))
         content, content_type = buffer.getvalue().encode(), "text/csv"
         strategy = "SITE_PRIMARY_IP"
@@ -354,7 +354,7 @@ def test_uploaded_address_edit_cannot_bypass_formal_preview_and_commit(admitted,
 
 @pytest.mark.parametrize("source_format", ["csv", "xlsx"])
 def test_uploaded_rename_reserves_a_retired_installation_identity(admitted, source_format):
-    from netconsole.services import v2_v1_device_csv_adapter as csv_adapter
+    from netconsole.services import v2_device_csv_import as csv_import
 
     owner = admitted.owner
     with owner.metadata_writer().open(runtime=owner) as session:
@@ -372,7 +372,7 @@ def test_uploaded_rename_reserves_a_retired_installation_identity(admitted, sour
     if source_format == "csv":
         buffer = StringIO(newline="")
         writer = csv.writer(buffer)
-        writer.writerow((csv_adapter._NAME, csv_adapter._KIND, csv_adapter._PRIMARY, csv_adapter._BACKUP))
+        writer.writerow((csv_import._NAME, csv_import._KIND, csv_import._PRIMARY, csv_import._BACKUP))
         writer.writerow(("former switch", "SW", "192.0.2.1", ""))
         content, content_type = buffer.getvalue().encode(), "text/csv"
     else:
@@ -608,7 +608,7 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
     assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
 
 
-def test_native_v1_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
+def test_native_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
     import csv
     from io import StringIO
 
@@ -1046,11 +1046,11 @@ def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted
 
 
 @pytest.mark.parametrize("source_format", ["xlsx", "csv"])
-def test_ordinary_import_rejects_fit_ap_for_workbook_and_v1_csv(admitted, source_format):
+def test_ordinary_import_rejects_fit_ap_for_workbook_and_csv(admitted, source_format):
     import csv
     from io import StringIO
 
-    from netconsole.services import v2_v1_device_csv_adapter as v1_adapter
+    from netconsole.services import v2_device_csv_import as csv_import
 
     owner = admitted.owner
     headers = {"x-netconsole-session": "a" * 32}
@@ -1065,7 +1065,7 @@ def test_ordinary_import_rejects_fit_ap_for_workbook_and_v1_csv(admitted, source
         filename = "fit-ap.csv"
         output = StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow((v1_adapter._NAME, v1_adapter._PRIMARY, v1_adapter._BACKUP, v1_adapter._KIND))
+        writer.writerow((csv_import._NAME, csv_import._PRIMARY, csv_import._BACKUP, csv_import._KIND))
         writer.writerow(("Imported FIT-AP", "192.0.2.81", "", "FIT-AP"))
         content = output.getvalue().encode("utf-8")
         upload_headers = headers | {"content-type": "text/csv"}
