@@ -79,7 +79,9 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
                     )
                     commands=[]
                     for item in page:
-                        command,payload,wrapper=_verified_command(site,root,item,include_raw=True,allow_raw_only=True)
+                        command, payload, wrapper = _verified_command(
+                            site, root, item, include_raw=True, allow_raw_only=True, allow_retired=True,
+                        )
                         commands.append((item,command,payload,wrapper,wrapper))
                 elif peer:
                     page,more=read_imported_mesh_timeline(site,**scope)
@@ -93,7 +95,7 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
                     page=tuple((item,item.observed_at_ns) for item in native)
                     commands=[]
                     for item,_received in page:
-                        command,payload,original=_verified_command(site,root,item,include_raw=True)
+                        command, payload, original = _verified_command(site, root, item, include_raw=True, allow_retired=True)
                         commands.append((item,command,payload,original,original))
                 for item,command,payload,wrapper,original in commands:
                     fact_count=item.fact_count or 0
