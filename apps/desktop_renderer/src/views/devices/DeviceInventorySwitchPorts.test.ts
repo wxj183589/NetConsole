@@ -41,9 +41,12 @@ const page = (address = '3', port = 'GE1/0/3') => ({
   items: [{ interface_name: port, link_status: 'UP', neighbor_sysname: 'Reported neighbor', rx_power: '-4.2' }],
 })
 const wrappers: ReturnType<typeof mount>[] = []
-function open() {
-  const wrapper = mount(DeviceInventoryFacts, { props: { siteId: '8', launchId: launch, detail }, global: { stubs: {
-    V2CollectionHistoryPanel: { props: ['operation', 'addressId'], template: '<div class="history">{{operation}} {{addressId}}</div>' },
+function open(enrolledHistoryRead?: boolean) {
+  const wrapper = mount(DeviceInventoryFacts, { props: { siteId: '8', launchId: launch, detail, enrolledHistoryRead }, global: { stubs: {
+    V2CollectionHistoryPanel: {
+      props: ['operation', 'addressId', 'addressRole', 'persistedSwitchLldp'],
+      template: '<div class="history" :data-role="addressRole" :data-persisted="persistedSwitchLldp">{{operation}} {{addressId}}</div>',
+    },
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
   } } })
   wrappers.push(wrapper)
@@ -88,6 +91,18 @@ describe('formal inventory switch port operations', () => {
     expect(wrapper.text()).toContain('本次交换机端口采集已发布')
     expect(wrapper.findAll('.history').filter(row => row.text().includes('SWITCH_PORT_INVENTORY'))).toHaveLength(1)
     expect(m.collectLldp).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('scopes LLDP history to the selected address when enrolled read is %s', async enrolled => {
+    const wrapper = open(enrolled)
+    await click(wrapper, '备 · 192.0.2.4'); await flushPromises()
+    const history = () => wrapper.findAll('.history').find(row => row.text().startsWith('SWITCH_LLDP'))!
+    expect(history().text()).toBe('SWITCH_LLDP 4')
+    expect(history().attributes('data-role')).toBe(enrolled ? 'BACKUP' : undefined)
+    expect(history().attributes('data-persisted')).toBe(String(enrolled))
+    await click(wrapper, '主 · 192.0.2.3'); await flushPromises()
+    expect(history().text()).toBe('SWITCH_LLDP 3')
+    expect(history().attributes('data-role')).toBe(enrolled ? 'PRIMARY' : undefined)
   })
 
   it('clears the port action when the selected address is removed or the device scope changes', async () => {

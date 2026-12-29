@@ -134,10 +134,15 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
-it('continues persisted switch-port history after an empty exact-address scan and binds Facts and Raw to the captured identity', async () => {
-  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true, addressRole: 'BACKUP', addressId: '9007199254740996' }
+it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
+  'continues persisted %s history after an empty exact-address scan and binds Facts and Raw to the captured identity', async operation => {
+  const lldp = operation === 'SWITCH_LLDP'
+  const target = {
+    ...props, operation, persistedSwitchPorts: !lldp, persistedSwitchLldp: lldp,
+    addressRole: 'BACKUP', addressId: '9007199254740996',
+  }
   const historical = {
-    session_id: '42', task_id: '41', operation: 'SWITCH_PORT_INVENTORY' as const, state: 'COMPLETED' as const,
+    session_id: '42', task_id: '41', operation: operation, state: 'COMPLETED' as const,
     source_id: '7', generation_id: '8', device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP' as const,
     device_name: null, current_address: null, admitted_at_ns: '100', completed_at_ns: '200', outcome: 'OBSERVED',
     fact_count: 1, raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null,
@@ -151,27 +156,32 @@ it('continues persisted switch-port history after an empty exact-address scan an
     task_id: '41', session_id: '42', site_id: target.siteId, launch_id: target.launchId,
     device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP', observed_at_ns: '200',
     receipt_sha256: 'a'.repeat(64), captured_address: '192.0.2.82', vendor: 'H3C',
-    evidence: 'NATIVE_RAW_REPARSED_COMMITTED_FACTS', items: [{ interface_name: 'GE1/0/1', status: 'UP' }],
+    evidence: lldp ? 'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS' : 'NATIVE_RAW_REPARSED_COMMITTED_FACTS',
+    items: lldp ? [{ local_interface: 'GE1/0/1', neighbor_sysname: 'NEIGHBOR' }]
+      : [{ interface_name: 'GE1/0/1', status: 'UP' }],
   })
   mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('captured backup switch raw'))
   const wrapper = mount(Panel, { props: target })
   try {
-    await wrapper.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+    await wrapper.get(lldp ? 'button' : '[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
     expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(
       { siteId: target.siteId, launchId: target.launchId },
-      expect.objectContaining({ operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: target.deviceId, addressId: target.addressId, role: 'BACKUP' }, cursor: null }),
+      expect.objectContaining({ operation, target: { deviceId: target.deviceId, addressId: target.addressId, role: 'BACKUP' }, cursor: null }),
     )
     expect(wrapper.get('[role="status"]').text()).toContain('继续下一页')
-    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
+    await wrapper.get(lldp ? '[data-testid="collection-history-next"]' : '[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
     expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '50', target: { addressId: target.addressId, role: 'BACKUP' } })
     expect(wrapper.text()).toContain(target.addressId + ' · 备用')
     const selectedRow = wrapper.findAll('tbody tr')[0]!
-    await selectedRow.find('[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()
+    await selectedRow.get(lldp ? '[data-testid="collection-history-switch-lldp"]' : '[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()
     expect(exactSwitchHistoryMock.mock.calls[0]?.[1]).toMatchObject({
       task_id: '41', session_id: '42', device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP',
       completed_at_ns: '200', raw_receipt_sha256: 'a'.repeat(64),
     })
-    expect(wrapper.get('[data-testid="collection-history-switch-port-facts-panel"]').text()).toContain('192.0.2.82')
+    const facts = wrapper.get(lldp ? '[data-testid="collection-history-switch-lldp-facts"]'
+      : '[data-testid="collection-history-switch-port-facts-panel"]')
+    expect(facts.text()).toContain('192.0.2.82')
+    if (lldp) expect(facts.text()).toContain('NEIGHBOR')
     await selectedRow.find('button').trigger('click'); await flushPromises()
     expect(mocks.getV2PersistedTaskRawEvidence).toHaveBeenCalledWith(
       { siteId: target.siteId, launchId: target.launchId }, '41', '42', 'a'.repeat(64), expect.any(AbortSignal),
@@ -183,7 +193,11 @@ it('continues persisted switch-port history after an empty exact-address scan an
       apiPath: '/api/v2/integer/tasks/history/41/raw',
       query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: '42', receipt_sha256: 'a'.repeat(64) },
     }))
-    await wrapper.setProps({ launchId: 'b'.repeat(32) })
+    expect(mocks.getV2CollectionHistory).not.toHaveBeenCalled()
+    expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+    await wrapper.setProps({ addressRole: 'PRIMARY', addressId: props.addressId })
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
     expect(wrapper.find('tbody tr').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })

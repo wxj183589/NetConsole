@@ -27,7 +27,7 @@ import { exportDefinition } from '../../platform/exportActionRegistry'
 import { renameIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
 import { createIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../api/v2OrganizationInventory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean; organizationCreateEnabled?: boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean; organizationCreateEnabled?: boolean; enrolledHistoryRead?: boolean }>()
 const inventory = useDeviceInventory(props)
 const consoleError = ref('')
 const consoleMenu: NcDataTableContextMenuItem<InventoryDevice>[] = [{
@@ -692,7 +692,8 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
               </section>
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
-                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail"
+                :enrolled-history-read="enrolledHistoryRead" />
               <V2DeviceDiagnosticPanel v-if="detail.device.kind === 'switch' || detail.device.kind === 'ac' || detail.device.kind === 'mr'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
               <div class="device-detail-actions">

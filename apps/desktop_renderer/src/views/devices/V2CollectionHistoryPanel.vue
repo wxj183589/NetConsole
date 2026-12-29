@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
   addressId: IntegerWireId
   addressRole?: string
   persistedSwitchPorts?: boolean
+  persistedSwitchLldp?: boolean
   autoLoad?: boolean
   fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
 }>(), { autoLoad: false })
@@ -55,8 +56,9 @@ const formalCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const persistedCursor = ref<IntegerWireId | null>(null)
 const persistedTarget = ref<TaskHistoryTarget>()
 const persistedPortHistory = computed(() => props.persistedSwitchPorts && props.operation === 'SWITCH_PORT_INVENTORY')
-const showingPersistedPorts = computed(() => persistedPortHistory.value && !imported.value)
-const selectedPortAddress = computed(() => {
+const persistedLldpHistory = computed(() => props.persistedSwitchLldp && props.operation === 'SWITCH_LLDP')
+const showingPersistedSwitchHistory = computed(() => (persistedPortHistory.value || persistedLldpHistory.value) && !imported.value)
+const selectedSwitchAddress = computed(() => {
   const role = props.addressRole
   if (!validIntegerId(String(props.addressId)) || (role !== 'PRIMARY' && role !== 'BACKUP')) return
   return { addressId: props.addressId, role } as const
@@ -176,7 +178,7 @@ async function exportOpticalHistory() {
     exporting.value = false
   }
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts],()=>reset(),{flush:'sync'})
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{
   exportNotice.value=''
@@ -194,10 +196,12 @@ function scope() {
   } as const
 }
 
-async function loadPersistedSwitchPorts(next: boolean, allAddresses: boolean) {
+async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY', next: boolean, allAddresses: boolean) {
+  const address = selectedSwitchAddress.value
+  if (operation === 'SWITCH_LLDP' && !address) return
   const cursor = next ? persistedCursor.value : null
   const target = next ? persistedTarget.value : {
-    deviceId: props.deviceId, ...(allAddresses ? undefined : selectedPortAddress.value),
+    deviceId: props.deviceId, ...(allAddresses ? undefined : address),
   }
   if (!target || (next && cursor === null)) return
   const previousItems = items.value
@@ -208,11 +212,11 @@ async function loadPersistedSwitchPorts(next: boolean, allAddresses: boolean) {
   const { siteId, launchId } = scope()
   try {
     const page = await readPersistedTaskHistory({ siteId, launchId }, {
-      operation: 'SWITCH_PORT_INVENTORY', state: '', cursor, target, signal,
+      operation, state: '', cursor, target, signal,
     })
     if (current !== epoch || signal.aborted) return
     items.value = page.items.map(row => ({
-      persistedRow: row, site_id: siteId, operation: 'SWITCH_PORT_INVENTORY',
+      persistedRow: row, site_id: siteId, operation,
       task_id: String(row.task_id), session_id: String(row.session_id),
       device_id: String(row.device_id), address_id: row.address_id === null ? null : String(row.address_id), role: row.role,
       source_id: row.source_id === null ? null : String(row.source_id),
@@ -230,12 +234,13 @@ async function loadPersistedSwitchPorts(next: boolean, allAddresses: boolean) {
       persistedCursor.value = cursor
     }
     state.value = 'error'
-    error.value = cause instanceof Error ? cause.message : '交换机端口历史读取失败'
+    error.value = cause instanceof Error ? cause.message : '交换机历史读取失败'
   }
 }
 
 async function load(next=false, allAddresses=false) {
-  if (persistedPortHistory.value) return loadPersistedSwitchPorts(next, allAddresses)
+  if (persistedLldpHistory.value) return loadPersistedSwitchHistory('SWITCH_LLDP', next, false)
+  if (persistedPortHistory.value) return loadPersistedSwitchHistory('SWITCH_PORT_INVENTORY', next, allAddresses)
   const cursor=next?formalCursor.value:null
   if(next&&!cursor)return
   const previousItems = items.value
@@ -530,9 +535,9 @@ function nativeMrArchiveRawBinding(item:HistoryItem):NativeMrArchiveRawTarget|un
     receiptSha256:item.raw_receipt_sha256}
 }
 
-function persistedPortRawBinding(item: HistoryItem) {
+function persistedSwitchRawBinding(item: HistoryItem) {
   const row = item.persistedRow
-  if (!persistedPortHistory.value || !row?.raw_receipt_sha256 || !row.address_id || !row.role) return
+  if (!showingPersistedSwitchHistory.value || !row?.raw_receipt_sha256 || !row.address_id || !row.role) return
   return {
     key: { siteId: String(props.siteId), launchId: props.launchId },
     taskId: String(row.task_id), sessionId: String(row.session_id), receipt: row.raw_receipt_sha256,
@@ -547,8 +552,8 @@ async function replay(item: HistoryItem) {
   if (optical && !binding) return
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
-  const persistedBinding = persistedPortRawBinding(item)
-  if (showingPersistedPorts.value && !persistedBinding) return
+  const persistedBinding = persistedSwitchRawBinding(item)
+  if (showingPersistedSwitchHistory.value && !persistedBinding) return
   if ((props.operation === 'SWITCH_LLDP' || props.operation === 'SWITCH_PORT_INVENTORY')
       && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
   rawRequest?.abort()
@@ -598,8 +603,8 @@ async function saveRaw(item: HistoryItem) {
   const exactTaskBinding = opticalBinding ?? acResourceBinding
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
-  const persistedBinding = persistedPortRawBinding(item)
-  if (showingPersistedPorts.value && !persistedBinding) return
+  const persistedBinding = persistedSwitchRawBinding(item)
+  if (showingPersistedSwitchHistory.value && !persistedBinding) return
   const downloadBinding = persistedBinding ?? exactTaskBinding
   rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
   try {
@@ -647,7 +652,7 @@ function persistedSwitchRow(item: HistoryItem): PersistedTaskRow {
 
 async function openSwitchHistory(item: HistoryItem) {
   if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
-  if (showingPersistedPorts.value && !persistedPortRawBinding(item)) return
+  if (showingPersistedSwitchHistory.value && !persistedSwitchRawBinding(item)) return
   if (replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
     rawRequest?.abort()
     rawRequest = undefined
@@ -677,7 +682,7 @@ async function openSwitchHistory(item: HistoryItem) {
   <section class="collection-history" :aria-label="`${operation} 统一采集历史`">
     <h4>{{ persistedPortHistory ? '交换机端口历史' : '统一采集历史' }}</h4>
     <template v-if="persistedPortHistory">
-      <button v-if="selectedPortAddress" data-testid="switch-port-history-selected" type="button"
+      <button v-if="selectedSwitchAddress" data-testid="switch-port-history-selected" type="button"
         :aria-pressed="persistedTarget?.addressId !== undefined" :disabled="state === 'loading'" @click="load()">读取所选地址历史</button>
       <button data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
         :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址历史</button>
@@ -685,10 +690,10 @@ async function openSwitchHistory(item: HistoryItem) {
         :disabled="state === 'loading'" @click="load(true)">下一页</button>
       <p v-if="state === 'loading'" role="status">读取中…</p>
     </template>
-    <button v-else-if="!fixedWindow" type="button" :disabled="state === 'loading'" @click="load()">
+    <button v-else-if="!fixedWindow" type="button" :disabled="state === 'loading' || (persistedLldpHistory && !selectedSwitchAddress)" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
-    <div v-if="!persistedPortHistory || selectedPortAddress" class="peer-history-controls">
+    <div v-if="!persistedPortHistory || selectedSwitchAddress" class="peer-history-controls">
       <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>
       <template v-else>
         <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
@@ -712,26 +717,26 @@ async function openSwitchHistory(item: HistoryItem) {
       <button v-if="!fixedWindow" type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
-      <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
+      <button v-if="!imported && (persistedLldpHistory ? persistedCursor !== null : formalCursor)" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
       <p v-if="nativeMrArchiveExportNotice" data-testid="native-mr-archive-export-status" role="status">{{ nativeMrArchiveExportNotice }}</p>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error' || error" role="alert">{{ error }}</p>
     <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
-    <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ showingPersistedPorts ? (persistedCursor !== null ? '本页无匹配任务，可继续下一页。' : '本页暂无匹配的历史任务。') : imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
+    <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ showingPersistedSwitchHistory ? (persistedCursor !== null ? '本页无匹配任务，可继续下一页。' : '本页暂无匹配的历史任务。') : imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-if="items.length">
-      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th v-if="showingPersistedPorts">采集时地址 ID / 角色</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>{{ showingPersistedPorts ? '结束时间' : '观测时间' }}</th><th>证据</th></tr></thead>
+      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th v-if="showingPersistedSwitchHistory">采集时地址 ID / 角色</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>{{ showingPersistedSwitchHistory ? '结束时间' : '观测时间' }}</th><th>证据</th></tr></thead>
       <tbody>
-        <tr v-for="item in items" :key="showingPersistedPorts ? item.session_id : item.task_id">
+        <tr v-for="item in items" :key="showingPersistedSwitchHistory ? item.session_id : item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td>
-          <td v-if="showingPersistedPorts" data-testid="switch-port-history-captured-target">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
+          <td v-if="showingPersistedSwitchHistory" :data-testid="persistedPortHistory ? 'switch-port-history-captured-target' : 'switch-lldp-history-captured-target'">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
           <td>{{ item.outcome ?? item.persistedRow?.state }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns || '—' }}</td>
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
-            <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256 || (showingPersistedPorts && !persistedPortRawBinding(item))" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
-            <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item)) && (!showingPersistedPorts || persistedPortRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
-            <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id && (!item.persistedRow || item.persistedRow.state === 'COMPLETED')" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="showingPersistedPorts ? switchHistoryLoading === item.task_id : !!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
+            <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256 || (showingPersistedSwitchHistory && !persistedSwitchRawBinding(item))" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+            <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item)) && (!showingPersistedSwitchHistory || persistedSwitchRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
+            <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id && (!item.persistedRow || item.persistedRow.state === 'COMPLETED')" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="showingPersistedSwitchHistory ? switchHistoryLoading === item.task_id : !!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
             <button v-if="nativeMrArchiveMode && operation==='MR_CHANNEL_BUSY' && item.outcome==='OBSERVED' && item.fact_count" type="button" :data-testid="'native-mr-channel-busy-facts-'+item.task_id" :disabled="!!channelBusyLoading" @click="openChannelBusyFacts(item)">{{channelBusyLoading===item.task_id?'读取中…':'查看 Channel Busy Facts'}}</button>
           </td>
         </tr>
@@ -752,7 +757,7 @@ async function openSwitchHistory(item: HistoryItem) {
     </section>
     <section v-if="switchHistory && operation==='SWITCH_PORT_INVENTORY'" aria-label="交换机端口事实" data-testid="collection-history-switch-port-facts-panel">
       <h5>交换机端口 Facts · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
-      <p v-if="showingPersistedPorts">Task {{ switchHistory.task_id }} · Session {{ switchHistory.session_id }} · 地址 {{ switchHistory.address_id }} · {{ switchHistory.role === 'PRIMARY' ? '主用' : '备用' }}</p>
+      <p v-if="showingPersistedSwitchHistory">Task {{ switchHistory.task_id }} · Session {{ switchHistory.session_id }} · 地址 {{ switchHistory.address_id }} · {{ switchHistory.role === 'PRIMARY' ? '主用' : '备用' }}</p>
       <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条交换机端口记录。</p>
       <table v-else><thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
         <tbody><tr v-for="(port,index) in switchHistory.items" :key="index"><td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td><td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td></tr></tbody></table>

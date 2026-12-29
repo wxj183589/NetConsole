@@ -9,7 +9,7 @@ import { siteContextMode } from '../../stores/siteContext'
 
 const DeviceManagementView = defineAsyncComponent(() => import('./DeviceManagementView.vue'))
 type RouteMode = 'detecting' | 'legacy' | 'integer' | 'error'
-type Scope = { siteId: string; launchId: string; persistentReadOnly: boolean; organizationRenameEnabled: boolean; organizationCreateEnabled: boolean; productSurface: boolean }
+type Scope = { siteId: string; launchId: string; persistentReadOnly: boolean; organizationRenameEnabled: boolean; organizationCreateEnabled: boolean; enrolledHistoryRead: boolean; productSurface: boolean }
 
 const mode = ref<RouteMode>('detecting')
 const scope = shallowRef<Scope>()
@@ -53,6 +53,7 @@ async function selectRuntime(): Promise<void> {
       persistentReadOnly: Boolean(persistent) && ready.write_enabled !== true,
       organizationRenameEnabled: ready.organization_rename_enabled === true,
       organizationCreateEnabled: ready.organization_create_enabled === true,
+      enrolledHistoryRead: ready.enrolled_history_read === true,
       productSurface,
     }
     mode.value = 'integer'
@@ -97,6 +98,7 @@ onBeforeUnmount(() => {
     :expected-launch-id="scope.launchId"
     :organization-rename-enabled="scope.organizationRenameEnabled"
     :organization-create-enabled="scope.organizationCreateEnabled"
+    :enrolled-history-read="scope.enrolledHistoryRead"
   />
   <V2IntegerDeviceManagementView
     v-else-if="mode === 'integer' && scope"

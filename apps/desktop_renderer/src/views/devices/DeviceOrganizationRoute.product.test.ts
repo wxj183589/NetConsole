@@ -166,7 +166,7 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
   let writeAllowed = true
   let resolveOldFacts: ((value: unknown) => void) | undefined
   const sameIp = '192.0.2.1'
-  const deviceRows = () => ['11', '12'].map((id, i) => ({
+  const deviceRows = () => [11, 12].map((id, i) => ({
     device_id: id, name: `Device ${boundSite === siteA ? 'A' : 'B'} ${i + 1}`,
     kind: 'switch', org_id: otherA, retired: false, primary_address: sameIp, backup_address: sameIp,
   }))
@@ -176,7 +176,7 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
     const page = (items: unknown[]) => ({ ...scope, items, next_cursor: null, has_more: false })
     if (url.pathname === '/api/v2/integer/ready') return Promise.resolve({ ...scope,
       model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly', status: 'ready',
-      ...(writeAllowed ? { write_enabled: true } : {}) })
+      enrolled_history_read: true, ...(writeAllowed ? { write_enabled: true } : {}) })
     if (url.searchParams.get('site_id') !== boundSite) return Promise.reject(new Error('wrong site'))
     if (options?.method === 'DELETE') return Promise.reject(new Error('unexpected retired device'))
     if (url.pathname === '/api/v2/integer/catalog/organizations') return Promise.resolve(page(rows(boundSite)))
@@ -197,8 +197,10 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
     if (url.pathname === '/api/v2/integer/catalog/switch-lldp') {
       if (url.searchParams.get('address_id') === '2') return new Promise(resolve => { resolveOldFacts = resolve })
       return Promise.resolve({ ...scope, device_id: '11', address_id: 3, status: 'observed',
-        observed_at_ns: '1797916500000000000', next_cursor: null, items: [] })
+        observed_at_ns: '1797916500000000000', evidence: 'a'.repeat(64), next_cursor: null, items: [] })
     }
+    if (url.pathname === '/api/v2/integer/tasks/history') return Promise.resolve({ ...scope,
+      items: [], next_cursor: null, unknown_time_count: 0 })
     return Promise.reject(new Error('unexpected legacy API: ' + path))
   })
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -230,6 +232,14 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
   await click('主 · ' + sameIp)
   await click('备 · ' + sameIp)
   expect(wrapper.text()).toContain('已验证：0 个邻居。')
+  await click('读取 Tasks / History')
+  const historyRequest = m.request.mock.calls.find(([path]) => String(path).startsWith('/api/v2/integer/tasks/history?'))
+  expect(historyRequest).toBeDefined()
+  const historyTarget = new URL(String(historyRequest![0]), 'http://127.0.0.1:8123').searchParams
+  expect(Object.fromEntries(historyTarget)).toMatchObject({
+    site_id: siteA, requested_launch_id: launchA, operation: 'SWITCH_LLDP',
+    device_id: '11', address_id: '3', role: 'BACKUP',
+  })
   expect(m.request.mock.calls.some(([path]) => String(path).includes('address_id=2'))).toBe(true)
   expect(m.request.mock.calls.some(([path]) => String(path).includes('address_id=3'))).toBe(true)
   resolveOldFacts?.({ site_id: siteA, launch_id: launchA, device_id: '11', address_id: 2,

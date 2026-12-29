@@ -12,7 +12,7 @@ import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 
-const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
+const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail; enrolledHistoryRead?: boolean }>()
 const selectedAddress = ref('')
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const lldp = ref<SwitchLldpPage>()
@@ -235,7 +235,8 @@ async function readOptical(cursor?: string) {
     </template>
     <V2SwitchLldpPanel v-if="kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.detail.device.device_id"
-      :addresses="addresses" :selected-address-id="selectedAddressId" :history-only="retiredSwitch" />
+      :addresses="addresses" :selected-address-id="selectedAddressId" :history-only="retiredSwitch"
+      :enrolled-history-read="props.enrolledHistoryRead" />
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"

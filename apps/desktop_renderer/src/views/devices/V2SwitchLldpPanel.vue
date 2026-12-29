@@ -25,10 +25,12 @@ const props = defineProps<{
   portsOnly?: boolean
   historyOnly?: boolean
   selectedAddressId?: string
+  enrolledHistoryRead?: boolean
 }>()
 
 const addressId = ref('')
-const addressRole = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value)?.role)
+const selectedAddress = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value))
+const addressRole = computed(() => selectedAddress.value?.role)
 const page = ref<SwitchLldpPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const continuationFailed = ref(false)
@@ -789,7 +791,9 @@ onUnmounted(reset)
       v-if="!historyOnly && addressId && !portsOnly"
       :key="`switch-lldp-${addressId}-${historyRevision}-${lldpHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
-      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
+      :device-id="props.deviceId" :address-id="props.enrolledHistoryRead ? (selectedAddress?.address_id ?? addressId) : addressId"
+      :address-role="props.enrolledHistoryRead ? addressRole : undefined"
+      :persisted-switch-lldp="props.enrolledHistoryRead" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
     <V2CollectionHistoryPanel
       :key="`switch-port-inventory-${addressId}-${portHistoryRevision}-${historyRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY" persisted-switch-ports
