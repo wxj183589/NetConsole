@@ -16,7 +16,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _RECOVERED_STATES = {
     "COMPLETED": "observed", "RAW_ONLY": "raw_only", "FAILED": "failed", "CANCELLED": "cancelled",
     "ADMITTED": "drain_unconfirmed", "RUNNING": "drain_unconfirmed", "DRAIN_UNCONFIRMED": "drain_unconfirmed",
-    "UNCONFIRMED": "drain_unconfirmed",
+    "DISPATCH_CLAIMED": "drain_unconfirmed", "UNCONFIRMED": "drain_unconfirmed",
 }
 
 
