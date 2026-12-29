@@ -230,10 +230,12 @@ class RailTransitBaseDataRepository:
         fields = ("id", *AP_MERGE_FIELDS, "created_at", "updated_at", "import_batch_id")
         with closing(self._read_connection(path)) as connection:
             self._require_table(connection)
-            columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(ap_extension_points)")}
-            selected = [field for field in fields if field in columns]
-            sql = ", ".join(f'"{field}"' for field in selected)
-            return [dict(row) for row in connection.execute(f"SELECT {sql} FROM ap_extension_points")]
+            return self._select_existing_columns(
+                connection,
+                "ap_extension_points",
+                fields,
+                site_id=site_id,
+            )
 
     def read_edit_snapshot(
         self,
@@ -293,7 +295,12 @@ class RailTransitBaseDataRepository:
                     raise sqlite3.DatabaseError("base_data_revision metadata missing")
                 database_counter = str(revision_row["value"] or "0")
                 ap_rows = (
-                    self._select_existing_columns(connection, "ap_extension_points", ap_fields)
+                    self._select_existing_columns(
+                        connection,
+                        "ap_extension_points",
+                        ap_fields,
+                        site_id=site_id,
+                    )
                     if needs_ap_rows else []
                 )
                 device_rows = (
@@ -301,7 +308,12 @@ class RailTransitBaseDataRepository:
                     if needs_device_rows else []
                 )
                 group_rows = (
-                    self._select_existing_columns(connection, "device_groups", ("id", "name"))
+                    self._select_existing_columns(
+                        connection,
+                        "device_groups",
+                        ("id", "name"),
+                        site_id=site_id,
+                    )
                     if needs_device_rows else []
                 )
                 plan_rows = (
@@ -311,6 +323,7 @@ class RailTransitBaseDataRepository:
                         plan_fields,
                         where="mode = ?",
                         parameters=("unified",),
+                        site_id=site_id,
                     )
                     if needs_plan_rows else []
                 )
@@ -358,6 +371,7 @@ class RailTransitBaseDataRepository:
         *,
         where: str = "",
         parameters: tuple[Any, ...] = (),
+        site_id: str | None = None,
     ) -> list[dict[str, Any]]:
         exists = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -374,9 +388,13 @@ class RailTransitBaseDataRepository:
             return []
         selected_sql = ", ".join(f'"{field}"' for field in selected)
         sql = f'SELECT {selected_sql} FROM "{table}"'
+        query_parameters = list(parameters)
+        if site_id is not None and "site_id" in columns:
+            where = f"({where}) AND site_id = ?" if where else "site_id = ?"
+            query_parameters.append(site_id)
         if where:
             sql = f"{sql} WHERE {where}"
-        return [dict(row) for row in connection.execute(sql, parameters)]
+        return [dict(row) for row in connection.execute(sql, tuple(query_parameters))]
 
     @staticmethod
     def _select_device_engineering_rows(
