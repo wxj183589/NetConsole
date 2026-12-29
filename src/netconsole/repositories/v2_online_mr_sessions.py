@@ -31,6 +31,20 @@ _TERMINAL = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED"
 _SESSION_COLUMNS = """m.online_session_id,m.launch_id,m.device_id,m.address_id,m.role,m.address,
                        m.period_seconds,m.state,m.created_at_ns,m.closed_at_ns"""
 _SESSION_SELECT = f"SELECT {_SESSION_COLUMNS} FROM mr_online_sessions AS m"
+_DISPATCHED_ROUND_SELECT = """SELECT r.online_session_id,m.launch_id,m.address,t.state,a.admitted_at_ns,a.started_at_ns,
+                                     a.task_id,a.session_id,a.operation,a.source_id,a.generation_id,
+                                     a.device_id,a.address_id,a.role
+  FROM mr_online_session_rounds AS r JOIN mr_online_sessions AS m USING(online_session_id)
+  JOIN collection_admissions AS a ON a.task_id=r.task_id AND a.session_id=r.session_id
+  JOIN tasks AS t ON t.task_id=r.task_id
+  JOIN sessions AS s ON s.session_id=r.session_id AND s.task_id=r.task_id
+ WHERE r.confirmed=0 AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED') AND a.operation='MR_MESH_LINK'
+   AND (m.device_id,m.address_id,m.role)=(a.device_id,a.address_id,a.role)
+   AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id)
+   AND ((t.state='DISPATCH_CLAIMED' AND a.started_at_ns IS NULL)
+     OR (t.state='RUNNING' AND a.started_at_ns>=a.admitted_at_ns))
+   AND a.outcome IS NULL AND a.fact_count IS NULL AND a.completed_at_ns IS NULL AND a.error_code IS NULL
+   AND a.raw_receipt_sha256 IS NULL AND a.raw_file_id IS NULL AND a.receipt_file_id IS NULL AND a.raw_locator IS NULL"""
 _GROUP_TABLE = "mr_online_cycle_members"
 _GROUP_DDL = """CREATE TABLE mr_online_cycle_members (
     launch_id TEXT NOT NULL CHECK(length(launch_id)=32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
@@ -75,6 +89,17 @@ class OnlineMrRound:
     fact_count: int | None
     raw_receipt_sha256: str | None
     completed_at_ns: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class OnlineMrDispatchedRound:
+    online_session_id: int
+    launch_id: str
+    address: str
+    task_state: str
+    admitted_at_ns: int
+    started_at_ns: int | None
+    admission: CollectionAdmission
 
 
 def _launch(launch_id: str) -> str:
@@ -448,6 +473,54 @@ def read_online_mr_pre_dispatch_recovery_candidates(site, *, current_launch_id, 
     if not site.active():
         raise PermissionError("Online MR recovery page ended with its Tasks lease")
     return tuple(rows)
+
+
+def read_online_mr_dispatched_recovery_candidates(site, *, current_launch_id, source_id, generation_id, after_task_id, limit):
+    """Find exact old Online MR rounds that started without committing a terminal result."""
+    _require_collection_domains(site, "tasks")
+    if type(after_task_id) is not int or after_task_id < 0 or type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("bounded Online MR dispatch recovery page required")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        if not _mr_online_session_schema_ready(db):
+            return ()
+        rows = db.execute(
+            _DISPATCHED_ROUND_SELECT + """ AND r.task_id>? AND m.launch_id<>? AND a.source_id=? AND a.generation_id=?
+                                          ORDER BY r.task_id LIMIT ?""",
+            (after_task_id, _launch(current_launch_id), require_id(source_id), require_id(generation_id), limit),
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("Online MR dispatch recovery page ended with its Tasks lease")
+    return tuple(OnlineMrDispatchedRound(*row[:6], CollectionAdmission(site.site_id, *row[6:])) for row in rows)
+
+
+def finish_retired_online_mr_dispatched_round(site, candidate: OnlineMrDispatchedRound, *, current_launch_id):
+    """Commit an original failed round while the caller holds exact launch and Raw proof."""
+    admission = candidate.admission
+    if _launch(candidate.launch_id) == _launch(current_launch_id):
+        raise PermissionError("Online MR dispatch recovery requires a retired launch")
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="FAILED", error_code="RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
+        observed_at_ns=max(time_ns(), candidate.started_at_ns or candidate.admitted_at_ns),
+    )
+    with _tasks_history_transaction(site) as db:
+        _require_schema(db)
+        row = db.execute(_DISPATCHED_ROUND_SELECT + " AND r.task_id=?", (admission.task_id,)).fetchone()
+        if row is None or OnlineMrDispatchedRound(*row[:6], CollectionAdmission(site.site_id, *row[6:])) != candidate:
+            raise PermissionError("Online MR dispatched round changed during recovery")
+        if db.execute(
+            """SELECT 1 FROM history_db.collection_history_index WHERE task_id=?
+               UNION ALL SELECT 1 FROM history_db.mr_mesh_link_observations WHERE session_id=? LIMIT 1""",
+            (admission.task_id, admission.session_id),
+        ).fetchone() is not None:
+            raise PermissionError("Online MR dispatched round already has conflicting History")
+        _commit_collection_finish(db, site, admission, **prepared)
+        if db.execute(
+            """UPDATE mr_online_session_rounds SET confirmed=1
+                WHERE online_session_id=? AND task_id=? AND session_id=? AND confirmed=0""",
+            (candidate.online_session_id, admission.task_id, admission.session_id),
+        ).rowcount != 1:
+            raise PermissionError("Online MR dispatched round changed before confirmation")
 
 
 def read_online_mr_terminal_recovery_candidates(site, *, current_launch_id, source_id, generation_id, after_task_id, limit):
