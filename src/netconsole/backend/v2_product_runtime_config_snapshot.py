@@ -125,8 +125,8 @@ def config_read_runtime_scope_digest(runtime, operation, target, device_kind):
 
 def capture_device_diagnostic(target, *, device_kind, session, budget, sample, stop, persist_raw):
     """Persist diagnostic and version command evidence and project verified version Facts."""
-    from netconsole.models.device import Device
-    from netconsole.services.device_command_profile_service import resolve_device_capability_commands
+    from netconsole.models.device_detail import identify_device_platform
+    from netconsole.services.device_command_profile_service import resolve_platform_command_profile
 
     if (runtime_mode() is not RuntimeMode.DESKTOP or type(target) is not IntegerConfigSnapshotTarget
             or getattr(session, "host", None) != target.address
@@ -134,15 +134,12 @@ def capture_device_diagnostic(target, *, device_kind, session, budget, sample, s
         raise PermissionError("device diagnostic requires exact Desktop Host scope")
     if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample) or not callable(persist_raw):
         raise ValueError("device diagnostic requires resource and durable Raw evidence")
-    role = {"ac": "AC", "mr": "MR", "switch": "SW"}.get(device_kind)
-    if role is None:
+    kinds, _ = _CONFIG_READ_TARGETS["DEVICE_DIAGNOSTIC"]
+    if device_kind not in kinds:
         raise PermissionError("device diagnostic requires a registered H3C switch, AC, or MR")
-    version_commands = resolve_device_capability_commands(
-        Device(device_vendor="H3C", device_type=role), "version",
-    )
-    commands = resolve_device_capability_commands(
-        Device(device_vendor="H3C", device_type=role), "diagnostic_bundle",
-    )
+    profile = resolve_platform_command_profile(identify_device_platform(vendor="H3C", device_type=device_kind))
+    version_commands = profile.commands_for("version")
+    commands = profile.commands_for("diagnostic_bundle")
     if version_commands != ("display version",) or commands != ("screen-length disable", "display diagnostic-information", "n"):
         raise PermissionError("registered diagnostic command profile differs from the V2 contract")
     outputs = []

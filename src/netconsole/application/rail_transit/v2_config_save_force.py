@@ -14,13 +14,13 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.models.device import Device
+from netconsole.models.device_detail import identify_device_platform
 from netconsole.services.device_command_profile_service import (
-    DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID, resolve_device_controlled_write_capability,
+    DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID, resolve_platform_controlled_write_capability,
 )
 
 _COMMAND = "save force"
-_ROLES = {"ac": "AC", "switch": "SW", "mr": "MR"}
+_DEVICE_KINDS = frozenset({"ac", "switch", "mr"})
 _RESULT_LIMIT = 128 * 1024
 _SAVE_FORCE_SUCCESS = re.compile(
     r"^(?:save the current configuration successfully|"
@@ -49,14 +49,12 @@ class ConfigSaveExecution:
 
 
 def resolve_config_save_force_profile(kind: str, software_version: str):
-    role = _ROLES.get(kind)
-    if role is None or type(software_version) is not str or "comware" not in software_version.casefold():
+    if kind not in _DEVICE_KINDS or type(software_version) is not str or "comware" not in software_version.casefold():
         raise PermissionError("configuration save requires exact H3C Comware software-version evidence")
-    profile = resolve_device_controlled_write_capability(
-        Device(device_vendor="H3C", device_type=role),
-        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
-        software_version=software_version,
+    facts = identify_device_platform(
+        vendor="H3C", device_type=kind, software_version=software_version,
     )
+    profile = resolve_platform_controlled_write_capability(facts, DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID)
     if profile.risk != "controlled_write" or profile.commands != (_COMMAND,):
         raise PermissionError("configuration save differs from the fixed approved device command")
     return profile
