@@ -49,7 +49,8 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
 
     def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
                 reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True,
-                record_override=None, capture_connection_record=True, name="AP-01", serial="SN-01"):
+                record_override=None, capture_connection_record=True, name="AP-01", serial="SN-01",
+                duplicate_ap_mac=False):
         session = index + 100
         observed = index * 1_000
         endpoint = reused_address_id or address_ids[role]
@@ -72,6 +73,9 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
                                         f"{name} 1 Up 149 40 27 17 0\n",
         }
+        if duplicate_ap_mac:
+            outputs["display wlan ap all"] += "Other physical AP 8 R/M WA6624X SN-08 default 1:00:00\n"
+            outputs["display wlan ap all address"] += f"Other physical AP 192.0.2.42 {mac}\n"
         if capture_connection_record:
             outputs[capture.CONNECTION_RECORD_COMMAND] = records if record_override is None else record_override
         payload = capture._raw_payload(outputs)
@@ -309,6 +313,27 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             assert response.json()["unresolved"] == []
             assert (event["event_kind"], event["ap_name"]) == ("AP_OFFLINE", "New AP name")
             assert event["raw_sha256"] == sha256(renamed_raw.read_bytes()).hexdigest()
+
+        for index, conflict_in_previous in ((23, True), (25, False)):
+            previous = publish(index, **new_capture, name="Old AP name", serial="-",
+                               duplicate_ap_mac=conflict_in_previous)
+            current = publish(index + 1, **new_capture, name="New AP name", serial="-", offline=True,
+                              duplicate_ap_mac=not conflict_in_previous)
+            stamp = (index + 1) * 1000
+            window = {"from_ns": str(stamp), "before_ns": str(stamp + 1)}
+            response = client.get(events_path, params=event_scope | window, headers=headers)
+            assert response.status_code == 200, response.text
+            previous_row, current_row = read(primary | new_scope | window | {
+                "from_ns": str(index * 1000),
+            })["observations"]
+            ambiguous_row, ambiguous_raw = ((previous_row, previous) if conflict_in_previous
+                                            else (current_row, current))
+            assert (ambiguous_row["record"], ambiguous_row["reason"]) == (None, "AP_IDENTITY_UNPROVEN")
+            verify_download(ambiguous_row, ambiguous_raw, attributed=False)
+            assert response.json()["events"] == []
+            assert response.json()["unresolved"] == [{
+                "task_id": int(current_row["task_id"]), "apid": 7, "reason": "AP_MAC_CONFLICT",
+            }]
 
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
