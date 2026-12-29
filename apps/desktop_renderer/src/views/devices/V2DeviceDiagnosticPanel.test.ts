@@ -190,6 +190,20 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.get(historySection).text()).toContain(rawOnly.task_id)
   })
 
+  it('keeps verified diagnostic History after a same-address refresh fails', async () => {
+    m.readHistory.mockResolvedValueOnce(page([rawOnly])).mockRejectedValueOnce(new Error('temporary history failure'))
+    const wrapper = open()
+    await click(wrapper, '备 · 192.0.2.42')
+    const history = wrapper.get(historySection)
+    expect(history.text()).toContain(rawOnly.task_id)
+
+    await history.get('header button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get(historySection).text()).toContain(rawOnly.task_id)
+    expect(wrapper.get(historySection).text()).toContain('temporary history failure')
+  })
+
   it.each(['address', 'site', 'launch'] as const)('rejects a stale persisted History response after %s changes', async change => {
     let finish!: (value: ReturnType<typeof page>) => void
     const firstPage = page([rawOnly])
