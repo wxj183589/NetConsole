@@ -738,6 +738,69 @@ def test_native_import_preview_atomic_create_and_duplicate_rejection(admitted):
     assert all(p.read_bytes()==raw for p,raw in before.items() if p.name!="static.sqlite3")
 
 
+def test_import_rejects_preview_after_concurrent_device_rename(admitted):
+    concurrent_rename = "Concurrent confirmed rename"
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = "/api/v2/integer/catalog/devices"
+    device_path = f"{path}/{admitted.device}"
+    import_path = f"{path}/batch-create"
+    payload = {
+        "text": ("名称\t类型\t主地址\t备用地址\n"
+                 "Batch rename\tswitch\t192.0.2.1\t\n"
+                 "Second switch\tswitch\t192.0.2.51\t\n"),
+        "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+        "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPSERT",
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        initial = client.post(import_path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert initial["errors"] == []
+        assert [row["action"] for row in initial["rows"]] == ["UPDATE", "CREATE"]
+        assert initial["rows"][0]["device_id"] == admitted.device
+        assert "_expected_name" not in initial["rows"][0]
+
+        rename = client.put(device_path, params={"site_id": "8"}, headers=headers, json={
+            "name": concurrent_rename, "kind": "switch", "org_id": str(admitted.line),
+            "expected_name": "before", "expected_kind": "switch", "expected_org_id": str(admitted.line),
+        })
+        assert rename.status_code == 200, rename.text
+        before = owner.static_receipt
+        before_databases = {file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")}
+        stale = client.post(import_path, params=scope, headers=headers, json={
+            **payload, "preview_digest": initial["preview_digest"],
+        })
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["detail"]["code"] == "DEVICE_IMPORT_REJECTED"
+        assert owner.static_receipt == before
+        assert all(file.read_bytes() == contents for file, contents in before_databases.items())
+        with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+            assert db.execute("SELECT device_id,name FROM devices").fetchall() == [(admitted.device, concurrent_rename)]
+
+        refreshed = client.post(import_path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert refreshed["errors"] == [] and refreshed["preview_digest"] != initial["preview_digest"]
+        applied = client.post(import_path, params=scope, headers=headers, json={
+            **payload, "preview_digest": refreshed["preview_digest"],
+        })
+        assert applied.status_code == 200, applied.text
+        updated, created = applied.json()["rows"]
+        assert (updated["device_id"], updated["name"]) == (admitted.device, "Batch rename")
+        assert created["device_id"] != admitted.device and created["name"] == "Second switch"
+        assert all("_expected_name" not in row for row in (updated, created))
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,name FROM devices ORDER BY device_id").fetchall() == [
+            (admitted.device, "Batch rename"), (created["device_id"], "Second switch"),
+        ]
+        assert db.execute("SELECT address_id,device_id,address FROM management_addresses WHERE device_id=?", (admitted.device,)).fetchall() == [
+            (1, admitted.device, "192.0.2.1"),
+        ]
+
+
 @pytest.mark.parametrize("changed_node", ["parent", "grandparent", "unrelated"])
 def test_import_preview_tracks_destination_ancestors_without_global_invalidation(admitted, changed_node):
     owner = admitted.owner

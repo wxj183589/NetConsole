@@ -331,6 +331,8 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
         "engineering_attributes": attributes,
         "engineering_fields_present": engineering_fields_present,
     }
+    if target is not None:
+        plan["_expected_name"] = target[1]
     if preserved:
         plan["_preserved_addresses"] = preserved
     changes = [
@@ -436,7 +438,7 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
 
 
 def _public_row(row):
-    return {key: value for key, value in row.items() if key != "_preserved_addresses"}
+    return {key: value for key, value in row.items() if key not in {"_expected_name", "_preserved_addresses"}}
 
 
 def preview_device_import(site, text, destination, match_strategy="SITE_PRIMARY_IP", write_mode="CREATE_ONLY"):
