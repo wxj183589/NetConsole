@@ -212,6 +212,153 @@ _OUTPUTS={
 }
 
 
+@pytest.mark.parametrize("variant,command_sent,status", [
+    ("supported", True, "observed"),
+    ("other_address", False, "not_captured"),
+    ("wrong_model", False, "not_captured"),
+    ("wrong_release", False, "not_captured"),
+    ("rejected", True, "rejected"),
+    ("timeout", True, "not_captured"),
+    ("failed", True, "not_captured"),
+    ("oversized", True, "not_captured"),
+    ("empty", True, "unparseable"),
+    ("malformed", True, "unparseable"),
+    ("partial", True, "partial"),
+    ("ambiguous", True, "observed"),
+])
+def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch, tmp_path, variant, command_sent, status):
+    from netmiko.exceptions import ReadTimeout
+
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
+    from netconsole.backend import v2_product_runtime_config_snapshot as diagnostic
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from test_v2_config_read_runtime_origin import _upgrade_diagnostic
+
+    f = ordinary
+    site = f.site
+    _upgrade_diagnostic(site, tmp_path / "diagnostic-backup")
+    ac = site.register_device("Fixture AC", kind="ac")
+    address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
+    diagnostic_address = "192.0.2.46" if variant == "other_address" else "192.0.2.45"
+    diagnostic_address_id = (site.register_management_address(ac, "PRIMARY", diagnostic_address)
+                             if variant == "other_address" else address)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    for module in (capture, raw, diagnostic):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    for module in (raw, diagnostic):
+        publish = module._publish_approved_empty_pair
+        monkeypatch.setattr(module, "_publish_approved_empty_pair", lambda *a, _publish=publish, **kw: _publish(
+            *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+        ))
+
+    model = "WX3820X" if variant != "wrong_model" else "WX5820X"
+    release = "1210P01" if variant != "wrong_release" else "1211P01"
+    def diagnostic_command(command, **_):
+        if command == "display version":
+            return f"H3C Comware Software, Version 9.1.070, Release {release}\nH3C {model} uptime is 1 week\n"
+        return f"{command} completed"
+
+    monkeypatch.setattr(diagnostic, "_open_direct", lambda *_a, **_kw: (
+        SimpleNamespace(host=diagnostic_address, send_command_timing=diagnostic_command), object(),
+    ))
+    monkeypatch.setattr(diagnostic, "_close_owned", lambda *_: None)
+    budget = ResourceBudget()
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
+
+    diagnostic_owner = diagnostic.ProductRuntimeConfigSnapshotCoordinator(
+        f.runtime, "DEVICE_DIAGNOSTIC", budget=budget, sample=sample,
+    )
+    token = "d" * 32
+    selected = diagnostic_owner.prepare(ac, diagnostic_address_id, token)
+    diagnostic_owner.provide(token, selected, 22, "fixture", "synthetic")
+    with open_catalog_collection_scheduler() as scheduler:
+        result = diagnostic_owner.run_scheduled(scheduler, ac, diagnostic_address_id, token, lambda: True)
+    assert result["outcome"] == "OBSERVED"
+
+    output = ("<AC>display wlan ap statistics switch-over-record\r\n"
+              "AP name     Switch-over at   Switch-over Reason  Switch-over result   Tunnel Down Reason\r\n"
+              "AP-01       01-10/15:51:27\u00a0VSRP                Operation failed     Backup AC closed the backup tunnel\r\n<AC>\r\n")
+    if variant == "rejected":
+        output = "% Unrecognized command found at '^' position."
+    elif variant == "malformed":
+        output = output.replace("01-10/15:51:27", "01-10/15:")
+    elif variant == "partial":
+        output = output.replace("\r\n<AC>", "\r\nAP-02     01-10/15:\r\n<AC>")
+    elif variant == "empty":
+        output = "<AC>display wlan ap statistics switch-over-record\r\n<AC>\r\n"
+    calls = []
+    def ac_command(command, **_):
+        calls.append(command)
+        if command == capture.SWITCH_OVER_RECORD_COMMAND:
+            if variant == "timeout":
+                raise ReadTimeout("synthetic optional timeout")
+            if variant == "failed":
+                raise OSError("synthetic optional read failure")
+            if variant == "oversized":
+                return "x" * (capture._MAX_RAW_BYTES + 1)
+            return output
+        response = _OUTPUTS[command]
+        if variant == "ambiguous" and command == "display wlan ap all address":
+            return response + "AP-01 192.0.2.142 0011-2233-4477\n"
+        return response
+
+    @contextmanager
+    def session(*_args, **_kwargs):
+        yield SimpleNamespace(host="192.0.2.45", send_command_timing=ac_command)
+        calls.append("closed")
+
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", session)
+    @contextmanager
+    def live_scope(*_args, **_kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    owner = ProductRuntimeAcResourceCoordinator(f.runtime, "AC_FIT_AP_RESOURCES", budget=budget, sample=sample)
+    dispatch = "c" * 32
+    owner.provide(dispatch, owner.prepare(ac, address, dispatch), 22, "fixture", "synthetic")
+    query = {"site_id": str(site.site_id), "requested_launch_id": f.launch}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    with product.open_v2_persistent_catalog(f.runtime.enrollment, session_token="b" * 32, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner}) as app, TestClient(app) as client:
+        path = "/api/v2/integer/catalog/ac-fit-ap-resources"
+        collected = client.post(path + "/collect", params=query | {"ac_id": str(ac), "address_id": str(address)},
+                                headers=headers | {"x-netconsole-ac-resource-request": dispatch})
+        assert collected.status_code == 200 and collected.json()["status"] == "observed", collected.text
+        assert calls == [*capture.AC_RESOURCE_CAPTURE_COMMANDS,
+                         *([capture.SWITCH_OVER_RECORD_COMMAND] if command_sent else []), "closed"]
+        outcome = collected.json()
+        proof = owner.read_collection_evidence(int(outcome["task_id"]))
+        raw_params = query | {"session_id": str(outcome["session_id"]), "receipt_sha256": outcome["raw_receipt_sha256"]}
+        original = client.get(f"/api/v2/integer/tasks/history/{outcome['task_id']}/raw", params=raw_params, headers=headers)
+        assert original.status_code == 200 and original.content == proof.payload
+        outputs = json.loads(original.content)
+        assert outputs.get(capture.SWITCH_OVER_RECORD_COMMAND) == (output if status != "not_captured" else None)
+        report_params = raw_params | {"task_id": str(outcome["task_id"])}
+        response = client.get(path + "/switch-over-report", params=report_params, headers=headers)
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert (report["status"], report["captured_address"], report["role"]) == (status, "192.0.2.45", "BACKUP")
+        assert client.get(path + "/switch-over-report", params=report_params | {"receipt_sha256": "0" * 64},
+                          headers=headers).status_code == 404
+        expected = [{"reported_ap_name": "AP-01", "ap_mac": None if variant == "ambiguous" else "001122334455",
+                     "device_time": "01-10/15:51:27", "reason": "VSRP", "result": "Operation failed",
+                     "tunnel_down_reason": "Backup AC closed the backup tunnel"}] if status in {"observed", "partial"} else []
+        assert report["records"] == expected
+        item = proof.item
+        fact = {"operation": item.operation, "device_local_id": ac, "observed_at_ns": item.observed_at_ns,
+                "items": list(capture._resource_rows(outputs, ac, item.observed_at_ns))}
+        assert _verify_native_base_return_projection(fact, original.content, site_id=site.site_id,
+            source_id=item.source_id, generation_id=item.generation_id, required=True)
+
+
 def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrolled_fit_ap,monkeypatch):
     from netmiko.exceptions import ReadTimeout
 
@@ -375,6 +522,13 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
+            report_scope = query | {"task_id": task_id, "session_id": str(proof.item.session_id),
+                                    "receipt_sha256": proof.item.raw_receipt_sha256}
+            report = client.get(path + "/switch-over-report", params=report_scope, headers=headers)
+            assert report.status_code == 200, report.text
+            assert report.json()["status"] == "not_captured"
+            assert report.json()["records"] == []
+            assert report.json()["captured_address"] == "192.0.2.45"
             from hashlib import sha256
             receipt_path=(site.directory/"raw"/proof.item.raw_locator).with_suffix(".receipt")
             original_receipt=receipt_path.read_bytes()

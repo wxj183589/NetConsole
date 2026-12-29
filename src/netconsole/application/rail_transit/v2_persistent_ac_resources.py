@@ -10,20 +10,22 @@ from hashlib import sha256
 import json
 import re
 import sqlite3
+from collections import Counter
 from threading import Event
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
-    CONNECTION_RECORD_COMMAND, H3cAcResourceSession, IntegerAcResourceCapture,
+    CONNECTION_RECORD_COMMAND, SWITCH_OVER_RECORD_COMMAND, H3cAcResourceSession, IntegerAcResourceCapture,
     capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, derive_unauthenticated_ap_report, _raw_payload, _resource_rows,
+    _COMMAND_REJECTION,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, CollectionHistoryItem
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
@@ -130,6 +132,64 @@ def _receipt(capture: IntegerAcResourceCapture, session_id: int, payload: bytes,
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
+def _supports_switch_over_report(site, capture: IntegerAcResourceCapture) -> bool:
+    """Use the exact current endpoint's closed display version diagnostic."""
+    from netconsole.application.rail_transit.v2_config_snapshot_capture import IntegerConfigSnapshotTarget
+    from netconsole.parsers.h3c.version_parser import parse_comware_version_details
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+    from netconsole.repositories.v2_persistent_device_software_version import (
+        read_device_software_version_current, read_device_software_version_history,
+    )
+    from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+
+    scope = {"device_id": capture.ac_id, "address_id": capture.address_id}
+    try:
+        target = resolve_runtime_target(site, **scope, source_id=capture.source_id, generation_id=capture.generation_id)
+        if (target.kind, target.role, target.address) != ("ac", capture.role, capture.approved_address):
+            return False
+        with site.transaction_guard():
+            current = read_device_software_version_current(site, **scope)
+            if (current["status"] != "observed" or current["software_major"] != "9"
+                    or str(current["software_release"]).upper() not in {"1210P01", "R1210P01"}
+                    or (current["source_id"], current["generation_id"], current["role"])
+                    != (capture.source_id, capture.generation_id, capture.role)):
+                return False
+            facts, _ = read_device_software_version_history(site, **scope, limit=1)
+            fields = ("device_id", "address_id", "source_id", "generation_id", "role", "observed_at_ns",
+                      "evidence", "software_version", "software_major", "software_release")
+            if not facts or any(facts[0][key] != current[key] for key in fields):
+                return False
+            fact = facts[0]
+            item, payload, _ = read_exact_persisted_task_raw_evidence(
+                site, fact["task_id"], fact["session_id"], fact["raw_receipt_sha256"],
+            )
+        if ((item.operation, item.outcome, item.device_id, item.address_id, item.source_id, item.generation_id,
+             item.role, str(item.observed_at_ns), sha256(payload).hexdigest()) != (
+                "DEVICE_DIAGNOSTIC", "OBSERVED", capture.ac_id, capture.address_id, capture.source_id,
+                capture.generation_id, capture.role, current["observed_at_ns"], current["evidence"],
+        )):
+            return False
+        document = json.loads(payload)
+        expected = IntegerConfigSnapshotTarget(capture.site_id, target.source_id, target.generation_id,
+            target.local_device_id, target.device_id, target.address_id, target.role, target.address)
+        if (document["kind"], document["schema"], document["scope"], document["observed_at_ns"]) != (
+            "device-diagnostic", 1, asdict(expected), item.observed_at_ns,
+        ):
+            return False
+        command = document["commands"][0]
+        if command["command"] != "display version" or type(command["output"]) is not str:
+            return False
+        output = command["output"]
+        headers = re.findall(r"(?im)^[ \t]*H3C\s+Comware\s+(?:Platform\s+)?Software\b[^\r\n]*", output)
+        models = re.findall(r"(?im)^[ \t]*H3C[ \t]+(\S+)[ \t]+uptime is\b", output)
+        if len(headers) != 1 or [model.upper() for model in models] != ["WX3820X"]:
+            return False
+        parsed = parse_comware_version_details(headers[0])
+        return parsed is not None and parsed["software_version"] == current["software_version"]
+    except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+        return False
+
+
 def capture_approved_ac_resources(
     slot: ApprovedAcResourceSlot, *, session: H3cAcResourceSession,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
@@ -170,6 +230,7 @@ def capture_approved_ac_resources(
         try:
             projection = capture_native_ac_fit_ap_resources(
                 slot.capture, session=session, budget=budget, sample=sample, stop=stop, persist_raw=persist,
+                switch_over_supported=_supports_switch_over_report(site, slot.capture),
             )
         except BaseException as exc:
             if witness is not None:
@@ -279,16 +340,74 @@ def verify_ac_resource_history_snapshot(
     if (indexed_identity != snapshot_identity or sha256(payload).hexdigest() != snapshot["evidence"]):
         raise ValueError("AC resource History snapshot differs from its exact Raw binding")
     verify_ac_resource_readback(site, item, payload)
+    return item, payload, _native_capture_from_receipt(item, payload, receipt)
+
+
+def _native_capture_from_receipt(item, payload: bytes, receipt: bytes) -> IntegerAcResourceCapture | None:
     if item.raw_locator != f"ac_fit_ap_resources/session-{item.session_id}/1.raw":
-        return item, payload, None
-    address = json.loads(receipt)["capture"].get("approved_address")
+        return None
+    document = json.loads(receipt)
+    scope = document.get("capture") if type(document) is dict else None
+    address = scope.get("approved_address") if type(scope) is dict else None
     if type(address) is not str or not address or len(address) > 253 or "%" in address:
-        return item, payload, None
+        return None
     capture = IntegerAcResourceCapture(item.site_id, item.source_id, item.generation_id,
                                        item.device_id, item.address_id, item.role, address)
     if receipt != _receipt(capture, item.session_id, payload, item.observed_at_ns):
-        return item, payload, None
-    return item, payload, capture
+        return None
+    return capture
+
+
+def read_ac_switch_over_report(site, task_id: int, session_id: int, receipt_sha256: str) -> tuple[dict, CollectionHistoryItem, bytes]:
+    """Project one AC-reported report with the original capture's provenance."""
+    from netconsole.core.ap_identity.normalizers import normalize_mac_key
+    from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import _unique_rows_by_name
+    from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
+    from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
+    from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+    from netconsole.parsers.h3c.ac.wlan_ap_switch_over_record_parser import parse_wlan_ap_switch_over_record
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+
+    item, payload, receipt = read_exact_persisted_task_raw_evidence(site, task_id, session_id, receipt_sha256)
+    if (item.operation, item.outcome) != ("AC_FIT_AP_RESOURCES", "OBSERVED"):
+        raise LookupError("a completed AC resource observation is required")
+    verify_ac_resource_readback(site, item, payload)
+    capture = _native_capture_from_receipt(item, payload, receipt)
+    if capture is None:
+        raise LookupError("original AC capture scope is unavailable")
+    outputs = json.loads(payload)
+    raw = outputs.get(SWITCH_OVER_RECORD_COMMAND)
+    report = {
+        "task_id": encode_id(task_id), "session_id": encode_id(session_id), "raw_receipt_sha256": receipt_sha256,
+        "ac_id": encode_id(capture.ac_id), "address_id": encode_id(capture.address_id),
+        "role": capture.role, "captured_address": capture.approved_address,
+        "observed_at_ns": str(item.observed_at_ns), "status": "not_captured", "records": [],
+    }
+    if raw is None:
+        return report, item, payload
+    if _COMMAND_REJECTION.search(raw):
+        return {**report, "status": "rejected"}, item, payload
+    records, complete = parse_wlan_ap_switch_over_record(raw)
+    if not records:
+        # The reference supplies no distinct empty-output example. A bare
+        # prompt or a header without rows cannot establish an empty report.
+        return {**report, "status": "unparseable"}, item, payload
+
+    inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
+    apids = Counter(_apid(row.get("apid")) for row in inventory)
+    inventory_by_name = _unique_rows_by_name(inventory)
+    addresses = [row for line in outputs["display wlan ap all address"].splitlines()
+                 for row in parse_wlan_ap_addresses(line).values()]
+    addresses_by_name = _unique_rows_by_name(addresses)
+    macs = Counter(normalize_mac_key(row.get("ap_mac")) for row in addresses)
+    for record in records:
+        name = record["reported_ap_name"]
+        inventory_row, address = inventory_by_name.get(name), addresses_by_name.get(name)
+        apid = _apid(inventory_row.get("apid")) if inventory_row else None
+        mac = normalize_mac_key(address.get("ap_mac")) if address else None
+        record["ap_mac"] = (mac if apid is not None and apids[apid] == 1 and mac is not None
+                            and mac != "000000000000" and not int(mac[:2], 16) & 1 and macs[mac] == 1 else None)
+    return {**report, "status": "observed" if complete else "partial", "records": records}, item, payload
 
 
 def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str, address: str) -> dict:

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
-import { apiErrorDetail } from '../../api/client'
+import { apiErrorDetail, apiRequest } from '../../api/client'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
 import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTarget, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -34,8 +34,16 @@ const configContent=ref<NativeConfigContent>(),configError=ref(''),configLoading
 let configRequest:AbortController|undefined
 function clearConfigContent(){configRequest?.abort();configRequest=undefined;configContent.value=undefined;configError.value='';configLoading.value=false}
 const acConnectionCommand = 'display wlan ap all connection-record'
+const acSwitchOverCommand = 'display wlan ap statistics switch-over-record'
 const acConnectionPreviewLimit = 8192
-const acConnectionPreview = ref<{ row: PersistedTaskRow; text?: string; truncated: boolean }>()
+interface AcSwitchOverReport {
+  site_id: string; launch_id: string; task_id: string; session_id: string; raw_receipt_sha256: string
+  ac_id: string; address_id: string; role: string; captured_address: string
+  status: 'not_captured' | 'rejected' | 'unparseable' | 'partial' | 'observed'
+  records: {reported_ap_name: string; ap_mac: string | null; device_time: string; reason: string; result: string; tunnel_down_reason: string}[]
+}
+const acConnectionPreview = ref<{ row: PersistedTaskRow; text?: string; truncated: boolean;
+  switchOver?: {text: string; truncated: boolean; report?: AcSwitchOverReport; error?: boolean} }>()
 const acConnectionLoading = ref<PersistedTaskRow>()
 const acConnectionError = ref(false)
 let acConnectionRequest: AbortController | undefined
@@ -180,8 +188,28 @@ async function openAcConnection(row: PersistedTaskRow) {
     if (!entries.length || entries.some(([command, output]) => !command || typeof output !== 'string')) {
       throw new Error('AC Raw 命令封装无效')
     }
-    const text = (outputs as Record<string, string>)[acConnectionCommand]
+    const commands = outputs as Record<string, string>
+    const text = commands[acConnectionCommand], switchOver = commands[acSwitchOverCommand]
     acConnectionPreview.value = { row, text: text?.slice(0, acConnectionPreviewLimit), truncated: (text?.length ?? 0) > acConnectionPreviewLimit }
+    if (switchOver !== undefined) {
+      acConnectionPreview.value.switchOver = {text: switchOver.slice(0, acConnectionPreviewLimit), truncated: switchOver.length > acConnectionPreviewLimit}
+      if (row.outcome === 'OBSERVED') {
+        const params = new URLSearchParams({site_id: scope.siteId, requested_launch_id: scope.launchId,
+          task_id: String(row.task_id), session_id: String(row.session_id), receipt_sha256: receipt})
+        try {
+          const report = await apiRequest<AcSwitchOverReport>('/api/v2/integer/catalog/ac-fit-ap-resources/switch-over-report?' + params,
+            {signal: request.signal, coalesce: false})
+          if (!current()) return
+          if (report.site_id !== scope.siteId || report.launch_id !== scope.launchId || report.task_id !== String(row.task_id)
+            || report.session_id !== String(row.session_id) || report.raw_receipt_sha256 !== receipt
+            || report.ac_id !== String(row.device_id) || report.address_id !== String(row.address_id) || report.role !== row.role
+            || !Array.isArray(report.records)) throw new Error('主备切换报表与所选历史任务不一致')
+          acConnectionPreview.value.switchOver.report = report
+        } catch {
+          if (current()) acConnectionPreview.value.switchOver.error = true
+        }
+      }
+    }
   } catch {
     if (current()) acConnectionError.value = true
   } finally {
@@ -282,7 +310,7 @@ onDeactivated(leave)
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
         <td v-if="!copyReadonly||closedRawReplay">
           <el-button v-if="canReadAcConnection(row)" data-testid="v2-task-ac-connection-raw" :disabled="loading||acConnectionLoading===row"
-            :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接记录回显</el-button>
+            :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接与切换回显</el-button>
           <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&row.state==='COMPLETED'&&row.quick_ping_fact_evidence==='COMMITTED_HISTORY'"><el-button v-if="!quickPingRawReceipts[String(row.session_id)]" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in quickPingRawReceipts[String(row.session_id)]||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
       </tr></tbody>
     </table>
@@ -300,6 +328,27 @@ onDeactivated(leave)
       <p v-else-if="acConnectionPreview.text === ''">此命令的原始回显为空。</p>
       <pre v-else class="ac-connection-output">{{acConnectionPreview.text}}</pre>
       <p v-if="acConnectionPreview.truncated">回显预览已截断，可保存完整 Raw。</p>
+      <template v-if="acConnectionPreview.switchOver">
+        <h4>AC 主备切换报表</h4>
+        <p v-if="acConnectionPreview.switchOver.error" role="alert">主备切换报表与历史事实无法核实。</p>
+        <template v-if="acConnectionPreview.switchOver.report">
+          <p>报告来源 {{acConnectionPreview.switchOver.report.captured_address}}</p>
+          <p v-if="acConnectionPreview.switchOver.report.status === 'partial'">部分报表行无法解析，请查看原始回显。</p>
+          <p v-else-if="acConnectionPreview.switchOver.report.status === 'rejected'">设备拒绝读取主备切换报表。</p>
+          <p v-else-if="acConnectionPreview.switchOver.report.status === 'unparseable'">设备回显中没有可核实的报表行。</p>
+          <div v-if="acConnectionPreview.switchOver.report.records.length" class="ac-connection-output">
+            <table><thead><tr><th>报告 AP 名称</th><th>核实 MAC</th><th>设备时间</th><th>原因</th><th>结果</th><th>隧道断开原因</th></tr></thead>
+              <tbody><tr v-for="(record, index) in acConnectionPreview.switchOver.report.records" :key="index">
+                <td>{{record.reported_ap_name}}</td><td>{{record.ap_mac ?? '未核实'}}</td><td>{{record.device_time}}</td>
+                <td>{{record.reason}}</td><td>{{record.result}}</td><td>{{record.tunnel_down_reason}}</td>
+              </tr></tbody></table>
+          </div>
+        </template>
+        <details><summary>查看原始回显</summary><code>{{acSwitchOverCommand}}</code>
+          <pre class="ac-connection-output">{{acConnectionPreview.switchOver.text}}</pre>
+          <p v-if="acConnectionPreview.switchOver.truncated">回显预览已截断，可保存完整 Raw。</p>
+        </details>
+      </template>
     </section>
     <section v-if="configContent" data-testid="v2-task-config-detail">
       <h4>所选历史任务配置 Facts（非 Current）</h4>
