@@ -976,6 +976,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       site_id: scope.siteId, launch_id: scope.launchId, items: [row],
       next_cursor: options.after ? null : row.fit_ap_id, scanned_count: 44,
       facts_status: 'available', verified_zero_switch_observations: 0,
+      optical_threshold_dbm: null, optical_settings_version: null,
     }))
     platformMocks.hostType = 'electron'
     platformMocks.v2LocalSshConfiguration = true
@@ -996,7 +997,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
       await flushPromises()
       expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
-        query:{site_id:scope.siteId,requested_launch_id:scope.launchId,mode:'filtered',planning_state:'not_recorded'},
+        query:{site_id:scope.siteId,requested_launch_id:scope.launchId,mode:'filtered',planning_state:'not_recorded',
+          expected_optical_settings_version: 'none'},
       }))
       expect(nativeApi.getTracksideApInventorySummary.mock.lastCall?.[1]).not.toHaveProperty('planningState')
       expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()

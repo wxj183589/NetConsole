@@ -405,7 +405,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","optical_anomaly_only","query","expected_optical_settings_version"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
             anomaly_only = optical_anomaly_only == "1"
-            if expected_optical_settings_version is not None and re.fullmatch(r"[a-f0-9]{64}",expected_optical_settings_version) is None:
+            expected_version = None if expected_optical_settings_version == "none" else expected_optical_settings_version
+            if expected_version is not None and re.fullmatch(r"[a-f0-9]{64}",expected_version) is None:
                 raise HTTPException(400,"invalid expected optical Settings version",headers=_NO_STORE)
             selected=()
             if mode=="selected":
@@ -424,7 +425,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                     raise ValueError("invalid optical anomaly filter")
             except ValueError:
                 raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
-            if anomaly_only and expected_optical_settings_version is None:
+            if anomaly_only and expected_version is None:
                 raise HTTPException(400,"optical anomaly export requires the page optical Settings version",headers=_NO_STORE)
             query = query.strip() if query and query.strip() else None
             station_key=require_filters(ap_name,station,station_id)
@@ -440,7 +441,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                         PathResolver(data_root=runtime.enrollment.root),
                     )
                     if (expected_optical_settings_version is not None
-                            and expected_optical_settings_version != optical_settings_version):
+                            and expected_version != optical_settings_version):
                         raise HTTPException(409,"trackside AP optical Settings changed; refresh the business page and retry",headers=_NO_STORE)
                     with ExitStack() as held:
                         verify_optical = verify_ports = verify_lldp = None

@@ -1163,10 +1163,32 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
         assert nonfinite.status_code == 400
         assert not (root_path / "config").exists()
 
+        unconfigured = client.get(_PATH, params=params, headers=headers)
+        assert unconfigured.status_code == 200 and unconfigured.json()["optical_settings_version"] is None
+        assert unconfigured.json()["items"][0]["ap_business_optical_status"] == "unknown"
+        unconfigured_exports = (
+            params | {"mode": "selected", "selected_ids": str(ap), "expected_optical_settings_version": "none"},
+            params | {"mode": "filtered", "ap_name": "unplanned", "expected_optical_settings_version": "none"},
+        )
+        for export_query in unconfigured_exports:
+            exported = client.get(_PATH + "/export", params=export_query, headers=headers)
+            assert exported.status_code == 200, exported.text
+            loaded = load_workbook(BytesIO(exported.content))
+            try:
+                assert loaded["观测证据"].cell(2, 12).value == "unknown"
+                assert dict(loaded["证据范围"].values)["Optical settings version"] is None
+            finally:
+                loaded.close()
+        invalid_anomaly_query = unconfigured_exports[1] | {"optical_anomaly_only": "1"}
+        assert client.get(_PATH + "/export", params=invalid_anomaly_query, headers=headers).status_code == 400
+
         first_body = {"threshold_dbm": -7.5, "expected_version": None}
         first = client.put(settings_endpoint, params=params, headers=headers, json=first_body)
         assert first.status_code == 200, first.text
         first_version = first.json()["version"]
+        for export_query in unconfigured_exports:
+            conflict = client.get(_PATH + "/export", params=export_query, headers=headers)
+            assert conflict.status_code == 409 and conflict.headers["cache-control"] == "no-store"
         stale_write = client.put(settings_endpoint, params=params, headers=headers, json=first_body)
         assert stale_write.status_code == 409
         page = client.get(_PATH, params=params, headers=headers)
@@ -1203,8 +1225,8 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
             loaded.close()
         searched_workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "query": "ge1/0/1"}, headers=headers)
         assert searched_workbook.status_code == 200
-    assert len(calls) == 4 and all(call == calls[0] for call in calls)
-    assert len(optical_calls) == 4 and all(call == optical_calls[0] for call in optical_calls)
+    assert len(calls) == 7 and all(call == calls[0] for call in calls)
+    assert len(optical_calls) == 7 and all(call == optical_calls[0] for call in optical_calls)
     assert not active_verifiers
 
 
