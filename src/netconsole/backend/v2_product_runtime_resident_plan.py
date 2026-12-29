@@ -62,11 +62,15 @@ class ResidentPlanIntent:
 
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None) -> bool:
+    if plan.get(SWITCH_PLAN_FIELD):
+        return action == "ACTIVE" and not any(plan.get(field) for field in (
+            "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, "syslog_enabled",
+        ))
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
-    return not plan.get(SWITCH_PLAN_FIELD) and (action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
+    return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
         _is_periodic_probe_plan(plan) or _is_mixed_syslog_probe_plan(plan)
         or (mr_cycle is not None and not plan["syslog_enabled"])
-    ))
+    )
 
 
 def _is_mixed_syslog_probe_plan(plan: dict) -> bool:
@@ -199,6 +203,8 @@ def _verify_transitions(records: list[dict]) -> None:
             if (previous is None or not _recoverable_prior(previous["action"], previous["plan"], previous_binding)
                     or not _same_intent(previous, record) or previous["launch_id"] == record["launch_id"]):
                 raise PermissionError("resident plan recovery claim lacks a recoverable prior owner")
+            if _SWITCH_CYCLE_ID in record and record[_SWITCH_CYCLE_ID] == previous.get(_SWITCH_CYCLE_ID):
+                raise PermissionError("resident switch recovery requires a new switch cycle")
             if binding is not None or previous_binding is not None:
                 if (binding is None or previous_binding is None or binding["targets"] != previous_binding["targets"]
                         or binding["cycle_id"] == previous_binding["cycle_id"]):
@@ -246,6 +252,28 @@ def _require_retired_close(runtime, control, held, launch_id):
     )
 
 
+def _require_resident_switch_recovery(runtime, site, control, held, owner):
+    from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_completed
+
+    if (not owner["plan"].get(SWITCH_PLAN_FIELD) or owner["launch_id"] == runtime.launch_id
+            or not _recoverable_prior(owner["action"], owner["plan"])):
+        raise PermissionError("resident switch recovery requires a recoverable retired owner")
+    _require_retired_close(runtime, control, held, owner["launch_id"])
+    require_resident_switch_completed(runtime, site, owner)
+
+
+def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
+    """Check the prior cycle before reserving a successor. The claim checks it again."""
+    with (runtime.hold_site() as (site, _, __), site.transaction_guard(),
+          _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
+        if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
+            raise PermissionError("resident plan CONTROL identity changed")
+        records = _read_history(runtime, control, held=held)
+        if not records or sha256(_canonical(records[-1])).hexdigest() != prior.record_sha256:
+            raise PermissionError("resident plan event changed before recovery")
+        _require_resident_switch_recovery(runtime, site, control, held, records[-1])
+
+
 def _require_resident_terminal(runtime, site, control, held, owner):
     retired = owner["launch_id"] != runtime.launch_id
     if retired:
@@ -288,9 +316,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     if (mr_targets is not None) != (starting and bool(plan["mr_mesh_link"])):
         raise ValueError("resident MR admission requires frozen native endpoints")
     has_switches = bool(plan.get(SWITCH_PLAN_FIELD))
-    if has_switches and action == "RECOVERY_CLAIM":
-        raise PermissionError("resident switch cycle cannot be recovered in a new launch")
-    if ((switch_cycle_id is not None) != (has_switches and action == "START_PENDING")
+    if ((switch_cycle_id is not None) != (has_switches and starting)
             or switch_cycle_id is not None and (type(switch_cycle_id) is not str or _HEX32.fullmatch(switch_cycle_id) is None)):
         raise ValueError("resident plan requires an exact native switch cycle binding")
     if has_switches and action != "START_PENDING" and prior is None:
@@ -307,13 +333,15 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if prior is not None and (latest is None or sha256(_canonical(latest)).hexdigest() != prior.record_sha256):
             raise PermissionError("resident plan event changed before transition")
         binding = latest.get(_MR_CYCLE) if latest is not None and not starting else None
-        if has_switches and action != "START_PENDING":
+        if has_switches and not starting:
             switch_cycle_id = latest.get(_SWITCH_CYCLE_ID) if latest is not None else None
         if mr_targets is not None:
             binding = {"cycle_id": token_hex(16), "targets": mr_targets}
             _validate_mr_cycle(binding, plan)
         if action == "RECOVERY_CLAIM" and latest is not None:
-            if latest["action"] == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(latest["plan"]):
+            if has_switches:
+                _require_resident_switch_recovery(runtime, site, control, held, latest)
+            elif latest["action"] == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(latest["plan"]):
                 # The interrupted launch could already own an active Syslog writer.
                 _require_retired_close(runtime, control, held, latest["launch_id"])
             elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link"):
@@ -372,7 +400,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if switch_cycle_id is not None:
             event[_SWITCH_CYCLE_ID] = switch_cycle_id
         _verify_transitions([*records, event])
-        if has_switches and action in {"START_PENDING", "ACTIVE"}:
+        if has_switches and (starting or action == "ACTIVE"):
             from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_unstarted
 
             require_resident_switch_unstarted(site, event)

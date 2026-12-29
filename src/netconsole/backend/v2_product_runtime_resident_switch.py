@@ -42,6 +42,24 @@ def require_resident_switch_unstarted(site, owner):
             raise PermissionError("resident switch endpoint changed before activation")
 
 
+def require_resident_switch_completed(runtime, site, owner):
+    """Read the last complete observed round of the exact sealed predecessor."""
+    origin = _require_switch_cycle(site, owner)
+    if origin.closed_at_ns is None or not (origin.rounds_started == origin.rounds_completed > 0):
+        raise PermissionError("resident switch recovery requires a sealed cycle with a complete last round")
+    try:
+        members = read_ground_switch_round_evidence(
+            runtime, launch_id=origin.launch_id, cycle_id=origin.cycle_id, round_number=origin.rounds_completed,
+        )
+    except (LookupError, TypeError) as exc:
+        raise PermissionError("resident switch recovery lacks original round evidence") from exc
+    if len(members) != len(origin.targets) or any(
+        not isinstance(evidence, ParentChildEvidence) or evidence.outcome != "OBSERVED"
+        or evidence.raw_receipt_sha256 is None for _, evidence in members
+    ):
+        raise PermissionError("resident switch recovery lacks a complete round of original observations")
+
+
 def require_resident_switch_terminal(runtime, site, root, held, owner):
     """Require an exact sealed cycle and terminal evidence for dispatched members of its last round."""
     origin = _require_switch_cycle(site, owner)

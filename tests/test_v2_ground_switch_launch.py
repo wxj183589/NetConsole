@@ -85,10 +85,11 @@ def switch_runtime(ordinary, monkeypatch):  # noqa: F811
 
     class Credentials:
         def __init__(self, runtime):
-            assert runtime is f.runtime
+            assert runtime.enrollment == f.runtime.enrollment
+            self.runtime = runtime
 
         def status(self, selected_device, selected_address):
-            target = f.runtime.preview_target(selected_device, selected_address)
+            target = self.runtime.preview_target(selected_device, selected_address)
             return {"configured": guard.credential_ready, "unreadable": False, "role": target.role,
                     "address": target.address, "scope_key": str(selected_address)}
 
