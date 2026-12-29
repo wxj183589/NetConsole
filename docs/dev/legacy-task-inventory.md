@@ -6,12 +6,12 @@
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1749 行、63 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 48 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1734 行、62 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 47 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 48 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 47 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
 
@@ -35,6 +35,8 @@ W041 继续退役 `ac_station_overview_value_save` 的 legacy 分支和 helper�
 
 W046 退役无消费者的 `ac_devices_refresh`：全仓没有 Renderer/API/IPC 调用方，正式 AC 页面使用 `ac_info_refresh` 的 V2 JobContext/AC Application Service 刷新链；旧分支、helper 和 Registry 项已删除。
 
+W047 迁移 `fit_ap_metadata_import`：`RailApEngineeringService` 已提供文件校验、AC 作用域、任务投递和暂存清理，原生 `ac_jobs.fit_ap_metadata_import` 直接调用 `FitApImportExportService.import_metadata_file()`，保留更新/跳过/错误结果。
+
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
 ## 风险与迁移优先级口径
@@ -45,7 +47,7 @@ W046 退役无消费者的 `ac_devices_refresh`：全仓没有 Renderer/API/IPC 
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 48 个 Legacy task type
+## 47 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -67,7 +69,6 @@ W046 退役无消费者的 `ac_devices_refresh`：全仓没有 Renderer/API/IPC 
 | `vehicle_mr_ap_mapping_refresh` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件与轨旁 AP 映射回填 | HIGH |
 | `vehicle_mr_event_page` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线事件历史查询 | LOW |
 | `vehicle_mr_history_query` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | 在线历史筛选查询 | LOW |
-| `fit_ap_metadata_import` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 元数据文件导入 | MEDIUM |
 | `ac_overview_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 概览领域刷新 | MEDIUM |
 | `ac_fit_ap_resources_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC/FIT-AP 资源采集和持久化 | MEDIUM |
 | `ac_fit_ap_optical_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | FIT-AP 光衰采集和状态更新 | MEDIUM |

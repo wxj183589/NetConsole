@@ -199,6 +199,16 @@ def test_ac_devices_refresh_is_replaced_by_native_ac_info_refresh() -> None:
         )
 
 
+def test_fit_ap_metadata_import_uses_native_handler_not_legacy_dispatch() -> None:
+    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+
+    assert ac_jobs.HANDLERS["fit_ap_metadata_import"] is ac_jobs.fit_ap_metadata_import
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="fit_ap_metadata_import", params={})
+        )
+
+
 def test_job_events_use_complete_common_fields() -> None:
     events = [
         progress_event("job-1", "query", 1, 2, "查询中"),

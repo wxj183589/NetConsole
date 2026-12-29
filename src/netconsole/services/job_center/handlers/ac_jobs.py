@@ -46,7 +46,6 @@ def _string_list(value: object, fallback: object = None) -> list[str]:
     return [str(item) for item in value if str(item or "").strip()]
 
 
-fit_ap_metadata_import = legacy_handler(legacy_tasks._fit_ap_metadata_import)
 omnipeek_name_table_preview = legacy_handler(legacy_tasks._omnipeek_name_table_preview)
 ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_snapshot)
 ac_station_online_history_page = legacy_handler(legacy_tasks._ac_station_online_history_page)
@@ -60,6 +59,18 @@ def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
         result["items"] = []
         result["items_omitted"] = len(items)
     return result
+
+
+def fit_ap_metadata_import(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    context.progress("fit_ap_metadata_import", 0, 1, "正在导入 FIT-AP 元数据")
+    service = FitApImportExportService(
+        AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    )
+    result = service.import_metadata_file(Path(str(context.params.get("path") or "")))
+    context.check_cancelled()
+    context.progress("fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
+    return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
 
 
 def _integer(value: object) -> int:
