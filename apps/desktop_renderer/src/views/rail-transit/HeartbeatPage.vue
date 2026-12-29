@@ -70,7 +70,7 @@ const nativeBusy = ref<'status' | 'start' | 'stop' | 'readback' | ''>('')
 const nativeMayNeedStop = ref(false)
 const nativeError = ref('')
 const nativeFacts = ref<IntegerHeartbeatFact[]>([])
-const nativeCurrent = ref<IntegerHeartbeatCurrent[]>([])
+const nativeCurrent = ref<IntegerHeartbeatCurrent>()
 const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
 const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
@@ -89,6 +89,7 @@ let nativeRawHistoryRequest: AbortController | undefined
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 let nativeStatusTimer: ReturnType<typeof setTimeout> | undefined
+let nativeCurrentTimer: ReturnType<typeof setTimeout> | undefined
 const quickPingVisible = computed(() => isFeatureVisible('ground_unattended.quick_ping') && isFeatureVisible('capability.ground_unattended.quick_ping'))
 const quickPingEnabled = computed(() => isFeatureEnabled('ground_unattended.quick_ping') && isFeatureEnabled('capability.ground_unattended.quick_ping'))
 const terminalEnabled = computed(() => isFeatureEnabled('capability.desktop_native_integration'))
@@ -123,6 +124,12 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
   ? (nativeStatus.value || nativeMayNeedStop.value ? '未确认' : '未读取') : ({
   READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '停止未确认',
 } as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
+const nativeCurrentLabel = computed(() => {
+  const current = nativeCurrent.value
+  if (current?.status === 'UNKNOWN' || current?.fresh_for_ms == null) return '未能确认当前状态'
+  if (current.fresh_for_ms === 0) return '观测已过期'
+  return current.status === 'REPLY' ? '最新收到回复' : '最新未收到回复'
+})
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && nativeStatus.value?.drained && (nativeRuntimeSelection.value
     ? nativeSelectionAllowed.value && ['READY','COMPLETED','STOPPED','FAILED'].includes(nativeStatus.value.state)
@@ -178,6 +185,17 @@ function clearNativeHistoryRows(): void {
   nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
   nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
 }
+function setNativeCurrent(row?: IntegerHeartbeatCurrent): void {
+  if (nativeCurrentTimer) clearTimeout(nativeCurrentTimer)
+  nativeCurrentTimer = undefined
+  nativeCurrent.value = row
+  if (row?.fresh_for_ms && row.fresh_for_ms > 0) {
+    nativeCurrentTimer = setTimeout(() => {
+      nativeCurrentTimer = undefined
+      nativeCurrent.value = { ...row, fresh_for_ms: 0 }
+    }, row.fresh_for_ms)
+  }
+}
 function resetNative(message = ''): void {
   nativeGeneration += 1
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
@@ -186,7 +204,7 @@ function resetNative(message = ''): void {
   nativeStatusTimer = undefined
   nativeRequest = undefined; nativeHistoryRequest = undefined
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeStatusCurrent.value = false
-  nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []; nativeCurrent.value = []
+  nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []; setNativeCurrent()
   nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryRange.value = []
 }
@@ -283,16 +301,19 @@ async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortContr
   if (nativeRuntimeSelection.value && (!target || result.readback.some(row => String(row.device_id) !== String(target.device_id)
     || String(row.address_id) !== String(target.address_id) || row.role !== target.role))) throw new Error('Heartbeat 数据与实际接纳目标不匹配')
   nativeFacts.value = result.readback
-  nativeCurrent.value = []
+  setNativeCurrent()
   if (nativeRuntimeSelection.value && result.readback.length) {
     const targets = new Map(result.readback.map(row => {
       const target = { device_id: row.device_id, address_id: row.address_id, role: row.role,
         source_id: row.source_id, generation_id: row.generation_id }
       return [[target.device_id, target.address_id, target.role, target.source_id, target.generation_id].join(':'), target]
     }))
+    const requestedAt = performance.now()
     const current = await getIntegerHeartbeatCurrent(scope, [...targets.values()], request.signal)
     if (request.signal.aborted || !isCurrentNativeScope(scope)) return
-    nativeCurrent.value = current.current
+    const row = current.current[0]
+    const elapsedMs = Math.ceil(performance.now() - requestedAt)
+    setNativeCurrent(row?.fresh_for_ms == null ? row : { ...row, fresh_for_ms: Math.max(0, row.fresh_for_ms - elapsedMs) })
   }
 }
 async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
@@ -369,7 +390,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
   const generation = nativeGeneration
   nativeBusy.value = operation; nativeError.value = ''
   if (operation === 'start' || operation === 'stop') nativeStatusCurrent.value = false
-  if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = []; nativeCurrent.value = [] }
+  if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = []; setNativeCurrent() }
   try {
     if (operation === 'readback') {
       await readNativeCompletionFacts(scope, request)
@@ -407,6 +428,7 @@ async function initializeNative(): Promise<void> {
   const generation = ++nativeGeneration
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
   clearNativeHistoryRows()
+  setNativeCurrent()
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   const request = nativeRequest = new AbortController()
@@ -653,9 +675,9 @@ const metrics = computed(() => {
       <div><span>未收到回复</span><b>{{ nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length }}</b></div>
       <div><span>最新 RTT</span><b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }}<small v-if="nativeFacts.length"> ms</small></b></div>
     </div>
-    <p v-if="nativeCurrent.length" class="native-current-summary" data-testid="heartbeat-current">
-      Current · {{ nativeCurrent[0].status === 'UNKNOWN' ? '未能确认当前状态' : nativeCurrent[0].status === 'REPLY' ? '最新收到回复' : '最新未收到回复' }}
-      <template v-if="nativeCurrent[0].status !== 'UNKNOWN'"> · {{ formatUserDateTime(nativeCurrent[0].received_at || '') }} · RTT {{ nativeCurrent[0].rtt_ms ?? '—' }} ms</template>
+    <p v-if="nativeCurrent" class="native-current-summary" data-testid="heartbeat-current">
+      Current · {{ nativeCurrentLabel }}
+      <template v-if="nativeCurrent.received_at"> · {{ formatUserDateTime(nativeCurrent.received_at) }} · RTT {{ nativeCurrent.rtt_ms ?? '—' }} ms</template>
     </p>
     <table v-if="nativeFacts.length" class="native-heartbeat-table" data-testid="mature-heartbeat-facts">
       <thead><tr><th>探测次数</th><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>

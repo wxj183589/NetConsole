@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatCurrent, getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   startIntegerHeartbeat, stopIntegerHeartbeat, type IntegerHeartbeatFact,
 } from './v2IntegerHeartbeat'
 
@@ -79,6 +79,22 @@ it('rejects invalid request scope before any HTTP call', async () => {
   await expect(startIntegerHeartbeat({ ...scope, siteId: 9007199254740992 })).rejects.toThrow('Heartbeat')
   await expect(startIntegerHeartbeat({ ...scope, launchId: 'a'.repeat(32) + '\n' })).rejects.toThrow('Heartbeat')
   expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('sends exact Current selectors as strings and preserves sample freshness and outcome', async () => {
+  const { device_id, address_id, source_id, generation_id, role } = fact
+  const target = { device_id, address_id, source_id, generation_id, role }
+  const current = { ...target, status: 'NO_REPLY', target: '192.0.2.1', run_id: fact.run_id,
+    sequence: fact.sequence, received_at: fact.received_at, probe_sequence: 0,
+    rtt_ms: null, timeout_ms: 1000, receipt_sha256: 'a'.repeat(64), fresh_for_ms: 0 }
+  const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init: RequestInit) => json({ ...binding, current: [current], count: 1 }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHeartbeatCurrent(scope, [target])).resolves.toMatchObject({ current: [current] })
+  expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1].body))).toEqual({ targets: [{
+    device_id, address_id: '4', source_id: '2', generation_id: '3', role,
+  }] })
+  fetchMock.mockResolvedValueOnce(json({ ...binding, current: [{ ...current, fresh_for_ms: -1 }], count: 1 }))
+  await expect(getIntegerHeartbeatCurrent(scope, [target])).rejects.toThrow('invalid Heartbeat Current fact')
 })
 
 const priorLaunchId = 'b'.repeat(32)

@@ -77,6 +77,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.useRealTimers(); 
 
 describe('persisted heartbeat UI', () => {
   it('starts only selected enrolled native Heartbeat target without a per-run approval', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = {model:'netconsole-v2-integer', schema_version:1, site_id:'41', launch_id:scope.launchId}
     const flags = {runtime_selection_required:true, runtime_admission:true}
@@ -92,7 +93,7 @@ describe('persisted heartbeat UI', () => {
     nativeApi.device.mockResolvedValue({...binding,device,addresses:{items:[{address_id:'5',role:'BACKUP',address:'127.0.0.2'}]}})
     nativeApi.start.mockResolvedValue(completed)
     nativeApi.readback.mockResolvedValue({...binding,run_id:'7',count:1,readback:[{...binding,run_id:'7',device_id:'4',address_id:'5',role:'BACKUP',sequence:'1',source_id:'2',generation_id:'3',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,outcome:'REPLY',rtt_ms:4,timeout_ms:1000}]})
-    nativeApi.current.mockResolvedValue({...binding,count:1,current:[{device_id:'4',address_id:'5',role:'BACKUP',source_id:'2',generation_id:'3',status:'REPLY',run_id:'7',sequence:'1',target:'127.0.0.2',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,rtt_ms:4,timeout_ms:1000,receipt_sha256:'a'.repeat(64)}]})
+    nativeApi.current.mockResolvedValue({...binding,count:1,current:[{device_id:'4',address_id:'5',role:'BACKUP',source_id:'2',generation_id:'3',status:'REPLY',run_id:'7',sequence:'1',target:'127.0.0.2',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,rtt_ms:4,timeout_ms:1000,receipt_sha256:'a'.repeat(64),fresh_for_ms:1000}]})
     const wrapper = shallowMount(HeartbeatPage, {props:props as never,global})
     try {
       await flushPromises()
@@ -108,6 +109,10 @@ describe('persisted heartbeat UI', () => {
       expect(vm.nativeFacts).toHaveLength(1)
       expect(nativeApi.current).toHaveBeenCalledOnce()
       expect(wrapper.find('[data-testid="heartbeat-current"]').text()).toContain('最新收到回复')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.find('[data-testid="heartbeat-current"]').text()).toContain('观测已过期')
+      expect(wrapper.find('[data-testid="mature-heartbeat-facts"]').text()).toContain('成功')
+      expect(nativeApi.current).toHaveBeenCalledOnce()
       expect(wrapper.text()).toContain('当前已接纳目标：备用 · 127.0.0.2')
       expect(api.heartbeat).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
