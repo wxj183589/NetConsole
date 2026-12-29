@@ -128,7 +128,7 @@ def catalog_parent(ordinary, monkeypatch):  # noqa: F811
         runtime_admission=ordinary.runtime, runtime_finite_owners=owners,
     ) as app:
         yield SimpleNamespace(
-            app=app, site=site, headers={DESKTOP_SESSION_HEADER: token},
+            app=app, site=site, ac_owner=owners["AC_FIT_AP_RESOURCES"], headers={DESKTOP_SESSION_HEADER: token},
             stop_scope={"site_id": str(site.site_id), "launch_id": ordinary.launch},
             parent_scope={"site_id": str(site.site_id), "requested_launch_id": ordinary.launch},
         )
@@ -546,6 +546,147 @@ def test_parent_reads_ac_raw_while_close_remains_unconfirmed(ordinary, monkeypat
     assert history.outcome == "FAILED"
     assert read_collection_raw_evidence(view, owner.task_id) == (history, payload, receipt)
     assert read_collection_task(view, newer.task_id).state == "ADMITTED"
+
+
+@pytest.mark.parametrize("with_raw", [False, True], ids=["before-capture", "after-capture"])
+def test_parent_keeps_live_ac_scheduler_reservation_until_close(catalog_parent, monkeypatch, with_raw):
+    from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
+    from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.backend import v2_product_ac_resources_approval as fixed
+    from netconsole.backend import v2_product_local_source as profile
+    from netconsole.backend import v2_product_runtime_admission as admission_module
+    from netconsole.backend import v2_product_ssh_credentials as ssh
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.v2_collection_resources import ResourceSample
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+    )
+    from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
+    from test_v2_product_runtime_ac_resources import _OUTPUTS
+
+    product = catalog_parent
+    coordinator = product.ac_owner
+    runtime = coordinator._admission
+    site = product.site
+    with closing(site._open("static")) as db:
+        (ac, address), = db.execute("SELECT device_id,address_id FROM management_addresses WHERE address=?", ("192.0.2.44",))
+    vault = {}
+
+    def protect(payload, entropy):
+        digest = sha256(payload + entropy).digest()
+        vault[digest, entropy] = payload
+        return digest
+
+    monkeypatch.setattr(ssh, "protect_windows_data", protect)
+    monkeypatch.setattr(ssh, "unprotect_windows_data", lambda data, entropy: vault[data, entropy])
+    monkeypatch.setattr(ssh, "_protected_profile", profile._protected_profile)
+    monkeypatch.setattr(ssh, "_write_marker_handle", lambda path, body: path.write_bytes(body))
+    ssh.ProductSshCredentialStore(runtime).save(ac, address, ssh.SshConfiguration(22, "fixture", "synthetic"))
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(coordinator, "_sample", lambda: ResourceSample(1 << 40))
+    publish = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=lambda path, body: path.write_bytes(body),
+    ))
+    close_confirmed = Event()
+    calls = []
+
+    def command_output(command, **_options):
+        calls.append(command)
+        return _OUTPUTS[command]
+
+    @contextmanager
+    def delayed_close(slot, *, credential_provider, **_options):
+        assert credential_provider(slot).slot == slot
+        if with_raw:
+            yield SimpleNamespace(host="192.0.2.44", send_command_timing=command_output)
+        raise HostFitApSshCloseUnconfirmed("synthetic close pending", close_confirmed.is_set)
+
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", delayed_close)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scheduler = coordinator.batch.scheduler
+    device_key = f"{site.site_id}:{ac}"
+    with TestClient(product.app) as client:
+        started = client.post(f"{base}/start", params=product.parent_scope,
+                              headers=product.headers | {"Idempotency-Key": "e" * 32},
+                              json={"role": "PRIMARY", "ap_name": "same name AP"})
+        assert started.status_code == 202, started.text
+        scope = product.parent_scope | {"parent_task_id": started.json()["parent_task_id"]}
+
+        def ac_item(body):
+            return next(item for item in body["items"] if item["kind"] == "AC_RESOURCES")
+
+        parked = None
+        try:
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                status = client.get(f"{base}/status", params=scope, headers=product.headers)
+                assert status.status_code == 200, status.text
+                if any(item["kind"] == "FIT_AP_OPTICAL" and item["state"] == "failed" for item in status.json()["items"]):
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("parent dispatch did not settle the dependent FIT-AP item")
+            item = ac_item(status.json())
+            task_id, session_id = int(item["task_id"]), int(item["session_id"])
+            parked = coordinator._task_owner(task_id, session_id).owner
+            with runtime.hold_site() as (native, _, __):
+                history = read_collection_history_task(native, task_id)
+                assert history is not None and (history.raw_receipt_sha256 is not None) == with_raw
+                if with_raw:
+                    _, payload, receipt = read_collection_raw_evidence(native, task_id)
+                before_current = read_fit_ap_resource_current(native, ac_id=ac, address_id=address)
+            assert history.outcome == "DRAIN_UNCONFIRMED" and history.fact_count is None
+            stale = client.post(f"{base}/stop", params=scope | {"requested_launch_id": "0" * 32}, headers=product.headers)
+            assert stale.status_code == 409
+            pending = client.post(f"{base}/stop", params=scope, headers=product.headers)
+            assert (pending.status_code, scheduler.owns_parked_device(device_key, parked),
+                    scheduler.budget_snapshot()["reserved_raw_bytes"] > 0) == (200, True, True), pending.text
+            assert not runtime.collector_guard_drained
+            item = ac_item(pending.json())
+            assert (item["state"], item["fact_count"], item["raw_receipt_sha256"]) == (
+                "drain_unconfirmed", None, history.raw_receipt_sha256,
+            )
+            assert client.post(f"{base}/stop", params=scope, headers=product.headers).json() == pending.json()
+            with pytest.raises(RuntimeError, match="prior command is not terminal"):
+                coordinator.prepare(ac, address, "f" * 32)
+
+            close_confirmed.set()
+            if with_raw:
+                path = site.directory / "raw" / history.raw_locator
+                path.write_bytes(payload + b"unexpected bytes")
+                try:
+                    blocked = client.post(f"{base}/stop", params=scope, headers=product.headers)
+                    assert blocked.status_code == 409
+                    assert scheduler.owns_parked_device(device_key, parked) and not runtime.collector_guard_drained
+                finally:
+                    path.write_bytes(payload)
+            settled = client.post(f"{base}/stop", params=scope, headers=product.headers)
+            assert settled.status_code == 200, settled.text
+            assert ac_item(settled.json()) == item | {"state": "failed", "reason_code": None}
+            assert not scheduler.owns_parked_device(device_key, parked)
+            assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0 and runtime.collector_guard_drained
+            coordinator.prepare(ac, address, "f" * 32)
+            successor = coordinator._prepared["f" * 32].owner._runtime_binding.admission
+            assert successor.task_id != task_id and successor.session_id != session_id
+            assert client.post(f"{base}/stop", params=scope, headers=product.headers).json() == settled.json()
+            with runtime.hold_site() as (native, _, __):
+                final_history = read_collection_history_task(native, task_id)
+                assert (final_history.outcome, final_history.raw_receipt_sha256) == ("FAILED", history.raw_receipt_sha256)
+                if with_raw:
+                    assert read_collection_raw_evidence(native, task_id) == (final_history, payload, receipt)
+                assert read_collection_task(native, successor.task_id).state == "ADMITTED"
+                assert read_fit_ap_resource_current(native, ac_id=ac, address_id=address) == before_current
+            assert calls == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if with_raw else [])
+        finally:
+            close_confirmed.set()
+            if parked is not None and scheduler.owns_parked_device(device_key, parked):
+                parked.recover_drain()
 
 
 def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):

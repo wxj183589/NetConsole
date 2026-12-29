@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from sqlite3 import DatabaseError
 
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     ApprovedAcResourceSlot, _current_ac_history_item, _pin_ac_resource_folder, _read_current_address,
     _receipt, _RAW_LIMIT, _RECEIPT_LIMIT,
@@ -80,14 +81,14 @@ class ParentChildUnresolved:
 class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner):
     """Actual source provenance and durable admission replace per-operation grant files."""
 
-    def __init__(self, runtime, binding, *, budget, sample, ordinary_preparation, batch_preparation):
+    def __init__(self, runtime, binding, *, budget, sample, ordinary_preparation, allow_stopped_failed_raw):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self.ordinary_preparation = ordinary_preparation
         self._cancelled_unstarted = False
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingAcResourceCredential(runtime.launch_id,binding.slot),
-                         budget=budget,sample=sample, allow_stopped_failed_raw=batch_preparation)
+                         budget=budget,sample=sample, allow_stopped_failed_raw=allow_stopped_failed_raw)
         self._last_task_id = binding.admission.task_id
 
     @property
@@ -556,7 +557,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             return RuntimeAcResourceOwner(
                 runtime, binding, budget=self._budget, sample=self._sample,
                 ordinary_preparation=parent_child is None and not batch_preparation,
-                batch_preparation=batch_preparation,
+                allow_stopped_failed_raw=batch_preparation or parent_child is not None,
             )
         except BaseException as exc:
             with runtime.hold_site() as (site,_,__):
@@ -681,6 +682,9 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         key,_=self.batch._credential_key(store,target)
         if not self.batch.lease_active():
             raise PermissionError("AC parent child credential or lease unavailable")
+        scheduler = self.batch.scheduler
+        site_id = self._admission.enrollment.site_id
+        device_key = f"{site_id}:{device_id}"
         deadline=monotonic()+_QUEUE_START_SECONDS
         def run(stop):
             if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
@@ -694,10 +698,15 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
             finally:
                 del config
-            return self.run(device_id,address_id,dispatch_id=request_id)
-        from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
-        admission,future=self.batch.scheduler.submit(catalog_collection_job_id(self.operation,self._admission.enrollment.site_id,device_id),
-            f"{self._admission.enrollment.site_id}:{device_id}",run,estimated_raw_bytes=_RAW_LIMIT,owner_token=owner)
+            try:
+                return self.run(device_id, address_id, dispatch_id=request_id)
+            except HostFitApSshCloseUnconfirmed:
+                return False  # The parent reads the exact pending drain below.
+            finally:
+                if owner._parked_guard is not None:
+                    owner.park_batch_reservation(scheduler, device_key)
+        admission,future=scheduler.submit(catalog_collection_job_id(self.operation,site_id,device_id),
+            device_key,run,estimated_raw_bytes=_RAW_LIMIT,owner_token=owner)
         if admission!=ScheduleAdmission.ACCEPTED or future is None:
             raise RuntimeError("AC parent child scheduler admission rejected")
         future.result(timeout=_QUEUE_START_SECONDS+120)
@@ -752,19 +761,29 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
 
     def _parent_child_evidence(self, owner):
         admission = owner._runtime_binding.admission
-        if owner.unattended_state == "STOPPED":
+        state = owner.unattended_state
+        if state == "STOPPED":
             return self._read_persisted_parent_child(admission.task_id, admission.session_id)
-        if owner.unattended_state == "DRAIN_UNCONFIRMED":
-            with self._admission.hold_site() as (site, _, __):
-                task = read_collection_task(site, admission.task_id)
-            if task is None or (task.session_id, task.operation, task.state, task.outcome) != (
-                admission.session_id, admission.operation, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED",
+        if state == "DRAIN_UNCONFIRMED":
+            evidence = self._read_persisted_parent_child(admission.task_id, admission.session_id)
+            if not isinstance(evidence, ParentChildEvidence) or (
+                evidence.outcome, evidence.source_id, evidence.generation_id,
+                evidence.device_id, evidence.address_id, evidence.role,
+            ) != (
+                "DRAIN_UNCONFIRMED", admission.source_id, admission.generation_id,
+                admission.device_id, admission.address_id, admission.role,
             ):
                 raise PermissionError("exact AC resource drain task unavailable")
-            return ParentChildEvidence(
-                task.task_id, task.session_id, task.operation, admission.source_id, admission.generation_id,
-                admission.device_id, admission.address_id, admission.role, "DRAIN_UNCONFIRMED", None, None, (),
-            )
+            slot = owner._runtime_binding.slot
+            if evidence.raw_receipt_sha256 is not None and tuple(ref["id"] for ref in evidence.receipt_refs) != (
+                slot.raw_file_id, slot.receipt_file_id,
+            ):
+                raise PermissionError("AC resource drain Raw differs from owner approval")
+            if owner._readback is not None and evidence.raw_receipt_sha256 != owner._readback.receipt_sha256:
+                raise PermissionError("AC resource drain receipt differs from original capture")
+            return evidence
+        if owner._readback is None and owner.shutdown_drained:
+            return self._read_persisted_parent_child(admission.task_id, admission.session_id)
         proof = owner.read_collection_evidence(owner.last_task_id)
         row = proof.item
         refs = ()
