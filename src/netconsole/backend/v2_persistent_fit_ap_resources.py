@@ -8,6 +8,7 @@ from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import fit_ap_serial_fingerprint
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
@@ -15,6 +16,7 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import (
     FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
 )
+from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_device_metadata import _record as read_device_metadata_record
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     read_fit_ap_resource_current, read_fit_ap_resource_snapshot_event_page,
@@ -84,14 +86,14 @@ def install_persistent_fit_ap_resources_route(
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime AC resource owner differs from authenticated Catalog scope")
 
-    def exact_current(ac,address):
+    def exact_current(ac,address,*,include_assignment_periods=False):
         if not site.active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         try:
             if runtime_owner is not None:
-                return runtime_owner.read_current(ac_id=ac,address_id=address)
+                return runtime_owner.read_current(ac_id=ac,address_id=address,include_assignment_periods=include_assignment_periods)
             if owner is not None and "dynamic" not in site.domains:
-                return owner.read_current(ac_id=ac,address_id=address)
+                return owner.read_current(ac_id=ac,address_id=address,include_assignment_periods=include_assignment_periods)
             return read_fit_ap_resource_current(site,ac_id=ac,address_id=address)
         except PermissionError:
             raise HTTPException(403,"operator AC resource read scope required",headers=_NO_STORE) from None
@@ -140,6 +142,7 @@ def install_persistent_fit_ap_resources_route(
                 if len(rows) != 1:
                     raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
                 ac_name, ap_name, conflicting_ap = rows[0]
+                assignment_period = read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0)
                 metadata = read_device_metadata_record(static, ap)
                 archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
                 retired_peers = static.execute(
@@ -155,7 +158,12 @@ def install_persistent_fit_ap_resources_route(
                             and fit_ap_serial_identity_key(retired_metadata.serial) == archive_serial):
                             serial_claimed_by_retired_ap = True
                             break
-            current = exact_current(ac, address)
+            current = exact_current(ac, address, include_assignment_periods=assignment_period > 0)
+            with closing(site._open("static")) as static:
+                static.execute("BEGIN").close()
+                current_ac = static.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap,)).fetchone()
+                if current_ac != (ac,) or read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0) != assignment_period:
+                    raise HTTPException(409, "FIT-AP controller assignment changed", headers=_NO_STORE)
         except HTTPException:
             raise
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
@@ -191,7 +199,15 @@ def install_persistent_fit_ap_resources_route(
                 # The immutable AC snapshot can outlive the FIT-AP using this name.
                 status, reason, resource = "unknown", "ap_serial_unconfirmed", None
             else:
-                status, reason, resource = "observed", None, matches[0]
+                captured_period = current.get("assignment_periods", {}).get(fit_ap_serial_fingerprint(reported))
+                if assignment_period and (
+                    not archive_serial or archive_serial != reported_serial or captured_period != (ap, assignment_period)
+                    or sum(fit_ap_serial_identity_key(item.get("serial_number")) == reported_serial
+                           for item in current["items"]) != 1
+                ):
+                    status, reason, resource = "unknown", "ap_assignment_unconfirmed", None
+                else:
+                    status, reason, resource = "observed", None, matches[0]
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         return {

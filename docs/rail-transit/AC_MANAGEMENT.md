@@ -7,6 +7,8 @@ BBSSID 表仅解析 RID `1`、`2`、`3`。其他 RID 行保留在已封存的命
 
 轨旁端口 PVID 候选发现只使用当前逐站规划的 VLAN 集合；最终核验在 AP 身份解析后，将实际端口 PVID 与该 AP 归属站点的规划 VLAN 比较，不通过交换机所属站点或 VLAN 反推 AP 身份。相同 VLAN 跨站点是合法情况。旧 VLAN 分组数据不参与当前候选或核验。规划和核验细节见 [轨旁 AP 逐站规划](./base-data/TRACKSIDE_AP_PLANNING.md)。
 
+FIT-AP 更换所属 AC 后，单台设备详情只显示与本次归属代次相符的本机观测。采集前后均须核对整数身份和经确认的序列号。证据不足时详情显示未知。AC 资源列表、导出和历史仍可查看原采集回显。
+
 ## 当前状态
 
 Electron AC/FIT-AP 处于 `PARTIAL / IMPLEMENTED_UNVERIFIED`。`/ac-management/fit-aps` 已不再是数据库只读页：Feature `capability.ac.refresh` 的“更新 AC 信息”“更新 FIT-AP 资源”、AP 详情“更新当前 AP 详细信息”和“获取 AP 详细信息”都会创建持久化后台任务，经共享 Python Application Service 连接所选 H3C AC、保存 raw/命令记录并更新当前局点数据库。页面也已接入两项受控 AC 写动作、FIT-AP 资源 XLSX、当前 AC 范围的 OmniPeek 名称表导出和桌面版单 AP 外部终端；受控真实 AC/FIT-AP 采集已完成小范围现场验证，但 Electron 人工验收和全量现场验收仍待完成，全部缺口完成前不得标记 `COMPLETE`。

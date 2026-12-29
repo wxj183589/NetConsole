@@ -126,7 +126,7 @@ def complete_ac_resource_envelope(outputs: object) -> bool:
         if CONNECTION_RECORD_COMMAND not in outputs:
             return False
         try:
-            read_capture_fit_ap_identities(outputs)
+            read_capture_fit_ap_identity_periods(outputs)
         except (TypeError, ValueError):
             return False
     return True
@@ -138,6 +138,11 @@ def fit_ap_serial_fingerprint(serial: object) -> str:
 
 
 def read_capture_fit_ap_identities(outputs: dict[str, str]) -> dict[str, int]:
+    return {fingerprint: identity for fingerprint, (identity, _) in read_capture_fit_ap_identity_periods(outputs).items()}
+
+
+def read_capture_fit_ap_identity_periods(outputs: dict[str, str]) -> dict[str, tuple[int, int]]:
+    """Read original ID-only evidence and the optional recorded assignment period."""
     encoded = outputs.get(FIT_AP_CAPTURE_IDENTITY)
     if encoded is None:
         return {}
@@ -145,13 +150,18 @@ def read_capture_fit_ap_identities(outputs: dict[str, str]) -> dict[str, int]:
     if (type(identities) is not dict or not identities
         or json.dumps(identities, sort_keys=True, separators=(",", ":")) != encoded):
         raise ValueError("FIT-AP capture identity evidence is not canonical")
-    for fingerprint, identity in identities.items():
+    evidence = {}
+    for fingerprint, value in identities.items():
         if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
             raise ValueError("FIT-AP capture identity fingerprint is not valid")
-        require_id(identity)
-    if len(set(identities.values())) != len(identities):
+        if type(value) is list and len(value) == 2:
+            identity, period = map(require_id, value)
+        else:
+            identity, period = require_id(value), 0
+        evidence[fingerprint] = (identity, period)
+    if len({identity for identity, _ in evidence.values()}) != len(evidence):
         raise ValueError("FIT-AP capture identities are not unique")
-    return identities
+    return evidence
 
 
 def derive_unauthenticated_ap_report(payload: bytes) -> dict:

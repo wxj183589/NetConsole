@@ -2029,6 +2029,101 @@ def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled
             assert read_collection_raw_evidence(native_site,failed_task)==retained
 
 
+def test_native_fit_ap_detail_requires_current_assignment_after_cold_reopen(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    site, original_target, _, _, other_ac, *_ = enrolled_fit_ap
+    ap = original_target.request.fit_ap_id
+    ac = original_target.request.ac_id
+    address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
+    site.register_management_address(other_ac, "PRIMARY", "192.0.2.46")
+    write_device_metadata(site, ap, vendor=None, model=None, serial="SN-01", expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish_pair = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish_pair(
+        *args, **kwargs, write_and_flush=lambda path, body: path.write_bytes(body),
+    ))
+
+    class Host:
+        host = "192.0.2.45"
+
+        def send_command_timing(self, command, **_kwargs):
+            return _OUTPUTS[command].replace("AP-01", "same name AP")
+
+    @contextmanager
+    def session(*_args, **_kwargs):
+        yield Host()
+
+    @contextmanager
+    def live_scope(*_args, **_kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", session)
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    path = "/api/v2/integer/catalog/ac-fit-ap-resources"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+
+    @contextmanager
+    def open_client(runtime):
+        owner = ProductRuntimeAcResourceCoordinator(runtime, "AC_FIT_AP_RESOURCES", budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+        params = {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id,
+                  "ac_id": str(ac), "address_id": str(address)}
+        with product.open_v2_persistent_catalog(runtime.enrollment, session_token="b" * 32,
+            launch_id=runtime.launch_id, live_static_enrollment=runtime.live_static_enrollment,
+            runtime_admission=runtime, runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner}) as app, TestClient(app) as client:
+            yield owner, client, params
+
+    def collect(owner, client, params, dispatch):
+        scope = owner.prepare(ac, address, dispatch)
+        owner.provide(dispatch, scope, 22, "fixture", "synthetic")
+        response = client.post(path + "/collect", params=params,
+            headers=headers | {"x-netconsole-ac-resource-request": dispatch})
+        assert response.status_code == 200 and response.json()["status"] == "observed", response.text
+        return int(response.json()["task_id"])
+
+    def detail(client, params):
+        response = client.get(path + "/detail", params=params | {"fit_ap_id": str(ap)}, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    with open_client(ordinary.runtime) as (owner, client, params):
+        prior_task = collect(owner, client, params, "b" * 32)
+        assert detail(client, params)["status"] == "observed"
+        prior_raw = owner.read_collection_evidence(prior_task).payload
+        fingerprint = capture.fit_ap_serial_fingerprint("SN-01")
+        assert capture.read_capture_fit_ap_identity_periods(json.loads(prior_raw))[fingerprint] == (ap, 0)
+
+    replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
+                              "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=0)
+    replace_fit_ap_controller(site, ap, "same name AP", None, ac, "same name AC", None,
+                              "192.0.2.44", "192.0.2.45", expected_ac_id=other_ac, expected_assignment_period=1)
+    runtime = ordinary.runtime
+    reopened = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "d" * 32)
+    with open_client(reopened) as (owner, client, params):
+        prior = detail(client, params)
+        assert (prior["status"], prior["reason"], prior["resource"]) == ("unknown", "ap_assignment_unconfirmed", None)
+        assert client.get(path, params=params, headers=headers).json()["items"][0]["state_raw"] == "R/M"
+        task = collect(owner, client, params, "c" * 32)
+        observed = detail(client, params)
+        assert observed["status"] == "observed" and observed["resource"]["state_raw"] == "R/M"
+        payload = owner.read_collection_evidence(task).payload
+        assert capture.read_capture_fit_ap_identity_periods(json.loads(payload))[fingerprint] == (ap, 2)
+        assert capture.read_capture_fit_ap_identities(json.loads(payload))[fingerprint] == ap
+        with reopened.hold_site() as (view, _, __):
+            assert collection_tasks.read_collection_raw_evidence(view, prior_task)[1] == prior_raw
+
+
 @pytest.mark.parametrize("exit_state", ["RUNNING", "DISPATCH_CLAIMED"])
 def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path, exit_state):
     """Hard-exit a real owner in a child, then cold-read Tasks and History.

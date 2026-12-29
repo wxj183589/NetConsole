@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
@@ -10,7 +11,9 @@ from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     _receipt, _RAW_LIMIT, _RECEIPT_LIMIT,
     read_current_ac_unauthenticated, verify_ac_resource_readback, verify_native_ac_current,
 )
-from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
+    IntegerAcResourceCapture, read_capture_fit_ap_identity_periods,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
@@ -858,7 +861,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             row.device_id, row.address_id, row.role, row.outcome, row.fact_count,
             row.raw_receipt_sha256, refs,
         )
-    def read_current(self,*,ac_id,address_id):
+    def read_current(self,*,ac_id,address_id,include_assignment_periods=False):
         from netconsole.backend.v2_product_local_source import hold_profile
         from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
         from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
@@ -890,9 +893,11 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                     if current["generation_id"]!=local.generation_id:
                         raise ValueError("AC Current local source generation differs")
                     try:
-                        verify_native_ac_current(site,root,held,current,role=target.role,address=target.address)
+                        payload=verify_native_ac_current(site,root,held,current,role=target.role,address=target.address)
                     except PermissionError as exc:
                         raise ValueError("AC Current terminal evidence is unconfirmed") from exc
+                    if include_assignment_periods:
+                        current["assignment_periods"] = read_capture_fit_ap_identity_periods(json.loads(payload))
             return current
 
     def read_unauthenticated(self, **selection):

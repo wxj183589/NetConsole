@@ -20,9 +20,11 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     AcResourceRawOnly, AcResourceRawWitness, ApprovedAcResourceSlot, H3cAcResourceSession, capture_approved_ac_resources,
-    publish_approved_ac_resources, verify_ac_resource_readback,
+    publish_approved_ac_resources, verify_ac_resource_readback, verify_native_ac_current,
 )
-from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
+    IntegerAcResourceCapture, read_capture_fit_ap_identity_periods,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
 from netconsole.backend.v2_product_finite_collection_readback import (
@@ -360,7 +362,7 @@ class ProductAcResourceOwner:
             self._lock.release()
 
 
-    def read_current(self, *, ac_id: int, address_id: int) -> dict:
+    def read_current(self, *, ac_id: int, address_id: int, include_assignment_periods: bool = False) -> dict:
         """Read only the independently approved AC after its finite writer is idle."""
         if (ac_id, address_id) != (self.request.ac_id, self.request.address_id):
             raise PermissionError("AC resource live read requires the exact Host target")
@@ -383,7 +385,13 @@ class ProductAcResourceOwner:
                     _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
                     if identity != slot.dynamic_file_id:
                         raise PermissionError("AC resource Current Dynamic differs from approval")
-                    return read_fit_ap_resource_current(site, ac_id=ac_id, address_id=address_id)
+                    current = read_fit_ap_resource_current(site, ac_id=ac_id, address_id=address_id)
+                    if include_assignment_periods and current["status"] == "observed":
+                        payload = verify_native_ac_current(
+                            site, root, held, current, role=self.request.role, address=self.request.approved_address,
+                        )
+                        current["assignment_periods"] = read_capture_fit_ap_identity_periods(json.loads(payload))
+                    return current
         finally:
             self._lock.release()
 

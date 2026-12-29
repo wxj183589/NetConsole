@@ -899,10 +899,11 @@ def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
-def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observation(enrolled_fit_ap, role):  # noqa: F811
+def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observation(enrolled_fit_ap, role, monkeypatch):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend import v2_persistent_fit_ap_resources as routes
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 
     site, approval, _, _, other_ac, *_ = enrolled_fit_ap
@@ -938,6 +939,27 @@ def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observati
         wrong_parent = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail",
                                   params=params | {"ac_id": str(other_ac)}, headers=headers)
         assert wrong_parent.status_code == 404
+
+        site.register_management_address(other_ac, "PRIMARY", "192.0.2.14")
+        def round_trip_during_read(*args, **kwargs):
+            replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None,
+                                      other_ac, "same name AC", None, "192.0.2.14", None,
+                                      expected_ac_id=approval.request.ac_id, expected_assignment_period=0)
+            replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None,
+                                      approval.request.ac_id, "same name AC", None,
+                                      "192.0.2.13" if role == "PRIMARY" else None,
+                                      "192.0.2.13" if role == "BACKUP" else None,
+                                      expected_ac_id=other_ac, expected_assignment_period=1)
+            return read_fit_ap_resource_current(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(routes, "read_fit_ap_resource_current", round_trip_during_read)
+            concurrent = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail", params=params, headers=headers)
+        assert concurrent.status_code == 409
+        reattached = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail", params=params, headers=headers)
+        assert reattached.status_code == 200
+        detail = reattached.json()
+        assert (detail["status"], detail["reason"], detail["resource"]) == ("unknown", "ap_assignment_unconfirmed", None)
 
 
 def test_native_fit_ap_detail_reports_ambiguous_observation_without_guessing(enrolled_fit_ap):  # noqa: F811

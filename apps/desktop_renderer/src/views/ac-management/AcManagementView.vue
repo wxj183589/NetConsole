@@ -2520,7 +2520,11 @@ function formatBytes(value: number): string {
             <el-alert v-if="nativeResourceDetailError" :title="nativeResourceDetailError" type="warning" :closable="false" />
             <template v-if="nativeResourceDetail">
               <p v-if="nativeAcResourceAddress">AC 地址：{{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeAcResourceAddress.address }}</p>
-              <p v-if="nativeResourceDetail.status === 'unknown'">详情未知：{{ nativeResourceDetail.reason === 'current_absent' ? '当前 AC 尚无完整资源观测' : '资源详情不可用' }}</p>
+              <p v-if="nativeResourceDetail.status === 'unknown'">
+                详情未知：<template v-if="nativeResourceDetail.reason === 'current_absent'">当前 AC 尚无完整资源观测</template>
+                <template v-else-if="nativeResourceDetail.reason === 'ap_assignment_unconfirmed'">当前归属尚无已核验的 AP 观测</template>
+                <template v-else>资源详情不可用</template>
+              </p>
               <p v-else-if="nativeResourceDetail.status === 'ambiguous'">该 AP 名称在当前 AC 的登记或采集记录中不唯一，无法显示资源详情。</p>
               <template v-else-if="nativeResourceDetail.resource">
                 <p>观测时间：{{ nativeObservationTime(nativeResourceDetail.observed_at_ns || '') }}</p>
