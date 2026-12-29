@@ -1310,11 +1310,11 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
     proof_entered,proof_release=Event(),Event()
     from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
     original_record=ProductQuickPingBatch._record_persisted
-    def delayed_record(owner,application,row):
+    def delayed_record(owner,application,row,*,retry_cancel=None):
         if row.device_id==11:
             proof_entered.set()
             assert proof_release.wait(5)
-        return original_record(owner,application,row)
+        return original_record(owner,application,row,retry_cancel=retry_cancel)
     monkeypatch.setattr(ProductQuickPingBatch,"_record_persisted",delayed_record)
     class QuickChild:
         def __init__(self,target):self.target=target
