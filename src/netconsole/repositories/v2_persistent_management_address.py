@@ -1,0 +1,97 @@
+"""Static identity and change records for an in-service management address."""
+
+from contextlib import closing
+from time import time_ns
+from typing import TYPE_CHECKING
+
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+
+if TYPE_CHECKING:
+    from netconsole.repositories.v2_integer_foundation import IntegerSite
+
+
+MANAGEMENT_ADDRESS_PERIODS_DDL = """CREATE TABLE management_address_periods (
+    address_id INTEGER PRIMARY KEY REFERENCES management_addresses(address_id),
+    opened_at_ns INTEGER CHECK(opened_at_ns > 0),
+    closed_at_ns INTEGER CHECK(closed_at_ns > 0),
+    successor_address_id INTEGER UNIQUE REFERENCES management_addresses(address_id),
+    CHECK(opened_at_ns IS NOT NULL OR closed_at_ns IS NOT NULL),
+    CHECK(closed_at_ns IS NULL OR opened_at_ns IS NULL OR closed_at_ns > opened_at_ns),
+    CHECK((closed_at_ns IS NULL) = (successor_address_id IS NULL)),
+    CHECK(successor_address_id IS NULL OR successor_address_id > address_id)
+) STRICT"""
+MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS = (
+    ("management_address_periods", ("address_id", "opened_at_ns", "closed_at_ns", "successor_address_id"), (0, 1, 2, 3)),
+)
+
+
+class ManagementAddressPeriodSchemaRequired(ValueError):
+    """First change requires the Native Catalog writer's exact Static backup."""
+
+
+def management_address_period_schema_present(db) -> bool:
+    from netconsole.repositories.v2_integer_foundation import _verify_exact_table
+
+    table = "management_address_periods"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone() is None:
+        return False
+    _verify_exact_table(db, table, MANAGEMENT_ADDRESS_PERIODS_DDL, "Static management address periods")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (table,)).fetchone():
+        raise ValueError("Static management address period schema contains unexpected indexes")
+    return True
+
+
+def change_switch_primary_address(
+    site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
+    replacement_address: str, allow_period_schema: bool = False,
+) -> int:
+    """Write the Static change under the caller's exclusive Native Catalog guard."""
+    from netconsole.repositories.v2_integer_foundation import (
+        DeviceEditConflict, _management_address, _validate_managed_device_addresses,
+    )
+
+    device_id, expected_address_id = require_id(device_id), require_id(expected_address_id)
+    old_address = _management_address(expected_address)
+    new_address = _management_address(replacement_address)
+    if old_address is None or old_address != expected_address or new_address != replacement_address:
+        raise ValueError("management address change requires canonical old and new addresses")
+    _validate_managed_device_addresses(new_address, None)
+    if old_address == new_address:
+        raise DeviceEditConflict("replacement management address must differ from the current primary")
+
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch", 0):
+            raise DeviceEditConflict("management address change requires an active switch")
+        present = management_address_period_schema_present(db)
+        addresses = "SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role='PRIMARY'"
+        if present:
+            addresses += """ AND NOT EXISTS (SELECT 1 FROM management_address_periods p
+                            WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)"""
+        if db.execute(addresses + " LIMIT 2", (device_id,)).fetchall() != [(expected_address_id, old_address)]:
+            raise DeviceEditConflict("expected exact sole active primary management address")
+        if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
+            raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
+        if not present:
+            if not allow_period_schema:
+                raise ManagementAddressPeriodSchemaRequired("first management address change requires an approved Static backup")
+            db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+        changed_at = require_id(time_ns())
+        opening = db.execute(
+            "SELECT opened_at_ns FROM management_address_periods WHERE address_id=?", (expected_address_id,),
+        ).fetchone()
+        if opening is not None and (opening[0] is None or opening[0] >= changed_at):
+            raise DeviceEditConflict("management address change time must follow the existing opening")
+        new_id = require_id(db.execute(
+            "INSERT INTO management_addresses(device_id,role,address) VALUES (?,'PRIMARY',?)", (device_id, new_address),
+        ).lastrowid)
+        db.execute(
+            """INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)
+               ON CONFLICT(address_id) DO UPDATE SET
+                   closed_at_ns=excluded.closed_at_ns, successor_address_id=excluded.successor_address_id""",
+            (expected_address_id, changed_at, new_id),
+        )
+        db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (new_id, changed_at))
+        preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
+        return new_id

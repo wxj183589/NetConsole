@@ -37,6 +37,7 @@ AC_UNATTENDED_SNAPSHOT_SCHEMA = 13
 FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA = 14
 SWITCH_UNATTENDED_SNAPSHOT_SCHEMA = 15
 FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA = 16
+MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA = 17
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -76,7 +77,11 @@ _FIT_AP_ASSIGNMENT_TABLE_FIELDS = {"fit_ap_assignment_periods": ("fit_ap_id", "a
 _FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS = {
     "fit_ap_segment_assignment_periods": ("period_id", "fit_ap_id", "segment_id", "effective_from", "effective_until"),
 }
+_MANAGEMENT_ADDRESS_PERIOD_FIELDS = {
+    "management_address_periods": ("address_id", "opened_at_ns", "closed_at_ns", "successor_address_id"),
+}
 _TABLE_ID_FIELD = {
+    "management_address_periods": "address_id",
     "fit_ap_segment_assignment_periods": "period_id",
     "fit_ap_assignment_periods": "fit_ap_id",
     "device_replacements": "old_device_id",
@@ -187,6 +192,11 @@ def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
 
 
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
+    if table == "management_address_periods":
+        return {
+            key: None if row[key] is None and key != "address_id" else _id(row[key], f"{table}.{key}")
+            for key in _MANAGEMENT_ADDRESS_PERIOD_FIELDS[table]
+        }
     if table == "device_replacements":
         return {key: _id(row[key], f"{table}.{key}") for key in _DEVICE_REPLACEMENT_TABLE_FIELDS[table]}
     if table == "unattended_plan_options":
@@ -375,6 +385,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     has_independent_extensions = schema in (
         _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
         SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
+        MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
     )
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
@@ -386,6 +397,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_UNATTENDED_SWITCH_TABLE_FIELDS)
     if schema == FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
         tables.update(_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS)
+    if schema == MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA:
+        tables.update(_MANAGEMENT_ADDRESS_PERIOD_FIELDS)
     if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
@@ -399,8 +412,10 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             extensions += (_UNATTENDED_AC_TABLE_FIELDS,)
         if schema >= SWITCH_UNATTENDED_SNAPSHOT_SCHEMA:
             extensions += (_FIT_AP_ASSIGNMENT_TABLE_FIELDS,)
-        if schema == FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
+        if schema >= FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
             extensions += (_UNATTENDED_SWITCH_TABLE_FIELDS,)
+        if schema == MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA:
+            extensions += (_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS,)
         for extension in extensions:
             present = set(extension) & records.keys()
             if present and present != set(extension):
@@ -486,6 +501,42 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     return parsed
 
 
+def _validate_management_address_periods(periods, address_rows) -> None:
+    if not periods:
+        raise ValueError("management address periods require a recorded change")
+    addresses = {row["address_id"]: (row["device_id"], row["role"]) for row in address_rows}
+    by_id = {row["address_id"]: row for row in periods}
+    pairs = set()
+    opened_ids = set()
+    successors = set()
+    closed_ids = set()
+    for row in periods:
+        address_id = row["address_id"]
+        pair = addresses.get(address_id)
+        if pair is None:
+            raise ValueError("management address period requires an existing address")
+        pairs.add(pair)
+        opened, closed, successor = row["opened_at_ns"], row["closed_at_ns"], row["successor_address_id"]
+        if opened is not None:
+            opened_ids.add(address_id)
+        if closed is None:
+            if opened is None or successor is not None:
+                raise ValueError("open management address period requires a start and no successor")
+            continue
+        if (opened is not None and opened >= closed
+                or successor is None or successor <= address_id or successor in successors
+                or addresses.get(successor) != pair or successor not in by_id
+                or by_id[successor]["opened_at_ns"] != closed):
+            raise ValueError("closed management address period requires its exact successor")
+        successors.add(successor)
+        closed_ids.add(address_id)
+    if successors != opened_ids:
+        raise ValueError("management address start requires a preceding recorded change")
+    active_pairs = [pair for address_id, pair in addresses.items() if pair in pairs and address_id not in closed_ids]
+    if set(active_pairs) != pairs or len(active_pairs) != len(pairs):
+        raise ValueError("changed management address role requires one active address")
+
+
 def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], site_id: int) -> None:
     organizations = {row["org_id"]: row for row in records["organizations"]}
     parents: dict[int, int | None] = {}
@@ -551,6 +602,9 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         if key in address_keys:
             raise ValueError("duplicate management address")
         address_keys.add(key)
+
+    if "management_address_periods" in records:
+        _validate_management_address_periods(records["management_address_periods"], records["management_addresses"])
 
     port_keys: set[tuple[object, object]] = set()
     for row in records["ports"]:
@@ -740,7 +794,14 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA)
+        or root["schema"] not in (
+            _SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA,
+            _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA,
+            _VEHICLE_ASSIGNMENT_SCHEMA, _MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA,
+            _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
+            SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
+            MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+        )
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

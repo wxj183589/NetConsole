@@ -50,8 +50,10 @@ def _projections(records):
             +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS+DEVICE_REPLACEMENT_PROJECTIONS
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
+            +foundation.MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
             +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
-              if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods", "fit_ap_segment_assignment_periods"} & records.keys() else ()))
+              if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods",
+                  "fit_ap_segment_assignment_periods", "management_address_periods"} & records.keys() else ()))
 
 
 def _row_key(table,row,columns):
@@ -65,6 +67,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
     if previous.records.get("fit_ap_segment_assignment_periods") != following.records.get("fit_ap_segment_assignment_periods"):
         raise ValueError("Static upgrade cannot change FIT-AP segment periods")
+    if previous.records.get("management_address_periods") != following.records.get("management_address_periods"):
+        raise ValueError("Static upgrade cannot change management address periods")
     previous_tables,following_tables=set(previous.records),set(following.records)
     assignment_tables={"vehicle_device_address_assignments"}
     added_tables = following_tables - previous_tables
