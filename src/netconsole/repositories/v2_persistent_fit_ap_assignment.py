@@ -61,11 +61,14 @@ def _require_assignment_targets(db, ap_id, ap_name, ap_org, ac_id, ac_name, ac_o
         raise BatchScopeChanged("selected AC identity changed or retired")
 
 
-def readback_fit_ap_controller(site,ap_id,ac_id):
+def readback_fit_ap_controller(site,ap_id,ac_id,committed_period):
     with closing(site._open("static")) as db:
-        db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
         row=db.execute("""SELECT ac.device_id,ac.name FROM fit_ap_ac f JOIN devices ac ON ac.device_id=f.ac_id
         JOIN devices ap ON ap.device_id=f.fit_ap_id
         WHERE f.fit_ap_id=? AND ac.kind='ac' AND ac.retired=0 AND ap.kind='fit_ap' AND ap.retired=0""",(ap_id,)).fetchone()
-        if row is None or row[0]!=ac_id:raise BatchScopeChanged("FIT-AP controller readback mismatch")
+        if (row is None or row[0] != ac_id
+                or read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) != committed_period):
+            raise BatchScopeChanged("FIT-AP controller readback mismatch")
     return {"device_id":encode_id(ap_id),"ac_id":encode_id(ac_id),"controller_name":row[1]}
