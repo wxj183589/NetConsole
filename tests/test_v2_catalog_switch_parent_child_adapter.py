@@ -652,6 +652,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
     payload = _HEADER + _ROW + _END
     commands = dict(zip(switch_port_protocol._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    sent_commands = []
 
     class _Host:
         def __init__(self, host, kind):
@@ -659,6 +660,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             self.kind = kind
 
         def send_command_timing(self, command, **kwargs):
+            sent_commands.append(command)
             return payload.decode() if self.kind == "SWITCH_LLDP" else commands[command]
 
     close_at = None
@@ -878,6 +880,66 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
                 assert read_collection_task(site, successor.task_id).state == "ADMITTED"
             assert adapter.cancel_parent_child(successor.task_id, successor.session_id) is True
             assert connections == before_retry
+
+            prepared = adapter.prepare_parent_child_target(
+                parent_task_id=12, child_ref=child_ref, scope=scope, identity=identity, request_id="7" * 32, admit=admit,
+            )
+            native = prepared.owner._drain_admission()
+            cancelled_at = []
+
+            def interrupt_cancelled_index(db, site, task, **terminal):
+                commit_finish(db, site, task, **terminal)
+                if task == native and terminal["outcome"] == "CANCELLED":
+                    cancelled_at.append(terminal["completed"])
+                    raise sqlite3.OperationalError("injected switch child no-Raw index rollback")
+
+            block_session = True
+            sent_before_cancel = sent_commands.copy()
+            with monkeypatch.context() as fault:
+                fault.setattr(tasks, "_commit_collection_finish", interrupt_cancelled_index)
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    pending_child = executor.submit(adapter.dispatch_parent_child, prepared)
+                    try:
+                        assert entered.wait(10)
+                        assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+                    finally:
+                        resume.set()
+                    with pytest.raises(sqlite3.OperationalError, match="switch child no-Raw index rollback"):
+                        pending_child.result(timeout=10)
+                assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+            block_session = False
+            entered.clear()
+            resume.clear()
+
+            unresolved = adapter.read_parent_child(native.task_id, native.session_id)
+            assert isinstance(unresolved, ParentChildUnresolved) and unresolved.state == "RUNNING"
+            assert adapter.cancel_parent_child(native.task_id, native.session_id + 1) is False
+            raw_path = f.site.directory / "raw" / "switch_lldp" / f"session-{native.session_id}" / "1.raw"
+            assert raw_path.read_bytes() == raw_path.with_suffix(".receipt").read_bytes() == b""
+            raw_path.write_bytes(b"unexpected fixture bytes")
+            try:
+                assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+                assert adapter.read_parent_child(native.task_id, native.session_id) == unresolved
+            finally:
+                raw_path.write_bytes(b"")
+            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+            cancelled = adapter.read_parent_child(native.task_id, native.session_id)
+            assert (cancelled.task_id, cancelled.session_id, cancelled.outcome, cancelled.fact_count,
+                    cancelled.raw_receipt_sha256, cancelled.receipt_refs) == (
+                native.task_id, native.session_id, "CANCELLED", None, None, (),
+            )
+            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+            assert adapter.read_parent_child(native.task_id, native.session_id) == cancelled
+            with f.runtime.hold_site() as (site, _, __):
+                history = read_collection_history_task(site, native.task_id)
+                status = read_collection_task(site, native.task_id)
+                assert (status.state, status.outcome, status.session_id, status.completed_at_ns) == (
+                    "CANCELLED", "CANCELLED", native.session_id, history.observed_at_ns,
+                )
+                assert cancelled_at and set(cancelled_at) == {history.observed_at_ns}
+            assert coordinator.read_current(**current_options) == current
+            assert connections == [*before_retry, native.session_id]
+            assert sent_commands == sent_before_cancel
 
         close_at = None
         if operation == "SWITCH_LLDP":

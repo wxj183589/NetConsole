@@ -283,6 +283,14 @@ class ProductSwitchLldpOwner:
                 **raw_evidence,
             )
 
+    def _record_closed_no_raw(self, grant, admission, index_ids, outcome, *, error_code, observed_at_ns):
+        with _reserve_persistent_v2_collector(
+            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+        ) as task_site:
+            finish_collection_task(
+                task_site, admission, outcome=outcome, error_code=error_code, observed_at_ns=observed_at_ns,
+            )
+
     def _confirm_committed_projection(self, grant, admission, index_ids, witness):
         # Pin owners still hold Tasks/History. A post-commit cleanup error
         # must not reclassify a durably OBSERVED capture as RAW_ONLY.
@@ -437,14 +445,10 @@ class ProductSwitchLldpOwner:
                         self._close_unconfirmed = False
                         raise
                     cancelled = isinstance(exc, InterruptedError) and self._stop.is_set()
-                    with _reserve_persistent_v2_collector(
-                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="CANCELLED" if cancelled else "FAILED",
-                            error_code="cancelled" if cancelled else type(exc).__name__,
-                            observed_at_ns=time_ns(),
-                        )
+                    self._record_closed_no_raw(
+                        grant, admission, index_ids, "CANCELLED" if cancelled else "FAILED",
+                        error_code="cancelled" if cancelled else type(exc).__name__, observed_at_ns=time_ns(),
+                    )
                     self._close_unconfirmed = False
                     raise
         finally:

@@ -12,7 +12,9 @@ from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
-from netconsole.backend.v2_product_finite_collection_readback import ExactFiniteCollectionReadback, read_exact_finite_collection
+from netconsole.backend.v2_product_finite_collection_readback import (
+    ExactFiniteCollectionReadback, pin_collection_indexes, read_exact_finite_collection,
+)
 from netconsole.backend.v2_product_runtime_ssh_drain import (
     RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations, RuntimeSwitchTargetChanged,
 )
@@ -20,9 +22,10 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCr
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task,
+    finish_collection_task, read_collection_task,
     read_collection_history, read_collection_history_task, _read_completed_raw_binding,
-    validate_collection_history_tasks_binding,
+    _require_raw_tasks_history_binding, validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
@@ -43,10 +46,29 @@ class RuntimeSwitchLldpBinding:
                 slot.receipt_file_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingLldpNoRawIndex:
+    admission: CollectionAdmission
+    index_ids: tuple[str, str]
+    outcome: str
+    error_code: str
+    observed_at_ns: int
+
+
+def _empty_raw_pair(root, site, slot, held):
+    folder = _pin_switch_lldp_folder(root, site, slot, held)
+    raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
+    return (raw_id, receipt_id) == (slot.raw_file_id, slot.receipt_file_id) and (
+        root.api.snapshot_length(raw, 1) == root.api.snapshot_length(receipt, 1) == 0
+    )
+
+
 class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner):
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._pending_no_raw_index: _PendingLldpNoRawIndex | None = None
         self._index_recovered_at: int | None = None
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
@@ -116,6 +138,48 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
                 self._exit_probe = confirm_exit_and_index
             raise
 
+    def _record_closed_no_raw(self, grant, admission, index_ids, outcome, *, error_code, observed_at_ns):
+        try:
+            super()._record_closed_no_raw(
+                grant, admission, index_ids, outcome, error_code=error_code, observed_at_ns=observed_at_ns,
+            )
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            self._pending_no_raw_index = _PendingLldpNoRawIndex(admission, index_ids, outcome, error_code, observed_at_ns)
+            raise
+
+    def _recover_closed_terminal(self):
+        pending = self._pending_no_raw_index
+        if pending is None:
+            return False
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            runtime.hold_local_source(site),
+            site.transaction_guard(),
+        ):
+            item = grant.admission
+            if (pending.admission, pending.index_ids) != (item, self._expected_index_ids()):
+                return False
+            pin_collection_indexes(root, site, held, forbidden_ids=grant.data_ids, expected=pending.index_ids)
+            if not _empty_raw_pair(root, site, grant.slot, held):
+                return False
+            expected = CollectionHistoryItem(
+                item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                item.generation_id, item.device_id, item.address_id, item.role, pending.observed_at_ns,
+                pending.outcome, None, None, None, None, None,
+            )
+            history = read_collection_history_task(site, item.task_id)
+            if history is None:
+                running = CollectionTaskStatus(item.task_id, item.session_id, item.operation, "RUNNING", None, None, None)
+                if read_collection_task(site, item.task_id) != running:
+                    return False
+                finish_collection_task(
+                    site, item, outcome=pending.outcome, error_code=pending.error_code, observed_at_ns=pending.observed_at_ns,
+                )
+                history = read_collection_history_task(site, item.task_id)
+            return history == expected and _require_raw_tasks_history_binding(site, history) == pending.error_code
+
     def _recover_close_index(self, original_grant, original_admission, witness, proof, observed_at_ns):
         runtime = self._runtime_admission
         with (
@@ -128,12 +192,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
             if grant != original_grant or item != original_admission:
                 return False
             if witness is None and proof is None:
-                folder = _pin_switch_lldp_folder(root, site, slot, held)
-                raw_handle, raw_id = _pin_raw_object(root, folder / "1.raw", held)
-                receipt_handle, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
-                if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id) or (
-                    root.api.snapshot_length(raw_handle, 1) != 0 or root.api.snapshot_length(receipt_handle, 1) != 0
-                ):
+                if not _empty_raw_pair(root, site, slot, held):
                     return False
                 raw_binding = (None, None, None, None)
             elif witness is None or proof is None:
