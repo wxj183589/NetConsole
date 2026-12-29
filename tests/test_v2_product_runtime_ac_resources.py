@@ -1876,7 +1876,8 @@ def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled
             assert read_collection_raw_evidence(native_site,failed_task)==retained
 
 
-def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
+@pytest.mark.parametrize("exit_state", ["RUNNING", "DISPATCH_CLAIMED"])
+def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path, exit_state):
     """Hard-exit a real owner in a child, then cold-read Tasks and History.
 
     The child uses the existing synthetic native-handle adapter. It proves owner
@@ -1886,7 +1887,7 @@ def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
     state_path = tmp_path / "ac-owner-hard-exit.json"
     repo = Path(__file__).resolve().parents[1]
     env = os.environ | {
-        "NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD": "1",
+        "NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD": exit_state,
         "NETCONSOLE_AC_OWNER_HARD_EXIT_STATE": str(state_path),
         "PYTHONPATH": os.pathsep.join((str(repo / "src"), str(repo / "tests"))),
     }
@@ -1899,6 +1900,26 @@ def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
     state = json.loads(state_path.read_text(encoding="utf-8"))
     view = _ReadOnlySite(Path(state["site_directory"]), int(state["site_id"]), Event())
     try:
+        if exit_state == "DISPATCH_CLAIMED":
+            from netconsole.backend.v2_persistent_ac_resources import _read_prior_batch
+
+            @contextmanager
+            def hold_prior_site():
+                yield view, None, None
+
+            task = collection_tasks.read_collection_task(view, int(state["task_id"]))
+            assert task.state == "DISPATCH_CLAIMED"
+            assert collection_tasks.read_collection_history_task(view, task.task_id) is None
+            recovered = _read_prior_batch(SimpleNamespace(hold_site=hold_prior_site), state["launch_id"], state["batch_id"])
+            assert recovered["status"] == "drain_unconfirmed"
+            row, = recovered["items"]
+            assert (row["task_id"], row["session_id"], row["raw_receipt_sha256"], row["state"]) == (
+                str(task.task_id), str(task.session_id), None, "drain_unconfirmed",
+            )
+            assert collection_tasks.read_collection_task(view, task.task_id) == task
+            assert collection_tasks.read_collection_history_task(view, task.task_id) is None
+            return
+
         @contextmanager
         def hold_site(*, exclusive=False):
             assert exclusive
@@ -2025,7 +2046,7 @@ def test_ac_owner_terminalizes_task_when_running_transition_fails(ordinary, enro
         owner.recover_dispatch()
 
 
-def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch):
+def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch, *, ordinary_origin=None):
     site, old, *_ = enrolled_fixture
     ac = old.request.ac_id
     address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
@@ -2043,31 +2064,53 @@ def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch
         sample=lambda: ResourceSample(1 << 40),
     )
     request_id = "f" * 32
+    if ordinary_origin is not None:
+        owner = coordinator._make_owner(
+            ac, address, batch_preparation=True, ordinary_origin=ordinary_origin,
+            expected_batch_endpoint=("BACKUP", "192.0.2.45"),
+        )
+        owner.pending.supply(owner.pending.scope, 22, "fixture", "synthetic", request_id)
+        return owner, request_id
     scope = coordinator.prepare(ac, address, request_id)
     coordinator.provide(request_id, scope, 22, "fixture", "synthetic")
     return coordinator._prepared[request_id].owner, request_id
 
 
 def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
-    """Child-only helper that kills a real AC ProductOwner after RUNNING."""
-    if os.environ.get("NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD") != "1":
+    """Child-only helper that exits at a committed state before native capture."""
+    from netconsole.repositories.v2_ac_resource_batch_origins import AcResourceBatchOrigin
+
+    exit_state = os.environ.get("NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD")
+    if exit_state not in {"RUNNING", "DISPATCH_CLAIMED"}:
         pytest.skip("child-process helper")
     f = ordinary
     site = f.site
-    owner, request_id = _prepare_recovery_test_owner(f, enrolled_fit_ap, monkeypatch)
+    origin = AcResourceBatchOrigin("d" * 32, 1, 1) if exit_state == "DISPATCH_CLAIMED" else None
+    owner, request_id = _prepare_recovery_test_owner(f, enrolled_fit_ap, monkeypatch, ordinary_origin=origin)
 
-    def hard_exit_after_running(*_args, **_kwargs):
+    def hard_exit(*_args, **_kwargs):
         with f.runtime.hold_site() as (native_site, _, __):
             task = collection_tasks.read_collection_task(native_site, owner.last_task_id)
-            assert task.state == "RUNNING"
+            assert task.state == exit_state
         state_path = Path(os.environ["NETCONSOLE_AC_OWNER_HARD_EXIT_STATE"])
         state_path.write_text(json.dumps({
             "site_directory": str(site.directory), "site_id": str(site.site_id),
-            "task_id": str(owner.last_task_id),
+            "task_id": str(owner.last_task_id), "launch_id": f.launch,
+            "batch_id": origin.batch_id if origin is not None else None,
         }), encoding="utf-8")
         os._exit(79)
 
-    monkeypatch.setattr(fixed, "capture_approved_ac_resources", hard_exit_after_running)
+    if exit_state == "DISPATCH_CLAIMED":
+        original_transition = fixed.transition_collection_task
+
+        def hard_exit_before_running(site, admission, *, expected, state):
+            if (expected, state) == ("DISPATCH_CLAIMED", "RUNNING"):
+                hard_exit()
+            return original_transition(site, admission, expected=expected, state=state)
+
+        monkeypatch.setattr(fixed, "transition_collection_task", hard_exit_before_running)
+    else:
+        monkeypatch.setattr(fixed, "capture_approved_ac_resources", hard_exit)
     owner.run(dispatch_id=request_id)
     pytest.fail("hard-exit hook was not reached")
 def test_ac_parent_child_cold_unstarted_cancel_remains_unresolved(ordinary, enrolled_fit_ap):  # noqa: F811
