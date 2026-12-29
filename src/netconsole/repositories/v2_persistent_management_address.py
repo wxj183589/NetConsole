@@ -50,6 +50,14 @@ def management_address_is_closed(db, address_id: int) -> bool:
     ).fetchone() is not None
 
 
+def active_management_address_filter(db) -> str:
+    """SQL predicate suffix for a management_addresses row aliased as a."""
+    if not management_address_period_schema_present(db):
+        return ""
+    return (" AND NOT EXISTS (SELECT 1 FROM management_address_periods p "
+            "WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)")
+
+
 def change_switch_primary_address(
     site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
@@ -72,16 +80,14 @@ def change_switch_primary_address(
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch", 0):
             raise DeviceEditConflict("management address change requires an active switch")
-        present = management_address_period_schema_present(db)
-        addresses = "SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role='PRIMARY'"
-        if present:
-            addresses += """ AND NOT EXISTS (SELECT 1 FROM management_address_periods p
-                            WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)"""
+        active_filter = active_management_address_filter(db)
+        addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role='PRIMARY'"
+                     + active_filter)
         if db.execute(addresses + " LIMIT 2", (device_id,)).fetchall() != [(expected_address_id, old_address)]:
             raise DeviceEditConflict("expected exact sole active primary management address")
         if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
             raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
-        if not present:
+        if not active_filter:
             if not allow_period_schema:
                 raise ManagementAddressPeriodSchemaRequired("first management address change requires an approved Static backup")
             db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)

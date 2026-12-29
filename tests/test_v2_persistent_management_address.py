@@ -18,7 +18,8 @@ from netconsole.core.v2_static_snapshot_validation import (
 )
 from netconsole.repositories import v2_persistent_management_address as addresses
 from netconsole.repositories.v2_integer_foundation import (
-    DeviceEditConflict, PersistentIntegerSite, StaticSnapshotCapacityError, initialize_integer_site_from_snapshot,
+    _SYSLOG_ADDRESS_LOOKUP_DDL, DeviceEditConflict, PersistentIntegerSite, StaticSnapshotCapacityError,
+    initialize_integer_site_from_snapshot,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, read_collection_history, read_exact_persisted_task_raw_evidence,
@@ -29,6 +30,8 @@ from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_
 from netconsole.repositories.v2_persistent_switch_ports import (
     publish_switch_port_snapshot, read_switch_port_current, read_switch_port_facts,
 )
+from netconsole.repositories.v2_persistent_syslog_facts import _map_approved_static
+from netconsole.repositories.v2_persistent_trackside_ap import _approved_addresses
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target, resolve_runtime_target
 from test_v2_runtime_metadata_write import admitted as runtime_fixture
 
@@ -285,3 +288,33 @@ def test_closed_switch_target_keeps_facts_but_drops_current_and_neighbor_mapping
             assert db.execute("SELECT address_id FROM switch_lldp_current ORDER BY address_id").fetchall() == [
                 (1,), (reporter_address,),
             ]
+
+
+def test_closed_switch_ip_is_removed_from_active_candidates_and_cannot_rebind_late_syslog(admitted):
+    device = admitted.device
+    old_ip = "192.0.2.1"
+    new_ip = "192.0.2.2"
+    old_syslog = (1, 1, 1, 1, 1, 1, old_ip, None, None, None, None, "a" * 64)
+    new_syslog = (*old_syslog[:2], 2, *old_syslog[3:6], new_ip, *old_syslog[7:])
+    with closing(admitted.site._open("static", writable=True)) as db, db:
+        db.execute(_SYSLOG_ADDRESS_LOOKUP_DDL)
+    with admitted.owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert _approved_addresses(db, {device}) == {(device, 1): old_ip}
+        mapped, roles = _map_approved_static((old_syslog,), db, reporter_sequences={1})
+        assert mapped == ((*old_syslog, device, 1, "MAPPED"),)
+        assert roles == [(1, 1, 1, device, 1, "a" * 64, "PRIMARY")]
+
+    new_id = _change(admitted)
+    with admitted.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert _approved_addresses(db, {device}) == {(device, new_id): new_ip}
+        mapped, roles = _map_approved_static((old_syslog, new_syslog), db, reporter_sequences={1, 2})
+        assert mapped == ((*old_syslog, None, None, "UNMAPPED"), (*new_syslog, device, new_id, "MAPPED"))
+        assert roles == [(1, 1, 2, device, new_id, "a" * 64, "PRIMARY")]
+
+    with admitted.owner.metadata_writer().open(runtime=admitted.owner) as session:
+        session.mutate(lambda site: site.save_device("different switch", kind="switch", org_id=admitted.line,
+                                                     primary_address=old_ip))
+    with admitted.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
+        mapped, roles = _map_approved_static((old_syslog,), db, reporter_sequences={1})
+        assert mapped == ((*old_syslog, None, None, "AMBIGUOUS"),)
+        assert roles == []
