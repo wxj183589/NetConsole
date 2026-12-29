@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
 from netconsole.adapters.h3c.h3c_interface_parser import normalize_interface
-from netconsole.adapters.trackside_switch import H3C_TRACKSIDE_COMMAND_PROFILE
+from netconsole.adapters.h3c.trackside_command_profile import H3C_TRACKSIDE_COMMAND_PROFILE
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_engine import (

@@ -9,7 +9,7 @@ import re
 from threading import Event
 from typing import Protocol
 
-from netconsole.adapters.trackside_switch import H3C_TRACKSIDE_COMMAND_PROFILE
+from netconsole.adapters.h3c.trackside_command_profile import H3C_TRACKSIDE_COMMAND_PROFILE
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )

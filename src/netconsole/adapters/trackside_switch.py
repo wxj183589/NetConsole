@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from netconsole.adapters.h3c.trackside_command_profile import (
+    H3C_PROFILE_ID,
+    H3C_TRACKSIDE_COMMAND_PROFILE,
+)
 from netconsole.core.command_observation import CommandObservation, CommandSink
 from netconsole.models.device import Device
 from netconsole.models.trackside_switch import (
@@ -49,7 +53,6 @@ from netconsole.services.netmiko_connection import (
 TRACKSIDE_COMMAND_CONTEXT = "trackside_switch_collect"
 SWITCH_VENDOR_SAMPLE_CONTEXT = "switch_vendor_sample_collect"
 ZTE_PROFILE_ID = "zte_zxr10_5960x_es_v2"
-H3C_PROFILE_ID = "h3c_comware_trackside_v1"
 _SAFE_INTERFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9./:_-]{0,79}$")
 _PROMPT_RE = re.compile(
     r"(?m)^\s*(?P<prompt>[A-Za-z0-9_.:/-]{1,128}"
@@ -110,19 +113,6 @@ ZTE_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
         "show lldp neighbor brief",
         "show lldp entry",
     ),
-)
-
-H3C_TRACKSIDE_COMMAND_PROFILE = TracksideCommandProfile(
-    profile_id=H3C_PROFILE_ID,
-    vendor="H3C",
-    platform="Comware",
-    product_family="*",
-    reference_version="",
-    device_version=("display version",),
-    interface_brief=("display interface brief",),
-    interface_detail=("display interface <interface>",),
-    optical_brief=("display transceiver diagnosis interface",),
-    lldp_global_candidates=("display lldp neighbor-information list",),
 )
 
 
