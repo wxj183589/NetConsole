@@ -5,12 +5,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog
-from netconsole.backend import v2_product_runtime_switch_ports as ports_runtime
+from netconsole.backend import v2_product_switch_cycle as switch_cycle
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_evidence
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from test_v2_ground_switch_launch import (  # noqa: F401
-    _GROUND, _TOKEN, _wait, enrolled_fit_ap, ordinary, switch_runtime,
+    _GROUND, _LLDP_OPERATION, _PORT_OPERATION, _TOKEN, _wait, enrolled_fit_ap, ordinary, switch_runtime,
 )
 
 
@@ -26,16 +25,17 @@ def test_explicit_ground_cycle_preserves_exact_round_boundary(switch_runtime, mo
                 "FROM ground_switch_cycle_origins"
             ).fetchone()
 
-    def reject_dispatch(*_args, **_kwargs):
+    rejected_operation = {"before_first_task": _PORT_OPERATION, "after_first_task": _LLDP_OPERATION}.get(interruption)
+    admit_dispatch = switch_cycle.admit_ground_switch_dispatch
+
+    def reject_dispatch(site, *, operation, **kwargs):
+        if operation != rejected_operation:
+            return admit_dispatch(site, operation=operation, **kwargs)
         assert cycle_origin()[5:8] == (1, 0, None)
         raise PermissionError("synthetic interruption before native admission")
 
-    if interruption == "before_first_task":
-        monkeypatch.setattr(ports_runtime, "admit_ground_switch_dispatch", reject_dispatch)
-    elif interruption == "after_first_task":
-        from netconsole.backend import v2_product_runtime_switch_lldp as lldp_runtime
-
-        monkeypatch.setattr(lldp_runtime, "admit_ground_switch_dispatch", reject_dispatch)
+    if rejected_operation is not None:
+        monkeypatch.setattr(switch_cycle, "admit_ground_switch_dispatch", reject_dispatch)
 
     completed = int(interruption == "none")
     expected_tasks = {"none": 2, "before_first_task": 0, "after_first_task": 1}[interruption]
@@ -79,7 +79,7 @@ def test_explicit_ground_cycle_preserves_exact_round_boundary(switch_runtime, mo
         assert (origin.site_id, origin.source_id, origin.generation_id) == (site.site_id, *sealed[2:4])
         assert (origin.rounds_started, origin.rounds_completed, origin.closed_at_ns) == (1, completed, sealed[7])
         assert read_ground_switch_cycle_origin(site, **{**scope, "launch_id": cold.launch_id}) is None
-    evidence = read_ground_switch_round_evidence(cold, **scope, round_number=1)
+    evidence = switch_cycle.read_ground_switch_round_evidence(cold, **scope, round_number=1)
     assert len(evidence) == expected_tasks
     assert all(item.outcome == "OBSERVED" for _, item in evidence)
     with closing(f.site._open("tasks")) as db:
