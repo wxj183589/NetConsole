@@ -9,8 +9,10 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+from netconsole.backend.v2_persistent_finite_batch_readback import prior_batch_member, prior_batch_status
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_fit_ap_optical_batch_origins import read_optical_batch_targets
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -23,6 +25,21 @@ def _id(value: str) -> int:
         return require_id(int(value))
     except ValueError:
         raise HTTPException(400, "invalid integer FIT-AP optical identity", headers=_NO_STORE) from None
+
+
+def _read_prior_batch(runtime, batch_launch_id, batch_id):
+    with runtime.hold_site() as (site, _, __), site.transaction_guard():
+        origins = read_optical_batch_targets(site, launch_id=batch_launch_id, batch_id=batch_id)
+        if not origins:
+            raise LookupError("ordinary optical batch not found")
+        selected_count = origins[0][0].selected_count
+        items = [
+            {"device_id": str(admission.device_id), "ac_id": str(ac_id), **prior_batch_member(site, admission, address)}
+            for _, admission, ac_id, address in origins
+        ]
+    status = prior_batch_status(items, selected_count, complete_states={"observed"})
+    return {"batch_id": batch_id, "batch_launch_id": batch_launch_id, "status": status,
+            "selected_count": selected_count, "items": items}
 
 
 def install_persistent_fit_ap_optical_route(
@@ -56,10 +73,27 @@ def install_persistent_fit_ap_optical_route(
                 raise HTTPException(409, "optical batch scope changed", headers=_NO_STORE)
 
         @app.get("/api/v2/integer/catalog/fit-ap-optical/batch/status")
-        def optical_batch_status(request: Request,response: Response,site_id: str,requested_launch_id: str,summary: str | None = None):
-            batch_scope(request,response,site_id,requested_launch_id)
+        def optical_batch_status(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                 summary: str | None = None, batch_launch_id: str | None = None,
+                                 batch_id: str | None = None):
+            batch_scope(request, response, site_id, requested_launch_id)
+            query = sorted(key for key, _ in request.query_params.multi_items())
+            if batch_launch_id is not None or batch_id is not None:
+                if (query != ["batch_id", "batch_launch_id", "requested_launch_id", "site_id"]
+                        or re.fullmatch(r"[0-9a-f]{32}", batch_id or "") is None
+                        or re.fullmatch(r"[0-9a-f]{32}", batch_launch_id or "") is None
+                        or batch_launch_id == requested_launch_id):
+                    raise HTTPException(400, "invalid prior optical batch scope", headers=_NO_STORE)
+                try:
+                    snapshot = _read_prior_batch(runtime_owner._admission, batch_launch_id, batch_id)
+                except LookupError:
+                    raise HTTPException(404, "prior optical batch not found", headers=_NO_STORE) from None
+                except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "prior optical batch evidence unavailable", headers=_NO_STORE) from None
+                batch_scope(request, response, site_id, requested_launch_id)
+                return {"site_id": site_id, "launch_id": launch_id, **snapshot}
             expected = ["requested_launch_id","site_id"] if summary is None else ["requested_launch_id","site_id","summary"]
-            if sorted(key for key,_ in request.query_params.multi_items()) != expected or summary not in (None,"1"):
+            if query != expected or summary not in (None, "1"):
                 raise HTTPException(400,"invalid optical batch status scope",headers=_NO_STORE)
             return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot(summary=summary=="1")}
 

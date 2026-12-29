@@ -476,6 +476,20 @@ _AC_RESOURCE_BATCH_ORIGINS_DDL = """CREATE TABLE ac_resource_batch_origins (
     UNIQUE(launch_id, batch_id, position),
     UNIQUE(launch_id, batch_id, device_id)
 ) STRICT"""
+_OPTICAL_BATCH_ORIGINS_DDL = """CREATE TABLE fit_ap_optical_batch_origins (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    batch_id TEXT NOT NULL CHECK(length(batch_id) = 32 AND batch_id NOT GLOB '*[^0-9a-f]*'),
+    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND selected_count),
+    selected_count INTEGER NOT NULL CHECK(selected_count BETWEEN 1 AND 1000),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0 AND ac_id != device_id),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
+    proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*'),
+    UNIQUE(launch_id, batch_id, position),
+    UNIQUE(launch_id, batch_id, device_id)
+) STRICT"""
 # Stopped collector upgrades rebuild collection_admissions. The Ground reader
 # verifies the original admission against this origin and its stable Task and Session.
 _GROUND_SWITCH_DISPATCH_ORIGINS_DDL = """CREATE TABLE ground_switch_dispatch_origins (
@@ -658,7 +672,16 @@ def _ground_switch_dispatch_origin_schema_ready(db: sqlite3.Connection, *, creat
 
 
 def _ac_resource_batch_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
-    table = "ac_resource_batch_origins"
+    return _finite_batch_origin_schema_ready(db, "ac_resource_batch_origins", _AC_RESOURCE_BATCH_ORIGINS_DDL,
+                                             "ordinary AC batch origin", create=create)
+
+
+def _optical_batch_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    return _finite_batch_origin_schema_ready(db, "fit_ap_optical_batch_origins", _OPTICAL_BATCH_ORIGINS_DDL,
+                                             "ordinary optical batch origin", create=create)
+
+
+def _finite_batch_origin_schema_ready(db, table, ddl, description, *, create):
     objects = db.execute(
         "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
         (table, table),
@@ -666,13 +689,13 @@ def _ac_resource_batch_origin_schema_ready(db: sqlite3.Connection, *, create: bo
     if not objects:
         if not create:
             return False
-        db.execute(_AC_RESOURCE_BATCH_ORIGINS_DDL)
+        db.execute(ddl)
     elif objects != [("table", table)]:
-        raise ValueError("ordinary AC batch origin schema has unexpected objects")
-    _verify_exact_table(db, table, _AC_RESOURCE_BATCH_ORIGINS_DDL, "ordinary AC batch origin")
+        raise ValueError(f"{description} schema has unexpected objects")
+    _verify_exact_table(db, table, ddl, description)
     if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN "
                   "('tasks', 'sessions', 'collection_admissions')").fetchone():
-        raise ValueError("ordinary AC batch origin requires unmodified admission writers")
+        raise ValueError(f"{description} requires unmodified admission writers")
     return True
 
 
@@ -1303,6 +1326,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
         "ac_resource_batch_origins": "SELECT 1 FROM ac_resource_batch_origins LIMIT 1",
+        "fit_ap_optical_batch_origins": "SELECT 1 FROM fit_ap_optical_batch_origins LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
