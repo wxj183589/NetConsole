@@ -8,7 +8,6 @@ from base64 import b64decode, b64encode
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
-from ipaddress import ip_address
 import json
 import re
 from sqlite3 import DatabaseError
@@ -18,8 +17,8 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.windows_dpapi import protect_windows_data, unprotect_windows_data
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
-from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 
 _MAX = 32768
 
@@ -66,16 +65,16 @@ class ProductSshCredentialStore:
         runtime = self._runtime
         receipt, location = runtime.static_receipt, runtime._selection.location
         with runtime.hold_site() as (site, _, __):
-            with site.transaction_guard():
-                detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id - 1 or None, limit=1)
-            target = detail.addresses.items[0] if detail is not None and detail.addresses.items else None
-            if (detail is None or detail.device.retired or target is None or target.address_id != address_id
-                    or target.role not in {"PRIMARY", "BACKUP"} or str(ip_address(target.address)) != target.address):
+            try:
+                target = preview_runtime_target(site, device_id, address_id)
+            except PermissionError as exc:
+                raise PermissionError("current exact SSH target unavailable") from exc
+            if target.role not in {"PRIMARY", "BACKUP"}:
                 raise PermissionError("current exact SSH target unavailable")
             scope = {
                 "kind": "netconsole-v2-local-ssh-credential", "schema": 1,
                 "site_id": str(receipt.site_id), "device_id": str(device_id), "address_id": str(address_id),
-                "device_kind": detail.device.kind, "role": target.role, "address": target.address,
+                "device_kind": target.kind, "role": target.role, "address": target.address,
                 "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
                 "static_file_id": runtime.pins.static_file_id,
                 "control_volume_id": location.volume_id, "control_file_id": location.file_id,

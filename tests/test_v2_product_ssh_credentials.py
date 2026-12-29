@@ -118,3 +118,18 @@ def test_private_command_scope_status_and_receipt_do_not_echo_secret(admitted, c
     assert current["credential"]["configured"]
     assert call("local-ssh-reset",scope_key=current["credential"]["scope_key"])["status"]=="accepted"
     assert not call("local-ssh-status")["credential"]["configured"]
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "224.0.0.1", "::", "ff02::1"])
+def test_unusable_catalog_address_cannot_store_terminal_credentials(admitted, configured_store, address):
+    with admitted.owner.metadata_writer().open(runtime=admitted.owner) as writer:
+        address_id = writer.mutate(lambda site: site.register_management_address(admitted.device, "BACKUP", address))
+    with pytest.raises(PermissionError, match="usable canonical management address"):
+        admitted.owner.preview_target(admitted.device, address_id)
+
+    config = credentials.SshConfiguration(22, "synthetic-user", "synthetic-secret")
+    with pytest.raises(PermissionError, match="SSH target"):
+        configured_store.save(admitted.device, address_id, config)
+    with pytest.raises(PermissionError, match="SSH target"):
+        configured_store.status(admitted.device, address_id)
+    assert not list(admitted.control.glob("local-ssh-credential-*.json"))
