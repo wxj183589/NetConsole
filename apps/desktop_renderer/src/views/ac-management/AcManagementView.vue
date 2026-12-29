@@ -216,13 +216,15 @@ const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
 const nativeAcResourceAddressId = ref('')
 const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => String(address.address_id) === nativeAcResourceAddressId.value))
-const nativeConnectionHistory = ref<{ target: AcFitApConnectionHistoryTarget; acName: string; apName: string }>()
+const nativeConnectionHistory = ref<{ target: AcFitApConnectionHistoryTarget; acName: string; apName?: string }>()
+const nativeConnectionHistoryMacQuery = ref('')
 watch(() => [nativeKey.value, nativeController.value?.device_id, nativeAcResourceAddress.value?.address_id,
   nativeAcResourceAddress.value?.address, nativeAcResourceAddress.value?.role], () => {
   nativeConnectionHistory.value = undefined
+  nativeConnectionHistoryMacQuery.value = ''
 })
 
-function openNativeConnectionHistory(apName: string, apMac: string) {
+function openNativeConnectionHistory(apMac: string, apName?: string) {
   const scope = nativeScope.value
   const ac = nativeController.value
   const endpoint = nativeAcResourceAddress.value
@@ -2315,6 +2317,14 @@ function formatBytes(value: number): string {
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId"
               :ac-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
+            <form v-if="nativeHistorySiteId && nativeAcResourceAddress" class="native-ac-connection-history-query"
+              data-testid="native-ac-connection-history-query"
+              @submit.prevent="openNativeConnectionHistory(nativeConnectionHistoryMacQuery)">
+              <label for="native-ac-connection-history-mac">AP MAC</label>
+              <input id="native-ac-connection-history-mac" v-model.trim="nativeConnectionHistoryMacQuery"
+                type="search" maxlength="24" placeholder="0011-2233-4455" />
+              <el-button native-type="submit" :disabled="!connectionHistoryMac(nativeConnectionHistoryMacQuery)">查询连接记录</el-button>
+            </form>
             <NativeApConnectionEvidence v-if="nativeApConnectionEvidenceTarget"
               :target="nativeApConnectionEvidenceTarget" />
           </div>
@@ -2398,7 +2408,7 @@ function formatBytes(value: number): string {
                   {{ item.name }}
                   <el-button v-if="connectionHistoryMac(item.mac) && nativeAcResourceAddress" link type="primary"
                     data-testid="native-ac-fit-ap-connection-history-open" :aria-label="item.name + ' 连接记录历史'"
-                    @click="openNativeConnectionHistory(item.name, item.mac)">连接记录历史</el-button>
+                    @click="openNativeConnectionHistory(item.mac, item.name)">连接记录历史</el-button>
                 </td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
                 <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
                 <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>
@@ -2965,7 +2975,7 @@ function formatBytes(value: number): string {
 .ac-info-summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ac-info-summary .el-button { margin-left: auto; flex: 0 0 auto; }
 .ac-info-details { margin-top: 8px; }
-.native-ac-resource-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.native-ac-resource-search, .native-ac-connection-history-query { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .summary-grid { display: grid; grid-template-columns: repeat(6, minmax(125px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .summary-grid article { padding: 15px 17px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }
 .summary-grid article.success { border-top-color: var(--nc-success); }
