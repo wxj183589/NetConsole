@@ -1,9 +1,15 @@
 from contextlib import ExitStack, closing
+from dataclasses import replace
+from hashlib import sha256
 from sqlite3 import OperationalError, connect
+from time import time_ns
 
 import pytest
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
+    ApprovedMrMeshRawSlot, canonical_mr_mesh_receipt,
+)
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_mr_mesh_approval as approvals
@@ -12,9 +18,12 @@ from netconsole.backend import v2_product_runtime_mr_mesh_recovery as recovery
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_online_mr_sessions as online
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
+from test_v2_persistent_mr_mesh_link import _RESPONSE
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
@@ -29,6 +38,15 @@ from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # 
     ("changed_address", "RUNNING", False),
     ("same_launch", "RUNNING", False),
     ("unconfirmed_drain", "DRAIN_UNCONFIRMED", False),
+    ("exact_pair", "RUNNING", True),
+    ("rollback_retry_pair", "RUNNING", True),
+    ("changed_address_pair", "RUNNING", True),
+    ("wrong_task_pair", "RUNNING", False),
+    ("damaged_payload_pair", "RUNNING", False),
+    ("pair_before_start", "RUNNING", False),
+    ("unstarted_pair", "DISPATCH_CLAIMED", False),
+    ("other_launch_pair", "RUNNING", False),
+    ("committed_pair_missing_facts", "COMPLETED", False),
 ])
 def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     monkeypatch, tmp_path, enrolled, proof, task_state, settles,
@@ -51,8 +69,11 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
         admitted = online.admit_online_mr_round(site, session, launch_id=prior.launch_id, **source)
         ordinary = tasks.admit_collection_task(site, operation="MR_MESH_LINK", session_id=None,
                                                device_id=11, address_id=21, role=target.role, **source)
+        raw_files = {}
         for item in (admitted, ordinary):
-            runtime.provision_finite_raw(root, site, held, operation_directory="mr_mesh_link", session_id=item.session_id)
+            raw_files[item.task_id] = runtime.provision_finite_raw(
+                root, site, held, operation_directory="mr_mesh_link", session_id=item.session_id,
+            )
             tasks.transition_collection_task(site, item, expected="ADMITTED", state="DISPATCH_CLAIMED")
             if task_state != "DISPATCH_CLAIMED":
                 tasks.transition_collection_task(site, item, expected="DISPATCH_CLAIMED", state="RUNNING")
@@ -61,15 +82,42 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
         before_history = tasks.read_collection_history_task(site, admitted.task_id)
 
     folder = leaf / "raw" / "mr_mesh_link" / f"session-{admitted.session_id}"
+    has_pair = "pair" in proof
+    captured_at = None
+    if has_pair:
+        pin = prior.pins
+        slot = ApprovedMrMeshRawSlot(
+            pin.reservation,
+            IntegerMrMeshTarget(admitted.site_id, SourceDeviceKey(target.source_id, target.generation_id,
+                                                               target.local_device_id), 11, 21, target.role),
+            target.address, admitted.task_id, admitted.session_id, 1, pin.static_file_id,
+            pin.tasks_file_id, pin.history_file_id, *raw_files[admitted.task_id],
+        )
+        if proof == "wrong_task_pair":
+            slot = replace(slot, task_id=ordinary.task_id)
+        captured_at = 1 if proof == "pair_before_start" else time_ns()
+        (folder / "1.receipt").write_bytes(canonical_mr_mesh_receipt(slot, _RESPONSE, captured_at))
+        (folder / "1.raw").write_bytes(_RESPONSE + (b"changed" if proof == "damaged_payload_pair" else b""))
+        if proof == "committed_pair_missing_facts":
+            with prior.hold_site() as (site, _, __):
+                tasks.finish_collection_task(
+                    site, admitted, outcome="OBSERVED", fact_count=2, observed_at_ns=captured_at,
+                    raw_receipt_sha256=sha256((folder / "1.receipt").read_bytes()).hexdigest(),
+                    raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                    raw_locator=f"mr_mesh_link/session-{admitted.session_id}/1.raw",
+                )
+                before_history = tasks.read_collection_history_task(site, admitted.task_id)
+                before_observed_task = tasks.read_collection_task(site, admitted.task_id)
     if proof == "nonempty_raw":
         (folder / "1.raw").write_bytes(b"preserve partial device output")
     elif proof == "partial_raw":
         (folder / "1.receipt").unlink()
-    elif proof == "changed_address":
+    elif proof in {"changed_address", "changed_address_pair"}:
         with closing(connect(leaf / "static.sqlite3")) as db, db:
             db.execute("UPDATE management_addresses SET address='192.0.2.82' WHERE address_id=21")
     before_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
-    verified_launch = "8" * 32 if proof == "other_launch" else prior.launch_id
+    before_current = (leaf / "dynamic.sqlite3").read_bytes()
+    verified_launch = "8" * 32 if proof in {"other_launch", "other_launch_pair"} else prior.launch_id
     closed = _write_closed_launch_fixture(prior, verified_launch)
     with local_source._protected_profile(prior._selection.location.directory) as control, ExitStack() as held:
         require_retired_launch_closed(prior._selection, prior._receipt, control, held,
@@ -78,7 +126,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
         closed.write_bytes(b"damaged closure")
 
     launch = prior.launch_id if proof == "same_launch" else "b" * 32
-    if proof == "rollback_retry":
+    if proof in {"rollback_retry", "rollback_retry_pair"}:
         commit_finish = online._commit_collection_finish
 
         def fail_before_round_update(*args, **kwargs):
@@ -95,29 +143,43 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             assert not rounds[0].confirmed
 
     completed_at = None
+    terminal = "RAW_ONLY" if has_pair else "FAILED"
     for _ in range(2):
         current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch)
         with current.hold_site() as (site, _, __):
             status = tasks.read_collection_task(site, admitted.task_id)
             history = tasks.read_collection_history_task(site, admitted.task_id)
             assert status.session_id == admitted.session_id
-            assert status.state == ("FAILED" if settles else task_state)
+            assert status.state == (terminal if settles else task_state)
             assert tasks.read_collection_task(site, ordinary.task_id).state == (
                 "DISPATCH_CLAIMED" if task_state == "DISPATCH_CLAIMED" else "RUNNING"
             )
             assert tasks.read_collection_history_task(site, ordinary.task_id) is None
             if settles:
-                assert (history.session_id, history.outcome, history.raw_locator) == (admitted.session_id, "FAILED", None)
+                assert (history.session_id, history.outcome, history.fact_count) == (admitted.session_id, terminal, None)
+                if has_pair:
+                    assert (history.observed_at_ns, history.raw_locator, history.raw_receipt_sha256) == (
+                        captured_at, f"mr_mesh_link/session-{admitted.session_id}/1.raw",
+                        sha256(before_raw["1.receipt"]).hexdigest(),
+                    )
+                    assert (history.raw_file_id, history.receipt_file_id) == raw_files[admitted.task_id][1:]
+                    with closing(site._open("history")) as db:
+                        assert db.execute("SELECT COUNT(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+                else:
+                    assert history.raw_locator is None
                 assert status.completed_at_ns == history.observed_at_ns
                 if completed_at is not None:
                     assert status.completed_at_ns == completed_at
                 completed_at = status.completed_at_ns
             else:
                 assert history == before_history
+                if proof == "committed_pair_missing_facts":
+                    assert status == before_observed_task
             header, rounds, _ = online.read_online_mr_session(site, session.online_session_id)
             assert header.launch_id == prior.launch_id
             assert rounds[0].confirmed == settles
         assert {path.name: path.read_bytes() for path in folder.iterdir()} == before_raw
+        assert (leaf / "dynamic.sqlite3").read_bytes() == before_current
 
     if settles:
         budget = ResourceBudget()
@@ -135,4 +197,13 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             assert response.status_code == 200, response.text
             page = response.json()
             assert page["state"] == "INTERRUPTED"
-            assert page["items"][0]["state"] == "FAILED" and page["items"][0]["confirmed"]
+            assert page["items"][0]["state"] == terminal and page["items"][0]["confirmed"]
+            if has_pair:
+                assert page["target"]["address"] == target.address
+                saved = client.get(
+                    f"/api/v2/integer/tasks/history/{admitted.task_id}/raw",
+                    params={"site_id": str(admitted.site_id), "requested_launch_id": launch,
+                            "session_id": str(admitted.session_id), "receipt_sha256": history.raw_receipt_sha256},
+                    headers={"x-netconsole-session": "b" * 32},
+                )
+                assert saved.status_code == 200 and saved.content == _RESPONSE, saved.text

@@ -1,12 +1,18 @@
 """Recover exact MR/MESH evidence left by an exited product owner."""
 
 from contextlib import ExitStack
+from hashlib import sha256
 from itertools import islice
+import json
 from logging import getLogger
 from sqlite3 import DatabaseError
 
+from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
+    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, canonical_mr_mesh_receipt,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+from netconsole.core.v2_integer_identity import require_id, SourceDeviceKey
 from netconsole.repositories.v2_online_mr_sessions import (
     ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
     confirm_recovered_online_mr_terminal_round,
@@ -22,6 +28,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task,
     read_unfinished_collection_admissions_page,
 )
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 from netconsole.services.online_mr.v2_native_mesh_projection import MAX_MR_MESH_RAW
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
@@ -32,25 +39,48 @@ _PAGE_SIZE = 64
 _DISPATCH_RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
 
 
-def _require_empty_dispatched_mr_raw(runtime, site, root, held, session_id):
+def _read_dispatched_mr_raw(runtime, site, root, held, candidate, target):
+    admitted = candidate.admission
     base = site.directory / "raw" / "mr_mesh_link"
-    directory = base / f"session-{session_id}"
+    directory = base / f"session-{admitted.session_id}"
     pins = runtime.pins
     ids = {root.file_id, pins.reservation.guard_file_id, pins.static_file_id, pins.dynamic_file_id,
            pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id}
-    for path in (base, directory):
-        _, file_id = _pin_raw_object(root, path, held, directory=True)
-        if file_id in ids:
-            raise PermissionError("dispatched Online MR Raw directory aliases protected evidence")
-        ids.add(file_id)
+    _, base_id = _pin_raw_object(root, base, held, directory=True)
+    _, directory_id = _pin_raw_object(root, directory, held, directory=True)
+    if base_id == directory_id or ids & {base_id, directory_id}:
+        raise PermissionError("dispatched Online MR Raw directory aliases protected evidence")
+    ids.update((base_id, directory_id))
     expected = {"1.raw", "1.receipt"}
     if {path.name for path in islice(directory.iterdir(), len(expected) + 1)} != expected:
         raise PermissionError("dispatched Online MR Raw slots differ from the original pair")
-    for name in sorted(expected):
-        handle, file_id = _pin_raw_object(root, directory / name, held)
-        if file_id in ids or root.api.snapshot_length(handle, 0) != 0:
-            raise PermissionError("dispatched Online MR has retained Raw evidence")
-        ids.add(file_id)
+    raw, raw_id = _pin_raw_object(root, directory / "1.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, directory / "1.receipt", held)
+    if raw_id == receipt_id or ids & {raw_id, receipt_id}:
+        raise PermissionError("dispatched Online MR Raw files alias protected evidence")
+    raw_length = root.api.snapshot_length(raw, MAX_MR_MESH_RAW)
+    receipt_length = root.api.snapshot_length(receipt, 4096)
+    if raw_length == receipt_length == 0:
+        if target.address != candidate.address:
+            raise PermissionError("dispatched Online MR endpoint differs from the original session")
+        return None
+    if not (raw_length and receipt_length and candidate.task_state == "RUNNING"):
+        raise PermissionError("dispatched Online MR lacks complete started command evidence")
+    payload = root.api.read_snapshot(raw, raw_length)
+    body = root.api.read_snapshot(receipt, receipt_length)
+    fields = json.loads(body)
+    received = require_id(fields.get("received_ns") if type(fields) is dict else None)
+    slot = ApprovedMrMeshRawSlot(
+        pins.reservation,
+        IntegerMrMeshTarget(admitted.site_id, SourceDeviceKey(target.source_id, target.generation_id,
+                                                             target.local_device_id),
+                            admitted.device_id, admitted.address_id, admitted.role),
+        candidate.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
+        pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
+    )
+    if received < candidate.started_at_ns or body != canonical_mr_mesh_receipt(slot, payload, received):
+        raise PermissionError("dispatched Online MR receipt differs from the original capture")
+    return ApprovedMrMeshProjection(slot, sha256(body).hexdigest(), received)
 
 
 def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
@@ -70,7 +100,7 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
             try:
                 target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
                                                 source_id=admitted.source_id, generation_id=admitted.generation_id)
-                if (target.kind, target.role, target.address) != ("mr", admitted.role, candidate.address):
+                if (target.kind, target.role) != ("mr", admitted.role):
                     raise PermissionError("dispatched Online MR target differs from the original session")
                 location = runtime._selection.location
                 with _protected_profile(location.directory) as control, ExitStack() as held:
@@ -80,8 +110,10 @@ def _recover_online_mr_dispatched_rounds(runtime, site, root, source):
                         runtime._selection, runtime._receipt, control, held,
                         launch_id=candidate.launch_id, static_file_id=runtime.pins.static_file_id,
                     )
-                    _require_empty_dispatched_mr_raw(runtime, site, root, held, admitted.session_id)
-                    finish_retired_online_mr_dispatched_round(site, candidate, current_launch_id=runtime.launch_id)
+                    projection = _read_dispatched_mr_raw(runtime, site, root, held, candidate, target)
+                    finish_retired_online_mr_dispatched_round(
+                        site, candidate, current_launch_id=runtime.launch_id, projection=projection,
+                    )
                 recovered += 1
             except _DISPATCH_RECOVERY_ERRORS as exc:
                 unconfirmed += 1
