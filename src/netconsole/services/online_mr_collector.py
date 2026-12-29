@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -357,28 +356,6 @@ class NetmikoShellConnection(OnlineMrConnection):
         if self._tunnel_session is not None:
             self._tunnel_session.close()
             self._tunnel_session = None
-
-
-@dataclass
-class OnlineMrScheduler:
-    intervals: dict[str, int]
-    next_due: dict[str, float] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.next_due:
-            now = time.monotonic()
-            self.next_due = {task: now for task in self.intervals}
-
-    def due_tasks(self, now: float) -> list[str]:
-        return [task for task in self.intervals if now >= self.next_due.get(task, 0.0)]
-
-    def mark_ran(self, task: str, now: float) -> None:
-        previous = self.next_due.get(task, now)
-        interval = float(self.intervals[task])
-        next_due = previous + interval
-        if next_due <= now:
-            next_due = now + interval
-        self.next_due[task] = next_due
 
 
 class OnlineMrCollector:
