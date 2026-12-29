@@ -118,6 +118,16 @@ def test_direct_quick_ping_stop_settles_original_prelaunch_task(monkeypatch, tmp
                 [("CANCELLED",)] if during_claim else []
             )
         assert owned.collector_guard_drained
+        if not during_claim and not busy:
+            health = client.post(
+                base + "catalog/site-storage/health", headers=headers,
+                params={"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"]},
+                json={"confirmed": True},
+            )
+            assert health.status_code == 200, health.text
+            assert [(item["domain"], item["status"]) for item in health.json()["databases"]] == [
+                (domain, "OK") for domain in ("static", "dynamic", "tasks", "history")
+            ]
 
 
 @pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
