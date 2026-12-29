@@ -38,6 +38,10 @@ class _ExportSchemaUnavailable(ValueError):
     pass
 
 
+class _ExportLocalSourceUnavailable(ValueError):
+    pass
+
+
 def _read_id(value):
     if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
         raise ValueError("canonical Product ID required")
@@ -139,11 +143,15 @@ class VehicleQualityExports:
             self._recovered = True
 
     def submit(self, request, request_key):
-        with self._lock, self._runtime.hold_site() as (site, _, __):
+        with self._lock, self._runtime.hold_site() as (site, _, __), ExitStack() as held:
             if self._stopping.is_set() or self._unconfirmed or self._current is not None:
                 raise ValueError("车辆探测报告正在处理或运行环境正在关闭")
             if not tasks.vehicle_quality_export_schema_ready(site):
                 raise _ExportSchemaUnavailable()
+            try:
+                held.enter_context(self._runtime.hold_local_source(site))
+            except PermissionError as error:
+                raise _ExportLocalSourceUnavailable() from error
             self._recover(site)
             task = tasks.create_vehicle_quality_export_task(
                 site, launch_id=self.launch_id, request_key=request_key, request=request,
@@ -325,6 +333,9 @@ def install_vehicle_quality_exports(app, runtime, *, lease_active):
             return callback()
         except _ExportSchemaUnavailable:
             raise HTTPException(409, "请先通过文件菜单启用车辆探测质量报告，备份并升级当前局点。",
+                                headers=_HEADERS) from None
+        except _ExportLocalSourceUnavailable:
+            raise HTTPException(409, "请先为当前局点登记本机采集来源，再生成车辆探测报告。",
                                 headers=_HEADERS) from None
         except (OSError, DatabaseError, RuntimeError, TypeError, ValueError):
             raise HTTPException(409, "车辆探测报告不可用，或导出范围、任务和制品状态已变化", headers=_HEADERS) from None
