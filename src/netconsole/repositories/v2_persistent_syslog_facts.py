@@ -11,6 +11,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _syslog_reporter_role_schema_present, _verify_formal_syslog_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
 
 _MAX_BATCH = 64
@@ -57,19 +58,29 @@ def _read_exact(db, key, base, *, required: bool) -> tuple[tuple, ...]:
 def _map_approved_static(base, db, *, reporter_sequences):
     by_ip = {}
     rows, reporter_roles = [], []
+    active = active_management_address_filter(db)
     for row in base:
         ip = str(ip_address(row[6]))
         if ip not in by_ip:
             candidates = db.execute(
-                """SELECT d.device_id, a.address_id, a.role
+                f"""SELECT d.device_id, a.address_id, a.role
                    FROM management_addresses AS a INDEXED BY syslog_management_addr_lookup
                    JOIN devices AS d USING(device_id)
-                   WHERE a.address=? AND d.retired=0 LIMIT 2""",
+                   WHERE a.address=? AND d.retired=0{active} LIMIT 2""",
                 (ip,),
             ).fetchall()
             if len(candidates) == 1:
-                device, address, role = candidates[0]
-                by_ip[ip] = (require_id(device), require_id(address), "MAPPED", role)
+                historical = active and db.execute(
+                    """SELECT 1 FROM management_addresses AS a INDEXED BY syslog_management_addr_lookup
+                       JOIN management_address_periods AS p ON p.address_id=a.address_id
+                       WHERE a.address=? AND p.closed_at_ns IS NOT NULL LIMIT 1""",
+                    (ip,),
+                ).fetchone()
+                if historical:
+                    by_ip[ip] = (None, None, "AMBIGUOUS", None)
+                else:
+                    device, address, role = candidates[0]
+                    by_ip[ip] = (require_id(device), require_id(address), "MAPPED", role)
             else:
                 by_ip[ip] = (None, None, "AMBIGUOUS" if candidates else "UNMAPPED", None)
         device, address, mapping, role = by_ip[ip]

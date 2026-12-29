@@ -18,6 +18,7 @@ from netconsole.core.ap_optical_capability import is_ap_optical_applicable
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_fit_ap_optical import optical_current_period_projection
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
     _CURRENT_COLUMNS as _SWITCH_PORT_COLUMNS, _qualify as _qualify_ports, _read_ports,
@@ -119,11 +120,12 @@ def _current_devices(static, ids):
 def _approved_addresses(static, ids):
     result = {}
     ids = sorted(ids)
+    active = active_management_address_filter(static)
     for start in range(0, len(ids), 128):
         part = ids[start:start + 128]
         result.update(((row[0], row[1]), row[2]) for row in _bounded(static.execute(
-            f"""SELECT device_id,address_id,address FROM management_addresses
-                WHERE device_id IN ({_placeholders(part)}) LIMIT ?""",
+            f"""SELECT device_id,address_id,address FROM management_addresses a
+                WHERE device_id IN ({_placeholders(part)}){active} LIMIT ?""",
             (*part, _MAX_EVIDENCE + 1),
         ), _MAX_EVIDENCE))
         if len(result) > _MAX_EVIDENCE:
