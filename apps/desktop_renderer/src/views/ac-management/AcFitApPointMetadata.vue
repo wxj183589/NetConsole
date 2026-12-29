@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId } from 'vue'
 import { getFitApPointMetadata, patchFitApPointMetadata } from '../../api/v2FitApPointMetadata'
-import type { FitApPointMetadata, FitApPointPatch, FitApPointTarget } from '../../api/v2FitApPointMetadata'
+import type { FitApPointDirection, FitApPointMetadata, FitApPointPatch, FitApPointTarget } from '../../api/v2FitApPointMetadata'
 import { ApiRequestError } from '../../api/client'
 import { readHistoryLocations } from '../../api/v2HistoryLocationScope'
 import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
@@ -10,6 +10,8 @@ const { target } = defineProps<{ target: FitApPointTarget }>()
 const id = useId()
 const point = ref<FitApPointMetadata>()
 const mileage = ref('')
+const direction = ref<FitApPointDirection | ''>('')
+const directionLabels = { UP: '上行', DOWN: '下行' }
 const locationNote = ref('')
 const stationId = ref('')
 const stationOptions = ref<{ id: string; label: string }[]>()
@@ -28,6 +30,7 @@ const patch = computed<FitApPointPatch>(() => {
   const nextNote = locationNote.value.trim() || null
   if (nextMileage !== point.value.mileage) fields.mileage = nextMileage
   if (nextNote !== point.value.location_note) fields.location_note = nextNote
+  if ((direction.value || null) !== point.value.direction) fields.direction = direction.value || null
   const currentStation = point.value.station_override ? integerQuickPingIdText(point.value.station_override.org_id) : null
   if ((stationId.value || null) !== currentStation) fields.station_org_id = stationId.value || null
   return fields
@@ -46,6 +49,7 @@ function show(value: FitApPointMetadata) {
   point.value = value
   mileage.value = value.mileage ?? ''
   locationNote.value = value.location_note ?? ''
+  direction.value = value.direction ?? ''
   stationId.value = value.station_override ? integerQuickPingIdText(value.station_override.org_id) || '' : ''
 }
 
@@ -122,6 +126,13 @@ onBeforeUnmount(() => {
       <el-input :id="id + '-mileage'" v-model="mileage" :disabled="busy" :readonly="!point.editable" maxlength="64" />
       <label :for="id + '-note'">点位说明</label>
       <el-input :id="id + '-note'" v-model="locationNote" type="textarea" :disabled="busy" :readonly="!point.editable" maxlength="2000" />
+      <label v-if="point.editable" :for="id + '-direction'">线路方向</label>
+      <span v-else>线路方向</span>
+      <el-select v-if="point.editable" :id="id + '-direction'" v-model="direction" :disabled="busy">
+        <el-option label="未设置" value="" />
+        <el-option v-for="(label, value) in directionLabels" :key="value" :label="label" :value="value" />
+      </el-select>
+      <span v-else>{{ point.direction ? directionLabels[point.direction] : '—' }}</span>
       <label v-if="point.editable" :for="id + '-station'">车站覆盖</label>
       <span v-else>车站覆盖</span>
       <div>
