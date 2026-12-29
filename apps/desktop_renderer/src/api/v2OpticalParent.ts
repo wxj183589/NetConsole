@@ -2,6 +2,7 @@ import { apiRequest } from './client'
 import { tracksideApId, type TracksideApBusinessScope } from './v2TracksideApScope'
 
 export type OpticalParentStatusName = 'idle' | 'preparing' | 'running' | 'cancel_requested' | 'drain_unconfirmed' | 'completed' | 'partial' | 'failed' | 'cancelled'
+export type OpticalParentTerminalStatus = Extract<OpticalParentStatusName, 'completed' | 'partial' | 'failed' | 'cancelled'>
 export type OpticalParentItemState = 'queued' | 'preparing' | 'running' | 'observed' | 'raw_only' | 'failed' | 'cancelled' | 'drain_unconfirmed'
 export type OpticalParentChildKind = 'FIT_AP_OPTICAL' | 'AC_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'SWITCH_LLDP'
 type OpticalParentWireId = number | string
@@ -34,6 +35,22 @@ export interface OpticalParentStatus {
   items: OpticalParentItem[]
 }
 
+type OpticalParentStatusWire = Omit<OpticalParentStatus, 'site_id'> & { site_id: OpticalParentWireId }
+
+export interface OpticalParentArchiveEntry {
+  parent_task_id: string
+  status: OpticalParentTerminalStatus
+  role: 'PRIMARY' | 'BACKUP'
+  created_at_ns: string
+}
+
+interface OpticalParentArchivePage {
+  site_id: string
+  launch_id: string
+  items: OpticalParentArchiveEntry[]
+  next_cursor: string | null
+}
+
 export interface OpticalParentSelector {
   organization_id: string | null
   include_descendants: boolean
@@ -46,6 +63,8 @@ const parentStatuses = new Set<OpticalParentStatusName>(['idle', 'preparing', 'r
 const itemStates = new Set<OpticalParentItemState>(['queued', 'preparing', 'running', 'observed', 'raw_only', 'failed', 'cancelled', 'drain_unconfirmed'])
 const kinds = new Set<OpticalParentChildKind>(['FIT_AP_OPTICAL', 'AC_RESOURCES', 'SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'])
 const activeStatuses = new Set<OpticalParentStatusName>(['preparing', 'running', 'cancel_requested', 'drain_unconfirmed'])
+const terminalStatuses = new Set<OpticalParentStatusName>(['completed', 'partial', 'failed', 'cancelled'])
+const archivePageSize = 20
 const childKinds: OpticalParentChildKind[] = ['FIT_AP_OPTICAL', 'AC_RESOURCES', 'SWITCH_PORT_INVENTORY', 'SWITCH_LLDP']
 
 function checkCount(value: unknown): number {
@@ -89,8 +108,9 @@ function checkSummary(value: OpticalParentStatus['summary']): OpticalParentStatu
   return summary
 }
 
-function check(scope: TracksideApBusinessScope, value: OpticalParentStatus, expectedParentId?: OpticalParentWireId): OpticalParentStatus {
-  if (!value || value.site_id !== tracksideApId(scope.siteId) || value.launch_id !== scope.launchId || !parentStatuses.has(value.status)
+function check(scope: TracksideApBusinessScope, value: OpticalParentStatusWire, expectedParentId?: OpticalParentWireId): OpticalParentStatus {
+  const siteId = tracksideApId(scope.siteId)
+  if (!value || tracksideApId(value.site_id) !== siteId || value.launch_id !== scope.launchId || !parentStatuses.has(value.status)
     || !Array.isArray(value.items) || value.items.length > 10000) throw new Error('AP 父任务范围无效')
   const parentId = value.parent_task_id === null ? null : tracksideApId(value.parent_task_id)
   if ((value.status === 'idle') !== (parentId === null) || (parentId === null && value.items.length !== 0)
@@ -104,7 +124,7 @@ function check(scope: TracksideApBusinessScope, value: OpticalParentStatus, expe
     if (seen.has(key)) throw new Error('AP 父任务存在重复项目')
     seen.add(key)
   }
-  return value
+  return { ...value, site_id: siteId }
 }
 
 function path(scope: TracksideApBusinessScope, suffix: string, parentId?: OpticalParentWireId): string {
@@ -120,7 +140,7 @@ export function newOpticalParentIdempotencyKey(): string {
 }
 
 export async function getOpticalParentCurrent(scope: TracksideApBusinessScope, signal?: AbortSignal): Promise<OpticalParentStatus> {
-  const result = await apiRequest<OpticalParentStatus>(path(scope, 'current'), { signal, coalesce: false })
+  const result = await apiRequest<OpticalParentStatusWire>(path(scope, 'current'), { signal, coalesce: false })
   return check(scope, result)
 }
 
@@ -129,18 +149,39 @@ export async function startOpticalParent(scope: TracksideApBusinessScope, select
   if (selector.organization_id !== null) tracksideApId(selector.organization_id)
   if (typeof selector.include_descendants !== 'boolean' || !['PRIMARY', 'BACKUP'].includes(selector.role)
     || (selector.ap_name !== null && (typeof selector.ap_name !== 'string' || selector.ap_name.length > 200))) throw new Error('AP 父任务筛选条件无效')
-  const result = await apiRequest<OpticalParentStatus>(path(scope, 'start'), {
+  const result = await apiRequest<OpticalParentStatusWire>(path(scope, 'start'), {
     method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(selector), coalesce: false,
   })
   return check(scope, result)
 }
 
 export async function getOpticalParentStatus(scope: TracksideApBusinessScope, parentId: OpticalParentWireId, signal?: AbortSignal): Promise<OpticalParentStatus> {
-  const result = await apiRequest<OpticalParentStatus>(path(scope, 'status', parentId), { signal, coalesce: false })
+  const result = await apiRequest<OpticalParentStatusWire>(path(scope, 'status', parentId), { signal, coalesce: false })
   return check(scope, result, parentId)
 }
 
+export async function listOpticalParentArchive(scope: TracksideApBusinessScope, before: string | null, signal?: AbortSignal): Promise<OpticalParentArchivePage> {
+  const cursor = before === null ? null : tracksideApId(before)
+  const suffix = cursor === null ? '' : '&before_parent_task_id=' + cursor
+  const page = await apiRequest<OpticalParentArchivePage>(path(scope, 'archive') + suffix, { signal, coalesce: false })
+  if (!page || page.site_id !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
+    || !Array.isArray(page.items) || page.items.length > archivePageSize) throw new Error('批次归档范围无效')
+  let previous = cursor
+  for (const entry of page.items) {
+    if (!entry || !terminalStatuses.has(entry.status) || !['PRIMARY', 'BACKUP'].includes(entry.role)
+      || typeof entry.parent_task_id !== 'string' || typeof entry.created_at_ns !== 'string') throw new Error('批次归档记录无效')
+    const id = tracksideApId(entry.parent_task_id)
+    tracksideApId(entry.created_at_ns)
+    if (previous !== null && BigInt(id) >= BigInt(previous)) throw new Error('批次归档顺序无效')
+    previous = id
+  }
+  if (page.next_cursor !== null && (page.items.length !== archivePageSize || page.next_cursor !== previous)) {
+    throw new Error('批次归档游标无效')
+  }
+  return page
+}
+
 export async function stopOpticalParent(scope: TracksideApBusinessScope, parentId: OpticalParentWireId): Promise<OpticalParentStatus> {
-  const result = await apiRequest<OpticalParentStatus>(path(scope, 'stop', parentId), { method: 'POST', coalesce: false })
+  const result = await apiRequest<OpticalParentStatusWire>(path(scope, 'stop', parentId), { method: 'POST', coalesce: false })
   return check(scope, result, parentId)
 }
