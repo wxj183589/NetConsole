@@ -17,7 +17,7 @@ class DeviceBatchImportReceiptRow(ApiModel):
     device_id: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
     name: str = Field(min_length=1, max_length=120)
     kind: str = Field(pattern=r"^(switch|ac|fit_ap|mr|other)$")
-    primary_address: str = Field(min_length=1, max_length=128)
+    primary_address: str | None = Field(min_length=1, max_length=128)
     backup_address: str | None = Field(default=None, max_length=128)
 
     @field_validator("device_id")

@@ -14,7 +14,8 @@ vi.mock('element-plus',async original=>({...await original<typeof import('elemen
 const row={line:2,name:'Switch A',kind:'switch',primary_address:'192.0.2.1',backup_address:null}
 const binding={site_id:8,launch_id:m.scope.launchId}
 const destination={row:{org_id:1,name:'Line',kind:'line',parent_org_id:null},label:'Line',valid:true}
-const validPreview={...binding,rows:[row],errors:[],preview_digest:'1'.repeat(64)}
+const createPreviewRow={...row,action:'CREATE',device_id:null}
+const validPreview={...binding,rows:[createPreviewRow],errors:[],preview_digest:'1'.repeat(64)}
 const ready={...binding,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',device_batch_create_enabled:true}
 const text='名称\t类型\t主地址\t备用地址\nSwitch A\tswitch\t192.0.2.1\t'
 const singleSheet={...binding,text,sheets:['Sheet'],sheet_name:'Sheet'}
@@ -42,7 +43,7 @@ beforeEach(()=>{
   vi.resetAllMocks()
   m.preview.mockResolvedValue(validPreview)
   m.workbook.mockResolvedValue(singleSheet)
-  m.create.mockResolvedValue({...binding,rows:[{...row,device_id:99}]})
+  m.create.mockResolvedValue({...binding,rows:[{...createPreviewRow,device_id:99}]})
   m.receiptExport.mockResolvedValue({id:'export-task-1'})
   m.submitExport.mockImplementation(async(options)=>({status:'submitted',task:await options.submit(),binding:{}}))
   m.hasActiveExport.mockReturnValue(false)
@@ -227,7 +228,7 @@ it.each(['request failure','invalid response'] as const)('retains the edited Exc
   await select.setValue('First');await flushPromises()
   const draft=text.replace('Switch A','Corrected switch')
   await w.get('[data-testid="batch-import-text"]').setValue(draft)
-  m.preview.mockResolvedValueOnce({...validPreview,rows:[{...row,name:'Corrected switch'}]})
+  m.preview.mockResolvedValueOnce({...validPreview,rows:[{...createPreviewRow,name:'Corrected switch'}]})
   await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
   let finish!:()=>void
   m.workbook.mockReturnValueOnce(new Promise((resolve,reject)=>{finish=()=>failure==='request failure'
@@ -241,7 +242,7 @@ it.each(['request failure','invalid response'] as const)('retains the edited Exc
   expect(select.element.value).toBe('First')
   expect(w.text()).toContain('multiple.xlsx / First')
   expect(confirm.element.disabled).toBe(false)
-  m.create.mockResolvedValueOnce({...binding,rows:[{...row,name:'Corrected switch',device_id:99}]})
+  m.create.mockResolvedValueOnce({...binding,rows:[{...createPreviewRow,name:'Corrected switch',device_id:99}]})
   await confirm.trigger('click');await flushPromises()
   expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,draft,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64),'SITE_PRIMARY_IP','CREATE_ONLY')
   expect(w.emitted('created')).toEqual([[1]])
@@ -344,13 +345,13 @@ it('exports only the verified receipt through the shared user-selected export co
 it('keeps large wire IDs exact and never presents an unverified receipt',async()=>{
   const w=await open()
   const largeId='9223372036854775807'
-  m.create.mockResolvedValueOnce({...binding,rows:[{...row,device_id:largeId}]})
+  m.create.mockResolvedValueOnce({...binding,rows:[{...createPreviewRow,device_id:largeId}]})
   const preview=()=>w.get('[data-testid="batch-import-preview"]').trigger('click')
   const confirm=()=>w.get('[data-testid="batch-import-confirm"]').trigger('click')
   await preview();await flushPromises()
   await confirm();await flushPromises()
   expect(w.get('[data-testid="batch-import-receipt"]').text()).toContain(`2: ${largeId}`)
-  m.create.mockResolvedValueOnce({...binding,rows:[{...row,device_id:null}]})
+  m.create.mockResolvedValueOnce({...binding,rows:[{...createPreviewRow,device_id:null}]})
   await preview();await flushPromises()
   await confirm();await flushPromises()
   expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
@@ -359,10 +360,38 @@ it('keeps large wire IDs exact and never presents an unverified receipt',async()
   w.unmount()
 })
 
+it('binds a batch update and its exported receipt to the exact previewed device id',async()=>{
+  const w=await open()
+  const deviceId='9007199254740993'
+  const updated={...row,primary_address:null,backup_address:'192.0.2.12'}
+  const update={...updated,action:'UPDATE',device_id:deviceId,org_id:1,match_basis:'设备名称 Switch A'}
+  const preview=()=>w.get('[data-testid="batch-import-preview"]').trigger('click')
+  const confirm=()=>w.get('[data-testid="batch-import-confirm"]').trigger('click')
+  await w.get('[data-testid="batch-import-mode"]').setValue('UPDATE_ONLY')
+  m.preview.mockResolvedValue({...validPreview,rows:[update]})
+  m.create.mockResolvedValueOnce({...binding,rows:[{...update,device_id:'9007199254740992'}]})
+  await preview();await flushPromises()
+  await confirm();await flushPromises()
+  expect(m.confirm).toHaveBeenCalledWith(expect.objectContaining({
+    confirmText:'确认写入',message:expect.stringContaining('设备 ID '+deviceId),
+  }))
+  expect(w.text()).toContain('导入结果未确认')
+  expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
+  expect(w.emitted('created')).toBeUndefined()
+
+  m.create.mockResolvedValueOnce({...binding,rows:[update]})
+  await preview();await flushPromises()
+  await confirm();await flushPromises()
+  expect(w.get('[data-testid="batch-import-receipt"]').text()).toContain(deviceId)
+  await w.get('[data-testid="batch-import-export-receipt"]').trigger('click');await flushPromises()
+  expect(m.receiptExport).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,'Line',[{...updated,device_id:deviceId}])
+  w.unmount()
+})
+
 it.each(['192.0.2.1', '2001:db8::b'])('keeps the verified device type and backup %s visible after the preview closes',async backup=>{
   const imported={...row,kind:'ac',backup_address:backup}
-  m.preview.mockResolvedValue({...validPreview,rows:[imported]})
-  m.create.mockResolvedValue({...binding,rows:[{...imported,device_id:'9007199254740993'}]})
+  m.preview.mockResolvedValue({...validPreview,rows:[{...createPreviewRow,...imported}]})
+  m.create.mockResolvedValue({...binding,rows:[{...createPreviewRow,...imported,device_id:'9007199254740993'}]})
   const w=await open()
   await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
   await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
@@ -384,7 +413,7 @@ it('discards a late preview after the selected organization has been renamed',as
   await w.setProps({destinations:[{...destination,row:{...destination.row,name:'Renamed'},label:'Renamed'}]})
   resolve(validPreview);await flushPromises()
   expect(w.text()).toContain('请重新预览')
-  expect(w.text()).not.toContain('可新增 1 条')
+  expect(w.text()).not.toContain('预览 1 条')
   expect(w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]').element.disabled).toBe(true)
   expect(m.create).not.toHaveBeenCalled()
   w.unmount()
@@ -414,7 +443,7 @@ it.each(['confirmation','readiness','creation'] as const)('submits an Excel prev
   let release!:()=>void
   if(phase==='confirmation')m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{release=()=>resolve(true)}))
   else if(phase==='readiness')m.ready.mockReturnValueOnce(new Promise<typeof ready>(resolve=>{release=()=>resolve(ready)}))
-  else m.create.mockReturnValueOnce(new Promise(resolve=>{release=()=>resolve({...binding,rows:[{...row,device_id:99}]})}))
+  else m.create.mockReturnValueOnce(new Promise(resolve=>{release=()=>resolve({...binding,rows:[{...createPreviewRow,device_id:99}]})}))
   const button=w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]')
   await button.trigger('click');await flushPromises()
   expect(button.element.disabled).toBe(true)
