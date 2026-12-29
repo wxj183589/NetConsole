@@ -37,7 +37,7 @@ from netconsole.models.online_mr_models import (
     repeat_command_group,
 )
 from netconsole.core.ping.fping_v5_runner import build_fping_v5_args
-from netconsole.services.fping_legacy_parser import (
+from netconsole.core.mr_collect.parser.fping_parser import (
     aggregate_ping_for_active_segment,
     parse_fping_lines,
     parse_fping_summary,
