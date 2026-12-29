@@ -17,7 +17,7 @@ const inventory = useDeviceInventory(props)
 const {
   rows, organizations, organizationsLoaded, tree, names, group, searchInput, size, page, next, loading, loaded,
   error, organizationError, selected, detail, detailLoading, detailError,
-  load, loadOrganizations, searchDevices, selectGroup, previousPage, nextPage, showDetail, closeDetail,
+  load, loadOrganizations, searchDevices, selectGroup, previousPage, nextPage, retryPage, showDetail, closeDetail,
 } = inventory
 const tabs = [
   { id: 'devices', label: '设备列表' }, { id: 'node-info', label: '节点信息' },
@@ -456,7 +456,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
           </div>
           <el-alert v-if="!moveCapability.update" title="当前运行会话没有设备资料修改权限。" type="info" :closable="false" />
           <el-alert v-else-if="rows.some(row => !row.engineering_attributes)" title="后端尚未返回工程属性及并发版本，当前无法安全编辑。" type="warning" :closable="false" />
-          <el-alert v-if="error" :title="error" type="error" :closable="false"><el-button :disabled="engineeringBusy || loading" @click="load()">重新读取本页</el-button></el-alert>
+          <el-alert v-if="error" :title="error" type="error" :closable="false"><el-button :disabled="engineeringBusy || loading" @click="retryPage">重试读取</el-button></el-alert>
           <div v-loading="loading && loaded" class="organization-table" :aria-busy="loading || engineeringBusy">
             <el-skeleton v-if="loading && !loaded" :rows="6" />
             <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
