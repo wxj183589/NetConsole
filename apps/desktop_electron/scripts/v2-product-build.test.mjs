@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { Arch, build as buildWindowsArtifact, Platform } from 'electron-builder'
 import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
 
 test('the common main entry bundles the V2 hosts without the legacy desktop', async () => {
@@ -71,7 +72,7 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
       assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
       assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
       assert.equal(generated.build.win.executableName, 'NetConsoleV2')
-      assert.equal(generated.build.portable.unpackDirName, false)
+      assert.equal(generated.build.portable.unpackDirName, true)
       assert.deepEqual(generated.build.files, ['dist/main/**/*', 'dist/preload/**/*', 'package.json'])
       assert.equal(generated.build.forceCodeSigning, false)
       assert.match(generated.build.icon, /resources\/branding\/netconsole\.ico$/u)
@@ -89,6 +90,37 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  }
+})
+
+test('the locked dual packager omits the shared Portable extraction directory define', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-portable-defines-'))
+  try {
+    const productApp = await buildV2Product(resolve(root, 'product'), 'nsis')
+    const prepared = resolve(root, 'prepared')
+    await mkdir(prepared)
+    await writeFile(resolve(prepared, 'NetConsoleV2.exe'), 'temporary packager fixture')
+    let portableDefines
+    await buildWindowsArtifact({
+      projectDir: productApp,
+      prepackaged: prepared,
+      targets: Platform.WINDOWS.createTarget('portable', Arch.x64),
+      config: {
+        directories: { output: resolve(root, 'output') },
+        // Inspect the real NSIS defines without packaging the fixture or downloading NSIS.
+        portable: { useZip: true },
+      },
+      effectiveOptionComputed: ([defines]) => {
+        portableDefines = defines
+        return true
+      },
+    })
+    assert.ok(portableDefines)
+    assert.equal(portableDefines.APP_FILENAME, 'netconsole-v2-product')
+    assert.equal(portableDefines.REQUEST_EXECUTION_LEVEL, 'user')
+    assert.equal(Object.hasOwn(portableDefines, 'UNPACK_DIR_NAME'), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })
 
