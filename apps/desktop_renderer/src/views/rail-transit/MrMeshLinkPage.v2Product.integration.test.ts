@@ -34,6 +34,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
   let repeatBoundary = false
   let failFirstHistory = false
   let cancelAvailable = true
+  let failTaskRead = false
   const unattended = () => ({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
     state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
@@ -110,7 +111,10 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
         device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789', outcome: 'FAILED', fact_count: null,
         raw_receipt_sha256: 'f'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-54/1.raw' }],
     }
-    if (path.startsWith('/api/v2/integer/unattended/tasks?')) return unattended()
+    if (path.startsWith('/api/v2/integer/unattended/tasks?')) {
+      if (failTaskRead) throw new Error('task status unavailable')
+      return unattended()
+    }
     if (path.startsWith('/api/v2/integer/unattended/tasks/'+liveTaskId+'/cancel?')) {
       if(pendingStop)return {site_id:41,launch_id:binding.launchId,task_id:liveTaskId,session_id:liveSessionId,operation:'MR_MESH_LINK',state:'RUNNING',drain:'DRAIN_PENDING'}
       taskState = 'CANCELLED'; cancelAvailable = false
@@ -205,6 +209,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/mr-mesh?')).length).toBe(historyCallsBefore)
     // The previous task is terminal. A new actual bridge call is still
     // pending when its independently persisted current Task appears.
+    cancelAvailable = false
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.native.currentTask.value?.individualCancelAvailable).toBe(false)
+    expect(vm.native.canCollect.value).toBe(false)
+    await vm.native.collect()
+    expect(runtime.collect).not.toHaveBeenCalled()
+    failTaskRead = true
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.native.taskError.value).toContain('task status unavailable')
+    expect(vm.native.canCollect.value).toBe(false)
+    failTaskRead = false
     taskState='CANCELLED';cancelAvailable=false
     await vi.advanceTimersByTimeAsync(10_000);await flushPromises()
     expect(vm.native.canCollect.value).toBe(true)

@@ -188,6 +188,20 @@ it('uses actual AC name and backup address, one exact collection and observed ro
   } finally { wrapper.unmount() }
 })
 
+const meshOwners = (taskState: string) => ({
+  quick_ping: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  heartbeat: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  switch_port_inventory: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  ac_fit_ap_resources: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  mr_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  device_diagnostic: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+  ac_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
+})
+
 it('ordinary AC selection uses registered catalog and backup role, repeats new task without fixed grant scopes',async()=>{
   runtime.approved=false;runtime.ordinary=true
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'41',revision:binding.launchId})
@@ -195,6 +209,12 @@ it('ordinary AC selection uses registered catalog and backup role, repeats new t
   runtime.collect.mockImplementation(async()=>{collected++;return {status:'observed'}})
   api.mockImplementation(async path=>{
     const scope={site_id:41,launch_id:binding.launchId}
+    if (path.startsWith('/api/v2/integer/unattended/tasks?')) return {
+      ...scope, model: 'netconsole-v2-integer', schema_version: 1, state: 'OPEN', availability: 'PARTIAL',
+      terminal_for_launch: false, aggregate_start_available: false, owners: meshOwners('COMPLETED'),
+      coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
+      mesh_tasks: [], other_runs: [],
+    }
     if(path.startsWith('/api/v2/integer/catalog/devices?')) {
       expect(new URL(path,'http://localhost').searchParams.get('kind')).toBe('ac')
       return {...scope,
@@ -273,22 +293,11 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
   let taskState: 'RUNNING' | 'CANCELLED' | 'RAW_ONLY' = 'RUNNING'
   let liveTaskId=51,liveSessionId=52,pendingStop=false
   let cancelAvailable = true
-  const owners = () => ({
-    quick_ping: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    heartbeat: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    switch_port_inventory: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    ac_fit_ap_resources: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    mr_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
-    ac_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
-  })
+  let failTaskRead = false
   const unattended = () => ({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: binding.launchId,
     state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
-    owners: owners(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
+    owners: meshOwners(taskState), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
     // Latest generic owner summary belongs to the other active device.
     // Stop/Raw controls must use only the actual selected device/address.
     mesh_tasks: [
@@ -343,7 +352,10 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
         source_id: null, generation_id: null, device_id: '21', address_id: '23', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
         outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'ac_mesh_link/session-52/1.raw' }],
     }
-    if (path.startsWith('/api/v2/integer/unattended/tasks?')) return unattended()
+    if (path.startsWith('/api/v2/integer/unattended/tasks?')) {
+      if (failTaskRead) throw new Error('task status unavailable')
+      return unattended()
+    }
     if (path.startsWith('/api/v2/integer/unattended/tasks/'+liveTaskId+'/cancel?')) {
       if(pendingStop)return {site_id:41,launch_id:binding.launchId,task_id:liveTaskId,session_id:liveSessionId,operation:'AC_MESH_LINK',state:'RUNNING',drain:'DRAIN_PENDING'}
       taskState = 'CANCELLED'; cancelAvailable = false
@@ -422,6 +434,17 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).length).toBe(historyCallsBefore)
     // The previous task is terminal. A new actual bridge call is still
     // pending when its independently persisted current Task appears.
+    cancelAvailable = false
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.native.currentTask.value?.individualCancelAvailable).toBe(false)
+    expect(vm.native.canCollect.value).toBe(false)
+    await vm.native.collect()
+    expect(runtime.collect).not.toHaveBeenCalled()
+    failTaskRead = true
+    await vi.advanceTimersByTimeAsync(10_000); await flushPromises()
+    expect(vm.native.taskError.value).toContain('task status unavailable')
+    expect(vm.native.canCollect.value).toBe(false)
+    failTaskRead = false
     taskState='CANCELLED';cancelAvailable=false
     await vi.advanceTimersByTimeAsync(10_000);await flushPromises()
     expect(vm.native.canCollect.value).toBe(true)

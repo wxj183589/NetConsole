@@ -51,6 +51,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   let historyRequest:AbortController|undefined,historyWindow:MrHistoryTarget|undefined,rawRequest:AbortController|undefined
   let historyRawLoaded=false
   let historyCursors:Array<MrHistoryCursor|undefined>=[undefined]
+  const taskReadConfirmed = ref(false)
   const currentTask = ref<AcMeshTaskState | null>(null), taskLoading = ref(false), taskError = ref('')
   const recoveryAvailable = ref(false), loadingRawTaskId = ref<string | null>(null), rawError = ref(''), rawEvidence = ref<{ taskId: string; text: string } | null>(null)
   const controllers = ref<IntegerCatalogDevice[]>([]), addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
@@ -132,6 +133,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     && scope.value?.siteId === snapshot.siteId && scope.value.launchId === snapshot.launchId
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
   function reset() {
+    taskReadConfirmed.value = false
     if (autoRefreshTimer !== undefined) { clearInterval(autoRefreshTimer); autoRefreshTimer = undefined }
     stopCollectionPoll();taskRequest?.abort();stopRequest?.abort();taskRequest=stopRequest=undefined
     collecting.value=false;stopping.value=false;taskLoading.value=false
@@ -268,14 +270,16 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
         ? tasks.mesh_tasks.find(item => item.operation === 'AC_MESH_LINK' && String(item.target.device_id)===selected.deviceId
           && String(item.target.address_id)===selected.addressId && item.target.address===selected.address && item.target.role===selected.role)
         : runtimeMode.value?undefined:run?.tasks.find(item => item.operation === 'AC_MESH_LINK')
+      taskReadConfirmed.value = true
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
-        factCount: task.fact_count, rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id))?.raw_receipt_sha256
+        factCount: task.fact_count, rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id)
+          && item.session_id === String(task.session_id))?.raw_receipt_sha256
           ?? (typeof task.raw_receipt_sha256 === 'string' && /^[0-9a-f]{64}$/i.test(task.raw_receipt_sha256) ? task.raw_receipt_sha256.toLowerCase() : null),
         individualCancelAvailable: task.individual_cancel_available === true,
       } : null
     } catch (cause) {
-      if (same(snapshot, revision)&&taskRequest===controller&&!controller.signal.aborted) { currentTask.value = null; taskError.value = String(cause) }
+      if (same(snapshot, revision)&&taskRequest===controller&&!controller.signal.aborted) { taskReadConfirmed.value = false; currentTask.value = null; taskError.value = String(cause) }
     } finally {
       if (same(snapshot, revision)&&taskRequest===controller) taskLoading.value = false
     }
@@ -357,8 +361,10 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
       if(collecting.value&&!stopping.value&&!taskLoading.value)void refreshCurrentTask()
     },1000)
   }
-  const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value && !blocked() && !busy.value && !consumed.value
-    && !recoveryAvailable.value && (!runtimeMode.value||!currentTask.value?.individualCancelAvailable) && canRequestV2NativeCollection('ac-mesh-link', target.value.deviceId, target.value.addressId))
+  const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !loading.value && !error.value
+    && (!runtimeMode.value || taskReadConfirmed.value) && !blocked() && !busy.value && !consumed.value
+    && !recoveryAvailable.value && (!runtimeMode.value || !currentTask.value || (!currentTask.value.individualCancelAvailable
+      && !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING'].includes(currentTask.value.state))) && canRequestV2NativeCollection('ac-mesh-link', target.value.deviceId, target.value.addressId))
   async function collect() {
     const snapshot = scope.value, selected = target.value, revision = generation
     if (!snapshot || !selected || !canCollect.value) return

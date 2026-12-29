@@ -474,7 +474,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   const canCollect = computed(() => !!target.value && !!scope.value && !loading.value && !error.value
     && (runtimeMode.value ? taskReadConfirmed.value : observations.value !== null)
     && !blocked() && !busy.value && !consumed.value && !recoveryAvailable.value
-    && (!runtimeMode.value||!currentTask.value?.individualCancelAvailable)
+    && (!runtimeMode.value || !currentTask.value || (!currentTask.value.individualCancelAvailable
+      && !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING'].includes(currentTask.value.state)))
     && canRequestV2NativeCollection(operation, target.value.deviceId, target.value.addressId))
 
   async function collect() {
