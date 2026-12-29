@@ -133,7 +133,7 @@ class _NativeRunHandoff:
         self._live_raw_lock = Lock()
         self._live_raw_preview: deque[dict[str, object]] = deque(maxlen=_LIVE_RAW_PREVIEW_LIMIT)
         self._live_raw_total = 0
-        self._pending_promotion: tuple[_FinalizationGroup, _FactsGroup] | None = None
+        self._pending_promotion: tuple[_FinalizationGroup, _FactsGroup | None] | None = None
 
     def begin(self):
         if self.used:
@@ -246,7 +246,12 @@ class _NativeRunHandoff:
                                     # A failed publication call may have committed its Facts.
                                     self.approval.verify_retained_close(self.closed, group)
                                     facts_group = tuple(self.history(segment, publish=False) for _, segment in group)
-                            except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                            except (OSError, sqlite3.OperationalError) as error:
+                                # Windows reports sharing and lock conflicts as permission errors.
+                                if (getattr(error, "winerror", None) in {32, 33}
+                                        or not isinstance(error, (FileNotFoundError, PermissionError))):
+                                    self._pending_promotion = (group, None)
+                            except (RuntimeError, ValueError, sqlite3.DatabaseError):
                                 pass
                             else:
                                 if len(group) == len(facts_group) and all(
@@ -264,14 +269,14 @@ class _NativeRunHandoff:
         pending = self._pending_promotion
         if pending is None or self.writer is not None or self.closed is None or self.release_uncertain:
             return False
-        entries, facts_group = pending
+        entries, expected_facts = pending
         verify = self.approval.verify_retained_close
         if verify is None:
             return False
         verify(self.closed, entries)
-        for (_, segment), expected in zip(entries, facts_group, strict=True):
-            if self.history(segment, publish=False) != expected:
-                raise ValueError("Syslog retry Facts differ from the original committed group")
+        facts_group = tuple(self.history(segment, publish=False) for _, segment in entries)
+        if expected_facts is not None and facts_group != expected_facts:
+            raise ValueError("Syslog retry Facts differ from the original committed group")
         observed_times = self._promote_collection_group(tuple(
             (admission, segment, len(facts)) for (admission, segment), facts in zip(entries, facts_group, strict=True)
         ), verify_retry=True)
