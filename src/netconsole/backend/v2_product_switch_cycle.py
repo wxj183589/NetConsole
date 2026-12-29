@@ -159,7 +159,7 @@ class SwitchCollectionCycle:
                 self._start_origin_round()
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
-                    if self._stopped:
+                    if self._stopped or (confirm_listener is not None and not confirm_listener()):
                         break
                     dispatch = GroundSwitchDispatch(self._cycle_id, self._round_number, position, token_hex(16))
                     attempt = self._prepare(operation, device_id, address_id, expected_target, dispatch)
