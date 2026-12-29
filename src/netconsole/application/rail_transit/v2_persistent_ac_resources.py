@@ -336,21 +336,24 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
              and normalize_mac_key(entry.get("ap_mac")) == mac and _apid(entry.get("apid")) == apid]
     if len(facts) != 1:
         return unavailable("AP_IDENTITY_UNPROVEN")
+    # The verified AC capture can still be saved when it contains no usable record for this AP.
+    verified_capture = {**result, "record": None, "raw_receipt_sha256": item.raw_receipt_sha256,
+                        "fact_count": item.fact_count}
     record_status = facts[0].get("connection_record_status")
     if record_status != "observed":
-        return unavailable("CONNECTION_RECORD_NOT_CAPTURED" if CONNECTION_RECORD_COMMAND not in outputs
-                           else "CONNECTION_RECORD_UNAVAILABLE")
+        reason = ("CONNECTION_RECORD_NOT_CAPTURED" if CONNECTION_RECORD_COMMAND not in outputs
+                  else "CONNECTION_RECORD_UNAVAILABLE")
+        return {**verified_capture, "reason": reason}
 
     observed_at = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
     records = parse_wlan_ap_connection_record_rows(outputs[CONNECTION_RECORD_COMMAND], collected_at=observed_at)
     same_name = [entry for entry in records if entry.get("ap_name") == name]
     if not same_name:
-        return unavailable("CONNECTION_RECORD_ABSENT")
+        return {**verified_capture, "reason": "CONNECTION_RECORD_ABSENT"}
     if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     record = same_name[0]
-    return {**result, "reason": None, "raw_receipt_sha256": item.raw_receipt_sha256,
-            "fact_count": item.fact_count, "record": {
+    return {**verified_capture, "reason": None, "record": {
         "ap_name": name, "apid": str(apid), "state": record["connection_state"],
         "ip": record["connection_ip"], "device_time": record["connection_time"],
     }}

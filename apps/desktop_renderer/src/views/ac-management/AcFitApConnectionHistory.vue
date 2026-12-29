@@ -38,7 +38,10 @@ function observationTime(value: string) {
 }
 
 function canSaveRaw(row: AcFitApConnectionObservation): row is AcFitApConnectionObservation & { raw_receipt_sha256: string } {
-  return !!row.record && row.reason === null && validIntegerId(row.task_id) && validIntegerId(row.session_id)
+  const captureAllowsSave = row.record ? row.reason === null
+    : row.reason === 'CONNECTION_RECORD_NOT_CAPTURED' || row.reason === 'CONNECTION_RECORD_UNAVAILABLE'
+      || row.reason === 'CONNECTION_RECORD_ABSENT'
+  return captureAllowsSave && validIntegerId(row.task_id) && validIntegerId(row.session_id)
     && typeof row.raw_receipt_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
     && typeof row.fact_count === 'number' && Number.isSafeInteger(row.fact_count) && row.fact_count > 0
 }
