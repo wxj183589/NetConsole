@@ -2124,9 +2124,12 @@ class IntegerSite:
                 if _ordinary_create:
                     raise ValueError("duplicate organization under selected parent")
                 return require_id(existing[0])
-            return require_id(connection.execute(
+            org_id = require_id(connection.execute(
                 "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (name, kind, parent_id),
             ).lastrowid)
+            if _ordinary_create and isinstance(self, PersistentIntegerSite):
+                self._export_complete_static_snapshot(connection=connection)
+            return org_id
 
     def update_organization(self, org_id: int, name: str, parent_id: int | None = None, *,
                             expected_name: str | None = None, expected_kind: str | None = None,

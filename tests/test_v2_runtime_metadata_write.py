@@ -1305,6 +1305,50 @@ def test_ordinary_organization_creation_http_scoped_parent_and_stable_readback(a
     assert owner.static_receipt!=previous
 
 
+@pytest.mark.parametrize("limit", ["bytes", "rows"])
+def test_organization_creation_keeps_catalog_ready_when_snapshot_is_full(admitted, monkeypatch, limit):
+    owner = admitted.owner
+    before_snapshot = admitted.site._export_complete_static_snapshot()
+    before_receipt = owner.static_receipt
+    paths = (admitted.marker, admitted.receipt_path, *admitted.site.directory.glob("*.sqlite3"))
+    before = {path: path.read_bytes() for path in paths}
+    route = "/api/v2/integer/catalog/organizations"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    data = {"name": "New station", "kind": "station", "parent_id": admitted.line,
+            "expected_parent": {"name": "line", "kind": "line", "parent_id": None}}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        with monkeypatch.context() as limits:
+            if limit == "bytes":
+                limits.setattr(foundation, "_STATIC_EXPORT_BYTES", len(before_snapshot))
+            else:
+                rows = sum(map(len, json.loads(before_snapshot)["records"].values()))
+                limits.setattr(foundation, "_STATIC_EXPORT_LIMIT", rows)
+            rejected = client.post(route, params=scope, headers=headers, json=data)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["detail"] == {
+                "code": "STATIC_SNAPSHOT_CAPACITY_EXCEEDED",
+                "message": "基础资料超过快照容量上限，变更未写入",
+            }
+            assert rejected.headers["cache-control"] == "no-store"
+            assert all(path.read_bytes() == raw for path, raw in before.items())
+            assert owner.static_receipt == before_receipt
+            assert admitted.admission().static_receipt == before_receipt
+
+        saved = client.post(route, params=scope, headers=headers, json=data)
+        assert saved.status_code == 200, saved.text
+        identity = saved.json()["org_id"]
+    restarted = admitted.admission()
+    assert restarted.static_receipt != before_receipt
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT org_id, parent_org_id FROM organizations WHERE name=?", (data["name"],)).fetchall() == [
+            (identity, admitted.line),
+        ]
+
+
 @pytest.mark.parametrize("change", ["rename", "move", "retire"])
 def test_organization_creation_rejects_changed_parent_without_publishing(admitted, change):
     owner = admitted.owner

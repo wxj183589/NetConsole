@@ -209,6 +209,10 @@ export function useOrganizationInventoryCreate(
       if (!active(site, launch, stamp)) return
       if (dispatched && !receivedReceipt) {
         const detail = apiErrorDetail(cause)
+        if (detail.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+          error.value = '基础资料超过快照容量上限，变更未写入。'
+          return
+        }
         if (!editing && detail.code === 'ORGANIZATION_PARENT_CHANGED') {
           form.parent = ''
           error.value = '上级组织已变化，请刷新后重新选择。'

@@ -163,6 +163,21 @@ describe('mature native organization workspace', () => {
     expect(m.updateOrg).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('keeps the organization draft after the Catalog confirms a capacity rejection', async () => {
+    m.ready.mockResolvedValue({ ...ready, organization_create_enabled: true })
+    m.create.mockRejectedValueOnce(new ApiRequestError('snapshot at capacity', 409, 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED'))
+    const wrapper = await open(); await flushPromises()
+    await enterCreate(wrapper)
+    const reads = m.organizations.mock.calls.length
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+    expect(m.organizations).toHaveBeenCalledTimes(reads)
+    expect(wrapper.text()).toContain('基础资料超过快照容量上限，变更未写入。')
+    expect(wrapper.text()).not.toContain('组织新增结果未确认')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="组织名称"]').element.value).toBe('New Station')
+    expect(wrapper.get<HTMLSelectElement>('select[aria-label="上级组织"]').element.value).toBe(highId)
+    wrapper.unmount()
+  })
   it('requires explicit parent reselection after refreshing a changed parent', async () => {
     m.ready.mockResolvedValue({ ...ready, organization_create_enabled: true })
     const refreshed = [orgRows[0], { ...orgRows[1], name: 'Renamed Station' }]
