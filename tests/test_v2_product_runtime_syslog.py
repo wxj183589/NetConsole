@@ -1108,6 +1108,8 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
     pytest.param("after_publication", "mr_syslog", id="mr-syslog-readback-failure"),
     pytest.param("before_publication", "mr", id="mr-only-before-publication"),
     pytest.param("after_publication", "mr", id="mr-only-readback-failure"),
+    pytest.param("before_publication", "probe_mr", id="mr-probe-before-publication"),
+    pytest.param("after_publication", "probe_mr", id="mr-probe-readback-failure"),
 ])
 def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(
     monkeypatch, tmp_path, enrolled, claim_failure, sources,
@@ -1143,8 +1145,8 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     from test_v2_product_native_launch import launch_record, stage
 
     with_mr = sources != "probe_syslog"
-    with_probes = sources in {"probe_syslog", "probe_mr_syslog"}
-    with_syslog = sources != "mr"
+    with_probes = sources in {"probe_syslog", "probe_mr_syslog", "probe_mr"}
+    with_syslog = sources in {"probe_syslog", "probe_mr_syslog", "mr_syslog"}
     if with_mr:
         def seed(directory):
             seed_runtime_heartbeat_catalog(directory)
@@ -1374,7 +1376,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
                         assert prior.mr_cycle["cycle_id"] != original.mr_cycle["cycle_id"]
                 status = http("GET", ground + "status")
                 assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
-                expected_fault = "RESIDENT_ADMISSION_UNCONFIRMED" if with_probes else "RESIDENT_MR_RECOVERY_UNCONFIRMED"
+                expected_fault = "RESIDENT_ADMISSION_UNCONFIRMED" if with_probes and with_syslog else "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                 assert status["cycle"]["fault"] == expected_fault
                 http("POST", ground + "start", 409, json=request)
                 with monkeypatch.context() as unavailable:
