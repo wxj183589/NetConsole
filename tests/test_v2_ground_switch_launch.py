@@ -18,14 +18,17 @@ from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_switch_lldp_approval as lldp
 from netconsole.backend import v2_product_switch_ports_approval as ports
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from test_v2_config_read_runtime_origin import _upgrade_diagnostic
 from test_v2_ground_switch_cycle import _LLDP_OPERATION, _PORT_OPERATION, _selection, _use_native_fixture
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
@@ -166,6 +169,62 @@ def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switc
             assert attempted == ["ground_switch_dispatch_origins"]
         finally:
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+
+
+def test_stopped_diagnostic_upgrade_preserves_ground_switch_origin_and_raw(switch_runtime, tmp_path):
+    f, guard, owners, payload, *_ = switch_runtime
+    with catalog.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, path, **kwargs):
+            return client.request(method, _GROUND + path, params=guard.scope, headers=guard.headers, **kwargs)
+
+        try:
+            started = request("POST", "/start", json=payload)
+            assert started.status_code == 202, started.text
+            completed = _wait(lambda: request("GET", "/status").json(),
+                              lambda status: status["cycle"]["rounds_completed"] == 1)
+            result, = completed["cycle"]["last_results"]
+            assert result["status"] == "COMPLETED"
+        finally:
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+
+    def task_evidence():
+        with closing(f.site._open("tasks")) as db:
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            return (
+                db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                db.execute("SELECT * FROM sessions ORDER BY session_id").fetchall(),
+                db.execute("SELECT * FROM collection_admissions ORDER BY task_id").fetchall(),
+                db.execute("SELECT * FROM ground_switch_dispatch_origins ORDER BY position").fetchall(),
+            )
+
+    before = task_evidence()
+    assert all(len(rows) == 2 for rows in before)
+    with closing(f.site._open("tasks")) as db:
+        (cycle_id,), = db.execute("SELECT DISTINCT cycle_id FROM ground_switch_dispatch_origins").fetchall()
+    scope = {"launch_id": f.launch, "cycle_id": cycle_id, "round_number": 1}
+    original = read_ground_switch_round_evidence(f.runtime, **scope)
+    assert [origin.admission.operation for origin, _ in original] == [_PORT_OPERATION, _LLDP_OPERATION]
+
+    def raw_evidence(runtime):
+        with runtime.hold_site() as (site, _, __):
+            return tuple(read_collection_raw_evidence(site, item["task_id"]) for item in result["items"])
+
+    raw_before = raw_evidence(f.runtime)
+    assert all(raw and receipt for _, raw, receipt in raw_before)
+    _upgrade_diagnostic(f.site, tmp_path / "switch-origin-schema-backup")
+
+    cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+    assert task_evidence() == before
+    assert read_ground_switch_round_evidence(cold, **scope) == original
+    assert raw_evidence(cold) == raw_before
+    with closing(f.site._open("tasks", writable=True)) as db, db:
+        db.execute("DELETE FROM collection_admissions WHERE task_id=?", (original[0][0].admission.task_id,))
+    with pytest.raises(PermissionError, match="differs from its original Task and Session"):
+        read_ground_switch_round_evidence(cold, **scope)
 
 
 @pytest.mark.parametrize("global_stop", [False, True], ids=["generation_stop", "launch_shutdown"])

@@ -462,6 +462,25 @@ _CONFIG_READ_RUNTIME_ORIGINS_DDL = """CREATE TABLE config_read_runtime_origins (
     launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
     proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*')
 ) STRICT"""
+# Stopped collector upgrades rebuild collection_admissions. The Ground reader
+# verifies the original admission against this origin and its stable Task and Session.
+_GROUND_SWITCH_DISPATCH_ORIGINS_DDL = """CREATE TABLE ground_switch_dispatch_origins (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    cycle_id TEXT NOT NULL CHECK(length(cycle_id) = 32 AND cycle_id NOT GLOB '*[^0-9a-f]*'),
+    round_number INTEGER NOT NULL CHECK(round_number > 0),
+    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 4),
+    dispatch_id TEXT NOT NULL UNIQUE CHECK(length(dispatch_id) = 32 AND dispatch_id NOT GLOB '*[^0-9a-f]*'),
+    operation TEXT NOT NULL CHECK(operation IN ('SWITCH_LLDP', 'SWITCH_PORT_INVENTORY')),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY', 'BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
+    UNIQUE(launch_id, cycle_id, round_number, position)
+) STRICT"""
 
 _MR_ONLINE_SESSION_TABLES = {
     "mr_online_sessions": """CREATE TABLE mr_online_sessions (
@@ -589,6 +608,25 @@ def _config_read_runtime_origin_schema_ready(db: sqlite3.Connection) -> bool:
     if objects != [("table", table)]:
         raise ValueError("configuration read origin schema has unexpected objects")
     _verify_exact_table(db, table, _CONFIG_READ_RUNTIME_ORIGINS_DDL, "configuration read origin")
+    return True
+
+
+def _ground_switch_dispatch_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    table = "ground_switch_dispatch_origins"
+    objects = db.execute(
+        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
+        (table, table),
+    ).fetchall()
+    if not objects:
+        if not create:
+            return False
+        db.execute(_GROUND_SWITCH_DISPATCH_ORIGINS_DDL)
+    elif objects != [("table", table)]:
+        raise ValueError("Ground switch dispatch origin schema has unexpected objects")
+    _verify_exact_table(db, table, _GROUND_SWITCH_DISPATCH_ORIGINS_DDL, "Ground switch dispatch origin")
+    if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN "
+                  "('tasks', 'sessions', 'collection_admissions')").fetchone():
+        raise ValueError("Ground switch dispatch requires unmodified admission writers")
     return True
 
 
@@ -1191,6 +1229,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
         "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
+        "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
@@ -1287,6 +1326,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
         if store == "tasks":
             try:
                 _config_read_runtime_origin_schema_ready(db)
+                _ground_switch_dispatch_origin_schema_ready(db)
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         for table, query in proofs.items():

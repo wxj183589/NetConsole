@@ -6,7 +6,7 @@ from ipaddress import ip_address
 from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_collection_schema, _verify_exact_table
+from netconsole.repositories.v2_integer_foundation import _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _insert_collection_admission, _require_collection_domains, _tasks_transaction, _validate_scope,
 )
@@ -14,24 +14,6 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 _OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
-_TABLE = "ground_switch_dispatch_origins"
-_DDL = """CREATE TABLE ground_switch_dispatch_origins (
-    task_id INTEGER PRIMARY KEY REFERENCES collection_admissions(task_id),
-    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
-    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
-    cycle_id TEXT NOT NULL CHECK(length(cycle_id) = 32 AND cycle_id NOT GLOB '*[^0-9a-f]*'),
-    round_number INTEGER NOT NULL CHECK(round_number > 0),
-    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 4),
-    dispatch_id TEXT NOT NULL UNIQUE CHECK(length(dispatch_id) = 32 AND dispatch_id NOT GLOB '*[^0-9a-f]*'),
-    operation TEXT NOT NULL CHECK(operation IN ('SWITCH_LLDP', 'SWITCH_PORT_INVENTORY')),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    role TEXT NOT NULL CHECK(role IN ('PRIMARY', 'BACKUP')),
-    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
-    UNIQUE(launch_id, cycle_id, round_number, position)
-) STRICT"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,24 +37,6 @@ class GroundSwitchDispatchOrigin:
     address: str
 
 
-def _origin_schema(db, *, create=False):
-    objects = db.execute(
-        "SELECT type,name FROM main.sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
-        (_TABLE, _TABLE),
-    ).fetchall()
-    if not objects:
-        if not create:
-            return False
-        db.execute(_DDL)
-    elif objects != [("table", _TABLE)]:
-        raise ValueError("Ground switch dispatch origin schema has unexpected objects")
-    _verify_exact_table(db, _TABLE, _DDL, "Ground switch dispatch origin")
-    if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name IN "
-                  "('tasks', 'sessions', 'collection_admissions')").fetchone():
-        raise ValueError("Ground switch dispatch requires unmodified admission writers")
-    return True
-
-
 def _require_endpoint(operation, address):
     if operation not in _OPERATIONS or type(address) is not str or "%" in address:
         raise ValueError("Ground switch dispatch requires an exact switch operation and endpoint")
@@ -88,7 +52,7 @@ def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target
     values = _validate_scope(site, operation, None, target.source_id, target.generation_id,
                              target.device_id, target.address_id, target.role)
     with _tasks_transaction(site) as db:
-        _origin_schema(db, create=True)
+        _ground_switch_dispatch_origin_schema_ready(db, create=True)
         admission = _insert_collection_admission(db, values, operation, target.role, time_ns())
         db.execute(
             "INSERT INTO ground_switch_dispatch_origins VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -108,7 +72,7 @@ def read_ground_switch_dispatch_origins(site, *, launch_id, cycle_id, round_numb
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
-        if not _origin_schema(db):
+        if not _ground_switch_dispatch_origin_schema_ready(db):
             return ()
         rows = db.execute(
             """SELECT o.position, o.dispatch_id, o.address, o.task_id, o.session_id, o.operation,
