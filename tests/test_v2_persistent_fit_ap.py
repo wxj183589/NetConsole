@@ -2,6 +2,9 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 
 import pytest
@@ -13,6 +16,42 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
+
+
+@pytest.mark.parametrize(("entrypoint", "additional_legacy"), [
+    ("netconsole.backend.v2_persistent_product_child", ()),
+    ("netconsole.application.rail_transit.v2_persistent_fit_ap", ("netconsole.services.netmiko_connection",)),
+    ("netconsole.application.rail_transit.v2_integer_trackside_switch", ("netconsole.services.netmiko_connection",)),
+], ids=["product-child", "fit-ap", "trackside-switch"])
+def test_v2_trackside_entrypoints_avoid_legacy_adapter(entrypoint, additional_legacy):
+    src = Path(__file__).resolve().parents[1] / "src"
+    check = """
+from importlib import import_module
+from importlib.abc import MetaPathFinder
+import sys
+
+sys.path.insert(0, sys.argv[1])
+legacy = {
+    'netconsole.adapters.trackside_switch',
+    'netconsole.core.database',
+    'netconsole.repositories.device_repository',
+}.union(sys.argv[3:])
+
+class LegacyTracksideDenied(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in legacy:
+            raise AssertionError(f'{sys.argv[2]} loaded {fullname}')
+
+assert not legacy.intersection(sys.modules)
+sys.meta_path.insert(0, LegacyTracksideDenied())
+import_module(sys.argv[2])
+assert not legacy.intersection(sys.modules)
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(src), entrypoint, *additional_legacy],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 @pytest.fixture
