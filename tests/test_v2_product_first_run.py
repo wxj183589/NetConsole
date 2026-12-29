@@ -140,6 +140,7 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is (schema6 is True or has_plan)
     assert package.read_bytes()==raw
     assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="COMMITTED"
+    assert (operator/"catalog-runtime").is_dir()
     assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==site_id
     selection=controls.read_fixed_catalog_selection(operator)
     receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=site_id,expected_site_schema=3)

@@ -488,6 +488,146 @@ def test_native_rotation_same_identity_no_data_writes_after_verified_close(contr
 from test_v2_product_quick_ping_native_control import control_temp as control_temp  # noqa: E402
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows first-run directory admission")
+@pytest.mark.parametrize("case", ["fresh", "missing", "abrupt", "acl", "junction", "pending", "ready-mismatch"])
+def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
+    from netconsole.backend.v2_product_first_run import verify_first_run_completion
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+    from test_v2_product_quick_ping_native_control import _acl
+
+    operator = control_temp / "NetConsole-V2-Operator"
+    business, renderer = control_temp / "business", control_temp / "renderer"
+    _acl(control_temp)
+    business.mkdir()
+    (renderer / "assets").mkdir(parents=True)
+    (renderer / "index.html").write_text("<!doctype html><title>Synthetic</title>", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+               NETCONSOLE_RUNTIME_MODE="desktop-development", NETCONSOLE_ALLOW_PRODUCTION_WRITE="0")
+    for key in ("NETCONSOLE_DATA_ROOT", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_STORAGE_MODE"):
+        env.pop(key, None)
+    first = (
+        "from pathlib import Path; import sys; "
+        "from netconsole.backend import v2_product_quick_ping_prepare as profiles, v2_product_first_run as first; "
+        "profiles._windows_operator_directory = lambda: Path(sys.argv[1]); "
+        "first.token_hex = lambda n: 'a' * 32; raise SystemExit(first.main())"
+    )
+    steps = [{"command": "preview-first-empty", "display_name": "Synthetic", "data_parent": str(business)},
+             {"command": "confirm-first-import", "preview_id": "a" * 32}]
+    created = subprocess.run([sys.executable, "-B", "-c", first, str(operator)],
+                             input="".join(json.dumps(step) + "\n" for step in steps),
+                             env=env, capture_output=True, encoding="utf-8", timeout=20)
+    assert created.returncode == 0, created.stdout + created.stderr
+    assert [json.loads(line)["event"] for line in created.stdout.splitlines()] == ["preview", "created"]
+
+    selection = controls.read_fixed_catalog_selection(operator)
+    receipt = controls.read_approved_catalog_receipt(selection.location, expected_site_id=1,
+                                                     expected_site_schema=_SCHEMA_VERSION)
+    verify_first_run_completion(operator, receipt)
+    runtime = operator / "catalog-runtime"
+    with pin_operator_private_windows_profile(runtime):
+        assert not list(runtime.iterdir())
+    if case != "fresh":
+        runtime.rmdir()  # Reproduce a completed registration from the prior product.
+    if case == "abrupt":
+        assert launch.consume_product_native_launch(selection, receipt) is not None
+    if case == "acl":
+        runtime.mkdir()
+        _acl(runtime, shared=True)
+    if case == "pending":
+        pending = operator / "first-run-pending.json"
+        value = json.loads(pending.read_bytes())
+        pending.write_bytes(launch._canonical({**value, "state": "PENDING"}))
+    if case == "ready-mismatch":
+        marker = receipt.root / storage._V2_MARKER
+        marker.write_bytes(marker.read_bytes() + b"\n")
+    other = control_temp / "other"
+    if case == "junction":
+        other.mkdir()
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(runtime), str(other)],
+                                capture_output=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+
+    control = selection.location.directory
+    databases = {path: path.read_bytes() for path in (receipt.root / "1").glob("*.sqlite3")}
+    assert len(databases) == 4
+    cold = (
+        "from pathlib import Path; import sys; "
+        "from netconsole.backend.v2_persistent_catalog_child import serve_from_parent; "
+        "from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner; "
+        "raise SystemExit(serve_from_parent(sys.stdin, sys.stdout, fixed_operator_directory=Path(sys.argv[1]), "
+        "bundled_renderer_root=Path(sys.argv[2]), allow_private_fit_ap_credential=True, "
+        "product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner)))"
+    )
+    wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
+            "session_token": _TOKEN, "launch_id": "b" * 32}
+    blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
+    try:
+        with subprocess.Popen([sys.executable, "-B", "-c", cold, str(operator), str(renderer)], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
+            events = Queue()
+
+            def pump():
+                for line in child.stdout:
+                    events.put(json.loads(line))
+
+            reader = Thread(target=pump, daemon=True)
+            reader.start()
+            try:
+                child.stdin.write(json.dumps(wire) + "\n")
+                child.stdin.flush()
+                announced = events.get(timeout=20)
+                if blocked:
+                    assert announced == {"event": "startup-blocked"}
+                    assert child.wait(timeout=8) == 1
+                else:
+                    assert announced["event"] == "listening"
+                    connection = http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)
+                    try:
+                        connection.request("GET", "/api/v2/integer/ready", headers=_HEADERS)
+                        response = connection.getresponse()
+                        assert response.status == 200
+                        ready = json.loads(response.read())
+                        assert (ready["status"], ready["launch_id"]) == ("ready", announced["launch_id"])
+                        assert ready.get("launch_fallback_reason") == (
+                            "PRIOR_LAUNCH_CLOSE_PROOF_MISSING" if case == "abrupt" else None
+                        )
+                        if case == "abrupt":
+                            assert ready["write_enabled"] is False
+                    finally:
+                        connection.close()
+                    child.stdin.close()
+                    assert child.wait(timeout=15) == 0
+                    assert events.get(timeout=5) == {"event": "closed"}
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+                reader.join(timeout=2)
+
+        if blocked:
+            assert not list(control.glob("*-consumed.proof"))
+            if case == "junction":
+                assert runtime.is_junction() and not list(other.iterdir())
+            elif case == "acl":
+                assert runtime.is_dir()
+                with pytest.raises((OSError, ValueError)):
+                    with pin_operator_private_windows_profile(runtime):
+                        pytest.fail("untrusted ACL changed during blocked startup")
+            else:
+                assert not runtime.exists()
+        else:
+            with pin_operator_private_windows_profile(runtime):
+                pass
+            assert len(list(control.glob("*-consumed.proof"))) == 1
+            assert len(list(control.glob("*-closed.proof"))) == (0 if case == "abrupt" else 1)
+    finally:
+        if case == "junction" and runtime.is_junction():
+            runtime.rmdir()
+    assert all(path.read_bytes() == snapshot for path, snapshot in databases.items())
+
+
 def test_pending_quick_ping_grant_cannot_be_rebound_even_if_launch_closed(facts_trial, tmp_path, monkeypatch):
     from test_v2_product_quick_ping_completion_preallocate import _fixture
     from netconsole.backend import v2_product_quick_ping_completion_stage as completion
