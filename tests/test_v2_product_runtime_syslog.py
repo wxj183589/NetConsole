@@ -1098,15 +1098,19 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
-@pytest.mark.parametrize(("claim_failure", "with_mr"), [
-    pytest.param(None, False, id="active-publication-failure"),
-    pytest.param("before_publication", False, id="claim-before-publication"),
-    pytest.param("after_publication", False, id="claim-readback-failure"),
-    pytest.param("before_publication", True, id="mr-claim-before-publication"),
-    pytest.param("after_publication", True, id="mr-claim-readback-failure"),
+@pytest.mark.parametrize(("claim_failure", "sources"), [
+    pytest.param(None, "probe_syslog", id="active-publication-failure"),
+    pytest.param("before_publication", "probe_syslog", id="claim-before-publication"),
+    pytest.param("after_publication", "probe_syslog", id="claim-readback-failure"),
+    pytest.param("before_publication", "probe_mr_syslog", id="mr-claim-before-publication"),
+    pytest.param("after_publication", "probe_mr_syslog", id="mr-claim-readback-failure"),
+    pytest.param("before_publication", "mr_syslog", id="mr-syslog-before-publication"),
+    pytest.param("after_publication", "mr_syslog", id="mr-syslog-readback-failure"),
+    pytest.param("before_publication", "mr", id="mr-only-before-publication"),
+    pytest.param("after_publication", "mr", id="mr-only-readback-failure"),
 ])
 def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(
-    monkeypatch, tmp_path, enrolled, claim_failure, with_mr,
+    monkeypatch, tmp_path, enrolled, claim_failure, sources,
 ):
     import sqlite3
     from collections import Counter
@@ -1138,6 +1142,9 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     from test_v2_product_heartbeat_approval import _Child
     from test_v2_product_native_launch import launch_record, stage
 
+    with_mr = sources != "probe_syslog"
+    with_probes = sources in {"probe_syslog", "probe_mr_syslog"}
+    with_syslog = sources != "mr"
     if with_mr:
         def seed(directory):
             seed_runtime_heartbeat_catalog(directory)
@@ -1217,10 +1224,11 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", ssh_session)
 
     start_target = {"device_id": "11", "address_id": "22"}
-    plan = {"quick_ping_targets": [start_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
+    plan = {"quick_ping_targets": [start_target] if with_probes else [],
+            "heartbeat_targets": [{"device_id": "44", "address_id": "24"}] if with_probes else [],
             "mr_mesh_targets": [{"device_id": "33", "address_id": "23"}] if with_mr else [],
-            "syslog": True, "period_seconds": 1 if claim_failure and not with_mr else 3600}
-    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+            "syslog": with_syslog, "period_seconds": 1 if claim_failure and not with_mr else 3600}
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True) if with_syslog else None
     headers = {"x-netconsole-session": "a" * 32}
     base = "/api/v2/integer/"
     ground = base + "unattended/"
@@ -1276,9 +1284,11 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         original_ticket = consume(owned, initial_receipt)
     with open_product(owned) as (first_app, http):
         http("POST", base + "runtime/local-source", json=start_target)
-        initial = http("GET", base + "syslog/config")["saved_listener"]["revision"]
-        saved = http("PUT", base + "syslog/config", json={**config.as_settings(), "expected_revision": initial})
-        revision = saved["saved_listener"]["revision"]
+        revision = None
+        if with_syslog:
+            initial = http("GET", base + "syslog/config")["saved_listener"]["revision"]
+            saved = http("PUT", base + "syslog/config", json={**config.as_settings(), "expected_revision": initial})
+            revision = saved["saved_listener"]["revision"]
         http("PUT", ground + "plan", json={"plan": plan, "expected_revision": None, "syslog_revision": revision})
         request = plan | {"syslog_revision": revision}
         if with_mr:
@@ -1293,15 +1303,21 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             return cycle["rounds_completed"] >= expected_rounds
 
         _wait(first_rounds_finished)
-        receive(http, first)
+        if with_syslog:
+            receive(http, first)
         if claim_failure:
-            first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
-            first_task, = first_run["tasks"]
+            if with_syslog:
+                first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
+                first_task, = first_run["tasks"]
             _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
             successor = first_app.state.capture_catalog_successor()
     original = owned.read_resident_plan_intent()
     assert original.action == "ACTIVE"
-    assert all(calls[source] >= expected_rounds for source in ("quick_ping", "heartbeat"))
+    for source in ("quick_ping", "heartbeat"):
+        if with_probes:
+            assert calls[source] >= expected_rounds
+        else:
+            assert calls[source] == 0
     if with_mr:
         assert calls["mr_mesh_link"] == 1
         with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
@@ -1358,7 +1374,8 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
                         assert prior.mr_cycle["cycle_id"] != original.mr_cycle["cycle_id"]
                 status = http("GET", ground + "status")
                 assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
-                assert status["cycle"]["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+                expected_fault = "RESIDENT_ADMISSION_UNCONFIRMED" if with_probes else "RESIDENT_MR_RECOVERY_UNCONFIRMED"
+                assert status["cycle"]["fault"] == expected_fault
                 http("POST", ground + "start", 409, json=request)
                 with monkeypatch.context() as unavailable:
                     def fail_journal_read():
@@ -1385,9 +1402,10 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         with open_product(reopened) as (_app, http):
             status = http("GET", ground + "status")
             assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
-            original_item, original_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(reopened, int(first_task["task_id"]))
-            assert original_item.session_id == int(first_task["session_id"])
-            assert original_bytes == original_raw[leaf / "raw" / original_item.raw_locator]
+            if with_syslog:
+                original_item, original_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(reopened, int(first_task["task_id"]))
+                assert original_item.session_id == int(first_task["session_id"])
+                assert original_bytes == original_raw[leaf / "raw" / original_item.raw_locator]
             if with_mr:
                 task_id, session_id, receipt_sha256, raw_locator = original_mr
                 raw_bytes = http("GET", base + f"tasks/history/{task_id}/raw", raw_params={

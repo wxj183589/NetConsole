@@ -4136,12 +4136,16 @@ def open_v2_persistent_catalog(
                         )
                         resident_cycle_launch_id = resident_intent.launch_id
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
-                        if (resident_recovery is not None and syslog_revision is not None and period is not None
-                                and (targets or heartbeat or heartbeat_targets) and not (ac_targets or switch_targets)):
+                        has_probes = bool(targets or heartbeat or heartbeat_targets)
+                        mixed_syslog_probes = syslog_revision is not None and period is not None and has_probes
+                        probe_free_mr = resident_mr_targets is not None and not has_probes
+                        if (resident_recovery is not None and not (ac_targets or switch_targets)
+                                and (mixed_syslog_probes or probe_free_mr)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
-                            resident_recovery_fault = "RESIDENT_ADMISSION_UNCONFIRMED"
+                            resident_recovery_fault = ("RESIDENT_ADMISSION_UNCONFIRMED" if mixed_syslog_probes
+                                                       else "RESIDENT_MR_RECOVERY_UNCONFIRMED")
                         if switch_cycle is not None:
                             # A failed claim write may leave either the predecessor or its successor as owner.
                             try:
@@ -5060,8 +5064,9 @@ def open_v2_persistent_catalog(
                         return True
                     if resident is not None and (resident.launch_id == resident_cycle_launch_id or resident == resident_uncertain_prior):
                         prior = resident_uncertain_prior
-                        if (prior is not None and resident != prior
-                                and resident_recovery_fault == "RESIDENT_ADMISSION_UNCONFIRMED"):
+                        if prior is not None and resident != prior and resident_recovery_fault in {
+                            "RESIDENT_ADMISSION_UNCONFIRMED", "RESIDENT_MR_RECOVERY_UNCONFIRMED",
+                        }:
                             if (resident.plan_digest != prior.plan_digest
                                     or (resident.source_id, resident.generation_id, resident.syslog_revision)
                                     != (prior.source_id, prior.generation_id, prior.syslog_revision)):
