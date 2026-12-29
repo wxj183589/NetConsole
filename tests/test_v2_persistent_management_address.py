@@ -4,6 +4,7 @@ from contextlib import closing
 from functools import partial
 from hashlib import sha256
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -159,8 +160,6 @@ def test_snapshot_round_trip_preserves_periods_and_upgrade_does_not_replace_them
 
 
 def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remain(admitted):
-    from types import SimpleNamespace
-
     from netconsole.repositories.v2_persistent_config_snapshots import preview_config_batch_targets
     from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_current
     from netconsole.repositories.v2_persistent_heartbeat_facts import require_current_heartbeat_target
@@ -213,6 +212,24 @@ def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remai
         assert switched.status_code == 200, switched.text
         new_id = switched.json()["address_id"]
     reopened = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        headers = {"x-netconsole-session": "a" * 32}
+        scope = {"site_id": "8", "requested_launch_id": reopened.launch_id}
+        history = client.get(f"/api/v2/integer/catalog/devices/{device}/management-address-history", params=scope, headers=headers)
+        assert history.status_code == 200, history.text
+        assert history.headers["Cache-Control"] == "no-store"
+        previous, = history.json()["items"]
+        assert (previous["address_id"], previous["role"], previous["address"]) == (1, "PRIMARY", "192.0.2.1")
+        assert previous["opened_at_ns"] is None and int(previous["closed_at_ns"]) > 0
+        for selected, expected in ((1, [task.task_id]), (new_id, []), (backup_id, [])):
+            rows = client.get("/api/v2/integer/tasks/history", params={**scope, "operation": "SWITCH_LLDP",
+                "device_id": str(device), "address_id": str(selected),
+                "role": "BACKUP" if selected == backup_id else "PRIMARY"}, headers=headers)
+            assert rows.status_code == 200, rows.text
+            assert [row["task_id"] for row in rows.json()["items"]] == expected
     with reopened.hold_site() as (site, _, __):
         with pytest.raises(PermissionError, match="selected management address is not current"):
             preview_runtime_target(site, device, 1)
@@ -241,6 +258,55 @@ def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remai
         assert read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id, digest) == original
         with pytest.raises(PermissionError, match="task/receipt scope changed"):
             read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id + 1, digest)
+
+
+def test_management_address_history_checks_exact_scope_and_paginates_after_repeated_moves(admitted, monkeypatch):
+    owner = admitted.owner
+    device = admitted.device
+    token = {"x-netconsole-session": "a" * 32}
+    path = f"/api/v2/integer/catalog/devices/{device}/management-address-history"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    monkeypatch.setattr(addresses, "MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE", 1)
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.get(path, params=scope).status_code == 401
+        assert client.get(path, params={**scope, "site_id": "9"}, headers=token).status_code == 409
+        assert client.get(path, params={**scope, "requested_launch_id": "f" * 32}, headers=token).status_code == 409
+        assert client.get(path, params=[*scope.items(), ("site_id", "8")], headers=token).status_code == 409
+        assert client.get(path, params={**scope, "before_address_id": "01"}, headers=token).status_code == 400
+        assert client.get(path.replace(f"/{device}/", "/999/"), params=scope, headers=token).status_code == 404
+        empty = client.get(path, params=scope, headers=token)
+        assert empty.status_code == 200
+        assert empty.json()["items"] == [] and empty.json()["next_cursor"] is None
+
+    working = admitted.admission()
+    fixture = SimpleNamespace(owner=working, device=device)
+    first_successor = _change(fixture)
+    latest_primary = _change(fixture, old_id=first_successor, old_ip="192.0.2.2", new_ip="192.0.2.3")
+    reopened = admitted.admission()
+    scope["requested_launch_id"] = reopened.launch_id
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        first = client.get(path, params=scope, headers=token)
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert body["device_id"] == device and body["site_id"] == 8 and body["launch_id"] == reopened.launch_id
+        item, = body["items"]
+        assert (item["address_id"], item["address"], item["role"]) == (first_successor, "192.0.2.2", "PRIMARY")
+        assert int(item["opened_at_ns"]) < int(item["closed_at_ns"])
+        assert body["next_cursor"] == first_successor
+        second = client.get(path, params={**scope, "before_address_id": str(first_successor)}, headers=token)
+        assert second.status_code == 200, second.text
+        assert second.json()["items"] == [{"address_id": 1, "role": "PRIMARY", "address": "192.0.2.1",
+                                          "opened_at_ns": None, "closed_at_ns": item["opened_at_ns"]}]
+        assert second.json()["next_cursor"] is None
+        current = client.get(f"/api/v2/integer/catalog/devices/{device}", params={"site_id": "8", "inventory": "true"}, headers=token)
+        assert current.status_code == 200, current.text
+        assert current.json()["addresses"]["items"] == [{"address_id": latest_primary, "role": "PRIMARY", "address": "192.0.2.3"}]
 
 
 def test_native_catalog_cutover_keeps_stopped_plan_and_reconciles_exact_retry(admitted):

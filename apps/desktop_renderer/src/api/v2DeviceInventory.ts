@@ -118,6 +118,34 @@ export interface DevicePrimaryAddressChange {
   replacement_primary_address: string
 }
 
+export interface ClosedManagementAddress {
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+  opened_at_ns: string | null
+  closed_at_ns: string
+}
+
+export interface SwitchManagementAddressHistory {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  items: ClosedManagementAddress[]
+  next_cursor: IntegerWireId | null
+}
+
+export function getSwitchManagementAddressHistory(siteId: string, launchId: string, deviceId: string,
+  beforeAddressId: string | null, signal: AbortSignal): Promise<SwitchManagementAddressHistory> {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  if (beforeAddressId !== null) params.set('before_address_id', beforeAddressId)
+  return apiRequest(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}/management-address-history?${params}`,
+    { signal, coalesce: false },
+  )
+}
+
 export interface DevicePrimaryAddressReceipt {
   model: 'netconsole-v2-integer'
   schema_version: 1

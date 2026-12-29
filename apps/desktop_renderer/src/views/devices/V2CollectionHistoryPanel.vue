@@ -26,6 +26,7 @@ const props = withDefaults(defineProps<{
   addressRole?: string
   persistedSwitchPorts?: boolean
   persistedSwitchLldp?: boolean
+  lockSwitchAddress?: boolean
   autoLoad?: boolean
   fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
 }>(), { autoLoad: false })
@@ -178,7 +179,7 @@ async function exportOpticalHistory() {
     exporting.value = false
   }
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp],()=>reset(),{flush:'sync'})
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp,props.lockSwitchAddress],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{
   exportNotice.value=''
@@ -198,6 +199,7 @@ function scope() {
 
 async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY', next: boolean, allAddresses: boolean) {
   const address = selectedSwitchAddress.value
+  if (props.lockSwitchAddress && (!address || allAddresses)) return
   if (operation === 'SWITCH_LLDP' && !next && !allAddresses && !address) return
   const cursor = next ? persistedCursor.value : null
   const target = next ? persistedTarget.value : {
@@ -700,7 +702,7 @@ async function openSwitchHistory(item: HistoryItem) {
     <template v-if="persistedPortHistory">
       <button v-if="selectedSwitchAddress" data-testid="switch-port-history-selected" type="button"
         :aria-pressed="persistedTarget?.addressId !== undefined" :disabled="state === 'loading'" @click="load()">读取所选地址历史</button>
-      <button data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
+      <button v-if="!lockSwitchAddress" data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
         :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址历史</button>
       <button v-if="persistedCursor !== null" data-testid="switch-port-history-next" type="button"
         :disabled="state === 'loading'" @click="load(true)">下一页</button>
@@ -711,9 +713,9 @@ async function openSwitchHistory(item: HistoryItem) {
       :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
-    <button v-if="persistedLldpHistory" data-testid="switch-lldp-history-all" type="button" :disabled="state === 'loading'"
+    <button v-if="persistedLldpHistory && !lockSwitchAddress" data-testid="switch-lldp-history-all" type="button" :disabled="state === 'loading'"
       :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址 LLDP 历史</button>
-    <div v-if="(!persistedPortHistory && !persistedLldpHistory) || selectedSwitchAddress" class="peer-history-controls">
+    <div v-if="!lockSwitchAddress && ((!persistedPortHistory && !persistedLldpHistory) || selectedSwitchAddress)" class="peer-history-controls">
       <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>
       <template v-else>
         <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>

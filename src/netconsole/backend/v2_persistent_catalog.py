@@ -377,6 +377,32 @@ def _install_catalog_device_reads(app, scope, binding):
         return {**binding,"device_id":encode_id(identity),"metadata":None if value is None else {
             "vendor":value.vendor,"model":value.model,"serial":value.serial,"source":value.source,"updated_at_ns":str(value.updated_at_ns)}}
 
+    @app.get("/api/v2/integer/catalog/devices/{device_id}/management-address-history")
+    def management_address_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                   device_id: str, before_address_id: str | None = None) -> dict:
+        from netconsole.repositories.v2_persistent_management_address import read_closed_switch_management_addresses
+
+        catalog = scope(site_id, response)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        expected = {"site_id", "requested_launch_id"}
+        if before_address_id is not None:
+            expected.add("before_address_id")
+        if requested_launch_id != binding["launch_id"] or len(keys) != len(expected) or set(keys) != expected:
+            raise HTTPException(409, "management address history scope changed", headers=_NO_STORE)
+        identity, before = _optional_id(device_id), _optional_id(before_address_id)
+        if identity is None or (before_address_id is not None and before is None):
+            raise HTTPException(400, "management address history identities required", headers=_NO_STORE)
+        result = _read_catalog(lambda: read_closed_switch_management_addresses(catalog.site, identity, before_address_id=before))
+        if not catalog.site.active():
+            raise HTTPException(503, "management address history lease ended", headers=_NO_STORE)
+        if result is None:
+            raise HTTPException(404, "persistent V2 switch not found", headers=_NO_STORE)
+        items, next_cursor = result
+        return {**binding, "device_id": encode_id(identity), "next_cursor": None if next_cursor is None else encode_id(next_cursor),
+                "items": [{"address_id": encode_id(row.address_id), "role": row.role, "address": row.address,
+                           "opened_at_ns": None if row.opened_at_ns is None else str(row.opened_at_ns),
+                           "closed_at_ns": str(row.closed_at_ns)} for row in items]}
+
     @app.get("/api/v2/integer/catalog/devices/{device_id}")
     def device(response: Response, site_id: str, device_id: str,
                after_address_id: str | None = None, after_port_id: str | None = None,
