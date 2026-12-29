@@ -4778,9 +4778,10 @@ def open_v2_persistent_catalog(
                     batch = runtime_ac_resources.batch
                     batch.stop(ac_batch_id)
                     ac_drained = batch.recover(ac_batch_id)
-                # Only a listener owned by this reserved plan can delay its drain.
-                if owned_syslog is not None:
-                    if not syslog_lock.acquire(blocking=False):return False
+                # An owned listener can delay plan closure while the other
+                # selected collectors independently confirm their own drain.
+                syslog_drained = owned_syslog is None
+                if owned_syslog is not None and syslog_lock.acquire(blocking=False):
                     try:
                         application,expected_scope=owned_syslog
                         if (syslog_application is not application or application.current_scope!=expected_scope
@@ -4788,11 +4789,12 @@ def open_v2_persistent_catalog(
                             raise RuntimeError("Ground Syslog owner changed without drain proof")
                         try:sealed=application.stop() is True
                         except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
-                        if not sealed or not application.shutdown_resources_released:
-                            if application.shutdown_resources_released:
-                                unattended_cycles.mark_local_drain_fault("SYSLOG_ARCHIVE_UNCONFIRMED")
-                            return False
-                        ground_syslog_archive_confirmed=owned_syslog
+                        resources_released = application.shutdown_resources_released
+                        syslog_drained = sealed and resources_released
+                        if syslog_drained:
+                            ground_syslog_archive_confirmed = owned_syslog
+                        elif resources_released:
+                            unattended_cycles.mark_local_drain_fault("SYSLOG_ARCHIVE_UNCONFIRMED")
                     finally:
                         syslog_lock.release()
                 if unattended_cycles.active:return False
@@ -4803,7 +4805,7 @@ def open_v2_persistent_catalog(
                     and drain_confirmed(runtime_heartbeat_batch.shutdown_drained)
                 )
                 mesh_drained = mesh_cycle_id is None or drain_confirmed(lambda: runtime_mr.cycle.drained_for_cycle(mesh_cycle_id))
-                if not (ping_drained and hb_drained and mesh_drained and ac_drained and switch_drained):
+                if not (syslog_drained and ping_drained and hb_drained and mesh_drained and ac_drained and switch_drained):
                     return False
                 with quick_ping_scope_lock:
                     # Keep the exact stop retryable until the resident journal
