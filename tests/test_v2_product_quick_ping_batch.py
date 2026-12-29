@@ -18,6 +18,7 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import electron_integer_quick_ping as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_product_quick_ping_batch as batch_module
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch, _TargetOutcome
 from test_v2_persistent_collector_lease import enrolled as enrolled
 from test_v2_product_heartbeat_approval import _wait
@@ -400,6 +401,7 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
     ("direct", "shutdown_rollback"),
     ("batch", "rollback"),
     ("batch", "after_commit"),
+    ("batch", "post_commit_readback"),
     ("batch", "late_exit_after_commit"),
     ("batch", "late_cleanup_after_commit"),
     ("batch", "shutdown_rollback"),
@@ -421,8 +423,10 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
     launches = []
     terminal_attempts = []
     busy = True
+    terminal_committed = False
     commit = collection_tasks._commit_collection_finish
     finish = facts.finish_collection_task
+    read_task = batch_module.read_persisted_quick_ping_task_state
 
     def inject_busy():
         error = sqlite3.OperationalError("injected SQLite BUSY during cancellation")
@@ -436,17 +440,26 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
             inject_busy()
 
     def finish_terminal(site, admission, **kwargs):
+        nonlocal terminal_committed
         if kwargs["outcome"] == "CANCELLED":
             terminal_attempts.append(admission)
             if fault == "shutdown_rollback" and len(terminal_attempts) == 1:
                 terminal_entered.set()
                 assert terminal_resume.wait(8)
         finish(site, admission, **kwargs)
+        if kwargs["outcome"] == "CANCELLED":
+            terminal_committed = True
         if kwargs["outcome"] == "CANCELLED" and (fault == "after_commit" or late_exit) and busy:
             inject_busy()
 
+    def read_task_after_finish(approval):
+        if fault == "post_commit_readback" and terminal_committed and busy:
+            inject_busy()
+        return read_task(approval)
+
     monkeypatch.setattr(collection_tasks, "_commit_collection_finish", commit_terminal)
     monkeypatch.setattr(facts, "finish_collection_task", finish_terminal)
+    monkeypatch.setattr(batch_module, "read_persisted_quick_ping_task_state", read_task_after_finish)
 
     class Child:
         def request_stop(self):
@@ -513,7 +526,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                 if fault != "shutdown_rollback":
                     blocked = client.post(route + "/start", params=scope, headers=headers, json=request_body)
                     assert blocked.status_code == 409, blocked.text
-            durable_state = "CANCELLED" if fault == "after_commit" else "DISPATCH_CLAIMED"
+            durable_state = "CANCELLED" if fault in {"after_commit", "post_commit_readback"} else "DISPATCH_CLAIMED"
             with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
                 row = db.execute(
                     "SELECT state FROM tasks JOIN sessions USING (task_id) WHERE task_id=? AND session_id=?",
@@ -526,7 +539,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                     "WHERE task_id=? AND session_id=?",
                     (task, session),
                 ).fetchall()
-                assert [row[:3] for row in history] == ([("CANCELLED", None, None)] if fault == "after_commit" else [])
+                assert [row[:3] for row in history] == ([("CANCELLED", None, None)] if durable_state == "CANCELLED" else [])
                 assert db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone() == (0,)
                 assert db.execute(
                     "SELECT count(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", (task, session),
@@ -542,9 +555,12 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                     raw_file.write_bytes(saved[raw_file.name])
                 previous = len(terminal_attempts)
                 pending = client.post(cancel_path, params=params, headers=headers)
-                assert pending.status_code == 202, pending.text
-                pending_state = "CANCELLED" if late_exit else durable_state
-                assert (pending.json()["state"], pending.json()["drain"]) == (pending_state, "DRAIN_PENDING")
+                if fault == "post_commit_readback":
+                    assert pending.status_code == 503, pending.text
+                else:
+                    assert pending.status_code == 202, pending.text
+                    pending_state = "CANCELLED" if late_exit else durable_state
+                    assert (pending.json()["state"], pending.json()["drain"]) == (pending_state, "DRAIN_PENDING")
                 assert len(terminal_attempts) > previous
                 previous = len(terminal_attempts)
                 wrong = client.post(cancel_path, params={**params, "session_id": str(session + 1)}, headers=headers)
