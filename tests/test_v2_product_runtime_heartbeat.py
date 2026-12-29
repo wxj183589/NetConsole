@@ -211,6 +211,66 @@ def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
 
 
+def test_direct_heartbeat_failed_window_keeps_current_from_exact_prior_fact(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    from netconsole.backend import v2_persistent_heartbeat as heartbeat_routes
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+    from test_v2_product_heartbeat_approval import _wait
+
+    owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    stamp_ns = history_epoch_millis(_STAMP) * 1_000_000
+    monkeypatch.setattr(heartbeat_routes, "time_ns", lambda: stamp_ns)
+
+    def observed_then_failed(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](
+            json.dumps({"resp": {"host": kwargs["target"], "seq": 0, "rtt": 2.25}}).encode(),
+            _STAMP, kwargs["timeout_ms"],
+        )
+        raise OSError("synthetic interruption after the verified reply")
+
+    def failed_without_observation(**kwargs):
+        kwargs["process_observer"](_Child())
+        raise OSError("synthetic interruption before any probe result")
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", observed_then_failed)
+    base = "/api/v2/integer/"
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    chosen = {"device_id": "11", "address_id": "22"}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=chosen).status_code == 200
+
+        def failed_window():
+            started = client.post(base + "heartbeat/start", params=scope, headers=headers, json=chosen)
+            assert started.status_code == 202, started.text
+            _wait(lambda: client.get(base + "heartbeat/status", params=scope, headers=headers).json()["drained"])
+            status = client.get(base + "heartbeat/status", params=scope, headers=headers).json()
+            assert status["state"] == "FAILED" and status["run_id"] == started.json()["run_id"]
+            return status
+
+        def read_current(status):
+            target = status["target"]
+            selector = {key: str(target[key]) for key in ("device_id", "address_id", "source_id", "generation_id", "role")}
+            response = client.post(base + "heartbeat/current", params=scope, headers=headers, json={"targets": [selector]})
+            assert response.status_code == 200, response.text
+            return response.json()["current"][0]
+
+        first = failed_window()
+        original = read_current(first)
+        assert original["status"] == "REPLY" and original["run_id"] == first["run_id"]
+        monkeypatch.setattr(adapter, "run_fping_v5_json", failed_without_observation)
+        second = failed_window()
+        assert second["run_id"] != first["run_id"] and second["target"] == first["target"]
+        readback = client.get(base + "heartbeat/readback", params=scope, headers=headers).json()
+        assert readback["run_id"] == second["run_id"] and readback["readback"] == []
+        assert read_current(second) == original
+        monkeypatch.setattr(heartbeat_routes, "time_ns", lambda: stamp_ns + 5_000_000_000)
+        assert read_current(second) == {**original, "fresh_for_ms": 0}
+
+
 def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch, tmp_path, enrolled):  # noqa: F811
     from netconsole.backend import v2_persistent_heartbeat as heartbeat_routes
     from netconsole.core.v2_history_index_scope import history_epoch_millis

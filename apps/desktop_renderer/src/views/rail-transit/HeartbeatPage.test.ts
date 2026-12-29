@@ -81,7 +81,7 @@ describe('persisted heartbeat UI', () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = {model:'netconsole-v2-integer', schema_version:1, site_id:'41', launch_id:scope.launchId}
     const flags = {runtime_selection_required:true, runtime_admission:true}
-    const target = {device_id:'4', address_id:'5', role:'BACKUP', address:'127.0.0.2'}
+    const target = {device_id:'4', address_id:'5', role:'BACKUP', address:'127.0.0.2', source_id:'2', generation_id:'3'}
     const ready = {...binding, ...flags, run_id:null, state:'READY', drained:true, drain_unconfirmed:false}
     const completed = {...binding,...flags,run_id:'7',target,state:'COMPLETED',drained:true,drain_unconfirmed:false}
     const device = {device_id:'4',name:'Synthetic MR',kind:'mr',org_id:null,retired:false}
@@ -115,6 +115,36 @@ describe('persisted heartbeat UI', () => {
       expect(nativeApi.current).toHaveBeenCalledOnce()
       expect(wrapper.text()).toContain('当前已接纳目标：备用 · 127.0.0.2')
       expect(api.heartbeat).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('reads the last verified Current even when the failed window has no verified samples', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: scope.launchId }
+    const target = { device_id: '4', address_id: '5', role: 'BACKUP', source_id: '2', generation_id: '3' }
+    const status = { ...binding, state: 'FAILED', drained: true, run_id: '8', runtime_selection_required: true,
+      runtime_admission: true, drain_unconfirmed: false, target: { ...target, address: '127.0.0.2' } }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: '41', display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue(status)
+    nativeApi.historyScope.mockResolvedValue(binding)
+    nativeApi.devices.mockResolvedValue({ ...binding, items: [], next_cursor: null, has_more: false })
+    nativeApi.readback.mockResolvedValue({ ...binding, run_id: '8', count: 0, readback: [] })
+    nativeApi.current.mockResolvedValue({ ...binding, count: 1, current: [{ ...target, status: 'REPLY', run_id: '7',
+      received_at: '2026-12-22T05:00:00Z', rtt_ms: 4, fresh_for_ms: 5000 }] })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    try {
+      await flushPromises()
+      expect(nativeApi.current).toHaveBeenCalledExactlyOnceWith(scope, [target], expect.any(AbortSignal))
+      expect(wrapper.text()).toContain('当前状态：失败')
+      expect(wrapper.find('[data-testid="heartbeat-current"]').text()).toContain('最新收到回复')
+      expect(wrapper.find('[data-testid="mature-heartbeat-facts"]').exists()).toBe(false)
+      nativeApi.readback.mockRejectedValueOnce(new ApiRequestError('Facts unavailable', 503))
+      nativeApi.current.mockRejectedValueOnce(new ApiRequestError('generation changed', 403))
+      const vm = wrapper.vm as unknown as { performNative: (operation: 'readback') => Promise<void> }
+      await vm.performNative('readback')
+      expect(wrapper.find('[data-testid="heartbeat-current"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('当前状态：失败')
     } finally { wrapper.unmount() }
   })
 
