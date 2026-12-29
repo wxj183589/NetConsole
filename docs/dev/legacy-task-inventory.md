@@ -1,19 +1,21 @@
 # Legacy Task Inventory
 
-复核日期：2026-09-04；W033 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
+复核日期：2026-09-04；W033/W038 更新：2026-12-29。本文记录 `legacy_tasks.py` 的迁移边界；已完成退役的兼容任务不再作为当前入口列出。
 
 ## 规模与当前入口
 
 | 项目 | 当前事实 |
 | --- | --- |
-| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：2272 行、89 个顶层函数、1 个类 |
-| Legacy 分支 | `run_background_task` 中 65 个仍保留的 `job.task_type` 分支 |
+| Legacy 文件 | `src/netconsole/services/job_center/handlers/legacy_tasks.py`：1911 行、73 个顶层函数、1 个类 |
+| Legacy 分支 | `run_background_task` 中 58 个仍保留的 `job.task_type` 分支 |
 | Job Registry | `builtin_handlers()` 动态合并各领域 handler；当前 task type 以启动时 Registry 为准 |
 | Legacy 兼容 handler | 当前有 48 个 handler 通过 `legacy_handler` 委托到 `legacy_tasks` |
 | 运行时入口 | `job_registry.dispatch_job()` → `get_handler()` → `builtin_handlers()` 返回的模块级 `HANDLERS`；`background_tasks.py` 只是兼容调用面，不是第二套运行时 |
-| 本表覆盖 | 65 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
+| 本表覆盖 | 58 个仍在 `legacy_tasks.py` 分支中的 task type；模块是当前注册入口模块，入口表达式统一写成 `handlers/<module>.HANDLERS[task_type]` |
 
 W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`：正式无线扫描由 `network_tools.wireless_scan`、`network_tools.wireless_export` 和 `WirelessScanService` 接管；旧任务没有其他正式生产消费者，旧 handler、旧分支和专属测试已删除。
+
+W038 已退役 7 个配置快照/比较旧分支：`config_jobs.py` 的 `JobContext` Handler 已接管正式查询、比较、读取、复制和删除入口；源码、Web Service、Renderer 和配置测试均不再引用 `legacy_tasks` 实现，旧兼容分支及其仅供旧实现使用的数据库/文本辅助函数已删除。
 
 `legacy_tasks.py` 中的分支和当前 Handler Registry 的注册项不是一一等价的“第二套任务中心”：部分模块已经把同一 task type 接到较新的本地 handler，另一部分仍通过 `legacy_handler` 委托到 `_legacy` 函数。迁移时必须以当前 `HANDLERS` 实际入口、参数契约、结果 DTO、文件副作用和取消语义为准，不能只按文件名搬运。
 
@@ -25,7 +27,7 @@ W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`�
 
 优先级不是本阶段的实施授权。尤其 HIGH 项只登记，不在本阶段创建迁移 handler 或移动代码。
 
-## 67 个 Legacy task type
+## 58 个 Legacy task type
 
 | task type | module | current entry | risk | migration priority |
 | --- | --- | --- | --- | --- |
@@ -60,13 +62,6 @@ W033 已退役 `wireless_scan_history_refresh` 与 `wireless_scan_result_load`�
 | `ac_station_online_history_page` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | 站点在线历史查询 | LOW |
 | `ac_ap_history_page` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AP 历史查询 | LOW |
 | `ac_trackside_business_refresh` | `ac_jobs.py` | `job_registry.dispatch_job` → `handlers/ac_jobs.HANDLERS` | AC 与轨旁 AP 业务聚合刷新 | MEDIUM |
-| `config_compare_latest_running_between_devices` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 已保存 running 快照比较并生成文件 | LOW |
-| `config_compare_latest_snapshots` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 已保存快照比较 | LOW |
-| `config_compare_snapshot_pair` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 指定快照比较 | LOW |
-| `config_snapshot_load_content` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 快照文件内容读取 | LOW |
-| `config_snapshot_copy` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 快照文件复制 | LOW |
-| `config_snapshot_pair_load_content` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 快照对内容读取 | LOW |
-| `config_snapshot_delete_many` | `config_jobs.py` | `job_registry.dispatch_job` → `handlers/config_jobs.HANDLERS` | 多文件/快照删除和部分失败 | MEDIUM |
 | `online_mr_parse` | `online_mr_jobs.py` | `job_registry.dispatch_job` → `handlers/online_mr_jobs.HANDLERS` | parsed DB 重建及 identity shadow | HIGH |
 | `mesh_log_import` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 原始 MESH 日志导入、解析和映射 shadow | HIGH |
 | `mesh_derived_rebuild` | `mesh_jobs.py` | `job_registry.dispatch_job` → `handlers/mesh_jobs.HANDLERS` | 派生分析库重建 | HIGH |
