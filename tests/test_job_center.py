@@ -128,6 +128,18 @@ def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
         )
 
 
+def test_retired_car_network_point_table_load_preserves_neighboring_jobs() -> None:
+    from netconsole.services.job_center.handlers import legacy_tasks
+
+    registered = set(registered_task_types())
+    assert "car_network_point_table_load" not in registered
+    assert {"car_network_point_table_import", "car_network_generate_point_table", "car_network_save_point_table"} <= registered
+    with pytest.raises(ValueError, match="不支持的后台任务类型"):
+        legacy_tasks.run_background_task(
+            BackgroundJob(task_type="car_network_point_table_load", params={})
+        )
+
+
 def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
     from netconsole.services.job_center.handlers import legacy_tasks
 

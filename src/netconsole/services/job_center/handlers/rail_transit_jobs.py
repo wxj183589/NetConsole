@@ -14,7 +14,6 @@ from netconsole.services.wps_trackside_ap_sync import TracksideApWpsSyncService,
 
 trackside_interface_history_page = legacy_handler(legacy_tasks._trackside_interface_history_page)
 car_network_point_table_import = legacy_handler(legacy_tasks._car_network_point_table_import)
-car_network_point_table_load = legacy_handler(legacy_tasks._car_network_point_table_load)
 car_network_refresh_all = legacy_handler(legacy_tasks._car_network_refresh_all)
 car_network_generate_point_table = legacy_handler(legacy_tasks._car_network_generate_point_table)
 car_network_save_point_table = legacy_handler(legacy_tasks._car_network_save_point_table)
@@ -27,7 +26,6 @@ HANDLERS = {
     for name in (
         "trackside_interface_history_page",
         "car_network_point_table_import",
-        "car_network_point_table_load",
         "car_network_refresh_all",
         "car_network_generate_point_table",
         "car_network_save_point_table",
