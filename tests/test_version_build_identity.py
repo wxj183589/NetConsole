@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from netconsole.core.update_policy import should_offer_update
-from scripts.build.build_metadata import BuildMetadataError, collect_build_metadata
+from scripts.build.build_metadata import (
+    BuildMetadataError,
+    collect_build_metadata,
+    verify_package_source,
+)
 from netconsole.core.version import APP_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,3 +75,43 @@ def test_invalid_build_number_is_rejected(tmp_path, monkeypatch: pytest.MonkeyPa
             release=False,
             build_time_utc="2026-08-19T00:00:00Z",
         )
+
+
+def test_v2_package_source_requires_clean_synced_checkout_at_backend_version(tmp_path: Path) -> None:
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+
+    git("init", "--initial-branch=nc-v2")
+    git("config", "user.name", "NetConsole test")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / "disabled-hooks"))
+    git("commit", "--allow-empty", "-m", "source")
+    version = APP_VERSION.removeprefix("v")
+
+    with pytest.raises(BuildMetadataError, match="已设置远端 upstream"):
+        verify_package_source(tmp_path, package_version=version)
+
+    git("remote", "add", "github", str(tmp_path / "unused-remote"))
+    git("update-ref", "refs/remotes/github/nc-v2", git("rev-parse", "HEAD"))
+    git("branch", "--set-upstream-to=github/nc-v2")
+    verify_package_source(tmp_path, package_version=version)
+
+    with pytest.raises(BuildMetadataError, match="Backend APP_VERSION 不一致"):
+        verify_package_source(tmp_path, package_version="0.0.0")
+
+    untracked = tmp_path / "untracked.txt"
+    untracked.touch()
+    with pytest.raises(BuildMetadataError, match="Git 工作区干净"):
+        verify_package_source(tmp_path, package_version=version)
+    untracked.unlink()
+
+    git("commit", "--allow-empty", "-m", "local change")
+    with pytest.raises(BuildMetadataError, match="HEAD 与 upstream 一致"):
+        verify_package_source(tmp_path, package_version=version)
