@@ -57,10 +57,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _vehicle_mr_history_query(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
         return _ac_overview_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "ac_fit_ap_resources_refresh":
-        return _ac_fit_ap_resources_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "ac_fit_ap_optical_refresh":
-        return _ac_fit_ap_optical_refresh(params, progress_callback, should_cancel)
     if job.task_type == "omnipeek_name_table_preview":
         return _omnipeek_name_table_preview(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_history_snapshot":
@@ -789,126 +785,6 @@ def _ac_overview_refresh(params: dict[str, Any], progress: ProgressCallback | No
         "offline_ap_stats": stats,
         "offline_ap_ledger_rows": ledger,
         "uses_trackside_plan": uses_trackside_plan,
-    }
-
-
-def _ac_fit_ap_resources_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.ac.ac_models import is_ac_device_type
-    from netconsole.services.device_scope import filter_current_debug_devices, require_current_debug_device
-
-    _emit(progress, "ac_fit_ap_resources_refresh", 0, 1, "正在读取 FIT-AP 资源")
-    _check_cancel(should_cancel)
-    ac_uuid = str(params.get("ac_uuid") or "").strip()
-    database = Database(Path(str(params.get("db_path") or "")))
-    device_repository = DeviceRepository(database)
-    current_ac_ids = {
-        str(device.device_uuid or "")
-        for device in filter_current_debug_devices(device_repository.list())
-        if is_ac_device_type(device.device_type, vendor=device.device_vendor) and device.device_uuid
-    }
-    if ac_uuid:
-        target = device_repository.get_by_uuid(ac_uuid)
-        if target is None or not is_ac_device_type(
-            target.device_type,
-            vendor=target.device_vendor,
-        ):
-            raise ValueError("目标 AC 在当前局点不存在")
-        require_current_debug_device(target)
-    repository = AcRepository(database)
-    resources = repository.list_fit_ap_resources_with_metadata(ac_uuid)
-    if not ac_uuid:
-        resources = [
-            row
-            for row in resources
-            if str(row.get("ac_device_uuid") or "") in current_ac_ids
-        ]
-    result = {
-        "ac_uuid": ac_uuid,
-        "summary": repository.get_ac_ap_summary(ac_uuid) if ac_uuid else None,
-        "resources": resources,
-    }
-    _emit(progress, "ac_fit_ap_resources_refresh", 1, 1, "FIT-AP 资源刷新完成")
-    return result
-
-
-def _ac_fit_ap_optical_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.core.sources.switch_source import build_switch_data_lookup, compute_switch_status
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.repositories.device_fact_repository import DeviceFactRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.ac.ac_models import is_ac_device_type
-    from netconsole.services.offline_ap_ledger import OFFLINE_AP_STATUS_TEXT, is_fit_ap_offline
-    from netconsole.services.device_scope import filter_current_debug_devices
-    from netconsole.services.device_scope import require_current_debug_device
-    from netconsole.services.ap_identity.normalizers import normalize_mac
-    from netconsole.utils.interface_sort import interface_sort_key
-
-    _emit(progress, "ac_fit_ap_optical_refresh", 0, 3, "正在读取 FIT-AP 资源和光衰")
-    _check_cancel(should_cancel)
-    ac_uuid = str(params.get("ac_uuid") or "").strip()
-    database = Database(Path(str(params.get("db_path") or "")))
-    ac_device = DeviceRepository(database).get_by_uuid(ac_uuid)
-    if ac_device is None or not is_ac_device_type(
-        ac_device.device_type,
-        vendor=ac_device.device_vendor,
-    ):
-        raise ValueError("目标 AC 在当前局点不存在")
-    require_current_debug_device(ac_device)
-    ac_repository = AcRepository(database)
-    resources = ac_repository.list_fit_ap_resources_with_metadata(ac_uuid)
-    optical_rows = ac_repository.list_fit_ap_optical(ac_uuid)
-    _emit(progress, "ac_fit_ap_optical_refresh", 1, 3, "正在读取交换机光模块状态")
-    _check_cancel(should_cancel)
-    devices = filter_current_debug_devices(DeviceRepository(database).list())
-    fact_repository = DeviceFactRepository(database)
-    optical_by_device = {
-        str(device.device_uuid or ""): fact_repository.list_optical_modules(str(device.device_uuid or ""))
-        for device in devices
-    }
-    lookup = build_switch_data_lookup(devices, optical_by_device)
-    resources_by_uuid = {str(row.get("ap_uuid") or ""): row for row in resources if row.get("ap_uuid")}
-    resources_by_mac = {normalize_mac(row.get("ap_mac")): row for row in resources if normalize_mac(row.get("ap_mac"))}
-    enriched: list[dict[str, object | None]] = []
-    for row in optical_rows:
-        _check_cancel(should_cancel)
-        resource = resources_by_uuid.get(str(row.get("ap_uuid") or "")) or resources_by_mac.get(normalize_mac(row.get("ap_mac")), {})
-        neighbor_name = row.get("neighbor_device_name")
-        lowered = str(neighbor_name or "").casefold()
-        if any(token.casefold() in lowered for token in ("Nearest", "Chassis ID", "Default", "customer bridge", "nontpmr")):
-            neighbor_name = None
-        switch_status = compute_switch_status(device_name=neighbor_name, interface_name=row.get("neighbor_interface"), lookup=lookup)
-        is_offline = is_fit_ap_offline(resource) or bool(row.get("is_ap_offline"))
-        enriched.append(
-            {
-                **row,
-                "ap_mac": row.get("ap_mac") or resource.get("ap_mac"),
-                "site": row.get("site") or resource.get("site_name") or resource.get("site") or "未归属",
-                "neighbor_device_name": neighbor_name,
-                "switch_optical_status": switch_status,
-                "is_ap_offline": is_offline,
-                "optical_alarm_status": OFFLINE_AP_STATUS_TEXT if is_offline else row.get("optical_alarm_status"),
-                "ap_optical_status": "offline" if is_offline else row.get("ap_optical_status"),
-                "data_source": "historical" if is_offline else row.get("data_source"),
-            }
-        )
-    enriched.sort(
-        key=lambda row: (
-            1 if str(row.get("neighbor_device_name") or "").strip() in {"", "-"} else 0,
-            str(row.get("neighbor_device_name") or "").casefold(),
-            interface_sort_key(row.get("neighbor_interface")),
-            str(row.get("ap_name") or ""),
-        )
-    )
-    _emit(progress, "ac_fit_ap_optical_refresh", 3, 3, "FIT-AP 光衰刷新完成")
-    return {
-        "ac_uuid": ac_uuid,
-        "summary": ac_repository.get_ac_ap_summary(ac_uuid),
-        "resources": resources,
-        "optical_rows": enriched,
     }
 
 
