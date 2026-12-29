@@ -69,10 +69,21 @@ it('rejects a changed identity revision and discards a late context when site ch
     await read(); await flushPromises()
     expect(wrapper.text()).toContain('车辆链路范围或映射证据已变化')
     expect(wrapper.find('[aria-label="同批车辆链路"]').exists()).toBe(false)
+    const link = {link_id:5, scope_status:'same_mapping'}
+    for (const items of [
+      [link, {...link, scope_status:'other_mapping'}],
+      ...[0, -1, 1.5, '5', Number.MAX_SAFE_INTEGER + 1].map(link_id => [{...link, link_id}]),
+    ]) {
+      api.mockResolvedValueOnce({...reply, items})
+      await read(); await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('车辆链路范围或映射证据已变化')
+      expect(wrapper.find('[aria-label="同批车辆链路"]').exists()).toBe(false)
+    }
     api.mockResolvedValueOnce({...reply, items:[
       {link_id:5, car_end_label:null, link_status:'Blocking', rssi:0, scope_status:'same_mapping'},
     ]})
     await read(); await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     const oldContext = wrapper.get('[aria-label="同批车辆链路"]')
     expect(oldContext.text()).toContain('工程区间未确认')
     expect(oldContext.text()).toContain('未返回逐行标签证据')

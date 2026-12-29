@@ -130,7 +130,9 @@ async function inspectVehicleContext() {
         || data.ac_time !== anchor.ac_time || data.resolution !== 'matched' || data.entity_id !== anchor.entity_id
         || data.identity_source !== anchor.identity_source || data.identity_revision !== anchor.identity_revision
         || data.section !== anchor.section || !Array.isArray(data.items) || data.items.length > 100
-        || data.items.some(item => !Object.hasOwn(vehicleScopeLabels, item.scope_status))) {
+        || data.items.some(item => !Number.isSafeInteger(item?.link_id) || item.link_id < 1
+          || !Object.hasOwn(vehicleScopeLabels, item.scope_status))
+        || new Set(data.items.map(item => item.link_id)).size !== data.items.length) {
       throw new Error('车辆链路范围或映射证据已变化，请重新读取此事件')
     }
     vehicleContext.value = data
