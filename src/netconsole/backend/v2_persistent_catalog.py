@@ -4463,6 +4463,10 @@ def open_v2_persistent_catalog(
                 def start_saved_syslog():
                     nonlocal ground_syslog_scope,cycle_syslog_scope,ground_syslog_archive_confirmed,ground_syslog_stop_requested
                     nonlocal resident_syslog_only_scope
+                    from netconsole.backend.v2_product_runtime_resident_plan import (
+                        bind_resident_pending_syslog, is_resident_syslog_only_plan,
+                    )
+
                     with syslog_application_for(response, site_id, requested_launch) as application:
                         application.refresh_idle_config()
                         if application.saved_revision != syslog_revision:
@@ -4471,9 +4475,9 @@ def open_v2_persistent_catalog(
                             raise ValueError("another Syslog run was admitted before Ground")
                         previous=application.current_scope
                         try:
-                            if resident_intent is not None and is_unattended_switch_syslog_plan(resident_intent.plan):
-                                from netconsole.backend.v2_product_runtime_resident_plan import bind_resident_pending_syslog
-
+                            if resident_intent is not None and (
+                                    is_resident_syslog_only_plan(resident_intent.plan)
+                                    or is_unattended_switch_syslog_plan(resident_intent.plan)):
                                 def bind_listener(run_id):
                                     bind_resident_pending_syslog(runtime_admission, resident_intent, run_id)
 
@@ -4917,7 +4921,8 @@ def open_v2_persistent_catalog(
                 if heartbeat_targets and not targets:
                     attempt("heartbeat",lambda:runtime_heartbeat_batch.run(heartbeat_targets))
                 if resident_intent is not None:
-                    activate_resident_intent()
+                    if not activate_resident_intent() and syslog_revision is not None and period is None:
+                        resident_recovery_fault = "RESIDENT_ADMISSION_UNCONFIRMED"
                 return results
             finally:
                 try:
@@ -5225,6 +5230,7 @@ def open_v2_persistent_catalog(
             nonlocal resident_cycle_launch_id, resident_stop_pending, resident_recovery_fault
             if runtime_admission is None:
                 return
+            from netconsole.backend.v2_product_runtime_resident_plan import is_resident_syslog_only_plan
             from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD
 
             intent = None
@@ -5238,6 +5244,11 @@ def open_v2_persistent_catalog(
                 switch_rows = intent.plan.get(SWITCH_PLAN_FIELD)
                 if switch_rows:
                     resident_recovery_fault = "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+                pending_syslog = is_resident_syslog_only_plan(intent.plan) and intent.action in {
+                    "START_PENDING", "RECOVERY_CLAIM",
+                }
+                if pending_syslog:
+                    resident_recovery_fault = "RESIDENT_ADMISSION_UNCONFIRMED"
                 if intent.action == "STOP_REQUESTED":
                     # A later Static selection cannot discard a stop for the
                     # exact resident plan that previously owned collection.
@@ -5295,7 +5306,7 @@ def open_v2_persistent_catalog(
                 )
                 if any(result["status"] == "UNCONFIRMED" for result in results):
                     raise RuntimeError("resident unattended owner admission remains unconfirmed")
-                if switch_rows:
+                if switch_rows or pending_syslog:
                     resident_recovery_fault = None
             except (HTTPException, OSError, PermissionError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
                 if intent is None:

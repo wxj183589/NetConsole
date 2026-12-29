@@ -65,7 +65,7 @@ class ResidentPlanIntent:
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
         return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
-                and (self.action != "RECOVERY_CLAIM" or not is_unattended_switch_syslog_plan(self.plan)
+                and (self.action not in _PENDING_ACTIONS or not _uses_bound_syslog_listener(self.plan)
                      or self.switch_syslog_run_id is not None)
                 and _recoverable_prior(self.action, self.plan, self.mr_cycle,
                                        switch_syslog_run_id=self.switch_syslog_run_id))
@@ -87,6 +87,8 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
         return is_unattended_switch_ac_plan(plan) or not any(
             plan.get(field) for field in ("quick_ping", "heartbeat", AC_PLAN_FIELD)
         )
+    if is_resident_syslog_only_plan(plan):
+        return action == "ACTIVE" or action in _PENDING_ACTIONS
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
         _is_periodic_probe_plan(plan) or _is_mixed_syslog_probe_plan(plan)
@@ -102,6 +104,14 @@ def _is_mixed_syslog_probe_plan(plan: dict) -> bool:
 def _is_periodic_probe_plan(plan: dict) -> bool:
     return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"] or plan.get(AC_PLAN_FIELD))
             and not (plan.get("mr_mesh_link") or plan["syslog_enabled"]))
+
+
+def is_resident_syslog_only_plan(plan: dict) -> bool:
+    return plan["syslog_enabled"] and plan["period_seconds"] is None
+
+
+def _uses_bound_syslog_listener(plan: dict) -> bool:
+    return is_resident_syslog_only_plan(plan) or is_unattended_switch_syslog_plan(plan)
 
 
 def _is_resident_plan(plan: dict) -> bool:
@@ -260,7 +270,7 @@ def bind_resident_pending_syslog(runtime, intent: ResidentPlanIntent, run_id: in
         owner = records[-1]
         record = _claim_syslog_record(owner, run_id)
         if (record["claim_sha256"] != intent.record_sha256 or owner["launch_id"] != runtime.launch_id
-                or owner["action"] not in _PENDING_ACTIONS or not is_unattended_switch_syslog_plan(owner["plan"])):
+                or owner["action"] not in _PENDING_ACTIONS or not _uses_bound_syslog_listener(owner["plan"])):
             raise PermissionError("pending resident Syslog plan changed before listener admission")
         require_resident_syslog_allocation(runtime, site, control, held, {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
         _write_proof(control, _claim_syslog_path(runtime, owner), record, _claim_syslog_forbidden(runtime, control))
@@ -325,7 +335,7 @@ def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
             return None
         record = records[-1]
         syslog_run_id = record.get(_SWITCH_SYSLOG_RUN_ID)
-        if record["action"] in _PENDING_ACTIONS and is_unattended_switch_syslog_plan(record["plan"]):
+        if record["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(record["plan"]):
             syslog_run_id = _read_claim_syslog_run(runtime, control, held, record)
     return ResidentPlanIntent(record["action"], record["sequence"], record["plan"], record["plan_digest"],
                               record["syslog_revision"], record["source_id"], record["generation_id"],
@@ -341,6 +351,25 @@ def _require_retired_close(runtime, control, held, launch_id):
         runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
         static_file_id=runtime.pins.static_file_id,
     )
+
+
+def _require_pending_syslog_only_recovery(runtime, site, root, data_held, control, held, records):
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+    launches = {runtime.launch_id}
+    for owner in reversed(records):
+        if owner["action"] not in _PENDING_ACTIONS:
+            break
+        launch_id = owner["launch_id"]
+        if launch_id in launches:
+            raise PermissionError("resident Syslog recovery requires distinct retired launches")
+        launches.add(launch_id)
+        _require_retired_close(runtime, control, held, launch_id)
+        run_id = _read_claim_syslog_run(runtime, control, held, owner)
+        if run_id is None:
+            raise PermissionError("resident Syslog recovery claim lacks an exact listener binding")
+        require_resident_syslog_closed(runtime, site, root, data_held, control, held,
+                                       {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
 
 
 def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records):
@@ -501,6 +530,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if action == "RECOVERY_CLAIM" and latest is not None:
             if has_switches:
                 _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
+            elif latest["action"] in _PENDING_ACTIONS and is_resident_syslog_only_plan(plan):
+                _require_pending_syslog_only_recovery(runtime, site, root, data_held, control, held, records)
             elif latest["action"] == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(latest["plan"]):
                 # The interrupted launch could already own an active Syslog writer.
                 _require_retired_close(runtime, control, held, latest["launch_id"])
@@ -526,6 +557,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             run_id = _read_claim_syslog_run(runtime, control, held, latest)
             if run_id != switch_syslog_run_id or (run_id is None and latest["action"] == "RECOVERY_CLAIM"):
                 raise PermissionError("resident activation differs from the pending plan listener")
+        if (action == "ACTIVE" and latest is not None and is_resident_syslog_only_plan(plan)
+                and _read_claim_syslog_run(runtime, control, held, latest) is None):
+            raise PermissionError("resident Syslog activation lacks an exact listener binding")
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
@@ -554,6 +588,13 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                     _require_retired_close(runtime, control, held, owner["launch_id"])
                 elif latest["launch_id"] != runtime.launch_id:
                     raise PermissionError("resident Syslog stop differs from its active launch")
+                if owner["action"] in _PENDING_ACTIONS and is_resident_syslog_only_plan(owner["plan"]):
+                    run_id = _read_claim_syslog_run(runtime, control, held, owner)
+                    if run_id is not None:
+                        from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+                        require_resident_syslog_closed(runtime, site, root, data_held, control, held,
+                                                       {**owner, _SWITCH_SYSLOG_RUN_ID: run_id})
             else:
                 owner_launch = owner["launch_id"]
                 if _is_periodic_probe_plan(latest["plan"]) and owner_launch != runtime.launch_id:
