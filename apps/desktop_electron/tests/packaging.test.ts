@@ -29,7 +29,7 @@ describe('Electron-only packaging', () => {
 
     expect(appVersion).toBeDefined()
     expect(packageJson.scripts.package).toBe('pnpm run package:v2-product:dual')
-    expect(packageJson.scripts['package:full']).toBe('node scripts/build-edition-installer.mjs full')
+    expect(packageJson.scripts).not.toHaveProperty('package:full')
     expect(packageJson.scripts).not.toHaveProperty('package:all')
     expect(packageJson.scripts).not.toHaveProperty('package:customer')
     expect(packageJson.scripts['package:portable']).toBe('node scripts/package-v2-product.mjs --target portable')
@@ -68,40 +68,15 @@ describe('Electron-only packaging', () => {
     expect(packageJson.build.win.target[0]).toEqual({ target: 'nsis', arch: ['x64'] })
   })
 
-  it('builds a unique commit-named installer through the final EXE gate', () => {
-    const packageJson = JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8'))
-    const launcher = readFileSync(resolve(appRoot, 'scripts', 'build-edition-installer.mjs'), 'utf8')
-    const builder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_edition_installers.py'), 'utf8')
-    const baseBuilder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_installer.py'), 'utf8')
+  it('provides the installer identity still used by Backend preparation', () => {
+    const prepare = readFileSync(resolve(appRoot, 'scripts', 'package.mjs'), 'utf8')
+    const builder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_installer.py'), 'utf8')
 
-    expect(packageJson.scripts.package).toBe('pnpm run package:v2-product:dual')
-    expect(launcher).toContain('scripts.build.build_edition_installers')
-    expect(launcher).toContain("resolve(projectRoot, 'src')")
-    expect(launcher).toContain('`${sourceRoot}${delimiter}${env.PYTHONPATH}`')
-    expect(launcher).toContain('{ cwd: projectRoot, env, stdio: \'inherit\' }')
-    expect(builder).toContain('NETCONSOLE_PNPM_PATH')
-    expect(builder).toContain('_resolve_pnpm_command()')
-    expect(builder).toContain('NetConsole-{label}-{app_version}.{build_number}-{short}-x64-setup.exe')
-    expect(builder).toContain('electron-builder')
-    expect(builder).toContain('--config.win.artifactName=')
-    expect(baseBuilder).toContain('SubType = NSIS-3 Unicode')
-    expect(baseBuilder).toContain('InstallerGitCommit')
-    expect(baseBuilder).toContain('installer_policy_source_sha256')
-    expect(baseBuilder).toContain('real_windows_install_status')
-  })
-
-  it('lets the direct Windows packaging entry use and release the locked Corepack pnpm shim', () => {
-    const script = readFileSync(
-      resolve(appRoot, '..', '..', 'scripts', 'build', 'package_windows.ps1'),
-      'utf8',
-    )
-
-    expect(script).toContain('function Resolve-PnpmCommand')
-    expect(script).toContain('corepack.cmd')
-    expect(script).toContain('pnpm@$script:CorepackPnpmVersion')
-    expect(script).toContain('$env:NETCONSOLE_PNPM_PATH = $pnpmPath')
-    expect(script).toContain('package-tool-shim-')
-    expect(script).toContain('Remove-Item -LiteralPath $resolvedShimRoot -Recurse -Force')
+    expect(prepare).toContain("['-m', 'scripts.build.build_installer', '--prepare-identity']")
+    expect(builder).toContain('SubType = NSIS-3 Unicode')
+    expect(builder).toContain('InstallerGitCommit')
+    expect(builder).toContain('installer_policy_source_sha256')
+    expect(builder).toContain('real_windows_install_status')
   })
 
   it('adds a separate, validated business-data-root page to the existing NSIS installer', () => {
@@ -591,122 +566,6 @@ describe('Electron-only packaging', () => {
     ]) {
       expect(script).toContain(command)
     }
-  })
-})
-
-describe('Local Windows packaging launcher', () => {
-  const repositoryRoot = resolve(appRoot, '..', '..')
-  const cmdPath = resolve(repositoryRoot, '一键打包安装包.cmd')
-  const cmdBytes = readFileSync(cmdPath)
-  const cmd = cmdBytes.toString('utf8')
-  const localScript = readFileSync(resolve(repositoryRoot, 'scripts', 'build', 'package_local.ps1'), 'utf8')
-  const formalScript = readFileSync(resolve(repositoryRoot, 'scripts', 'build', 'package_windows.ps1'), 'utf8')
-
-  it('uses the launcher directory and preserves the real exit code', () => {
-    expect(cmd).toContain('%~dp0')
-    expect(cmd).toContain('chcp 65001')
-    expect(cmd).toContain('package_local.ps1')
-    expect(cmd).toContain('%*')
-    expect(cmd).toContain('%ERRORLEVEL%')
-    expect(cmd).toContain('pause')
-    expect(cmd).toContain('exit /b %EXIT_CODE%')
-    expect(cmd).toContain('打包完成')
-    expect(cmd).toContain('打包失败')
-  })
-
-  it('uses cmd.exe-safe UTF-8 text with CRLF line endings', () => {
-    const attributes = readFileSync(resolve(repositoryRoot, '.gitattributes'), 'utf8')
-
-    expect(attributes).toContain('*.cmd text eol=crlf')
-    expect(cmdBytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
-    expect(cmd.startsWith('@echo off\r\n')).toBe(true)
-    expect(cmd.replaceAll('\r\n', '')).not.toContain('\n')
-  })
-
-  it('supports Full-only and preflight selections without a second builder', () => {
-    expect(localScript).toContain('[ValidateSet("full", "preflight")]')
-    expect(localScript).toContain('[string]$Edition = "full"')
-    expect(localScript).toContain('package_windows.ps1')
-    expect(localScript).toContain('Tee-Object -FilePath $ChildLogPath -Append')
-    expect(localScript).toContain('Add-Content -LiteralPath $logPath -Encoding UTF8')
-    expect(localScript).toContain('-PreflightOnly')
-    expect(localScript).toContain('Get-ExpectedEditions')
-    expect(localScript).toContain('package-logs')
-    expect(localScript).not.toContain('package:legacy')
-    expect(localScript).not.toContain('electron-builder')
-    expect(formalScript).toContain('[ValidateSet("full")]')
-    expect(formalScript).toContain('[string]$Edition = "full"')
-    expect(formalScript).toContain('$packageScript = "package:full"')
-    expect(localScript).toContain('"-Edition",')
-    expect(formalScript).toContain('[switch]$NoOpenOutput')
-  })
-
-  it('does not accept retired customer password inputs', () => {
-    expect(localScript).not.toContain('Read-CustomerPassword')
-    expect(localScript).not.toContain('Read-Host')
-    expect(localScript).not.toContain('CUSTOMER_UNLOCK_PASSWORD')
-    expect(localScript).not.toContain('--password')
-    expect(localScript).not.toContain('-Password')
-    expect(formalScript).not.toContain('resolve_customer_unlock_password')
-    expect(formalScript).not.toContain('CUSTOMER_PASSWORD_SOURCE=')
-    expect(formalScript).not.toContain('CUSTOMER_BUILD_PREFLIGHT=PASS')
-    expect(formalScript).not.toContain('构建客户版前必须设置 NETCONSOLE_CUSTOMER_UNLOCK_PASSWORD')
-    expect(cmd).not.toContain('CUSTOMER_UNLOCK_PASSWORD')
-  })
-
-  it('keeps the formal preflight and concurrency gates', () => {
-    expect(localScript).toContain('Global\\NetConsoleLocalInstallerBuild')
-    expect(localScript).toContain('WaitOne(0)')
-    expect(localScript).toContain('已有 NetConsole 打包任务正在运行')
-    expect(localScript).toContain('status", "--porcelain"')
-    expect(localScript).toContain('"@{upstream}"')
-    expect(localScript).toContain('pip", "check"')
-    expect(localScript).toContain('AvailableFreeSpace')
-    expect(localScript).toContain('10GB')
-    expect(formalScript).toContain('$PreflightOnly')
-    expect(formalScript).toContain('$head -ne $upstream')
-    expect(formalScript).toContain('node_modules\\electron\\install.js')
-    expect(formalScript).toContain('node_modules\\electron\\dist\\electron.exe')
-    expect(formalScript).toContain('Electron 分发目录恢复失败')
-  })
-
-  it('falls back to a process-local Corepack pnpm without changing the machine', () => {
-    expect(localScript).toContain('CorepackPnpmVersion = "11.16.0"')
-    expect(localScript).toContain('corepack.cmd')
-    expect(localScript).toContain('dist\\_package_tool_shims')
-    expect(localScript).toContain('package-tool-shim-')
-    expect(localScript).toContain('pnpm@$script:CorepackPnpmVersion %*')
-    expect(localScript).toContain('NETCONSOLE_PNPM_PATH')
-    expect(localScript).toContain('[Environment]::SetEnvironmentVariable("PYTHONUTF8", "1", "Process")')
-    expect(localScript).toContain('[Environment]::SetEnvironmentVariable("PYTHONIOENCODING", "utf-8", "Process")')
-    expect(localScript).toContain('$originalBuildEnvironment[$environmentName]')
-    expect(localScript).toContain('[Environment]::SetEnvironmentVariable("PATH", $originalProcessPath, "Process")')
-    expect(localScript).toContain('Remove-Item -LiteralPath $resolvedShimRoot -Recurse -Force')
-    expect(localScript).toContain('Remove-Item -LiteralPath $resolvedShimContainer -Force')
-    expect(localScript).not.toContain('corepack enable')
-    expect(localScript).not.toContain('npm install -g')
-  })
-
-  it('creates an atomic, self-contained release directory and summary', () => {
-    expect(localScript).toContain('D:\\study\\NetConsole-Workspace\\release')
-    expect(localScript).not.toContain('dist\\release')
-    expect(localScript).not.toContain('C:\\NetConsoleRelease')
-    expect(localScript).not.toContain('D:\\NetConsoleRelease')
-    expect(localScript).toContain('.staging-')
-    expect(localScript).toContain('Move-Item -LiteralPath $stagingRoot -Destination $finalRoot')
-    expect(localScript).toContain('SHA256SUMS.txt')
-    expect(localScript).toContain('BUILD_SUMMARY.json')
-    expect(localScript).toContain('BUILD_SUMMARY.md')
-    expect(localScript).toContain('artifact_sha256')
-    expect(localScript).toContain('real_windows_install_status = "PENDING"')
-    expect(localScript).toContain('server_installation_status = "PENDING"')
-    expect(localScript).toContain('package_smoke = "PASS"')
-    expect(localScript).toContain('$manifest.build_commit -ne $manifest.installer_git_commit')
-    expect(localScript).toContain('$manifest.build_timestamp -ne $manifest.installer_build_time_utc')
-    expect(localScript).toContain('自动构建和包内校验已通过；真实 Windows GUI 安装验收仍为 PENDING。')
-    expect(localScript).toContain('explorer.exe')
-    expect(localScript).toContain('Explorer 打开失败')
-    expect(localScript).not.toContain('D:\\NetConsoleData')
   })
 })
 
