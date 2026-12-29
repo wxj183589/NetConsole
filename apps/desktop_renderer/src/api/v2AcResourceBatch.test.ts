@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { getAcResourceBatch, stopAcResourceBatch } from './v2AcResourceBatch'
+import { getAcResourceBatch, getPriorAcResourceBatchForTask, stopAcResourceBatch } from './v2AcResourceBatch'
 
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => mocks)
@@ -42,5 +42,23 @@ describe('AC/FIT-AP resource batch status API', () => {
     mocks.apiRequest.mockResolvedValueOnce({ ...running, batch_id: 'd'.repeat(32) }).mockResolvedValueOnce(running)
     await expect(getAcResourceBatch(scope, undefined, batchId)).rejects.toThrow('AC/FIT-AP 批量范围无效')
     await expect(getAcResourceBatch(scope, undefined, batchId)).resolves.toEqual(running)
+  })
+
+  it('rejects a batch from this launch or a different task session or capture endpoint', async () => {
+    const target = { taskId: '51', sessionId: '52', acId: item.ac_id, addressId: item.address_id, role: 'PRIMARY' as const }
+    const prior = { ...running, status: 'completed', batch_launch_id: 'd'.repeat(32), selected_count: 1 }
+    const signal = new AbortController().signal
+    for (const invalid of [
+      { ...prior, batch_launch_id: scope.launchId },
+      { ...prior, items: [{ ...item, session_id: '53' }] },
+      { ...prior, items: [{ ...item, address_id: '12' }] },
+      { ...prior, items: [{ ...item, role: 'BACKUP' }] },
+      { ...prior, selected_count: 0 },
+    ]) {
+      mocks.apiRequest.mockResolvedValueOnce(invalid)
+      await expect(getPriorAcResourceBatchForTask(scope, target, signal)).rejects.toThrow('历史批量证据与所选任务不一致')
+    }
+    mocks.apiRequest.mockResolvedValueOnce(prior)
+    await expect(getPriorAcResourceBatchForTask(scope, target, signal)).resolves.toEqual(prior)
   })
 })

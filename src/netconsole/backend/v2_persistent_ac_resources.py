@@ -10,7 +10,9 @@ from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourc
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_ac_resource_batch_origins import read_ac_resource_batch_targets
+from netconsole.repositories.v2_ac_resource_batch_origins import (
+    read_ac_resource_batch_key, read_ac_resource_batch_targets,
+)
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -24,11 +26,22 @@ def _id(value: str) -> int:
         raise HTTPException(400, "invalid integer AC resource identity", headers=_NO_STORE) from None
 
 
-def _read_prior_batch(runtime, batch_launch_id: str, batch_id: str) -> dict:
+def _read_prior_batch(
+    runtime, batch_launch_id: str | None = None, batch_id: str | None = None, *,
+    task_identity: tuple[int, int] | None = None,
+) -> dict:
     with runtime.hold_site() as (site, _, __), site.transaction_guard():
+        if task_identity is not None:
+            batch_launch_id, batch_id = read_ac_resource_batch_key(site, *task_identity)
+            if batch_launch_id == runtime.launch_id:
+                raise LookupError("ordinary AC resource batch belongs to the current launch")
         origins = read_ac_resource_batch_targets(site, launch_id=batch_launch_id, batch_id=batch_id)
         if not origins:
             raise LookupError("ordinary AC resource batch not found")
+        if task_identity is not None and not any(
+            (admission.task_id, admission.session_id) == task_identity for _, admission, _ in origins
+        ):
+            raise ValueError("ordinary AC resource batch does not contain its selected task")
         selected_count = origins[0][0].selected_count
         items = [
             {"ac_id": str(admission.device_id), **prior_batch_member(site, admission, address)}
@@ -71,17 +84,26 @@ def install_persistent_ac_resource_route(
         @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/batch/status")
         def ac_resource_batch_status(request: Request, response: Response, site_id: str,
                                      requested_launch_id: str, summary: str | None = None,
-                                     batch_launch_id: str | None = None, batch_id: str | None = None):
+                                     batch_launch_id: str | None = None, batch_id: str | None = None,
+                                     task_id: str | None = None, session_id: str | None = None):
             batch_scope(request, response, site_id, requested_launch_id)
             query = sorted(key for key, _ in request.query_params.multi_items())
-            if batch_launch_id is not None or batch_id is not None:
+            task_identity = None
+            if task_id is not None or session_id is not None:
+                if query != ["requested_launch_id", "session_id", "site_id", "task_id"]:
+                    raise HTTPException(400, "invalid prior AC resource task scope", headers=_NO_STORE)
+                task_identity = (_id(task_id or ""), _id(session_id or ""))
+            elif batch_launch_id is not None or batch_id is not None:
                 if (query != ["batch_id", "batch_launch_id", "requested_launch_id", "site_id"]
                         or re.fullmatch(r"[0-9a-f]{32}", batch_id or "") is None
                         or re.fullmatch(r"[0-9a-f]{32}", batch_launch_id or "") is None
                         or batch_launch_id == requested_launch_id):
                     raise HTTPException(400, "invalid prior AC resource batch scope", headers=_NO_STORE)
+            if task_identity is not None or batch_id is not None:
                 try:
-                    snapshot = _read_prior_batch(runtime_owner._admission, batch_launch_id, batch_id)
+                    snapshot = _read_prior_batch(
+                        runtime_owner._admission, batch_launch_id, batch_id, task_identity=task_identity,
+                    )
                 except LookupError:
                     raise HTTPException(404, "prior AC resource batch not found", headers=_NO_STORE) from None
                 except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):

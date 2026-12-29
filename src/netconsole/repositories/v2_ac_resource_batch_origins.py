@@ -43,6 +43,20 @@ def ordinary_ac_resource_batch_task_ids(site, task_ids):
         )}
 
 
+def read_ac_resource_batch_key(site, task_id: int, session_id: int) -> tuple[str, str]:
+    """Resolve a batch key for one exact Task/Session before checking its admissions."""
+    tasks._require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        if _ac_resource_batch_origin_schema_ready(db):
+            row = db.execute(
+                "SELECT launch_id,batch_id FROM ac_resource_batch_origins WHERE task_id=? AND session_id=?",
+                (task_id, session_id),
+            ).fetchone()
+            if row is not None:
+                return row
+    raise LookupError("ordinary AC resource batch not found for task")
+
+
 def read_ac_resource_batch_targets(site, *, launch_id, batch_id):
     """Read one exact batch of original admissions in selection order."""
     tasks._require_collection_domains(site, "tasks")

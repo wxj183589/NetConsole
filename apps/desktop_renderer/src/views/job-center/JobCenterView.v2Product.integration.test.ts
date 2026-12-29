@@ -694,6 +694,55 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('finds the original AC batch from a historical task and keeps unsettled rows read-only', async () => {
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
+    const task = { task_id: 30, session_id: 31, operation: 'AC_FIT_AP_RESOURCES', state: 'DISPATCH_CLAIMED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: null, current_address: '192.0.2.50',
+      admitted_at_ns: 100, completed_at_ns: null, outcome: null, fact_count: null, raw_receipt_sha256: null,
+      quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null }
+    const historyPage = { site_id: scope.siteId, launch_id: scope.launchId, items: [task], next_cursor: null, unknown_time_count: 0 }
+    const batch = { site_id: scope.siteId, launch_id: scope.launchId, batch_launch_id: 'b'.repeat(32), batch_id: 'c'.repeat(32),
+      status: 'drain_unconfirmed', selected_count: 2, items: [{
+        task_id: '30', session_id: '31', ac_id: '11', address_id: '22', role: 'BACKUP', name: null, address: '192.0.2.23',
+        state: 'drain_unconfirmed', reason: 'prior_launch_drain_unconfirmed', fact_count: null, raw_receipt_sha256: null,
+      }] }
+    try {
+      await flushPromises()
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      const query = history.get('[data-testid="v2-task-history-query"]')
+      mocks.apiRequest.mockResolvedValueOnce(historyPage).mockResolvedValueOnce(batch)
+      await query.trigger('click')
+      await flushPromises()
+      const action = () => history.get('[data-testid="v2-task-ac-prior-batch"]')
+      await action().trigger('click')
+      await flushPromises()
+      const [path, options] = mocks.apiRequest.mock.lastCall!
+      const url = new URL(path, 'http://localhost')
+      expect(url.pathname).toBe('/api/v2/integer/catalog/ac-fit-ap-resources/batch/status')
+      expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: scope.siteId, requested_launch_id: scope.launchId, task_id: '30', session_id: '31' })
+      expect(options.method).toBeUndefined()
+      const detail = () => history.find('[data-testid="v2-task-ac-prior-batch-detail"]')
+      expect(detail().text()).toContain('排空未确认 · 已登记 1 / 2 个选中目标')
+      expect(detail().text()).toContain('192.0.2.23 · 备用')
+      expect(detail().text()).not.toContain('192.0.2.50')
+      expect(detail().findAll('button').map(button => button.text())).toEqual(['关闭批次'])
+
+      let finishBatch!: (value: typeof batch) => void
+      mocks.apiRequest.mockImplementationOnce(() => new Promise(resolve => { finishBatch = resolve }))
+        .mockResolvedValueOnce({ ...historyPage, items: [] })
+      await action().trigger('click')
+      const request = mocks.apiRequest.mock.lastCall?.[1].signal
+      await query.trigger('click')
+      expect(request?.aborted).toBe(true)
+      finishBatch(batch)
+      await flushPromises()
+      expect(detail().exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      mocks.apiRequest.mockReset()
+    }
+  })
+
   it('keeps exact historical address filtering when the current address is gone', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()

@@ -1440,6 +1440,15 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
             stored_task = client.get(f'/api/v2/integer/tasks/{row["task_id"]}', params=cold_scope, headers=headers)
             assert stored_task.status_code == 200, stored_task.text
             assert str(stored_task.json()["task"]["session_id"]) == row["session_id"]
+            by_task = cold_scope | {"task_id": row["task_id"], "session_id": row["session_id"]}
+            discovered = client.get(status_path, params=by_task, headers=headers)
+            assert discovered.status_code == 200 and discovered.json() == replay.json(), discovered.text
+            assert client.get(status_path, params=by_task).status_code == 401
+            assert client.get(status_path, params=by_task | {"site_id": str(site.site_id + 1)}, headers=headers).status_code == 409
+            assert client.get(status_path, params=by_task | {"session_id": str(int(row["session_id"]) + 1)}, headers=headers).status_code == 404
+            assert client.get(status_path, params=by_task | {"task_id": "0" + row["task_id"]}, headers=headers).status_code == 400
+            assert client.get(status_path, params=by_task | {"batch_id": batch_id}, headers=headers).status_code == 400
+            assert client.get(status_path, params=cold_scope | {"task_id": row["task_id"]}, headers=headers).status_code == 400
             stored_raw = client.get(f'/api/v2/integer/tasks/history/{row["task_id"]}/raw', params=cold_scope | {
                 "session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"],
             }, headers=headers)
@@ -1484,11 +1493,14 @@ def test_ordinary_ac_batch_origin_rolls_back_and_preserves_unresolved_admission(
         assert db.execute("SELECT task_id,session_id FROM ac_resource_batch_origins").fetchone() == (
             original.task_id, original.session_id,
         )
-    fresh = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "f" * 32)
     from netconsole.backend.v2_persistent_ac_resources import _read_prior_batch
 
+    with pytest.raises(LookupError, match="current launch"):
+        _read_prior_batch(runtime, task_identity=(original.task_id, original.session_id))
+    fresh = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "f" * 32)
     recovered = _read_prior_batch(fresh, runtime.launch_id, origin.batch_id)
     assert recovered["status"] == "drain_unconfirmed" and recovered["selected_count"] == 3
+    assert _read_prior_batch(fresh, task_identity=(original.task_id, original.session_id)) == recovered
     row, = recovered["items"]
     assert (row["task_id"], row["session_id"], row["raw_receipt_sha256"]) == (
         str(original.task_id), str(original.session_id), None,
@@ -1504,6 +1516,8 @@ def test_ordinary_ac_batch_origin_rolls_back_and_preserves_unresolved_admission(
         db.execute("UPDATE ac_resource_batch_origins SET address='192.0.2.83' WHERE task_id=?", (original.task_id,))
     with pytest.raises(ValueError, match="origin does not match"):
         _read_prior_batch(fresh, runtime.launch_id, origin.batch_id)
+    with pytest.raises(ValueError, match="origin does not match"):
+        _read_prior_batch(fresh, task_identity=(original.task_id, original.session_id))
 
 
 def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary, monkeypatch):
