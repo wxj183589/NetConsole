@@ -20,7 +20,7 @@ import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayo
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDetail, InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
-import { activeSwitchPrimary, canonicalPrimaryAddress, useDeviceInventoryWrite } from './useDeviceInventoryWrite'
+import { activeSwitchAddress, canonicalSwitchAddress, useDeviceInventoryWrite, type SwitchAddressRole } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { identity } from './deviceInventoryIdentity'
@@ -94,22 +94,26 @@ const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 const { addressListRequired, addressListNotice, editorAddresses, replacementAllowed, replaceRetired } = writer
-const { changePrimaryAddress, primaryAddressChangeAllowed } = writer
-const primaryAddressEditor = ref<InventoryDetail>()
-const replacementPrimaryAddress = ref('')
-const primaryAddressDialog = computed({
-  get: () => Boolean(primaryAddressEditor.value),
-  set: (open: boolean) => { if (!open) primaryAddressEditor.value = undefined },
+const { changeSwitchAddress, addressChangeAllowed } = writer
+const addressEditor = ref<{ detail: InventoryDetail; role: SwitchAddressRole }>()
+const replacementAddress = ref('')
+const addressDialog = computed({
+  get: () => Boolean(addressEditor.value),
+  set: (open: boolean) => { if (!open) addressEditor.value = undefined },
 })
-const selectedPrimary = computed(() => {
-  if (detail.value && !detailError.value && currentDetailScope()) return activeSwitchPrimary(detail.value)
+const activeAddress = (role: SwitchAddressRole) => computed(() => {
+  if (detail.value && !detailError.value && currentDetailScope()) return activeSwitchAddress(detail.value, role)
 })
-const editorPrimary = computed(() => primaryAddressEditor.value && activeSwitchPrimary(primaryAddressEditor.value))
-const canonicalReplacement = computed(() => canonicalPrimaryAddress(replacementPrimaryAddress.value))
+const selectedPrimary = activeAddress('PRIMARY')
+const selectedBackup = activeAddress('BACKUP')
+const editorCurrentAddress = computed(() => addressEditor.value && activeSwitchAddress(addressEditor.value.detail, addressEditor.value.role))
+const editorAddressLabel = computed(() => addressEditor.value?.role === 'BACKUP' ? '备用管理地址' : '主管理地址')
+const editorRoleName = computed(() => addressEditor.value?.role.toLowerCase() ?? 'primary')
+const canonicalReplacement = computed(() => canonicalSwitchAddress(replacementAddress.value))
 const replacementError = computed(() => {
-  if (!replacementPrimaryAddress.value.trim()) return ''
+  if (!replacementAddress.value.trim()) return ''
   if (!canonicalReplacement.value) return '输入有效的 IPv4 或 IPv6 地址'
-  if (canonicalReplacement.value === editorPrimary.value?.address) return '新地址须与当前地址不同'
+  if (canonicalReplacement.value === editorCurrentAddress.value?.address) return '新地址须与当前地址不同'
   return ''
 })
 const organizationRenameOpen = ref(false)
@@ -417,23 +421,25 @@ function replaceDetail() {
   const row = actionRow.value
   if (currentDetailScope() && !detailLoading.value && row) void presentWrite(() => replaceRetired(row))
 }
-function openPrimaryAddressEditor() {
-  if (!primaryAddressChangeAllowed.value || !selectedPrimary.value || busy.value) return
-  replacementPrimaryAddress.value = ''
-  primaryAddressEditor.value = detail.value ?? undefined
+function openAddressEditor(role: SwitchAddressRole) {
+  const current = role === 'PRIMARY' ? selectedPrimary.value : selectedBackup.value
+  if (!addressChangeAllowed(role) || !current || !detail.value || busy.value) return
+  replacementAddress.value = ''
+  addressEditor.value = { detail: detail.value, role }
 }
-async function submitPrimaryAddress() {
-  const previous = primaryAddressEditor.value
-  if (!previous || !canonicalReplacement.value || replacementError.value) return
+async function submitAddress() {
+  const editor = addressEditor.value
+  if (!editor || !canonicalReplacement.value || replacementError.value) return
+  const { detail: previous, role } = editor
   const isCurrent = () => detail.value === previous && !detailError.value && currentDetailScope()
-  const result = await changePrimaryAddress(previous, canonicalReplacement.value, isCurrent, () => load(false, undefined, true))
+  const result = await changeSwitchAddress(previous, role, canonicalReplacement.value, isCurrent, () => load(false, undefined, true))
   if (!result || !isCurrent()) return
-  primaryAddressDialog.value = false
+  addressDialog.value = false
   if (!result.detail) closeInventoryDetail()
   else if (presentVerifiedDetail(result.detail, previous)) savedDetailId.value = identity(result.detail.device.device_id)
 }
 watch([() => props.expectedSiteId, () => props.expectedLaunchId, detail, detailLoading], () => {
-  primaryAddressEditor.value = undefined
+  addressEditor.value = undefined
 }, { flush: 'sync' })
 watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
 const detailTrail = ref<({ deviceId: string } & InventoryDetailPosition)[]>([])
@@ -713,15 +719,18 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                     <el-button v-if="detailConsoleAvailable && (address.role === 'PRIMARY' || address.role === 'BACKUP')" link
                       :aria-label="'打开控制台 ' + address.address" @click="openDetailConsole(address)">控制台</el-button>
                     <el-button v-if="sshConfigAvailable && !detail.device.retired" link :disabled="sshConfigBusy || busy" @click="configureSsh(String(address.address_id))">SSH 配置</el-button>
-                    <el-button v-if="primaryAddressChangeAllowed && address === selectedPrimary" type="primary" link
+                    <el-button v-if="addressChangeAllowed('PRIMARY') && address === selectedPrimary" type="primary" link
                       data-testid="inventory-change-primary-address" :disabled="busy || loading || sshConfigBusy"
-                      @click="openPrimaryAddressEditor">变更主管理地址</el-button>
+                      @click="openAddressEditor('PRIMARY')">变更主管理地址</el-button>
+                    <el-button v-if="addressChangeAllowed('BACKUP') && address === selectedBackup" type="primary" link
+                      data-testid="inventory-change-backup-address" :disabled="busy || loading || sshConfigBusy"
+                      @click="openAddressEditor('BACKUP')">变更备用管理地址</el-button>
                   </dd>
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
                 <SwitchManagementAddressHistory v-if="enrolledHistoryRead && detail.device.kind === 'switch' && currentDetailScope() && !detailError"
-                  :key="selected + ':' + (selectedPrimary?.address_id ?? '')" :site-id="expectedSiteId"
+                  :key="[selected, selectedPrimary?.address_id, selectedBackup?.address_id].join(':')" :site-id="expectedSiteId"
                   :launch-id="expectedLaunchId" :device-id="selected" />
               </section>
               <section class="device-detail-section"><h3>端口</h3>
@@ -784,20 +793,20 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
       <el-alert v-if="organizationCreateError" :title="organizationCreateError" type="error" :closable="false" />
       <template #footer><el-button :disabled="organizationCreateBusy" @click="organizationCreateOpen=false">取消</el-button><el-button data-testid="organization-create-save" type="primary" :loading="organizationCreateBusy" :disabled="organizationCreateBusy||!organizationCreateName.trim()||!organizationCreateParent" @click="saveOrganizationCreate">保存</el-button></template>
     </el-dialog>
-    <el-dialog v-model="primaryAddressDialog" title="变更主管理地址" width="min(480px, 92vw)"
+    <el-dialog v-model="addressDialog" :title="'变更' + editorAddressLabel" width="min(480px, 92vw)"
       :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
-      <el-form label-width="100px" :disabled="busy" @submit.prevent="submitPrimaryAddress">
-        <el-form-item label="当前地址"><span class="primary-address-current">{{ editorPrimary?.address }}</span></el-form-item>
+      <el-form label-width="100px" :disabled="busy" @submit.prevent="submitAddress">
+        <el-form-item label="当前地址"><span class="primary-address-current">{{ editorCurrentAddress?.address }}</span></el-form-item>
         <el-form-item label="新地址" :error="replacementError">
-          <el-input v-model="replacementPrimaryAddress" data-testid="inventory-new-primary-address" maxlength="45"
-            aria-label="新主管理地址" autocomplete="off" placeholder="IPv4 / IPv6" />
+          <el-input v-model="replacementAddress" :data-testid="'inventory-new-' + editorRoleName + '-address'" maxlength="45"
+            :aria-label="'新' + editorAddressLabel" autocomplete="off" placeholder="IPv4 / IPv6" />
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button :disabled="busy" @click="primaryAddressDialog = false">取消</el-button>
-        <el-button data-testid="inventory-submit-primary-address" type="primary" :loading="busy"
-          :disabled="busy || !primaryAddressChangeAllowed || !canonicalReplacement || Boolean(replacementError)"
-          @click="submitPrimaryAddress">变更地址</el-button>
+        <el-button :disabled="busy" @click="addressDialog = false">取消</el-button>
+        <el-button :data-testid="'inventory-submit-' + editorRoleName + '-address'" type="primary" :loading="busy"
+          :disabled="busy || !addressEditor || !addressChangeAllowed(addressEditor.role) || !canonicalReplacement || Boolean(replacementError)"
+          @click="submitAddress">变更地址</el-button>
       </template>
     </el-dialog>
     <el-dialog v-model="visible" :title="mode === 'create' ? '新建设备' : '编辑设备'"

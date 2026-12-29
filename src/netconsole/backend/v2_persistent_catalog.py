@@ -1320,6 +1320,7 @@ def open_v2_persistent_catalog(
                 "device_retire_enabled": ordinary_static_write,
                 "device_replacement_enabled": ordinary_static_write,
                 "device_primary_address_change_enabled": ordinary_static_write,
+                "device_backup_address_change_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
@@ -2634,32 +2635,34 @@ def open_v2_persistent_catalog(
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "old_device_id": encode_id(original_id), "device_id": encode_id(replacement_id)}
 
-            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-primary-address")
-            def change_primary_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
-                                       device_id: str, payload: object = Body(...)) -> dict:
+            def change_management_address(request: Request, response: Response, site_id: str,
+                                          requested_launch_id: str, device_id: str, payload: object, *, role: str) -> dict:
                 from netconsole.backend.v2_product_local_source import hold_profile
                 from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
                 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
                 from netconsole.repositories.v2_persistent_management_address import (
-                    change_switch_primary_address, read_current_primary_successor,
+                    change_switch_management_address, read_current_management_address_successor,
                 )
 
                 writer = write_scope(site_id, response, metadata=True)
                 if (requested_launch_id != launch_id or
                         sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
                     raise HTTPException(409, "management address change requires the exact active scope", headers=_NO_STORE)
-                if (type(payload) is not dict or set(payload) != {
-                    "expected_primary_address_id", "expected_primary_address", "replacement_primary_address",
-                } or any(type(value) is not str for value in payload.values())):
-                    raise HTTPException(422, "exact old and new primary management addresses required", headers=_NO_STORE)
+                address_field = f"{role.lower()}_address"
+                old_id_field = f"expected_{address_field}_id"
+                old_address_field = f"expected_{address_field}"
+                new_address_field = f"replacement_{address_field}"
+                if (type(payload) is not dict or set(payload) != {old_id_field, old_address_field, new_address_field}
+                        or any(type(value) is not str for value in payload.values())):
+                    raise HTTPException(422, f"exact old and new {role.lower()} management addresses required", headers=_NO_STORE)
                 try:
                     selected_device = require_id(_optional_id(device_id))
-                    old_id = require_id(_optional_id(payload["expected_primary_address_id"]))
+                    old_id = require_id(_optional_id(payload[old_id_field]))
                 except ValueError as exc:
                     raise HTTPException(400, "invalid management address identity", headers=_NO_STORE) from exc
                 addresses = {
-                    "expected_address_id": old_id, "expected_address": payload["expected_primary_address"],
-                    "replacement_address": payload["replacement_primary_address"],
+                    "role": role, "expected_address_id": old_id, "expected_address": payload[old_address_field],
+                    "replacement_address": payload[new_address_field],
                 }
 
                 def change(current, **options):
@@ -2676,13 +2679,13 @@ def open_v2_persistent_catalog(
                         if file_id != runtime_metadata._local_profile_id:
                             raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
                         if local is not None and (local.device_id, local.address_id) == (selected_device, old_id):
-                            raise DeviceEditConflict("the current primary is the enrolled local collector source endpoint")
-                        return change_switch_primary_address(current, selected_device, **addresses, **options)
+                            raise DeviceEditConflict(f"the current {role.lower()} is the enrolled local collector source endpoint")
+                        return change_switch_management_address(current, selected_device, **addresses, **options)
 
                 try:
                     # Confirm a repeated request from the approved snapshot without creating another generation.
                     with runtime_metadata.hold_site() as (current, _, __):
-                        successor = read_current_primary_successor(current, selected_device, **addresses)
+                        successor = read_current_management_address_successor(current, selected_device, **addresses)
                     if successor is None:
                         if not aggregate_start_lock.acquire(blocking=False):
                             raise DeviceEditConflict("unattended plan admission is in progress")
@@ -2693,7 +2696,7 @@ def open_v2_persistent_catalog(
                                     raise DeviceEditConflict("drain the unattended plan for this device before changing its address")
                             successor = mutate(writer, change, management_address_periods=True)
                             with runtime_metadata.hold_site() as (current, _, __):
-                                readback = read_current_primary_successor(current, selected_device, **addresses)
+                                readback = read_current_management_address_successor(current, selected_device, **addresses)
                             if readback != successor:
                                 raise DeviceEditConflict("management address successor readback differs; refresh before retrying")
                         finally:
@@ -2705,7 +2708,17 @@ def open_v2_persistent_catalog(
                 except ValueError as exc:
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "device_id": encode_id(selected_device), "old_address_id": encode_id(old_id),
-                        "address_id": encode_id(successor), "primary_address": addresses["replacement_address"]}
+                        "address_id": encode_id(successor), address_field: addresses["replacement_address"]}
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-primary-address")
+            def change_primary_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                       device_id: str, payload: object = Body(...)) -> dict:
+                return change_management_address(request, response, site_id, requested_launch_id, device_id, payload, role="PRIMARY")
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/change-backup-address")
+            def change_backup_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                      device_id: str, payload: object = Body(...)) -> dict:
+                return change_management_address(request, response, site_id, requested_launch_id, device_id, payload, role="BACKUP")
 
         @app.post("/api/v2/integer/catalog/devices/batch-organization")
         @app.post("/api/v2/integer/catalog/devices/batch-retire")
