@@ -536,6 +536,7 @@ test('native terminal failed open closes only the exact retained handle and pres
     const credentials = { username: 'fixture', password: 'synthetic', port: 22 }
     const session = { session_handle: handle, device_id: '9', address_id: '6', role: 'BACKUP',
       address: '192.0.2.1', protocol: 'SSH', state: 'DRAIN_UNCONFIRMED' }
+    const receipt = { status: 'unconfirmed', drain: { ...session, site_id: '8', launch_id: owned.launchId } }
     const reply = (status, extra) => emit({ event: 'runtime-terminal-open', request_id: commands.at(-1).request_id,
       status, ...extra })
 
@@ -548,7 +549,7 @@ test('native terminal failed open closes only the exact retained handle and pres
     const pending = await owned.prepareRuntimeTerminal('9', '6', 'TELNET')
     const pendingDrain = pending.provide(credentials)
     reply('unconfirmed', { session })
-    assert.equal(await pendingDrain, 'unconfirmed')
+    assert.deepEqual(await pendingDrain, receipt)
 
     closeStatus = 200
     closeLaunchId = 'f'.repeat(32)
@@ -556,14 +557,14 @@ test('native terminal failed open closes only the exact retained handle and pres
     const mismatchedDrain = mismatched.useSaved('a'.repeat(64))
     assert.equal(commands.at(-1).command, 'runtime-terminal-use-saved')
     reply('unconfirmed', { session })
-    assert.equal(await mismatchedDrain, 'unconfirmed')
+    assert.deepEqual(await mismatchedDrain, receipt)
 
     closeLaunchId = undefined
     closeCacheControl = false
     const uncachedProof = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
     const unverifiedDrain = uncachedProof.useSaved('a'.repeat(64))
     reply('unconfirmed', { session })
-    assert.equal(await unverifiedDrain, 'unconfirmed')
+    assert.deepEqual(await unverifiedDrain, receipt)
 
     closeCacheControl = true
     const confirmed = await owned.prepareRuntimeTerminal('9', '6', 'SSH')

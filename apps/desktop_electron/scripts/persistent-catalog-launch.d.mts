@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2OpticalBatchTarget, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2NativeTerminalDrain, V2OpticalBatchTarget, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -97,6 +97,8 @@ export interface NativeTerminalSession {
   readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string; readonly protocol: 'SSH' | 'TELNET'
   readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
 }
+export type NativeTerminalOpenResult = NativeTerminalSession | 'failed' | 'unconfirmed'
+  | { readonly status: 'unconfirmed'; readonly drain: V2NativeTerminalDrain }
 export interface ConfigSaveForceScope {
   readonly launch_id: string; readonly site_id: string; readonly source_id: string; readonly generation_id: string
   readonly local_device_id: string; readonly device_id: string; readonly address_id: string
@@ -219,8 +221,8 @@ export interface OwnedPersistentCatalog {
   readonly prepareConfigSaveForce?: (deviceId: string, addressId: string) => Promise<ConfigSaveForcePlan | 'failed' | 'unconfirmed'>
   readonly prepareRuntimeTerminal?: (deviceId:string,addressId:string,protocol:'SSH'|'TELNET') => Promise<'failed'|'unconfirmed'|{
     scope:NativeTerminalCredentialScope
-    provide(credentials:FitApCredentials):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
-    useSaved(scopeKey:string):Promise<NativeTerminalSession|'failed'|'unconfirmed'>
+    provide(credentials:FitApCredentials):Promise<NativeTerminalOpenResult>
+    useSaved(scopeKey:string):Promise<NativeTerminalOpenResult>
     cancel():Promise<'cancelled'|'failed'|'unconfirmed'>
   }>
   readonly startMeshCycle?: (request:V2MeshCycleRequest)=>Promise<'failed'|'unconfirmed'|Extract<V2MeshCycleResult,{status:'accepted'}>>
