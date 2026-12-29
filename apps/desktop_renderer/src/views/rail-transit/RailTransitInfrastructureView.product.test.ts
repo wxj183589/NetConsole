@@ -70,7 +70,7 @@ async function open(query = "") {
     NcDataTable: { props: ['data'], template: '<div><slot name="header-selection"/><div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-selection" :row="row"/><slot name="cell-actions" :row="row"/></div></div>' },
     ContextPanel: { template: '<aside><slot/></aside>' },
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
-    'el-select': { props: ['ariaLabel'], emits: ['update:modelValue'], template: '<button type="button" @click="$emit(\'update:modelValue\', \'phase_2\')">set phase</button>' }, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}<slot/></div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
+    'el-select': { props: ['ariaLabel', 'modelValue'], emits: ['update:modelValue'], template: '<select v-if="ariaLabel === \'组织类型\'" :aria-label="ariaLabel" :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="station">车站</option><option value="depot">车辆段</option></select><button v-else type="button" @click="$emit(\'update:modelValue\', \'phase_2\')">set phase</button>' }, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}<slot/></div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
     'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
     'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
     'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], methods: { flattenTree }, template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">无上级</option><option v-for="item in flattenTree(data || [])" :value="item.id">{{item.label}}</option></select>' },
@@ -163,20 +163,43 @@ describe('mature native organization workspace', () => {
     expect(m.updateOrg).not.toHaveBeenCalled()
     wrapper.unmount()
   })
-  it('refreshes a changed parent while keeping the station form open', async () => {
+  it('requires explicit parent reselection after refreshing a changed parent', async () => {
     m.ready.mockResolvedValue({ ...ready, organization_create_enabled: true })
+    const refreshed = [orgRows[0], { ...orgRows[1], name: 'Renamed Station' }]
+    const id = '9007199254740996'
     m.create.mockImplementationOnce(async () => {
-      m.organizations.mockResolvedValue(pages([orgRows[0], { ...orgRows[1], name: 'Renamed Station' }]))
+      m.organizations.mockResolvedValue(pages(refreshed))
       throw new ApiRequestError('parent changed', 409, 'ORGANIZATION_PARENT_CHANGED')
+    }).mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(pages([...refreshed, { org_id: id, parent_org_id: highId, kind: 'depot', name: 'New Station' }]))
+      return { ...scope, org_id: id }
     })
     const wrapper = await open(); await flushPromises()
     await enterCreate(wrapper)
+    const name = wrapper.get<HTMLInputElement>('input[aria-label="组织名称"]')
+    const kind = wrapper.get<HTMLSelectElement>('select[aria-label="组织类型"]')
+    const parent = wrapper.get<HTMLSelectElement>('select[aria-label="上级组织"]')
+    await kind.setValue('depot')
     await button(wrapper, '保存').trigger('click'); await flushPromises()
     expect(m.create).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('上级组织已变化，请刷新后重新选择。')
     expect(wrapper.text()).toContain('Renamed Station')
     expect(wrapper.text()).not.toContain('已新增组织并重新读取实际资料')
-    expect(button(wrapper, '保存').exists()).toBe(true)
+    expect(name.element.value).toBe('New Station')
+    expect(kind.element.value).toBe('depot')
+    expect(parent.element.value).toBe('')
+    expect(button(wrapper, '保存').attributes('disabled')).toBeDefined()
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+
+    await parent.setValue(highId)
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(2)
+    expect(m.create).toHaveBeenLastCalledWith(site, launch, {
+      name: 'New Station', kind: 'depot', parent_id: highId,
+      expected_parent: { name: 'Renamed Station', kind: 'station', parent_id: 1 },
+    })
+    expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
     wrapper.unmount()
   })
   it('requires explicit confirmation and exact scoped empty organization readback before reporting removal', async () => {

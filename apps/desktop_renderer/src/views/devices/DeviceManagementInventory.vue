@@ -158,6 +158,7 @@ async function saveOrganizationCreate() {
   } catch (cause) {
     if (props.expectedSiteId === site && props.expectedLaunchId === launchId) {
       if (apiErrorDetail(cause).code === 'ORGANIZATION_PARENT_CHANGED') {
+        organizationCreateParent.value = ''
         organizationCreateError.value = '上级组织已变化，请刷新后重新选择。'
         await loadOrganizations()
       } else organizationCreateError.value = cause instanceof Error ? cause.message : '组织创建未确认'

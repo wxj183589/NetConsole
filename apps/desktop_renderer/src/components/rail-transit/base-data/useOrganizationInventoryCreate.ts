@@ -210,6 +210,7 @@ export function useOrganizationInventoryCreate(
       if (dispatched && !receivedReceipt) {
         const detail = apiErrorDetail(cause)
         if (!editing && detail.code === 'ORGANIZATION_PARENT_CHANGED') {
+          form.parent = ''
           error.value = '上级组织已变化，请刷新后重新选择。'
           await reload()
           return

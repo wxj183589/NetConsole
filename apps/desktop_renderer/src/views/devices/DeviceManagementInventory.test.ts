@@ -353,6 +353,47 @@ describe('mature persistent inventory', () => {
     expect(wrapper.find('[data-testid="organization-create-save"]').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('requires explicit parent reselection after refreshing a changed parent', async () => {
+    const refreshed = { ...orgPage, items: [{ ...orgPage.items[0], name: 'Renamed Line' }, orgPage.items[1]] }
+    m.createOrganization.mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(refreshed)
+      throw new ApiRequestError('parent changed', 409, 'ORGANIZATION_PARENT_CHANGED')
+    }).mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue({ ...refreshed, items: [...refreshed.items, { org_id: 3, parent_org_id: 1, kind: 'depot', name: 'New Depot' }] })
+      return { site_id: 8, launch_id: launch, org_id: 3 }
+    })
+    const wrapper = open(false, false, true)
+    await flushPromises()
+    await clickText(wrapper, '新建组织')
+    const name = wrapper.get<HTMLInputElement>('[data-testid="organization-create-name"]')
+    const kind = wrapper.getComponent('el-select-stub[data-testid="organization-create-kind"]') as VueWrapper
+    const parent = wrapper.getComponent('el-select-stub[data-testid="organization-create-parent"]') as VueWrapper
+    const save = wrapper.get<HTMLButtonElement>('[data-testid="organization-create-save"]')
+    await name.setValue('New Depot')
+    kind.vm.$emit('update:modelValue', 'depot')
+    await save.trigger('click')
+    await flushPromises()
+    expect(m.createOrganization).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('上级组织已变化，请刷新后重新选择。')
+    expect(name.element.value).toBe('New Depot')
+    expect(kind.attributes('modelvalue')).toBe('depot')
+    expect(parent.attributes('modelvalue')).toBe('')
+    expect(save.element.disabled).toBe(true)
+    await save.trigger('click')
+    await flushPromises()
+    expect(m.createOrganization).toHaveBeenCalledTimes(1)
+
+    parent.vm.$emit('update:modelValue', '1')
+    await flushPromises()
+    await save.trigger('click')
+    await flushPromises()
+    expect(m.createOrganization).toHaveBeenCalledTimes(2)
+    expect(m.createOrganization).toHaveBeenLastCalledWith('8', launch, {
+      name: 'New Depot', kind: 'depot', parent_id: '1', expected_parent: { name: 'Renamed Line', kind: 'line', parent_id: null },
+    })
+    expect(wrapper.find('[data-testid="organization-create-save"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('ignores stale A response after scope changes to B and back', async () => {
     let resolveA: (value: ReturnType<typeof page>) => void = () => undefined
     m.list.mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
