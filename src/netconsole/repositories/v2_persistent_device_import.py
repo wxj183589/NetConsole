@@ -344,6 +344,7 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
     }
     if target is not None:
         plan["_expected_name"] = target[1]
+        plan["_expected_addresses"] = {role: rows[0] for role, rows in current.items() if len(rows) == 1}
     if expected_engineering_revision is not None:
         plan["_expected_engineering_revision"] = expected_engineering_revision
     if preserved:
@@ -444,8 +445,6 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
         "destination_path": _destination_path(db, org),
         "match_strategy": match_strategy, "write_mode": write_mode,
     }
-    if address_changes:
-        receipt["prior_addresses"] = address_changes
     digest = sha256(json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
     return rows, errors, digest, bool(address_changes)
 

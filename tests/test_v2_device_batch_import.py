@@ -198,6 +198,75 @@ def test_name_matched_import_rejects_preview_after_prior_address_changes(admitte
     assert failure.value.errors == [{"line": 0, "message": "预览范围变化，请重新预览"}]
 
 
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_formal_import_rejects_preview_after_same_ip_gets_a_new_address_id(admitted, role):
+    owner = admitted.owner
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    header = "名称\t类型\t主地址\t备用地址\n"
+    primary, backup = "192.0.2.1", "192.0.2.2"
+    original = {
+        "text": f"{header}renamed\tswitch\t{primary}\t{backup}\n",
+        "destination": destination, "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY",
+    }
+    edit = {**original, "match_strategy": "DEVICE_NAME"}
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def preview(payload):
+            response = client.post(path + "/preview", params=scope, headers=headers, json=payload)
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert result["preview_digest"] and result["errors"] == [], result
+            return result
+
+        def commit(payload, digest):
+            return client.post(path, params=scope, headers=headers, json={**payload, "preview_digest": digest})
+
+        def edit_addresses(primary_ip, backup_ip):
+            payload = {**edit, "text": f"{header}before\tswitch\t{primary_ip}\t{backup_ip}\n"}
+            response = commit(payload, preview(payload)["preview_digest"])
+            assert response.status_code == 200, response.text
+
+        def address_rows():
+            with closing(admitted.site._open("static")) as db:
+                return db.execute(
+                    "SELECT role, address_id, address FROM management_addresses WHERE device_id=? ORDER BY role",
+                    (admitted.device,),
+                ).fetchall()
+
+        edit_addresses(primary, backup)
+        initial = preview(original)
+        before = address_rows()
+        edit_addresses("__CLEAR__" if role == "PRIMARY" else primary,
+                       "__CLEAR__" if role == "BACKUP" else backup)
+        edit_addresses(primary, backup)
+        restored = address_rows()
+        for (old_role, old_id, old_ip), (new_role, new_id, new_ip) in zip(before, restored, strict=True):
+            assert (new_role, new_ip) == (old_role, old_ip)
+            assert (new_id != old_id) == (new_role == role)
+
+        rejected = commit(original, initial["preview_digest"])
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["code"] == "DEVICE_IMPORT_REJECTED"
+        assert address_rows() == restored
+        with closing(admitted.site._open("static")) as db:
+            assert db.execute("SELECT name FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == ("before",)
+        refreshed = preview(original)
+        assert refreshed["rows"] == initial["rows"] and refreshed["preview_digest"] != initial["preview_digest"]
+        retried = commit(original, refreshed["preview_digest"])
+        assert retried.status_code == 200, retried.text
+        row, = retried.json()["rows"]
+        assert (row["device_id"], row["name"], row["primary_address"], row["backup_address"]) == (
+            admitted.device, "renamed", primary, backup,
+        )
+        assert address_rows() == restored
+
+
 def test_import_updates_metadata_without_discarding_multiple_addresses_per_role(admitted):
     from netconsole.repositories.v2_persistent_device_engineering import read_device_engineering
 
