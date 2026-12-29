@@ -17,11 +17,15 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
+    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
+    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
+)
+from netconsole.repositories.v2_persistent_management_address import (
+    MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
@@ -1871,6 +1875,9 @@ class IntegerSite:
             if include_rail and fit_ap_segment_period_schema_present(db):
                 schema = FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA
                 projections += _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
+            if management_address_period_schema_present(db):
+                schema = MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA
+                projections += MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2763,6 +2770,8 @@ def _build_integer_site(
                     connection.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
                 if "fit_ap_segment_assignment_periods" in snapshot.records:
                     connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
+                if "management_address_periods" in snapshot.records:
+                    connection.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
@@ -2788,6 +2797,7 @@ def _build_integer_site(
                     + DEVICE_REPLACEMENT_PROJECTIONS
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
+                    + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
