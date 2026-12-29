@@ -15,7 +15,9 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
 from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, ConnectionTarget, build_netmiko_params, encoding_for_vendor
-from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration, SiteSshRelayTransport, SiteSshRelayUnavailable
+from netconsole.services.v2_site_ssh_relay import (
+    SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshRelayTransport, SiteSshRelayUnavailable, SiteSshTargetKey,
+)
 
 _SETUP_SECONDS = 40
 _CLOSE_SECONDS = 2
@@ -186,7 +188,11 @@ def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIK
 def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NETMIKO_DEVICE_TYPE, relay=None):
     if device_type not in (H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE):
         raise PermissionError("unsupported native switch SSH driver")
-    if relay is not None and type(relay) is not SiteSshRelayConfiguration:
+    if relay is not None and (
+        type(relay) is not SiteSshRelayRoute or type(relay.jump) is not SiteSshRelayConfiguration
+        or type(relay.target) is not SiteSshTargetKey
+        or (relay.target.address, relay.target.port) != (address, credential.port)
+    ):
         raise PermissionError("V2 SSH relay requires an approved configuration")
     params = build_netmiko_params(ConnectionTarget(
         "SSH", device_type, address, credential.port,
@@ -198,7 +204,7 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
     done, interrupted = Event(), Event()
     watcher = None
     try:
-        endpoint = (address, credential.port) if relay is None else (relay.host, relay.port)
+        endpoint = (address, credential.port) if relay is None else (relay.jump.host, relay.jump.port)
         owned = socket.create_connection(endpoint, timeout=params["conn_timeout"])
         if relay is not None:
             owned = SiteSshRelayTransport(owned)
@@ -219,12 +225,18 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
         watcher.start()
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled")
-        channel = owned if relay is None else owned.open_target(relay, address, credential.port, deadline=deadline, stop=stop)
+        channel = owned if relay is None else owned.open_target(
+            relay.jump, address, credential.port, deadline=deadline, stop=stop,
+        )
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled")
         params.update(sock=channel, auto_connect=False, blocking_timeout=5, session_timeout=15,
                       read_timeout_override=12, allow_agent=False, use_keys=False)
+        if relay is not None:
+            params.update(ssh_strict=True, system_host_keys=False, alt_host_keys=False)
         session = connector(**params)
+        if relay is not None:
+            session.key_policy = relay.target
         # Establish and prepare this fixed Comware session with the actual
         # Netmiko methods. Holding the instance before handshake lets cleanup
         # verify native handles even when setup fails partway through.
@@ -285,7 +297,7 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
 def open_native_fit_ap_ssh_session(
     approval: ApprovedFitApOpticalSlot, *, credential_provider: HostFitApCredentialProvider,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
-    connector=None, relay: SiteSshRelayConfiguration | None = None,
+    connector=None, relay_provider: Callable[[HostFitApSshCredential], SiteSshRelayRoute | None] | None = None,
 ) -> Iterator[H3cOpticalSession]:
     """Open one authorized session; caller runs native Raw-first capture.
 
@@ -297,6 +309,7 @@ def open_native_fit_ap_ssh_session(
     if (
         not callable(credential_provider) or type(budget) is not ResourceBudget
         or not callable(sample) or type(stop) is not Event
+        or (relay_provider is not None and not callable(relay_provider))
     ):
         raise ValueError("FIT-AP SSH requires explicit Host credentials, resource evidence and stop signal")
     if connector is None:
@@ -321,6 +334,8 @@ def open_native_fit_ap_ssh_session(
                 raise PermissionError("FIT-AP SSH credential scope differs from approved target")
             _check_start(stop, budget, sample)
             try:
+                relay = None if relay_provider is None else relay_provider(credential)
+                _check_start(stop, budget, sample)
                 if relay is None:
                     session, owned = _open_direct(
                         approval.target.approved_address, credential, stop, connector=connector,

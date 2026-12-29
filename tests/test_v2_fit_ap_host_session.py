@@ -28,10 +28,12 @@ _DIAG = (
 
 
 class _ComwareSimulator(paramiko.ServerInterface):
-    def __init__(self):
+    def __init__(self, authentication=None):
         self.shell = Event()
+        self.authentication = [] if authentication is None else authentication
 
     def check_auth_password(self, username, password):
+        self.authentication.append((username, password))
         return paramiko.AUTH_SUCCESSFUL if (username, password) == (_USER, _PASSWORD) else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
@@ -49,7 +51,12 @@ class _ComwareSimulator(paramiko.ServerInterface):
 
 
 @pytest.fixture
-def simulator(request):
+def simulator_identity():
+    return paramiko.RSAKey.generate(1024), []
+
+
+@pytest.fixture
+def simulator(request, simulator_identity):
     zte = getattr(request, "param", None) == "ZTE"
     if zte:
         from test_v2_persistent_switch_ports import _zte_outputs
@@ -67,7 +74,8 @@ def simulator(request):
     listener.settimeout(5)
     port = listener.getsockname()[1]
     commands, failures = [], []
-    server = _ComwareSimulator()
+    key, authentication = simulator_identity
+    server = _ComwareSimulator(authentication)
     finished = Event()
 
     def run():
@@ -76,7 +84,7 @@ def simulator(request):
             conn, addr = listener.accept()
             assert addr[0] == "127.0.0.1"
             transport = paramiko.Transport(conn)
-            transport.add_server_key(paramiko.RSAKey.generate(1024))
+            transport.add_server_key(key)
             transport.start_server(server=server)
             channel = transport.accept(4)
             if channel is None:

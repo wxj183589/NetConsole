@@ -196,7 +196,8 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     def open_session(slot, *, credential_provider, **_kw):
         credential = credential_provider(slot.target)
         assert credential.target == slot.target
-        relay_routes.append(_kw.get("relay"))
+        route_provider = _kw.get("relay_provider")
+        relay_routes.append(None if route_provider is None else route_provider(credential))
         try:
             yield host
         finally:
@@ -223,7 +224,8 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
 @pytest.fixture
 def optical_relay(ordinary, monkeypatch):
     from netconsole.backend import v2_product_site_ssh_relay as relay_store
-    from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration
+    from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+    from netconsole.services.v2_site_ssh_relay import SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshTargetKey
 
     vault = {}
 
@@ -241,8 +243,13 @@ def optical_relay(ordinary, monkeypatch):
     monkeypatch.setattr(relay_store, "protect_windows_data", protect)
     monkeypatch.setattr(relay_store, "unprotect_windows_data", unprotect)
     config = SiteSshRelayConfiguration("jump.example", 2222, "SHA256:" + "A" * 43, "relay-user", "relay-secret")
-    relay_store.ProductSiteSshRelayStore(ordinary.runtime).save(ordinary.site.site_id, config)
-    return config
+    store = relay_store.ProductSiteSshRelayStore(ordinary.runtime._selection, ordinary.runtime.static_receipt)
+    with ordinary.runtime.hold_site() as (site, _, __):
+        target = preview_runtime_target(site, ordinary.ap, ordinary.backup)
+        key = SiteSshTargetKey(target.address, 22, "SHA256:" + "A" * 43)
+        store.save(site.site_id, config)
+        store.save_target(site.site_id, target, key)
+    return SiteSshRelayRoute(config, key)
 
 
 @pytest.mark.parametrize("use_relay", [False, True])
@@ -609,15 +616,18 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
     })["status"] == "prepared"
 
 
-@pytest.mark.parametrize("setup", ["connection_failure", "cancelled", "corrupt_relay"])
+@pytest.mark.parametrize("setup", ["connection_failure", "cancelled", "corrupt_relay", "missing_target_key"])
 def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, monkeypatch, request, setup):
     f = ordinary
-    if setup == "corrupt_relay":
+    if setup in {"corrupt_relay", "missing_target_key"}:
         request.getfixturevalue("optical_relay")
+    if setup == "corrupt_relay":
         path = f.profile_path.parent / f"site-ssh-relay-{f.site.site_id}.json"
         record = json.loads(path.read_bytes())
         record["ciphertext"] = "AA=="
         path.write_bytes(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
+    if setup == "missing_target_key":
+        (f.profile_path.parent / f"site-ssh-target-{f.site.site_id}-{f.ap}-{f.backup}-22.json").unlink()
     dispatch = "f" * 32
     prepared = f.private({
         "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
@@ -631,8 +641,10 @@ def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, mon
     })["status"] == "accepted"
 
     @contextmanager
-    def failed_setup(_slot, **kwargs):
-        assert setup != "corrupt_relay", "unauthenticated relay record attempted a device connection"
+    def failed_setup(slot, **kwargs):
+        if setup in {"corrupt_relay", "missing_target_key"}:
+            kwargs["relay_provider"](kwargs["credential_provider"](slot.target))
+            pytest.fail("unapproved relay record attempted a device connection")
         if setup == "cancelled":
             kwargs["stop"].set()
             raise InterruptedError("synthetic optical cancellation during SSH setup")
@@ -650,7 +662,7 @@ def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, mon
         headers = {DESKTOP_SESSION_HEADER: "b"*32, "x-netconsole-optical-request": dispatch}
         with TestClient(app) as client:
             response = client.post("/api/v2/integer/catalog/fit-ap-optical/collect", params=params, headers=headers)
-            assert response.status_code == (403 if setup == "corrupt_relay" else 503)
+            assert response.status_code == (403 if setup in {"corrupt_relay", "missing_target_key"} else 503)
 
     task = f.coordinator.task_snapshot()["tasks"][0]
     expected = "CANCELLED" if setup == "cancelled" else "FAILED"
@@ -871,6 +883,17 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
     second=f.site.register_device("TEST second optical",kind="fit_ap")
     f.site.enroll_fit_ap(second,original.controller_id)
     second_address=f.site.register_management_address(second,"PRIMARY","192.0.2.190")
+    second_route = None
+    if relay is not None:
+        from dataclasses import replace
+        from netconsole.backend.v2_product_site_ssh_relay import ProductSiteSshRelayStore
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
+        relay_store = ProductSiteSshRelayStore(f.runtime._selection, f.runtime.static_receipt)
+        with f.runtime.hold_site() as (native, _, __):
+            second_target = preview_runtime_target(native, second, second_address)
+            second_route = replace(relay, target=replace(relay.target, address=second_target.address))
+            relay_store.save_target(native.site_id, second_target, second_route.target)
     targets=[{"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(original.controller_id),
               "role":selected.role,"address":selected.address},
              {"device_id":str(second),"address_id":str(second_address),"ac_id":str(original.controller_id),
@@ -889,7 +912,6 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
     @contextmanager
     def open_current(slot,**kwargs):
         f.host.host=slot.target.approved_address
-        assert kwargs.get("relay") == relay
         with original_open(slot,**kwargs) as session: yield session
     monkeypatch.setattr(fixed,"open_native_fit_ap_ssh_session",open_current)
     @contextmanager
@@ -944,6 +966,7 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             assert client.get(path, params=scope | {"task_id": first["task_id"], "session_id": first["session_id"]},
                               headers=headers).status_code == 404
             assert f.calls==["display transceiver diagnosis interface","closed"]*2
+            assert f.relay_routes == [relay, second_route]
             for row in result["items"]:
                 evidence=f.coordinator.read_collection_evidence(int(row["task_id"]))
                 assert evidence.payload==f.payload
