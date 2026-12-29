@@ -131,6 +131,32 @@ it('only reads Tasks on demand and never equates an unverified persisted state o
   wrapper.unmount()
 })
 
+it('keeps verified status and task evidence when a later read fails', async () => {
+  const tasks = {
+    ...open, coverage: 'CURRENT_HOST_BOUND_ONLY' as const,
+    quick_ping_task: { status: 'READ' as const, task: {
+      task_id: 11, session_id: 12, persisted_state: 'COMPLETED' as const,
+      fact_evidence: 'VERIFIED' as const, verified_facts: 3 as const,
+    } },
+    other_runs: [],
+  }
+  mocks.getIntegerUnattendedStatus.mockResolvedValue(open)
+  mocks.getIntegerUnattendedTasks.mockResolvedValueOnce(tasks).mockRejectedValueOnce(new Error('temporary task read failure'))
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+
+  await wrapper.get('[data-testid="unattended-tasks"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Task ID：11')
+
+  await wrapper.get('[data-testid="unattended-tasks"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('当前状态不可用')
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Task ID：11')
+  expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('仅部分所有者已绑定')
+  wrapper.unmount()
+})
+
 it('shows a finite queued owner as waiting and never as a running collection', async () => {
   mocks.getIntegerUnattendedStatus.mockResolvedValue({
     ...open, owners: { ...open.owners, switch_lldp: { configured: true, state: 'QUEUED', drain: 'NOT_PROBED' } },

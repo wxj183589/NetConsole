@@ -64,6 +64,8 @@ async function perform(operation: 'status' | 'stop' | 'tasks') {
   const current = new AbortController()
   request = current
   const scope = { siteId: props.siteId, launchId: props.launchId }
+  const previousStatus = status.value
+  const previousTasks = tasks.value
   const active = () => request === current && !current.signal.aborted
     && String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
   busy.value = operation
@@ -96,6 +98,8 @@ async function perform(operation: 'status' | 'stop' | 'tasks') {
     if (active()) status.value = result
   } catch (cause) {
     if (!active()) return
+    if (previousStatus) status.value = previousStatus
+    if (previousTasks) tasks.value = previousTasks
     const detail = apiErrorDetail(cause)
     error.value = detail.status === 401 ? 'Desktop 会话未认证，未取得当前状态。'
       : detail.status === 409 ? '当前局点或会话已变化，未取得有效状态。'
