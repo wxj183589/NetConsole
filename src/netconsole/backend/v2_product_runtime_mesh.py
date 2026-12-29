@@ -719,7 +719,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
                           else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)
             origin_options = ({"ordinary_dispatch": True}
-                              if self.operation == "MR_MESH_LINK" and online_session is None else {})
+                              if (self.operation == "MR_MESH_LINK" or switch) and online_session is None else {})
             return owner_type(
                 self._admission, binding, budget=self._budget, sample=self._sample, **origin_options,
             )

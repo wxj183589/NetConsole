@@ -341,7 +341,7 @@ def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(m
 
 
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False,
-                         channel_busy=False, initial_syslog_config=None):
+                         channel_busy=False, switch_history=False, initial_syslog_config=None):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -372,6 +372,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
         _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
                             include_formal_syslog=True, include_formal_heartbeat=True,
                             include_formal_ac_mesh=True, include_formal_mr_mesh=True,
+                            include_formal_mr_switch_history=switch_history,
                             include_formal_mr_channel_busy=channel_busy)
         for domain in ("static", "dynamic", "tasks", "history"):
             (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
