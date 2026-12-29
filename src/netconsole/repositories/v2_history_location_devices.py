@@ -6,7 +6,7 @@ vehicles, MR observations, controller children or adjacent segments by inference
 from contextlib import closing
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import _device, _page
-from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids
+from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids, read_active_rail_stations
 
 _MAX_CHOICES=5000
 
@@ -15,16 +15,16 @@ def read_history_locations(site):
     with site.transaction_guard(),closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        stations=db.execute("SELECT org_id,name FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?",(_MAX_CHOICES+1,)).fetchall()
+        stations=read_active_rail_stations(db,limit=_MAX_CHOICES+1)
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX_CHOICES+1,)).fetchall()
         if max(len(stations),len(segments))>_MAX_CHOICES:
             raise ValueError("registered history location choices exceed bound")
-        active=_active_station_ids(db,tuple(row[0] for row in stations))
+        active={row[0] for row in stations}
         if any(row[1] not in active or row[2] not in active for row in segments):
             raise ValueError("registered segment references invalid station")
     if not site.active():
         raise PermissionError("history location scope ended")
-    return {"stations":[{"org_id":encode_id(i),"name":name} for i,name in stations if i in active],
+    return {"stations":[{"org_id":encode_id(i),"name":name} for i,name in stations],
             "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"direction":direction}
                         for i,a,b,direction in segments]}
 
