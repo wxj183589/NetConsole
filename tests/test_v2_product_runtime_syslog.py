@@ -1058,9 +1058,12 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
-def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("claim_failure", [None, "before_publication", "after_publication"],
+                         ids=["active-publication-failure", "claim-before-publication", "claim-readback-failure"])
+def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(monkeypatch, tmp_path, enrolled, claim_failure):
+    import sqlite3
     from collections import Counter
-    from contextlib import contextmanager
+    from contextlib import closing, contextmanager
 
     from netconsole.application.rail_transit import (
         v2_persistent_heartbeat_desktop as heartbeat,
@@ -1124,7 +1127,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
     start_target = {"device_id": "11", "address_id": "22"}
     plan = {"quick_ping_targets": [start_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
-            "syslog": True, "period_seconds": 3600}
+            "syslog": True, "period_seconds": 1 if claim_failure else 3600}
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     headers = {"x-netconsole-session": "a" * 32}
     base = "/api/v2/integer/"
@@ -1156,7 +1159,19 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     first = b"<34>Dec 22 12:00:00 host before-recovery-claim"
     second = b"<34>Dec 22 12:00:01 host interrupted-recovery-claim"
     third = b"<34>Dec 22 12:00:02 host after-recovery-claim"
-    with open_product(owned) as (_app, http):
+    def consume(admission, receipt):
+        ticket, _ = stage(control, dict(launch_record(receipt), launch_id=admission.launch_id))
+        assert native.consume_product_native_launch(admission._selection, receipt) == admission.launch_id
+        return ticket
+
+    def persisted_tasks():
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            return db.execute("SELECT task_id, state FROM tasks ORDER BY task_id").fetchall()
+
+    if claim_failure:
+        initial_receipt = owned.static_receipt
+        original_ticket = consume(owned, initial_receipt)
+    with open_product(owned) as (first_app, http):
         http("POST", base + "runtime/local-source", json=start_target)
         initial = http("GET", base + "syslog/config")["saved_listener"]["revision"]
         saved = http("PUT", base + "syslog/config", json={**config.as_settings(), "expected_revision": initial})
@@ -1164,17 +1179,96 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         http("PUT", ground + "plan", json={"plan": plan, "expected_revision": None, "syslog_revision": revision})
         request = plan | {"syslog_revision": revision}
         http("POST", ground + "start", 202, json=request)
-        _wait(lambda: http("GET", ground + "status")["cycle"]["rounds_completed"] == 1)
+        expected_rounds = 2 if claim_failure else 1
+        _wait(lambda: http("GET", ground + "status")["cycle"]["rounds_completed"] >= expected_rounds)
         receive(http, first)
+        if claim_failure:
+            first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
+            first_task, = first_run["tasks"]
+            _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
+            successor = first_app.state.capture_catalog_successor()
     original = owned.read_resident_plan_intent()
     assert original.action == "ACTIVE"
-    assert calls == {"quick_ping": 1, "heartbeat": 1}
+    assert all(calls[source] >= expected_rounds for source in ("quick_ping", "heartbeat"))
 
     receipt = owned.static_receipt
+    if claim_failure:
+        native.persist_product_native_launch_closed(
+            owned._selection, initial_receipt, owned.launch_id, catalog_successor=successor, runtime_successor=True,
+        )
+        original_ticket.rename(control / f"product-native-launch-{owned.launch_id}-retired.json")
     interrupted = runtime.ProductRuntimeAdmission(owned._selection, receipt, "b" * 32)
-    ticket, _ = stage(control, dict(launch_record(receipt), launch_id=interrupted.launch_id))
-    assert native.consume_product_native_launch(interrupted._selection, receipt) == interrupted.launch_id
+    ticket = consume(interrupted, receipt)
     append = interrupted.append_resident_plan_event
+
+    if claim_failure:
+        original_calls = calls.copy()
+        original_tasks = persisted_tasks()
+        original_raw = {path: path.read_bytes() for path in (leaf / "raw").rglob("*") if path.is_file()}
+        published_path = control / resident_plan._filename(owned.enrollment.site_id, original.sequence + 1)
+        original_pin = resident_plan._pin_raw_object
+        injected = False
+
+        def fail_before_publication(action, **kwargs):
+            nonlocal injected
+            if action == "RECOVERY_CLAIM":
+                injected = True
+                raise OSError("fixture failure before journal publication")
+            return append(action, **kwargs)
+
+        def fail_publication_readback(profile, path, held, **kwargs):
+            nonlocal injected
+            if path == published_path and not injected:
+                injected = True
+                raise OSError("fixture failure reading published journal event")
+            return original_pin(profile, path, held, **kwargs)
+
+        with monkeypatch.context() as failure:
+            if claim_failure == "before_publication":
+                failure.setattr(interrupted, "append_resident_plan_event", fail_before_publication)
+            else:
+                failure.setattr(resident_plan, "_pin_raw_object", fail_publication_readback)
+            with open_product(interrupted) as (_app, http):
+                assert injected
+                prior = interrupted.read_resident_plan_intent()
+                if claim_failure == "before_publication":
+                    assert prior == original and not published_path.exists()
+                else:
+                    assert prior.action == "RECOVERY_CLAIM" and prior.launch_id == interrupted.launch_id
+                    assert json.loads(published_path.read_bytes())["previous_sha256"] == original.record_sha256
+                status = http("GET", ground + "status")
+                assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
+                with monkeypatch.context() as unavailable:
+                    def fail_journal_read():
+                        raise OSError("fixture stop journal read temporarily unavailable")
+
+                    unavailable.setattr(interrupted, "read_resident_plan_intent", fail_journal_read)
+                    http("POST", ground + "stop", 202)
+                assert interrupted.read_resident_plan_intent() == prior
+                stopped = http("POST", ground + "stop")
+                assert stopped["state"] == "DRAINED"
+                assert interrupted.read_resident_plan_intent() is None
+        events = [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+        actions = ["START_PENDING", "ACTIVE"]
+        if claim_failure == "after_publication":
+            actions.append("RECOVERY_CLAIM")
+        assert [event["action"] for event in events] == [*actions, "STOP_REQUESTED", "REVOKED"]
+        assert events[-2]["previous_sha256"] == prior.record_sha256
+        native.persist_product_native_launch_closed(interrupted._selection, receipt, interrupted.launch_id)
+        ticket.rename(control / f"product-native-launch-{interrupted.launch_id}-retired.json")
+        reopened = runtime.ProductRuntimeAdmission(owned._selection, receipt, "c" * 32)
+        consume(reopened, receipt)
+        with open_product(reopened) as (_app, http):
+            status = http("GET", ground + "status")
+            assert status["cycle"]["rounds_started"] == 0 and status["owners"]["syslog"]["state"] == "NOT_STARTED"
+            original_item, original_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(reopened, int(first_task["task_id"]))
+            assert original_item.session_id == int(first_task["session_id"])
+            assert original_bytes == original_raw[leaf / "raw" / original_item.raw_locator]
+        assert calls == original_calls and persisted_tasks() == original_tasks
+        assert {path: path.read_bytes() for path in (leaf / "raw").rglob("*") if path.is_file()} == original_raw
+        return
+
+    assert calls == {"quick_ping": 1, "heartbeat": 1}
 
     def fail_before_active(action, **kwargs):
         if action == "ACTIVE":

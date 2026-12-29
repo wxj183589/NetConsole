@@ -3951,7 +3951,7 @@ def open_v2_persistent_catalog(
                     )
                     latest_resident = (runtime_admission.read_resident_plan_intent()
                                        if selected_resident is not None or ac_targets or switch_targets or pending_resident_mesh
-                                       or resident_recovery_fault in {
+                                       or resident_uncertain_prior is not None or resident_recovery_fault in {
                                            "RESIDENT_SWITCH_RECOVERY_BLOCKED", "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED",
                                        } else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
@@ -4130,6 +4130,12 @@ def open_v2_persistent_catalog(
                         )
                         resident_cycle_launch_id = resident_intent.launch_id
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        if (resident_recovery is not None and syslog_revision is not None and period is not None
+                                and (targets or heartbeat or heartbeat_targets) and not (mesh_targets or ac_targets or switch_targets)):
+                            # Either the prior intent or our new claim can be the latest durable event.
+                            resident_uncertain_prior = resident_recovery
+                            resident_cycle_launch_id = runtime_admission.launch_id
+                            resident_recovery_fault = "RESIDENT_ADMISSION_UNCONFIRMED"
                         if switch_cycle is not None:
                             # A failed claim write may leave either the predecessor or its successor as owner.
                             try:
@@ -5022,6 +5028,17 @@ def open_v2_persistent_catalog(
                 try:
                     resident = runtime_admission.read_resident_plan_intent()
                     if resident is not None and (resident.launch_id == resident_cycle_launch_id or resident == resident_uncertain_prior):
+                        prior = resident_uncertain_prior
+                        if (prior is not None and resident != prior
+                                and resident_recovery_fault == "RESIDENT_ADMISSION_UNCONFIRMED"):
+                            if (resident.plan_digest != prior.plan_digest
+                                    or (resident.source_id, resident.generation_id, resident.syslog_revision)
+                                    != (prior.source_id, prior.generation_id, prior.syslog_revision)):
+                                return False
+                            offset = resident.sequence - prior.sequence
+                            if not (resident.action == "RECOVERY_CLAIM" and offset == 1
+                                    or resident.action == "STOP_REQUESTED" and offset in {1, 2}):
+                                return False
                         resident_stop_pending = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
                             "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
                             source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
