@@ -1,11 +1,20 @@
 """The mature engineering operation uses the ordinary native Static writer."""
 from contextlib import closing
+from hashlib import sha256
+import json
 
 import pytest
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade, create_static_upgrade
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories import v2_history_location_devices, v2_persistent_rail_placement
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+from netconsole.repositories.v2_persistent_collector_source import _validate
+from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer, _resource_rows
 from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
 
 
@@ -189,6 +198,119 @@ def test_rail_placement_replace_and_remove_exact_references(admitted):
         assert current["placements"]==[]
         assert [row["device_id"] for row in current["aps"]]==[ap,other_ap]
         assert [row["segment_id"] for row in current["segments"]]==[segment,other_segment]
+
+
+def test_rail_placement_effective_periods_follow_confirmed_changes_only(admitted, monkeypatch):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        end = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        ap = session.mutate(lambda site: site.save_device(
+            "AP1", kind="fit_ap", org_id=start, primary_address="192.0.2.31"))
+        segment_up = session.mutate(lambda site: site.register_rail_segment(start, end, "UP"))
+        segment_down = session.mutate(lambda site: site.register_rail_segment(end, start, "DOWN"))
+        session.mutate(lambda site: site.assign_fit_ap_segment(ap, segment_up))
+
+    first = "2026-12-29T05:00:00.000Z"
+    changed = "2026-12-29T05:00:00.001Z"
+    rolled_back = "2026-12-29T05:00:00.002Z"
+    down_removed = "2026-12-29T05:00:00.003Z"
+    removed = "2026-12-29T05:00:00.004Z"
+    timestamp = first
+    monkeypatch.setattr(v2_persistent_rail_placement, "_assignment_timestamp", lambda: timestamp)
+    assignments_at = v2_persistent_rail_placement.read_fit_ap_segment_assignments_at
+    headers = {"x-netconsole-session": "a" * 32}
+    path = "/api/v2/integer/catalog/rail-placement"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    up = {"device_id": str(ap), "segment_id": str(segment_up)}
+    down = {"device_id": str(ap), "segment_id": str(segment_down)}
+    move = {"device_id": str(ap), "expected_segment_id": str(segment_up),
+            "replacement_device_id": str(ap), "replacement_segment_id": str(segment_down)}
+    original_static = (admitted.site.directory / "static.sqlite3").read_bytes()
+    with owner.hold_site() as (site, _, _):
+        assert assignments_at(site, fit_ap_id=ap, at=first) == ()
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.put(path, params=scope, headers=headers, json=up).json()["created"] is False
+        assert not list(admitted.control.glob("fit-ap-segment-periods-before-*"))
+        assert client.patch(path, params=scope, headers=headers, json=move).status_code == 200
+        assert client.delete(path, params=scope | down, headers=headers).status_code == 409
+        assert client.get(path, params=scope, headers=headers).json()["placements"] == [
+            {"device_id": ap, "segment_id": segment_down},
+        ]
+        assert client.put(path, params=scope, headers=headers, json=down).json()["created"] is False
+        timestamp = changed
+        reversed_move = move | {"expected_segment_id": str(segment_down), "replacement_segment_id": str(segment_up)}
+        assert client.patch(path, params=scope, headers=headers, json=reversed_move).status_code == 200
+        with owner.hold_site() as (site, _, _):
+            assert assignments_at(site, fit_ap_id=ap, at=changed) == ((segment_up, start, end),)
+        assert client.put(path, params=scope, headers=headers, json=down).json()["created"] is True
+        timestamp = down_removed
+        assert client.delete(path, params=scope | down, headers=headers).json()["removed"] is True
+        timestamp = rolled_back
+        assert client.patch(path, params=scope, headers=headers, json=move).status_code == 409
+        assert client.get(path, params=scope, headers=headers).json()["placements"] == [
+            {"device_id": ap, "segment_id": segment_up},
+        ]
+        timestamp = removed
+        assert client.delete(path, params=scope | up, headers=headers).json()["removed"] is True
+        assert client.delete(path, params=scope | up, headers=headers).json()["removed"] is False
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, _), closing(site._open("static")) as db:
+        assert db.execute("SELECT fit_ap_id,segment_id FROM fit_ap_segments").fetchall() == []
+        assert db.execute("""SELECT fit_ap_id,segment_id,effective_from,effective_until
+                          FROM fit_ap_segment_assignment_periods ORDER BY period_id""").fetchall() == [
+            (ap, segment_down, first, changed),
+            (ap, segment_up, changed, removed),
+            (ap, segment_down, changed, down_removed),
+        ]
+        assert assignments_at(site, fit_ap_id=ap, at="2026-12-29T04:59:59.999Z") == ()
+        assert assignments_at(site, fit_ap_id=ap, at="2026-12-29T13:00:00+08:00") == ((segment_down, end, start),)
+        assert assignments_at(site, fit_ap_id=ap, at=changed) == ((segment_up, start, end), (segment_down, end, start))
+        assert assignments_at(site, fit_ap_id=ap, at=down_removed) == ((segment_up, start, end),)
+        assert assignments_at(site, fit_ap_id=ap, at=removed) == ()
+        snapshot = export_static_catalog(site, site_id=8)
+    assert sha256(snapshot).hexdigest() == restarted.static_receipt.static_snapshot_sha256
+    parsed = preflight_static_snapshot(snapshot, expected_site_id=8)
+    preview = _snapshot_preview(snapshot, parsed, "placement.json")
+    assert preview.snapshot_schema == 16 and preview.fit_ap_segment_assignment_periods == 3
+    with pytest.raises(UnsupportedStaticMetadataTransfer, match="FIT-AP segment periods"):
+        _resource_rows(snapshot, site_id=8)
+
+    def canonical(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+    for invalid, message in (
+        ({"effective_from": first}, "overlap"),
+        ({"effective_from": "2026-12-29T05:00:00.001+00:00"}, "canonical UTC"),
+        ({"effective_from": down_removed}, "non-empty"),
+        ({"effective_until": None}, "current placement"),
+        ({"segment_id": 999}, "known segment"),
+    ):
+        malformed = json.loads(snapshot)
+        malformed["records"]["fit_ap_segment_assignment_periods"][-1].update(invalid)
+        with pytest.raises(ValueError, match=message):
+            preflight_static_snapshot(canonical(malformed), expected_site_id=8)
+    modified = json.loads(snapshot)
+    modified["records"]["fit_ap_segment_assignment_periods"].pop()
+    with pytest.raises(ValueError, match="cannot change FIT-AP segment periods"):
+        create_static_upgrade(snapshot, canonical(modified), site_id=8)
+
+    restore_root = admitted.root.parent / "placement-period-restore"
+    restore_root.mkdir()
+    restored = initialize_integer_site_from_snapshot(restore_root, 8, snapshot)
+    with closing(restored._open("static")) as db:
+        _validate(db, 8, "static")
+        assert db.execute("SELECT count(*) FROM fit_ap_segment_assignment_periods").fetchone() == (3,)
+    renamed = json.loads(snapshot)
+    renamed["records"]["devices"][-1]["name"] = "AP1-checked"
+    upgrade = create_static_upgrade(snapshot, canonical(renamed), site_id=8)
+    assert apply_static_upgrade(restored, upgrade, expected_base=sha256(snapshot).hexdigest()) == {"device_renames": 1}
+    backup, = admitted.control.glob("fit-ap-segment-periods-before-*.sqlite3")
+    assert backup.read_bytes() == original_static
 
 
 @pytest.mark.parametrize("operation", ["replace", "remove"])

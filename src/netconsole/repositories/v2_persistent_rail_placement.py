@@ -1,9 +1,72 @@
 """Native engineering placement of registered FIT-APs on registered rail segments."""
 from contextlib import closing
+from datetime import UTC, datetime
 
-from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema, encode_id, require_id
+from netconsole.core.v2_history_index_scope import _format_history_utc, history_utc_millis
+from netconsole.repositories.v2_integer_foundation import (
+    _FIT_AP_SEGMENT_PERIOD_DDL, _verify_org_retirement_schema, encode_id,
+    fit_ap_segment_period_schema_present, require_id,
+)
 
 _MAX = 5000
+
+
+class FitApSegmentPeriodSchemaRequired(ValueError):
+    """A validated placement needs the Catalog writer's first-use backup."""
+
+
+def _assignment_timestamp() -> str:
+    return _format_history_utc(datetime.now(UTC))
+
+
+def open_fit_ap_segment_periods(
+    db, pairs: tuple[tuple[int, int], ...], effective_from: str, *, allow_period_schema: bool,
+) -> None:
+    if not fit_ap_segment_period_schema_present(db):
+        if not allow_period_schema:
+            raise FitApSegmentPeriodSchemaRequired("first FIT-AP segment period requires Catalog backup")
+        db.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
+    for fit_ap_id, segment_id in pairs:
+        if db.execute("""SELECT 1 FROM fit_ap_segment_assignment_periods
+                WHERE fit_ap_id=? AND segment_id=? AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
+            (fit_ap_id, segment_id, effective_from),
+        ).fetchone() is not None:
+            raise ValueError("FIT-AP segment effective time overlaps existing evidence")
+    db.executemany("""INSERT INTO fit_ap_segment_assignment_periods(fit_ap_id,segment_id,effective_from)
+        VALUES (?,?,?)""", ((*pair, effective_from) for pair in pairs))
+
+
+def _close_fit_ap_segment_period(db, fit_ap_id: int, segment_id: int, effective_until: str) -> None:
+    if not fit_ap_segment_period_schema_present(db):
+        return
+    periods = db.execute("""SELECT period_id,effective_from FROM fit_ap_segment_assignment_periods
+        WHERE fit_ap_id=? AND segment_id=? AND effective_until IS NULL LIMIT 2""", (fit_ap_id, segment_id)).fetchall()
+    if not periods:
+        return
+    if len(periods) != 1 or effective_until <= periods[0][1]:
+        raise ValueError("FIT-AP segment effective interval must be unique and non-empty")
+    db.execute("UPDATE fit_ap_segment_assignment_periods SET effective_until=? WHERE period_id=?",
+               (effective_until, periods[0][0]))
+
+
+def read_fit_ap_segment_assignments_at(site, *, fit_ap_id: int, at: str) -> tuple[tuple[int, int, int], ...]:
+    """Read verified segment IDs and their registered station endpoints at an absolute time."""
+    require_id(fit_ap_id)
+    at = history_utc_millis(at)
+    with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        rows = []
+        if fit_ap_segment_period_schema_present(db):
+            rows = db.execute("""SELECT p.segment_id,s.from_org_id,s.to_org_id
+                FROM fit_ap_segment_assignment_periods p JOIN rail_segments s USING(segment_id)
+                WHERE p.fit_ap_id=? AND p.effective_from<=? AND (p.effective_until IS NULL OR p.effective_until>?)
+                ORDER BY p.segment_id LIMIT ?""", (fit_ap_id, at, at, _MAX + 1)).fetchall()
+    if not site.active():
+        raise PermissionError("FIT-AP segment history scope ended")
+    if len(rows) > _MAX or len({row[0] for row in rows}) != len(rows):
+        raise ValueError("FIT-AP segment history evidence exceeds bound or overlaps")
+    return tuple(rows)
 
 
 def _has_organization_retirements(db) -> bool:
@@ -67,7 +130,7 @@ def read_rail_placements(site) -> dict:
     return data
 
 
-def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
+def add_rail_placement(site, device_id: int, segment_id: int, *, allow_period_schema: bool = False) -> bool:
     """Add one explicit association; never overwrite other existing placement."""
     device_id,segment_id=require_id(device_id),require_id(segment_id)
     with closing(site._open("static",writable=True)) as db, db:
@@ -91,7 +154,10 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
             return False
         if db.execute("SELECT count(*) FROM fit_ap_segments f JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0").fetchone()[0]>=_MAX*4:
             raise ValueError("rail placement workspace limit exceeded")
-        return db.execute("INSERT INTO fit_ap_segments VALUES (?,?) ON CONFLICT DO NOTHING",(device_id,segment_id)).rowcount==1
+        open_fit_ap_segment_periods(db, ((device_id, segment_id),), _assignment_timestamp(),
+                                    allow_period_schema=allow_period_schema)
+        db.execute("INSERT INTO fit_ap_segments VALUES (?,?)", (device_id, segment_id))
+        return True
 
 
 def replace_rail_placement(
@@ -100,6 +166,7 @@ def replace_rail_placement(
     expected_segment_id: int,
     replacement_device_id: int,
     replacement_segment_id: int,
+    *, allow_period_schema: bool = False,
 ) -> bool:
     """Atomically move an explicit association after checking its exact preimage."""
     device_id = require_id(device_id)
@@ -133,6 +200,10 @@ def replace_rail_placement(
                 (replacement_device_id, replacement_segment_id),
             ).fetchone() is not None:
                 raise ValueError("replacement AP interval association already exists")
+            timestamp = _assignment_timestamp()
+            _close_fit_ap_segment_period(db, device_id, expected_segment_id, timestamp)
+            open_fit_ap_segment_periods(db, ((replacement_device_id, replacement_segment_id),), timestamp,
+                                        allow_period_schema=allow_period_schema)
             db.execute("DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?", (device_id, expected_segment_id))
             db.execute("INSERT INTO fit_ap_segments(fit_ap_id,segment_id) VALUES (?,?)", (replacement_device_id, replacement_segment_id))
         return True
@@ -150,6 +221,7 @@ def remove_rail_placement(site, device_id: int, segment_id: int) -> bool:
             return False
         if site._require_current_device(db, device_id) != "fit_ap":
             raise ValueError("placement requires an active FIT-AP")
+        _close_fit_ap_segment_period(db, device_id, segment_id, _assignment_timestamp())
         cursor = db.execute(
             "DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
             (device_id, segment_id),

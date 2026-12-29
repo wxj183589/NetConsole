@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 import json
 
+from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_PLAN_FIELD, OPERATIONS, SWITCH_PLAN_FIELD, validate_unattended_ac_target, validate_unattended_plan,
@@ -35,6 +36,7 @@ _DEVICE_REPLACEMENT_SCHEMA = 12
 AC_UNATTENDED_SNAPSHOT_SCHEMA = 13
 FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA = 14
 SWITCH_UNATTENDED_SNAPSHOT_SCHEMA = 15
+FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA = 16
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -71,7 +73,11 @@ _DEVICE_ENGINEERING_REASON_TABLE_FIELDS = {"device_engineering_reasons": ("devic
 _DEVICE_REPLACEMENT_TABLE_FIELDS = {"device_replacements": ("old_device_id", "new_device_id")}
 _VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
 _FIT_AP_ASSIGNMENT_TABLE_FIELDS = {"fit_ap_assignment_periods": ("fit_ap_id", "assignment_period")}
+_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS = {
+    "fit_ap_segment_assignment_periods": ("period_id", "fit_ap_id", "segment_id", "effective_from", "effective_until"),
+}
 _TABLE_ID_FIELD = {
+    "fit_ap_segment_assignment_periods": "period_id",
     "fit_ap_assignment_periods": "fit_ap_id",
     "device_replacements": "old_device_id",
     "organization_retirements": "org_id",
@@ -344,6 +350,16 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_assignment_periods.fit_ap_id"),
             "assignment_period": _id(row["assignment_period"], "fit_ap_assignment_periods.assignment_period"),
         }
+    if table == "fit_ap_segment_assignment_periods":
+        start, end = row["effective_from"], row["effective_until"]
+        if history_utc_millis(start) != start or (end is not None and (history_utc_millis(end) != end or end <= start)):
+            raise ValueError("FIT-AP segment period requires a non-empty canonical UTC interval")
+        return {
+            "period_id": _id(row["period_id"], "FIT-AP segment period ID"),
+            "fit_ap_id": _id(row["fit_ap_id"], "FIT-AP segment period AP ID"),
+            "segment_id": _id(row["segment_id"], "FIT-AP segment period segment ID"),
+            "effective_from": start, "effective_until": end,
+        }
     return {
         "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_ac.fit_ap_id"),
         "ac_id": _id(row["ac_id"], "fit_ap_ac.ac_id"),
@@ -357,7 +373,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     tables = dict(_TABLE_FIELDS)
     has_independent_extensions = schema in (
         _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA,
-        SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
+        SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     )
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
@@ -367,6 +383,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_FIT_AP_ASSIGNMENT_TABLE_FIELDS)
     if schema == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA:
         tables.update(_UNATTENDED_SWITCH_TABLE_FIELDS)
+    if schema == FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
+        tables.update(_FIT_AP_SEGMENT_PERIOD_TABLE_FIELDS)
     if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
@@ -374,12 +392,14 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             _UNATTENDED_MESH_TABLE_FIELDS, _DEVICE_ENGINEERING_TABLE_FIELDS,
             _DEVICE_ENGINEERING_REASON_TABLE_FIELDS, _VEHICLE_ASSIGNMENT_TABLE_FIELDS,
         )
-        if schema in (AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA):
+        if schema >= AC_UNATTENDED_SNAPSHOT_SCHEMA:
             extensions += (_DEVICE_REPLACEMENT_TABLE_FIELDS,)
-        if schema in (FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA):
+        if schema >= FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA:
             extensions += (_UNATTENDED_AC_TABLE_FIELDS,)
-        if schema == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA:
+        if schema >= SWITCH_UNATTENDED_SNAPSHOT_SCHEMA:
             extensions += (_FIT_AP_ASSIGNMENT_TABLE_FIELDS,)
+        if schema == FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA:
+            extensions += (_UNATTENDED_SWITCH_TABLE_FIELDS,)
         for extension in extensions:
             present = set(extension) & records.keys()
             if present and present != set(extension):
@@ -433,6 +453,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             "unattended_plan_switch_targets": "unattended_plan_options",
             "device_engineering_reasons": "device_engineering_attributes",
             "vehicle_device_address_assignments": "vehicles",
+            "fit_ap_segment_assignment_periods": "fit_ap_segments",
         }
         if any(table in tables and required not in tables for table, required in dependencies.items()):
             raise ValueError("Static snapshot extension dependency is missing")
@@ -575,7 +596,21 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         ap_id = row["fit_ap_id"]
         if ap_id not in devices or devices[ap_id]["kind"] != "fit_ap" or row["segment_id"] not in segment_ids:
             raise ValueError("FIT-AP segment relationship requires a FIT-AP and a known segment")
-
+    if "fit_ap_segment_assignment_periods" in records:
+        periods = records["fit_ap_segment_assignment_periods"]
+        if not periods:
+            raise ValueError("FIT-AP segment period extension requires recorded evidence")
+        last_end = {}
+        for period in sorted(periods, key=lambda row: (row["fit_ap_id"], row["segment_id"], row["effective_from"])):
+            ap_id, segment_id = pair = (period["fit_ap_id"], period["segment_id"])
+            if ap_id not in devices or devices[ap_id]["kind"] != "fit_ap" or segment_id not in segment_ids:
+                raise ValueError("FIT-AP segment period requires a FIT-AP and a known segment")
+            if pair in last_end and (last_end[pair] is None or last_end[pair] > period["effective_from"]):
+                raise ValueError("FIT-AP segment periods overlap")
+            last_end[pair] = period["effective_until"]
+        current = {(row["fit_ap_id"], row["segment_id"]) for row in records["fit_ap_segments"]}
+        if any((end is None) != (pair in current) for pair, end in last_end.items()):
+            raise ValueError("FIT-AP segment periods differ from current placement")
 
     if "site_profile" in records:
         profiles = records["site_profile"]
@@ -704,7 +739,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

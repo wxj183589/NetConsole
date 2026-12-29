@@ -4,7 +4,10 @@ from contextlib import closing
 import csv,json
 from hashlib import sha256
 from io import StringIO
-from netconsole.repositories.v2_persistent_rail_placement import _read_rail_placements_db,normalize_rail_direction,_MAX
+from netconsole.repositories import v2_persistent_rail_placement
+from netconsole.repositories.v2_persistent_rail_placement import (
+    _MAX, _read_rail_placements_db, normalize_rail_direction, open_fit_ap_segment_periods,
+)
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 _HEADER=["AP名称","AP组织","AC名称","起点站","终点站","方向"]
 class RailImportRejected(ValueError):
@@ -55,11 +58,15 @@ def preview_rail_import(site,text):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN");rows,errors,digest=_preview(db,text)
     return {"rows":rows,"errors":errors,"preview_digest":digest}
-def create_rail_import(site,text,digest):
+def create_rail_import(site,text,digest,*,allow_period_schema=False):
     with closing(site._open("static",writable=True)) as db,db:
         db.execute("BEGIN IMMEDIATE");rows,errors,actual=_preview(db,text)
         if errors or actual!=digest:raise RailImportRejected(errors or [{"line":0,"message":"工程关联范围变化，请重新预览"}])
-        db.executemany("INSERT INTO fit_ap_segments VALUES (?,?)",[(int(r["device_id"]),int(r["segment_id"])) for r in rows]);return rows
+        pairs = tuple((r["device_id"], r["segment_id"]) for r in rows)
+        open_fit_ap_segment_periods(db, pairs, v2_persistent_rail_placement._assignment_timestamp(),
+                                    allow_period_schema=allow_period_schema)
+        db.executemany("INSERT INTO fit_ap_segments VALUES (?,?)", pairs)
+        return rows
 def readback_rail_import(site,rows):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN");data=_read_rail_placements_db(db)

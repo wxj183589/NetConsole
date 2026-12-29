@@ -61,6 +61,8 @@ class UnsupportedStaticMetadataTransfer(ValueError):
 
 def _resource_rows(snapshot: bytes, *, site_id: int) -> dict[tuple[str, int], dict[str, object]]:
     parsed = preflight_static_snapshot(snapshot, expected_site_id=site_id)
+    if "fit_ap_segment_assignment_periods" in parsed.records:
+        raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry FIT-AP segment periods; use full Static snapshot")
     if "device_replacements" in parsed.records:
         raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry device replacements; use full Static snapshot")
     if "unattended_plan_options" in parsed.records:
