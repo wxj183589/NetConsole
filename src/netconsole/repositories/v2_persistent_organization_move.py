@@ -44,6 +44,7 @@ def move_organization(site, org_id, expected, target_id, expected_target):
         # References are integer IDs, not paths. No device, segment, vehicle,
         # history or descendant row is rewritten by this parent-only edit.
         db.execute("UPDATE organizations SET parent_org_id=? WHERE org_id=?", (target_id, org_id))
+        site._export_complete_static_snapshot(connection=db)
         return org_id
 
 

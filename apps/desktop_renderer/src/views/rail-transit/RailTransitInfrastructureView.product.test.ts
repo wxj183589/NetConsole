@@ -345,7 +345,7 @@ describe('mature native organization workspace', () => {
     wrapper.unmount()
   })
 
-  it('moves a real enrolled node through the mature edit dialog only after explicit confirmation and actual readback', async () => {
+  it('preserves a confirmed move after capacity rejection and retries it with authoritative readback', async () => {
     const rows = [...orgRows, { org_id: targetOrg, name:'Region', kind:'other', parent_org_id:1 }]
     m.organizations.mockResolvedValue(pages(rows))
     m.ready.mockResolvedValue({ ...ready, organization_move_enabled:true, organization_rename_enabled:true })
@@ -357,12 +357,20 @@ describe('mature native organization workspace', () => {
     await button(wrapper, '保存').trigger('click'); await flushPromises()
     expect(m.moveOrg).not.toHaveBeenCalled()
     m.confirm.mockResolvedValueOnce(true)
+    m.moveOrg.mockRejectedValueOnce(new ApiRequestError('snapshot at capacity', 409, 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED'))
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('基础资料超过快照容量上限，变更未写入。')
+    expect(wrapper.get<HTMLSelectElement>('select[aria-label="上级组织"]').element.value).toBe(targetOrg)
+    expect(wrapper.text()).not.toContain('已保存组织并重新读取实际资料')
+    m.confirm.mockResolvedValueOnce(true)
     m.moveOrg.mockImplementationOnce(async () => {
       m.organizations.mockResolvedValue(pages(rows.map(org => org.org_id === highId ? { ...org, parent_org_id:targetOrg } : org)))
       return {...scope,org_id:highId,parent_id:targetOrg}
     })
     await button(wrapper, '保存').trigger('click'); await flushPromises()
-    expect(m.moveOrg).toHaveBeenCalledWith(site, launch, highId, { expected:{name:'Demo Station',kind:'station',parent_id:1},target_id:targetOrg,expected_target:{name:'Region',kind:'other',parent_id:1} })
+    expect(m.moveOrg).toHaveBeenCalledTimes(2)
+    expect(m.moveOrg.mock.calls[0]).toEqual(m.moveOrg.mock.calls[1])
+    expect(m.moveOrg).toHaveBeenLastCalledWith(site, launch, highId, { expected:{name:'Demo Station',kind:'station',parent_id:1},target_id:targetOrg,expected_target:{name:'Region',kind:'other',parent_id:1} })
     expect(m.updateOrg).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('已保存组织并重新读取实际资料')
     wrapper.unmount()
