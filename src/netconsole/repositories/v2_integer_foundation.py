@@ -2636,6 +2636,9 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            if domain == "tasks" and not include_heartbeat_test_history:
+                from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
+                _check_product_export_tasks_schema(connection, create=True)
             if domain == "dynamic":
                 connection.execute(_FIT_AP_OPTICAL_DDL)
                 connection.execute(_FIT_AP_RESOURCE_CURRENT_DDL)

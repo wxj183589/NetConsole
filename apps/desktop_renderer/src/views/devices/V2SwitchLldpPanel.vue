@@ -788,12 +788,13 @@ onUnmounted(reset)
       <p v-else role="status">尚未读取交换机端口 Current。</p>
     </section>
     <V2CollectionHistoryPanel
-      v-if="!historyOnly && addressId && !portsOnly"
+      v-if="!portsOnly && (enrolledHistoryRead || (!historyOnly && addressId))"
       :key="`switch-lldp-${addressId}-${historyRevision}-${lldpHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
       :device-id="props.deviceId" :address-id="props.enrolledHistoryRead ? (selectedAddress?.address_id ?? addressId) : addressId"
       :address-role="props.enrolledHistoryRead ? addressRole : undefined"
-      :persisted-switch-lldp="props.enrolledHistoryRead" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
+      :persisted-switch-lldp="props.enrolledHistoryRead"
+      :auto-load="!historyOnly && !!addressId && (historyRevision > 0 || lldpHistoryRevision > 0)" />
     <V2CollectionHistoryPanel
       :key="`switch-port-inventory-${addressId}-${portHistoryRevision}-${historyRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY" persisted-switch-ports

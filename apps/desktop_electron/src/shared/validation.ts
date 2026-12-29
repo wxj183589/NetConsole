@@ -121,8 +121,10 @@ const OPENABLE_ARTIFACT_SUFFIXES = [
 const DOWNLOAD_SEGMENT = String.raw`(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 const GROUND_ARCHIVE_ID = String.raw`[A-Za-z0-9][A-Za-z0-9_-]{0,159}`
 export const v2LocalMeshReportDownloadPath = /^\/api\/v2\/integer\/local-mesh-log\/inspect\/reports\/[a-f0-9]{32}$/
+export const v2VehicleQualityExportPath = /^\/api\/v2\/integer\/vehicle-quality\/exports\/([1-9][0-9]{0,18})\/artifacts\/\1$/
 const DOWNLOAD_ENDPOINTS = [
   { pattern: v2LocalMeshReportDownloadPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: v2VehicleQualityExportPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: new RegExp('^/api/v2/integer/catalog/devices/batch-create/template$'), query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/file-management\/workspace\/files\/[a-f0-9]{32}$/, query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/terminal\/quick-buttons\/export$/, query: new Set<string>(), required: new Set<string>() },
@@ -821,6 +823,13 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  const vehicleQualityExport = v2VehicleQualityExportPath.exec(apiPath)
+  if (vehicleQualityExport && (artifactSuffix !== '.xlsx' || expectedSizeBytes === undefined
+    || expectedSizeBytes < 1 || expectedSizeBytes > 16 * 1024 * 1024
+    || BigInt(vehicleQualityExport[1]) > 9223372036854775807n
+    || !/^[1-9][0-9]{0,18}$/.test(query?.site_id ?? '') || !/^[a-f0-9]{32}$/.test(query?.requested_launch_id ?? ''))) {
+    throw new TypeError('车辆探测质量 XLSX 需要精确任务身份、长度和摘要')
+  }
   if (apiPath === '/api/v2/integer/history-index/syslog-facts'
     && (artifactSuffix !== '.raw' || record.destinationPath !== undefined
       || expectedSizeBytes === undefined || expectedSizeBytes > 65535

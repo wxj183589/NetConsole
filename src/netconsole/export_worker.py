@@ -135,6 +135,8 @@ def _finished(
     row_count: int = 0,
     details: dict[str, object] | None = None,
 ) -> dict[str, Any]:
+    if job.job_type == "v2_vehicle_quality_xlsx" and details is not None:
+        return task_finished_event(job.job_id, {key: details[key] for key in ("row_count", "size_bytes", "sha256")}, message)
     public_result = _web_public_result(job, row_count=row_count, details=details)
     if public_result is not None:
         return task_finished_event(job.job_id, public_result, message)

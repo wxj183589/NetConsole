@@ -198,7 +198,7 @@ function scope() {
 
 async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY', next: boolean, allAddresses: boolean) {
   const address = selectedSwitchAddress.value
-  if (operation === 'SWITCH_LLDP' && !address) return
+  if (operation === 'SWITCH_LLDP' && !next && !allAddresses && !address) return
   const cursor = next ? persistedCursor.value : null
   const target = next ? persistedTarget.value : {
     deviceId: props.deviceId, ...(allAddresses ? undefined : address),
@@ -239,7 +239,7 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
 }
 
 async function load(next=false, allAddresses=false) {
-  if (persistedLldpHistory.value) return loadPersistedSwitchHistory('SWITCH_LLDP', next, false)
+  if (persistedLldpHistory.value) return loadPersistedSwitchHistory('SWITCH_LLDP', next, allAddresses)
   if (persistedPortHistory.value) return loadPersistedSwitchHistory('SWITCH_PORT_INVENTORY', next, allAddresses)
   const cursor=next?formalCursor.value:null
   if(next&&!cursor)return
@@ -680,7 +680,7 @@ async function openSwitchHistory(item: HistoryItem) {
 
 <template>
   <section class="collection-history" :aria-label="`${operation} 统一采集历史`">
-    <h4>{{ persistedPortHistory ? '交换机端口历史' : '统一采集历史' }}</h4>
+    <h4>{{ persistedPortHistory ? '交换机端口历史' : persistedLldpHistory ? '交换机 LLDP 历史' : '统一采集历史' }}</h4>
     <template v-if="persistedPortHistory">
       <button v-if="selectedSwitchAddress" data-testid="switch-port-history-selected" type="button"
         :aria-pressed="persistedTarget?.addressId !== undefined" :disabled="state === 'loading'" @click="load()">读取所选地址历史</button>
@@ -690,10 +690,14 @@ async function openSwitchHistory(item: HistoryItem) {
         :disabled="state === 'loading'" @click="load(true)">下一页</button>
       <p v-if="state === 'loading'" role="status">读取中…</p>
     </template>
-    <button v-else-if="!fixedWindow" type="button" :disabled="state === 'loading' || (persistedLldpHistory && !selectedSwitchAddress)" @click="load()">
+    <button v-else-if="!fixedWindow && (!persistedLldpHistory || selectedSwitchAddress)" type="button"
+      :aria-pressed="persistedLldpHistory ? persistedTarget?.addressId !== undefined : undefined"
+      :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
-    <div v-if="!persistedPortHistory || selectedSwitchAddress" class="peer-history-controls">
+    <button v-if="persistedLldpHistory" data-testid="switch-lldp-history-all" type="button" :disabled="state === 'loading'"
+      :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址 LLDP 历史</button>
+    <div v-if="(!persistedPortHistory && !persistedLldpHistory) || selectedSwitchAddress" class="peer-history-controls">
       <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>
       <template v-else>
         <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
@@ -717,10 +721,11 @@ async function openSwitchHistory(item: HistoryItem) {
       <button v-if="!fixedWindow" type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
-      <button v-if="!imported && (persistedLldpHistory ? persistedCursor !== null : formalCursor)" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
       <p v-if="nativeMrArchiveExportNotice" data-testid="native-mr-archive-export-status" role="status">{{ nativeMrArchiveExportNotice }}</p>
     </div>
+    <button v-if="!imported && (persistedLldpHistory ? persistedCursor !== null : formalCursor)" type="button"
+      data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error' || error" role="alert">{{ error }}</p>
     <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>

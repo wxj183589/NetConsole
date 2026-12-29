@@ -735,8 +735,11 @@ def open_v2_persistent_catalog(
         from netconsole.backend.v2_persistent_peer_source import install_peer_source_routes
         install_peer_source_routes(app,site,launch_id,runtime_admission)
         from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries, install_persisted_task_history
+        vehicle_quality_exports = None
         if runtime_admission is not None:
             install_persisted_task_history(app, site, launch_id, runtime_admission)
+            from netconsole.backend.v2_vehicle_quality_exports import install_vehicle_quality_exports
+            vehicle_quality_exports = install_vehicle_quality_exports(app, runtime_admission, lease_active=site.active)
         elif prior_launch_close_proof_missing and write_session is None and live_static_enrollment is None:
             install_closed_task_summaries(app, site, launch_id)
 
@@ -1166,6 +1169,8 @@ def open_v2_persistent_catalog(
             ]
             if runtime_terminal is not None:
                 actions.append(("terminal", runtime_terminal.request_shutdown))
+            if vehicle_quality_exports is not None:
+                actions.append(("vehicle_quality_exports", vehicle_quality_exports.request_shutdown))
             return signal_shutdowns(actions)
 
         def request_product_shutdown():
@@ -5118,6 +5123,8 @@ def open_v2_persistent_catalog(
             if runtime_terminal is not None and not drain_confirmed(lambda: runtime_terminal.shutdown_drained):
                 return "pending"
             if not drain_confirmed(lambda: local_host_diagnostic.shutdown_drained):
+                return "pending"
+            if vehicle_quality_exports is not None and not drain_confirmed(lambda: vehicle_quality_exports.shutdown_drained):
                 return "pending"
             return result
 

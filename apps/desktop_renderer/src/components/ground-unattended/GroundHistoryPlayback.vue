@@ -53,6 +53,7 @@ const fullStart = ref(''), fullEnd = ref(''), visibleStart = ref(''), visibleEnd
 const primaryPingExpanded = ref(true), backupPingExpanded = ref(true), primaryQuickExpanded = ref(true), backupQuickExpanded = ref(true), peerExpanded = ref(true)
 const lossPage = ref(1)
 const eventResult = shallowRef<Pick<GroundMrMonitoring, 'mesh_events' | 'loss_events' | 'loss_event_total'> | null>(null)
+const eventError = ref('')
 let controller: AbortController | null = null, eventController: AbortController | null = null, historyController: AbortController | null = null, eventTimer: ReturnType<typeof setTimeout> | undefined, generation = 0
 
 const mrOptions = computed<MrOption[]>(() => {
@@ -72,7 +73,22 @@ const selectedRun = computed(() => props.runs.find((item) => item.run_id === sel
 const ownershipBlocked = computed(() => selectedRun.value?.archive_outcome?.kind === 'OWNERSHIP_CONFLICT')
 const canExportSyslog = computed(() => !ownershipBlocked.value && (selectedRun.value?.archive_status === 'READY' || selectedRun.value?.state === 'COMPLETED'))
 const selectedMr = computed(() => mrOptions.value.find((item) => item.id === selectedMrId.value))
-const displayEvents = computed(() => eventResult.value || result.value)
+const displayEvents = computed(() => {
+  const source = eventResult.value || result.value
+  if (!source) return null
+  const start = Date.parse(visibleStart.value)
+  const end = Date.parse(visibleEnd.value)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return source
+  const inWindow = (value: unknown): boolean => {
+    const timestamp = Date.parse(String(value || ''))
+    return Number.isFinite(timestamp) && timestamp >= start && timestamp <= end
+  }
+  return {
+    ...source,
+    mesh_events: (source.mesh_events || []).filter((event) => inWindow(event.event_time)),
+    loss_events: (source.loss_events || []).filter((event) => inWindow(event.started_at)),
+  }
+})
 const eventCutoff = computed(() => {
   const cursor = Date.parse(cursorTime.value)
   if (Number.isFinite(cursor)) return cursor
@@ -216,6 +232,7 @@ watch(selectedRunId, (runId) => {
   fullStart.value = fullEnd.value = visibleStart.value = visibleEnd.value = cursorTime.value = ''
   result.value = null
   eventResult.value = null
+  eventError.value = ''
   loading.value = false
   quickLoading.value = false
   error.value = ''
@@ -228,7 +245,7 @@ watch(mrOptions, (rows) => { if (historyLoading.value) return; if (!rows.some((r
 
 async function query(): Promise<void> {
   if (historyLoading.value || !props.active) return
-  stopResultRequests(); const current = generation; error.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
+  stopResultRequests(); const current = generation; error.value = ''; eventError.value = ''; quickError.value = ''; quickLoaded.value = false; quickLoading.value = false; result.value = null; eventResult.value = null; quickRows.value = { primary: [], backup: [] }; quickBuckets.value = { primary: [], backup: [] }
   const selection = selectedRange()
   if (!selectedMrId.value || !selection) { error.value = '请选择 MR，并在当前运行内选择不超过 24 小时的时间范围'; return }
   const [start, end] = selection
@@ -306,6 +323,7 @@ async function loadHistoricalQuickPing(start: string, end: string, current: numb
 async function loadVisibleEvents(page = 1): Promise<void> {
   if (!result.value || !selectedMrId.value) return
   eventController?.abort(); const request = new AbortController(); eventController = request; const current = generation
+  eventError.value = ''
   try {
     const data = await getGroundMrMonitoring(selectedMrId.value, {
       run_id: selectedRunId.value, data_mode: 'HISTORICAL_PLAYBACK',
@@ -316,11 +334,13 @@ async function loadVisibleEvents(page = 1): Promise<void> {
       eventResult.value = { mesh_events, loss_events, loss_event_total }
       lossPage.value = page
     }
-  } catch { /* Main playback remains usable when the bounded event query is interrupted. */ }
+  } catch (reason) {
+    if (current === generation && !request.signal.aborted) eventError.value = reason instanceof Error ? reason.message : String(reason)
+  }
   finally { if (eventController === request) eventController = null }
 }
 function changeViewport(value: { start: string; end: string }): void {
-  visibleStart.value = value.start; visibleEnd.value = value.end; eventResult.value = null; lossPage.value = 1
+  visibleStart.value = value.start; visibleEnd.value = value.end; eventResult.value = null; eventError.value = ''; lossPage.value = 1
   if (eventTimer) clearTimeout(eventTimer)
   eventTimer = setTimeout(() => { void loadVisibleEvents(1) }, 250)
 }
@@ -441,6 +461,7 @@ watch([selectedMrId, range, () => props.active], () => {
   quickLoading.value = false
   quickLoaded.value = false
   error.value = ''
+  eventError.value = ''
   quickError.value = ''
   result.value = null
   eventResult.value = null
@@ -496,6 +517,7 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       </template>
     </div>
     <el-alert v-if="timelineError" :title="timelineError" type="error" :closable="false" />
+    <el-alert v-if="eventError" data-testid="ground-history-event-error" :title="eventError" type="warning" :closable="false" />
     <section v-if="timelinePage" aria-label="历史时间轴">
       <NcDataTable table-id="ground-history-timeline" route-key="rail.ground-history-playback" :data="timelinePage.items" :columns="timelineColumns" row-key="record_id" max-height="360" empty-text="当前条件没有事件" auto-height />
       <div class="timeline-controls">

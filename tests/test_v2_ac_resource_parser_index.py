@@ -2,7 +2,7 @@
 import random
 
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as native
-from netconsole.services import h3c_ac_collect_service as parser
+from netconsole.parsers.h3c.ac import wlan_ap_resource_parser as parser
 
 
 def _linear_reference(ap_rows, address_rows, radio_rows):

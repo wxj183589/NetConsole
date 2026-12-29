@@ -1,10 +1,31 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { enforceV2ProductRoute } from './v2ProductGuard'
 
 const route = (name: string, title = '设备档案', query: Record<string,string> = {}) => ({ name, meta: { title }, query, hash: '' }) as never
 
 describe('V2 product route guard', () => {
+  it('registers only a redirect for the old MESH address in the V2 build profile', async () => {
+    vi.stubEnv('MODE', 'v2-product')
+    vi.resetModules()
+    try {
+      const { appRoutes } = await import('./routes')
+      const children = appRoutes[0].children!
+      const retired = children.find(record => record.name === 'mesh-analysis')
+      expect(retired).toMatchObject({
+        path: 'rail-transit/mesh-analysis',
+        redirect: { name: 'v2-product-unavailable', query: { feature: '轨道交通 / MR 原始 MESH 日志分析' } },
+      })
+      expect(retired).not.toHaveProperty('component')
+      expect(children.find(record => record.name === 'v2-mr-log-preview')).toMatchObject({
+        path: 'rail-transit/mr-log-preview', component: expect.any(Function),
+      })
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',

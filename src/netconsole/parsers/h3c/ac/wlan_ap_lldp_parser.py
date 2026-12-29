@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from netconsole.services.fit_ap_link_info import format_h3c_mac, normalize_interface_key, normalize_mac
+from netconsole.core.sources.fit_ap_link_info import format_h3c_mac, normalize_interface_key, normalize_mac
 from netconsole.utils.interface_normalize import normalize_interface_name
 
 

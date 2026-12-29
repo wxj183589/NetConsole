@@ -3,7 +3,8 @@ import { ElMessage } from 'element-plus'
 
 import { getActiveSite } from '../api/siteStorage'
 import { getTask } from '../api/tasks'
-import { downloadBackendResource, getPlatformAdapter } from '../platform/runtime'
+import { readNativeVehicleQualityExport, vehicleQualityExportBindingId } from '../api/v2VehicleQualityExports'
+import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../platform/runtime'
 import {
   exportDefinition,
   isUserSelectedExportAction,
@@ -109,7 +110,7 @@ export async function prepareExportDestination(
     extensions: definition.artifactExtensions,
     filters: definition.filters,
     ...(directoryPath ? { directoryPath } : {}),
-    addActiveSitePrefix: true,
+    addActiveSitePrefix: action !== 'rail.native_vehicle_quality_xlsx',
   })
 }
 
@@ -274,8 +275,8 @@ export async function retryArtifactSave(taskId: string): Promise<boolean> {
   const binding = bindings[taskId]
   if (!binding) return false
   let artifact = binding.artifact
-  if (!artifact) {
-    const task = await getTask(taskId)
+  if (!artifact || binding.action === 'rail.native_vehicle_quality_xlsx') {
+    const task = await getBoundExportTask(binding)
     artifact = task.artifact_download || undefined
   }
   if (!artifact) {
@@ -349,7 +350,7 @@ async function reconcileTask(taskId: string): Promise<void> {
   if (!binding || reconciling.has(taskId)) return
   reconciling.add(taskId)
   try {
-    const task = await getTask(taskId)
+    const task = await getBoundExportTask(binding)
     if (task.status === 'FAILED') {
       binding.state = 'task_failed'
       binding.error = task.error_summary || task.message || '导出任务失败'
@@ -375,6 +376,23 @@ async function reconcileTask(taskId: string): Promise<void> {
   } finally {
     reconciling.delete(taskId)
   }
+}
+
+async function getBoundExportTask(binding: PendingUserSelectedExport): Promise<Pick<TaskItem, 'status' | 'artifact_download' | 'error_summary' | 'message'>> {
+  if (binding.action !== 'rail.native_vehicle_quality_xlsx') return getTask(binding.taskId)
+  const scope = getRuntimeConfig().integerPersistentReadOnly
+  const nativeTaskId = binding.taskId.split('-').at(-1) || ''
+  if (!scope || vehicleQualityExportBindingId(scope, nativeTaskId) !== binding.taskId) {
+    return { status: 'FAILED', error_summary: '运行身份已变化，请从导出记录另存原报告。', message: '' }
+  }
+  const task = await readNativeVehicleQualityExport(scope, nativeTaskId)
+  if (task.status === 'DRAIN_UNCONFIRMED') {
+    return { status: 'FAILED', error_summary: '上次生成进程退出未确认，未发布报告。', message: '' }
+  }
+  if (task.status === 'FAILED' || task.status === 'CANCELLED' || task.status === 'COMPLETED') {
+    return { status: task.status, artifact_download: task.artifact_download, error_summary: '', message: '' }
+  }
+  return { status: 'RUNNING', error_summary: '', message: '' }
 }
 
 function restoreBindings(): void {

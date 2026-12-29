@@ -9,13 +9,16 @@ const mocks = vi.hoisted(() => ({
   download: vi.fn(),
   runtime: { hostType: 'electron', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
-vi.mock('../../api/v2LocalMeshLog', () => ({ inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze }))
+vi.mock('../../api/v2LocalMeshLog', () => ({
+  inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze, MAX_LOCAL_MESH_BYTES: 100 * 1024 * 1024,
+}))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
 
 import { setActiveSiteContext } from '../../stores/siteContext'
 import V2LocalMeshLogView from './V2LocalMeshLogView.vue'
 
 const readable = {
+  raw_size: 4, expanded_size: 256,
   preview: '日志内容', verification: 'COMPUTED_RAW_SHA256', preview_truncated: false,
   preview_search: 'INITIAL', next_preview_offset: null, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64),
   preview_observation_count: 0, preview_issue_count: 0, preview_events: [], observations: [],
@@ -38,6 +41,7 @@ async function choose(wrapper: VueWrapper, file?: File) {
 
 describe('V2 local MR log preview', () => {
   beforeEach(() => {
+    localStorage.clear()
     mocks.inspect.mockReset()
     mocks.analyze.mockReset()
     mocks.download.mockReset()
@@ -220,5 +224,84 @@ describe('V2 local MR log preview', () => {
     expect(wrapper.get('pre').text()).toBe('后续采样块')
     expect(wrapper.findAll('button[type="button"]').some(button => !button.attributes('data-testid'))).toBe(false)
     wrapper.unmount()
+  })
+
+  it('resumes a reselected log from the last verified cursor after closing the page', async () => {
+    const first = mount(V2LocalMeshLogView)
+    await choose(first, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce({ ...readable, next_preview_offset: 64, preview_truncated: true })
+    await first.get('form').trigger('submit')
+    await flushPromises()
+    const stored = localStorage.getItem(localStorage.key(0)!)
+    expect(stored).not.toBeNull()
+    expect(stored).not.toContain('日志内容')
+    expect(stored).not.toContain('mr.log')
+    first.unmount()
+
+    mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'b'.repeat(32) }
+    const reopened = mount(V2LocalMeshLogView)
+    expect(reopened.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    await choose(reopened, new File(['longer'], 'mr.log'))
+    expect(reopened.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    await choose(reopened, new File(['diff'], 'mr.log'))
+    expect(mocks.inspect).toHaveBeenCalledTimes(1)
+    mocks.inspect.mockRejectedValueOnce(new Error('原始摘要不符'))
+    await reopened.get('[data-testid="resume-mesh-preview"]').trigger('click')
+    await flushPromises()
+    expect(reopened.get('[role="alert"]').text()).toBe('原始摘要不符')
+    expect(localStorage.getItem(localStorage.key(0)!)).toBe(stored)
+    expect(reopened.find('pre').exists()).toBe(false)
+
+    const original = new File(['test'], 'renamed.txt')
+    await choose(reopened, original)
+    let finish!: (value: unknown) => void
+    mocks.inspect.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await reopened.get('[data-testid="resume-mesh-preview"]').trigger('click')
+    await choose(reopened, new File(['diff'], 'mr.log'))
+    expect((mocks.inspect.mock.lastCall?.[3] as AbortSignal).aborted).toBe(true)
+    finish({ ...readable, next_preview_offset: 128, preview_truncated: true })
+    await flushPromises()
+    expect(localStorage.getItem(localStorage.key(0)!)).toBe(stored)
+
+    await choose(reopened, original)
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', verification: 'MATCHED_EXPECTED_RAW_SHA256',
+      preview_search: 'EOF_WITHOUT_OBSERVATIONS' })
+    await reopened.get('[data-testid="resume-mesh-preview"]').trigger('click')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, original,
+      readable.raw_sha256, expect.any(AbortSignal), 64)
+    expect(reopened.get('[role="status"]').text()).toContain('查找已到文件末尾')
+    expect(localStorage.length).toBe(0)
+    reopened.unmount()
+  })
+
+  it.each([{ version: 0 }, { expiresAt: 0 }])('isolates sites and discards an unusable checkpoint: %j', async (invalid) => {
+    const file = new File(['test'], 'mr.log')
+    const first = mount(V2LocalMeshLogView)
+    await choose(first, file)
+    mocks.inspect.mockResolvedValueOnce({ ...readable, next_preview_offset: 64, preview_truncated: true })
+    await first.get('form').trigger('submit')
+    await flushPromises()
+    first.unmount()
+    const key = localStorage.key(0)!
+    const stored = localStorage.getItem(key)!
+
+    mocks.runtime.integerPersistentReadOnly = { siteId: '42', launchId: 'b'.repeat(32) }
+    setActiveSiteContext({ site_id: '42' })
+    const differentSite = mount(V2LocalMeshLogView)
+    await choose(differentSite, file)
+    expect(differentSite.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    expect(localStorage.getItem(key)).toBe(stored)
+    differentSite.unmount()
+
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(stored), ...invalid }))
+    mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'c'.repeat(32) }
+    setActiveSiteContext({ site_id: '41' })
+    const reopened = mount(V2LocalMeshLogView)
+    await choose(reopened, file)
+    expect(reopened.find('[data-testid="resume-mesh-preview"]').exists()).toBe(false)
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(mocks.inspect).toHaveBeenCalledTimes(1)
+    reopened.unmount()
   })
 })
