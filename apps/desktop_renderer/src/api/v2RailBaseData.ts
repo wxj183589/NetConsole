@@ -22,7 +22,7 @@ export function editRailVehicle(scope:RailPlacementScope,vehicleId:string,fleetC
   return apiRequest<RailBaseData&{vehicle_id:IntegerWireId}>(`/api/v2/integer/catalog/rail-base-data/vehicles/${encodeURIComponent(vehicleId)}?${params}`,
     {method:'PUT',body:JSON.stringify({fleet_code:fleetCode,home,expected_fleet_code:expectedFleetCode,expected_home_org_id:expectedHomeOrgId}),coalesce:false})
 }
-export function addVehicleMrAssignment(scope:RailPlacementScope,value:{vehicle_id:string;device_id:string;address_id:string;role:'PRIMARY'|'BACKUP';effective_from:string}){
+export function addVehicleMrAssignment(scope:RailPlacementScope,value:{vehicle_id:string;device_id:string;address_id:string;role:'PRIMARY'|'BACKUP';expected_address:string;effective_from:string}){
   const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
   return apiRequest<RailBaseData&{assignment_id:IntegerWireId}>(`/api/v2/integer/catalog/rail-base-data/vehicle-assignments?${params}`,
     {method:'POST',body:JSON.stringify(value),coalesce:false})

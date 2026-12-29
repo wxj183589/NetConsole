@@ -1585,16 +1585,16 @@ def open_v2_persistent_catalog(
             writer=write_scope(site_id,response,metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403,"ordinary vehicle assignment writer unavailable",headers=_NO_STORE)
-            required={"vehicle_id","device_id","address_id","role","effective_from"}
-            if type(payload) is not dict or set(payload)!=required or type(payload["role"]) is not str or type(payload["effective_from"]) is not str:
-                raise HTTPException(422,"exact vehicle, MR address, role and effective time required",headers=_NO_STORE)
+            required={"vehicle_id","device_id","address_id","role","expected_address","effective_from"}
+            if type(payload) is not dict or set(payload)!=required or any(type(payload[key]) is not str for key in ("role","expected_address","effective_from")):
+                raise HTTPException(422,"exact vehicle, MR address identity and literal, role and effective time required",headers=_NO_STORE)
             from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,add_vehicle_device_address_assignment
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 vehicle_id,device_id,address_id=(_id(payload[key]) for key in ("vehicle_id","device_id","address_id"))
                 assignment_id=mutate(writer,lambda current:add_vehicle_device_address_assignment(
                     current,vehicle_id=vehicle_id,device_id=device_id,address_id=address_id,
-                    role=payload["role"],effective_from=payload["effective_from"]))
+                    role=payload["role"],expected_address=payload["expected_address"],effective_from=payload["effective_from"]))
                 with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
                 if not any(row["assignment_id"]==encode_id(assignment_id) for row in data["vehicle_assignments"]):
                     raise BatchScopeChanged("vehicle assignment readback mismatch")

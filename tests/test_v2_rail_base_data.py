@@ -88,7 +88,7 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         vehicle,device,address=writer.mutate(prepare)
     path="/api/v2/integer/catalog/rail-base-data/vehicle-assignments"
     scope={"site_id":"8","requested_launch_id":owner.launch_id};headers={"x-netconsole-session":"a"*32}
-    payload={"vehicle_id":str(vehicle),"device_id":str(device),"address_id":str(address),"role":"PRIMARY","effective_from":"2026-12-21T00:00:00.000Z"}
+    payload={"vehicle_id":str(vehicle),"device_id":str(device),"address_id":str(address),"role":"PRIMARY","expected_address":"192.0.2.77","effective_from":"2026-12-21T00:00:00.000Z"}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
         initial=client.get("/api/v2/integer/catalog/rail-base-data",params=scope,headers=headers)
         assert initial.status_code==200,initial.text
@@ -148,6 +148,84 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         assert (new_assignment["device_id"], new_assignment["address_id"]) == (target["device_id"], target["address_id"])
 
 
+def test_vehicle_assignment_rejects_address_corrected_after_selection(admitted):
+    owner = admitted.owner
+
+    def prepare(site):
+        vehicle = site.register_vehicle("Train-MR")
+        device = site.save_device("Assigned MR", kind="mr", org_id=admitted.line, primary_address="192.0.2.77")
+        with closing(site._open("static", writable=True)) as db, db:
+            _create_vehicle_assignment_schema(db)
+        return vehicle, device
+
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        vehicle, device = writer.mutate(prepare)
+
+    base = "/api/v2/integer/catalog/rail-base-data"
+    csv_import = "/api/v2/integer/catalog/devices/batch-create"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3") if path.name != "static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.get(base, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        original, = response.json()["mr_addresses"]
+        assert (original["device_id"], original["role"], original["address"]) == (device, "PRIMARY", "192.0.2.77")
+
+        correction = {
+            "text": "名称\t类型\t主地址\t备用地址\nAssigned MR\tmr\t192.0.2.78\t\n",
+            "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+            "match_strategy": "DEVICE_NAME", "write_mode": "UPDATE_ONLY",
+        }
+        preview = client.post(csv_import + "/preview", params=scope, headers=headers, json=correction)
+        assert preview.status_code == 200 and not preview.json()["errors"], preview.text
+        saved = client.post(csv_import, params=scope, headers=headers,
+                            json=correction | {"preview_digest": preview.json()["preview_digest"]})
+        assert saved.status_code == 200, saved.text
+        new_target, = client.get(base, params=scope, headers=headers).json()["mr_addresses"]
+        assert new_target == original | {"address": "192.0.2.78"}
+        receipt = owner.static_receipt
+
+        payload = {"vehicle_id": str(vehicle), "device_id": str(device), "address_id": str(original["address_id"]),
+                   "role": original["role"], "effective_from": "2026-12-21T00:00:00.000Z"}
+        assignments = base + "/vehicle-assignments"
+        missing = client.post(assignments, params=scope, headers=headers, json=payload)
+        assert missing.status_code == 422, missing.text
+        for literal in ("", "192.0.2.78 ", "192.0.2.999", "2001:0db8::1"):
+            invalid = client.post(assignments, params=scope, headers=headers, json=payload | {"expected_address": literal})
+            assert invalid.status_code == 400, invalid.text
+        invalid_type = client.post(assignments, params=scope, headers=headers, json=payload | {"expected_address": None})
+        assert invalid_type.status_code == 422, invalid_type.text
+        stale = client.post(assignments, params=scope, headers=headers, json=payload | {"expected_address": original["address"]})
+        assert stale.status_code == 409, stale.text
+        assert "address changed" in stale.json()["detail"]
+        assert client.get(base, params=scope, headers=headers).json()["vehicle_assignments"] == []
+        assert owner.static_receipt == receipt
+
+        fresh = client.get(base, params=scope, headers=headers)
+        assert fresh.status_code == 200, fresh.text
+        selected, = fresh.json()["mr_addresses"]
+        current = client.post(assignments, params=scope, headers=headers, json=payload | {"expected_address": selected["address"]})
+        assert current.status_code == 200, current.text
+        assignment, = current.json()["vehicle_assignments"]
+        assert assignment == selected | {
+            "assignment_id": current.json()["assignment_id"], "vehicle_id": vehicle, "fleet_code": "Train-MR",
+            "effective_from": payload["effective_from"], "effective_until": None,
+        }
+        receipt = owner.static_receipt
+        blocked = client.post(csv_import + "/preview", params=scope, headers=headers, json=correction | {
+            "text": correction["text"].replace("192.0.2.78", "192.0.2.79"),
+        })
+        assert blocked.status_code == 200, blocked.text
+        assert "no collection evidence" in blocked.json()["errors"][0]["message"]
+        assert client.get(base, params=scope, headers=headers).json()["vehicle_assignments"] == [assignment]
+        assert owner.static_receipt == receipt
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
 def test_vehicle_assignment_capacity_rejects_before_committing(admitted, monkeypatch):  # noqa: F811
     from netconsole.repositories import v2_persistent_rail_base_data as rail_base
 
@@ -167,7 +245,7 @@ def test_vehicle_assignment_capacity_rejects_before_committing(admitted, monkeyp
     assignments = path + "/vehicle-assignments"
     params = {"site_id": "8", "requested_launch_id": owner.launch_id}
     headers = {"x-netconsole-session": "a" * 32}
-    payload = {"vehicle_id": str(vehicle), "device_id": str(device), "address_id": str(address), "role": "PRIMARY"}
+    payload = {"vehicle_id": str(vehicle), "device_id": str(device), "address_id": str(address), "role": "PRIMARY", "expected_address": "192.0.2.77"}
     with catalog.open_v2_persistent_catalog(
         owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
@@ -259,7 +337,7 @@ def test_rail_base_capacity_uses_active_organizations(admitted, monkeypatch, ret
 
         saved = client.post(f"{path}/vehicle-assignments", params=scope, headers=headers, json={
             "vehicle_id": str(vehicle), "device_id": str(mr), "address_id": str(address), "role": "PRIMARY",
-            "effective_from": "2026-12-21T00:00:00.000Z",
+            "expected_address": "192.0.2.77", "effective_from": "2026-12-21T00:00:00.000Z",
         })
         assert saved.status_code == 200, saved.text
         assignment = saved.json()["assignment_id"]
