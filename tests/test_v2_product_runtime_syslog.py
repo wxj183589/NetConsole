@@ -2931,7 +2931,10 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
 
 
-@pytest.mark.parametrize("failure", ["earlier_group", "final_group", "after_commit", "aggregate_final_group", "aggregate_earlier_group", "aggregate_independent"])
+@pytest.mark.parametrize("failure", [
+    "earlier_group", "final_group", "after_commit", "aggregate_final_group", "aggregate_earlier_group",
+    "aggregate_independent", "aggregate_independent_facts_after_commit", "aggregate_independent_facts_before_commit",
+])
 def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, enrolled, failure):  # noqa: F811
     from contextlib import ExitStack, contextmanager
 
@@ -2958,8 +2961,11 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     fails_early = failure in {"earlier_group", "aggregate_earlier_group"}
     aggregate_recovery = failure.startswith("aggregate_")
-    independent = failure == "aggregate_independent"
+    independent = failure.startswith("aggregate_independent")
+    facts_interrupted = "_facts_" in failure
+    facts_missing = failure.endswith("_facts_before_commit")
     promote = desktop._NativeRunHandoff._promote_collection_group
+    publish = desktop.publish_closed_syslog_history_group
 
     def fail_promotion(owner, entries):
         current = entries[0][1].slot.segment_id
@@ -2968,6 +2974,13 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
         if failure == "after_commit":
             promote(owner, entries)
         raise OSError("injected collection group promotion failure")
+
+    def fail_facts_publication(approvals):
+        if approvals[0].slot.segment_id != 3:
+            return publish(approvals)
+        if not facts_missing:
+            publish(approvals)
+        raise OSError("injected Facts publication failure")
 
     @contextmanager
     def open_catalog():
@@ -2984,7 +2997,7 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
                 lifecycle.close()
             except RuntimeError as error:
                 shutdown_error = str(error)
-        assert shutdown_error == ("Syslog owner drain remains unconfirmed" if fails_early else None)
+        assert shutdown_error == ("Syslog owner drain remains unconfirmed" if fails_early or facts_missing else None)
 
     with open_catalog() as app, TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
@@ -3023,8 +3036,11 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
                 _wait(lambda: sealed() == count)
 
         with monkeypatch.context() as interruption:
-            interruption.setattr(desktop._NativeRunHandoff, "_promote_collection_group", fail_promotion)
-            if aggregate_recovery:
+            if facts_interrupted:
+                interruption.setattr(desktop, "publish_closed_syslog_history_group", fail_facts_publication)
+            else:
+                interruption.setattr(desktop._NativeRunHandoff, "_promote_collection_group", fail_promotion)
+            if aggregate_recovery and not facts_interrupted:
                 # Another owner without drain proof must prevent a terminal retry receipt.
                 with monkeypatch.context() as pending_owner:
                     pending_owner.setattr(catalog.ProductQuickPingBatch, "shutdown_drained", lambda _: False)
@@ -3036,7 +3052,7 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
             if aggregate_recovery:
                 assert failed_stop.json()["state"] == "DRAIN_FAILED" and failed_stop.json()["terminal_for_launch"]
                 assert failed_stop.json()["owners"]["syslog"]["drain"] == "FINALIZATION_FAILED"
-                if fails_early:
+                if fails_early or facts_missing:
                     assert "ground_syslog_terminal_recovery" not in failed_stop.json()
                 else:
                     retry_receipt = {"run_id": ground_run["run_id"], "session_id": ground_run["session_id"],
@@ -3054,6 +3070,10 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
         old_rows, before = runtime_syslog_finalization_rows(leaf)
         if fails_early:
             assert len(old_rows) == 2 and [row[0] for row in before] == ["RAW_ONLY"] * 4
+            assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 503
+            assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
+        elif facts_missing:
+            assert len(old_rows) == 2 and [row[0] for row in before] == ["OBSERVED"] * 2 + ["RAW_ONLY"] * 2
             assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 503
             assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
         else:
