@@ -738,6 +738,95 @@ def test_stopping_the_exact_owned_syslog_run_fences_cold_switch_syslog_resume(
     assert cold.read_resident_plan_intent() is None
 
 
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [True], indirect=True, ids=["with-ac"])
+@pytest.mark.parametrize("stop_during", ["ac", "switch"])
+def test_stopping_owned_syslog_fences_new_switch_dispatch(
+    saved_switch_syslog_runtime, cold_switch_launch, monkeypatch, stop_during,
+):
+    f, guard, owners, payload, config, ac_owner, _ = saved_switch_syslog_runtime
+    in_flight, release = Event(), Event()
+    open_ac = fixed_ac.open_native_ac_resource_ssh_session
+    dispatch_switch = switch_cycle.SwitchCollectionCycle._dispatch
+
+    @contextmanager
+    def hold_first_ac(slot, **kwargs):
+        with open_ac(slot, **kwargs) as session:
+            if slot.capture.approved_address == "192.0.2.72":
+                in_flight.set()
+                assert release.wait(10)
+            yield session
+
+    def hold_first_switch(cycle, attempt):
+        dispatch_switch(cycle, attempt)
+        if attempt.dispatch.position == 1:
+            in_flight.set()
+            assert release.wait(10)
+
+    admitted_switches = int(stop_during == "switch")
+    if stop_during == "ac":
+        monkeypatch.setattr(fixed_ac, "open_native_ac_resource_ssh_session", hold_first_ac)
+    else:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_dispatch", hold_first_switch)
+    raw_message = b"<34>Dec 22 12:00:00 switch-ac-syslog-stop-fence"
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        started = request("POST", "/start", json=payload)
+        assert started.status_code == 202, started.text
+        try:
+            assert in_flight.wait(10)
+            assert len(guard.connections) == admitted_switches
+            active = f.runtime.read_resident_plan_intent()
+            run_id = active.switch_syslog_run_id
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(raw_message, (config.address, config.port))
+            _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
+                  lambda body: body["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+
+            def stop_listener():
+                return request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
+
+            with monkeypatch.context() as fail_close:
+                fail_close.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+                pending = stop_listener()
+                assert pending.status_code == 202 and not pending.json()["archive_confirmed"], pending.text
+                fence = f.runtime.read_resident_plan_intent()
+                assert (fence.action, fence.previous_sha256) == ("STOP_REQUESTED", active.record_sha256)
+                release.set()
+                batch = owners["AC_FIT_AP_RESOURCES"].batch
+                completed = _wait(batch.snapshot, lambda body: body["status"] == "completed")
+                assert all(item["state"] == "observed" and item["raw_receipt_sha256"] for item in completed["items"])
+                cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
+                              lambda body: not body["active"] or body["rounds_completed"] > 0)
+                assert cycle["rounds_completed"] == 0 and len(guard.connections) == admitted_switches, cycle
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                archived = [future.result(timeout=10) for future in (pool.submit(stop_listener), pool.submit(stop_listener))]
+            assert all(response.status_code == 200 and response.json()["archive_confirmed"] for response in archived)
+            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda response: response.status_code == 200)
+        finally:
+            release.set()
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    assert f.runtime.read_resident_plan_intent() is None
+    assert [event["action"] for event in _events(f.runtime)] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+    assert_synthetic_syslog_raw_hashes(f.site.directory, (raw_message,))
+    assert len(list(f.runtime._selection.location.directory.glob("syslog-runtime-*-closed.proof"))) == 1
+    for item in completed["items"]:
+        raw_file = f.site.directory / "raw" / "ac_fit_ap_resources" / f"session-{item['session_id']}" / "1.raw"
+        assert raw_file.read_bytes()
+    evidence = switch_cycle.read_ground_switch_round_evidence(
+        f.runtime, launch_id=active.launch_id, cycle_id=active.switch_cycle_id, round_number=1,
+    )
+    assert len(evidence) == admitted_switches
+    assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for _, item in evidence)
+
+    cold, cold_owners = cold_switch_launch()
+    with _ground_requests(cold, guard, owners=cold_owners | ac_owner(cold)) as (_, request):
+        assert request("GET", "/status").json()["cycle"]["rounds_started"] == 0
+        assert cold.read_resident_plan_intent() is None
+        assert len(guard.connections) == admitted_switches
+
+
 @pytest.mark.parametrize("gap", [None, "legacy", "batch", "member", "raw", "source"])
 def test_switch_ac_cold_recovery_requires_both_halves_of_the_bound_round(saved_switch_ac_runtime, cold_switch_launch, gap):
     f, guard, owners, payload, _, ac_owner, ac_connections = saved_switch_ac_runtime
