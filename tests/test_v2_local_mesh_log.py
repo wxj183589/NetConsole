@@ -46,7 +46,7 @@ def app(site):
     app.add_middleware(DesktopSessionMiddleware, token="synthetic")
     install_local_mesh_log_inspection(app, site, "a" * 32)
     yield app
-    app.state.clear_local_mesh_reports()
+    app.state.request_local_mesh_shutdown()
 
 
 def _post(app, body, *, headers=None, **params):
@@ -321,8 +321,13 @@ def test_replaced_report_closes_after_active_stream_and_disconnected_current_rep
             asyncio.run(collect(second_stream, disconnect=True))
         assert not opened[1].closed
         assert sha256(read(newer_report).content).hexdigest() == newer_report["report_sha256"]
-        app.state.clear_local_mesh_reports()
+        final_stream = download_route.endpoint(Request(asgi_scope), newer_report["report_id"], **scope)
+        app.state.request_local_mesh_shutdown()
+        assert not app.state.local_mesh_shutdown_drained() and not opened[1].closed
+        assert read(newer_report).status_code == 404
+        assert sha256(asyncio.run(collect(final_stream))).hexdigest() == newer_report["report_sha256"]
         assert opened[1].closed
+        assert app.state.local_mesh_shutdown_drained()
 
 
 def test_stream_accepts_split_bom_and_concatenated_gzip_members():
@@ -766,3 +771,39 @@ def test_analysis_upload_timeout_waits_for_staging_write_before_closing_input(ap
             assert (await analyze()).status_code == 200
 
     asyncio.run(run())
+
+
+def test_analysis_staging_cleans_up_after_the_http_event_loop_has_exited(app, monkeypatch):
+    release_write, closed = Event(), Event()
+
+    class PausedInput(BytesIO):
+        def write(self, data):
+            assert release_write.wait(5)
+            return super().write(data)
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    content = PausedInput()
+    monkeypatch.setattr(backend_mesh, "SpooledTemporaryFile", lambda **kwargs: content)
+    monkeypatch.setattr(backend_mesh, "_ANALYSIS_TIMEOUT_SECONDS", 0.2)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+                **_SCOPE, "source_name": "mesh.log",
+            }, headers=_HEADERS, content=_CLOCK + _ACTIVE)
+            assert response.status_code == 408
+            app.state.request_local_mesh_shutdown()
+
+        assert not app.state.local_mesh_shutdown_drained()
+        assert not content.closed
+    finally:
+        release_write.set()
+
+    assert closed.wait(2)
+    deadline = time.monotonic() + 2
+    while not app.state.local_mesh_shutdown_drained() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert app.state.local_mesh_shutdown_drained()
