@@ -360,6 +360,28 @@ def test_delete_and_clear_jobs_use_native_repository_writers(monkeypatch, tmp_pa
     assert rebuilt == ["base_data_deleted", "base_data_cleared"]
 
 
+def test_refresh_job_uses_native_repository_reader_and_identity_shadow(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    repository.replace_fit_ap_resources("ac-1", [fit_ap_row("ap-1", "AA-BB-CC-DD-EE-FF", "AP-01")])
+
+    def fake_list(_repository, *, search):
+        assert search == "AP-01"
+        return [{"ap_name": "AP-01", "ap_mac_display": "AA-BB-CC-DD-EE-FF"}]
+
+    monkeypatch.setattr(AcRepository, "list_ap_extension_points", fake_list)
+    result = ac_jobs.ac_ap_extensions_refresh(
+        make_context(
+            tmp_path,
+            "ac_ap_extensions_refresh",
+            {"db_path": str(repository.database.path), "search": "AP-01"},
+        )
+    )
+
+    assert result["row_count"] == 1
+    assert result["loaded"] is True
+    assert result["identity_shadow"]["matched"] == 1
+
+
 def test_ac_identity_adapter_has_no_ui_database_or_repository_dependency():
     path = Path(__file__).parents[1] / "src" / "netconsole" / "services" / "ac" / "ac_identity_adapter.py"
     text = path.read_text(encoding="utf-8")

@@ -208,14 +208,20 @@ def fit_ap_extension_commit(context: JobContext) -> dict[str, object]:
 
 
 def ac_ap_extensions_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_ap_extensions_refresh(context.params, context.progress_callback, context.should_cancel)
-    rows = [dict(row) for row in result.get("rows") or [] if isinstance(row, dict)]
+    context.check_cancelled()
+    params = dict(context.params)
     repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    context.progress("ac_ap_extensions_refresh", 0, 1, "正在读取 AP 扩展信息")
+    rows = [
+        dict(row)
+        for row in repository.list_ap_extension_points(search=str(params.get("search") or ""))
+        if isinstance(row, dict)
+    ]
+    context.check_cancelled()
+    context.progress("ac_ap_extensions_refresh", 1, 1, "AP 扩展信息刷新完成")
     return {
         "row_count": len(rows),
-        "identity_shadow": _bounded_identity_shadow_payload(
-            _identity_shadow_payload(repository, rows, context.params)
-        ),
+        "identity_shadow": _bounded_identity_shadow_payload(_identity_shadow_payload(repository, rows, params)),
         "loaded": True,
     }
 
