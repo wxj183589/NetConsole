@@ -606,6 +606,10 @@ def _verify_built_site(
                 foundation._verify_formal_syslog_schema(connection, domain)
             if require_formal_heartbeat and domain == "history":
                 foundation._verify_formal_heartbeat_schema(connection)
+            if domain == "tasks":
+                from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
+                if not _check_product_export_tasks_schema(connection):
+                    raise ValueError("fresh V2 site is missing Product Export Tasks")
 
 
 __all__ = [

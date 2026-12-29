@@ -19,7 +19,6 @@ from netconsole.backend import v2_vehicle_quality_workbook as workbook_renderer
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_foundation import _build_integer_site, _create_vehicle_assignment_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_product_export_tasks import _EXPORT_TASK_DDL
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.export.export_job import ExportJob
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
@@ -310,8 +309,6 @@ def test_native_heartbeat_report_reads_original_committed_task_and_raw(monkeypat
 def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_restart(monkeypatch, tmp_path, enrolled):  # noqa: F811
     runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP")
-    with closing(connect(leaf / "tasks.sqlite3")) as db, db:
-        db.execute(_EXPORT_TASK_DDL)
     enrollment, launch = runtime.enrollment, runtime.launch_id
     token = "a" * 32
     scope = {"site_id": str(enrollment.site_id), "requested_launch_id": launch}
@@ -374,8 +371,6 @@ def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_re
 def test_native_vehicle_export_cancel_persists_before_worker_drains(monkeypatch, tmp_path, enrolled):  # noqa: F811
     runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP")
-    with closing(connect(leaf / "tasks.sqlite3")) as db, db:
-        db.execute(_EXPORT_TASK_DDL)
     claimed = Event()
     cancelled = Event()
 

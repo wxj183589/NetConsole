@@ -86,11 +86,12 @@ def source_fixture(monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("existing_guard,current_tables,reporter_roles", [
-    (False, True, True), (True, True, True), (True, False, True), (False, True, False),
+@pytest.mark.parametrize("existing_guard,current_tables,reporter_roles,export_tasks", [
+    (False, True, True, True), (True, True, True, True), (True, False, True, True),
+    (False, True, False, True), (False, True, True, False),
 ])
 def test_exact_first_source_is_committed_and_never_repeated(
-    source_fixture, existing_guard, current_tables, reporter_roles, monkeypatch,
+    source_fixture, existing_guard, current_tables, reporter_roles, export_tasks, monkeypatch,
 ):
     f = source_fixture
     if existing_guard:
@@ -102,6 +103,10 @@ def test_exact_first_source_is_committed_and_never_repeated(
     if not reporter_roles:
         with closing(sqlite3.connect(f.directory / "history.sqlite3")) as db, db:
             db.execute("DROP TABLE syslog_reporter_roles")
+    with closing(sqlite3.connect(f.directory / "tasks.sqlite3")) as db, db:
+        assert db.execute("SELECT count(*) FROM product_export_tasks").fetchone() == (0,)
+        if not export_tasks:
+            db.execute("DROP TABLE product_export_tasks")
     before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3") if p.name != "static.sqlite3"}
 
     def review(scope):
@@ -135,7 +140,10 @@ def test_exact_first_source_is_committed_and_never_repeated(
     assert not f.driver.handles
 
 
-@pytest.mark.parametrize("fault", ["declined", "retired", "history", "raw", "occupied-guard", "flush-failed", "prior-source"])
+@pytest.mark.parametrize("fault", [
+    "declined", "retired", "history", "raw", "occupied-guard", "flush-failed", "prior-source",
+    "export-table-definition", "export-table-index",
+])
 def test_unconfirmed_or_used_site_is_never_modified(source_fixture, fault):
     f = source_fixture
     if fault == "retired":
@@ -157,6 +165,13 @@ def test_unconfirmed_or_used_site_is_never_modified(source_fixture, fault):
             db.execute("INSERT INTO sources(name) VALUES ('previous')")
             db.execute("DELETE FROM sources")
         db.close()
+    elif fault in {"export-table-definition", "export-table-index"}:
+        with closing(sqlite3.connect(f.directory / "tasks.sqlite3")) as db, db:
+            if fault == "export-table-definition":
+                db.execute("DROP TABLE product_export_tasks")
+                db.execute("CREATE TABLE product_export_tasks(task_id INTEGER PRIMARY KEY) STRICT")
+            else:
+                db.execute("CREATE INDEX unexpected_export_state ON product_export_tasks(state)")
     before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
     with pytest.raises((PermissionError, ValueError, OSError, sqlite3.DatabaseError)):
         prepare.prepare_first_product_collector_source(
