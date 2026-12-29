@@ -52,8 +52,6 @@ ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_
 ac_station_online_history_page = legacy_handler(legacy_tasks._ac_station_online_history_page)
 ac_ap_history_page = legacy_handler(legacy_tasks._ac_ap_history_page)
 ac_devices_refresh = legacy_handler(legacy_tasks._ac_devices_refresh)
-ac_ap_extension_delete = legacy_handler(legacy_tasks._ac_ap_extension_delete)
-ac_ap_extension_clear = legacy_handler(legacy_tasks._ac_ap_extension_clear)
 ac_station_overview_value_save = legacy_handler(legacy_tasks._ac_station_overview_value_save)
 
 
@@ -231,6 +229,25 @@ def ac_ap_extension_save(context: JobContext) -> dict[str, object]:
     ApIdentityQueryService(repository.database).rebuild_index("base_data_saved")
     context.check_cancelled()
     return {"row": saved_row, "identity_shadow": identity_shadow}
+
+
+def ac_ap_extension_delete(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    ids = [int(value) for value in context.params.get("ids") or []]
+    repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    count = repository.delete_ap_extension_points(ids)
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_deleted")
+    context.check_cancelled()
+    return {"count": count}
+
+
+def ac_ap_extension_clear(context: JobContext) -> dict[str, object]:
+    context.check_cancelled()
+    repository = AcRepository(Database(Path(str(context.params.get("db_path") or ""))))
+    count = repository.clear_ap_extension_points()
+    ApIdentityQueryService(repository.database).rebuild_index("base_data_cleared")
+    context.check_cancelled()
+    return {"count": count}
 
 
 def _identity_shadow_payload(

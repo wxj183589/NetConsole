@@ -331,6 +331,35 @@ def test_save_job_uses_native_writer_and_shadow_does_not_replace_result(monkeypa
     assert result["identity_shadow"]["matched"] == 1
 
 
+def test_delete_and_clear_jobs_use_native_repository_writers(monkeypatch, tmp_path):
+    repository = make_repository(tmp_path)
+    deleted: list[object] = []
+    rebuilt: list[str] = []
+
+    def fake_delete(_repository, ids):
+        deleted.append(list(ids))
+        return 2
+
+    def fake_clear(_repository):
+        return 3
+
+    def fake_rebuild(_service, reason):
+        rebuilt.append(reason)
+
+    monkeypatch.setattr(AcRepository, "delete_ap_extension_points", fake_delete)
+    monkeypatch.setattr(AcRepository, "clear_ap_extension_points", fake_clear)
+    monkeypatch.setattr("netconsole.services.ap_identity.ApIdentityQueryService.rebuild_index", fake_rebuild)
+
+    params = {"db_path": str(repository.database.path), "ids": [1, "2"]}
+    delete_result = ac_jobs.ac_ap_extension_delete(make_context(tmp_path, "ac_ap_extension_delete", params))
+    clear_result = ac_jobs.ac_ap_extension_clear(make_context(tmp_path, "ac_ap_extension_clear", params))
+
+    assert delete_result == {"count": 2}
+    assert clear_result == {"count": 3}
+    assert deleted == [[1, 2]]
+    assert rebuilt == ["base_data_deleted", "base_data_cleared"]
+
+
 def test_ac_identity_adapter_has_no_ui_database_or_repository_dependency():
     path = Path(__file__).parents[1] / "src" / "netconsole" / "services" / "ac" / "ac_identity_adapter.py"
     text = path.read_text(encoding="utf-8")
