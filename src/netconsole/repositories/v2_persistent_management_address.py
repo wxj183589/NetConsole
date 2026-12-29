@@ -1,6 +1,7 @@
 """Static identity and change records for an in-service management address."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from time import time_ns
 from typing import TYPE_CHECKING
 
@@ -8,6 +9,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 
 if TYPE_CHECKING:
+    from netconsole.repositories.v2_integer_catalog import CatalogReadScope
     from netconsole.repositories.v2_integer_foundation import IntegerSite
 
 
@@ -56,6 +58,60 @@ def active_management_address_filter(db) -> str:
         return ""
     return (" AND NOT EXISTS (SELECT 1 FROM management_address_periods p "
             "WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)")
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedManagementAddress:
+    address_id: int
+    role: str
+    address: str
+    opened_at_ns: int | None
+    closed_at_ns: int
+
+
+MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE = 20
+
+
+def read_closed_switch_management_addresses(
+    site: "CatalogReadScope", device_id: int, *, before_address_id: int | None = None,
+) -> tuple[list[ClosedManagementAddress], int | None] | None:
+    """List old switch endpoints in one Static snapshot, newest address ID first."""
+    from netconsole.repositories.v2_integer_foundation import _management_address
+
+    require_id(device_id)
+    if before_address_id is not None:
+        require_id(before_address_id)
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT kind FROM devices WHERE device_id=?", (device_id,)).fetchone() != ("switch",):
+            return None
+        if not management_address_period_schema_present(db):
+            return [], None
+        params = [device_id]
+        before = ""
+        if before_address_id is not None:
+            before = " AND a.address_id<?"
+            params.append(before_address_id)
+        params.append(MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE + 1)
+        rows = db.execute(
+            """SELECT a.address_id,a.role,a.address,p.opened_at_ns,p.closed_at_ns,
+                      successor.device_id,successor.role,next_period.opened_at_ns
+               FROM management_addresses a
+               JOIN management_address_periods p ON p.address_id=a.address_id
+               LEFT JOIN management_addresses successor ON successor.address_id=p.successor_address_id
+               LEFT JOIN management_address_periods next_period ON next_period.address_id=successor.address_id
+               WHERE a.device_id=? AND p.closed_at_ns IS NOT NULL""" + before +
+            " ORDER BY a.address_id DESC LIMIT ?", params,
+        ).fetchall()
+    entries = []
+    for address_id, role, ip, opened, closed, successor_device, successor_role, successor_opened in rows:
+        if (role not in {"PRIMARY", "BACKUP"} or not ip or _management_address(ip) != ip
+                or (successor_device, successor_role, successor_opened) != (device_id, role, closed)
+                or (opened is not None and require_id(opened) >= closed)):
+            raise ValueError("closed management address relation differs")
+        entries.append(ClosedManagementAddress(require_id(address_id), role, ip, opened, require_id(closed)))
+    items = entries[:MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE]
+    return items, items[-1].address_id if len(entries) > len(items) else None
 
 
 def read_current_primary_successor(

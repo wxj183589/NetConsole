@@ -14,6 +14,7 @@ import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
+import SwitchManagementAddressHistory from './SwitchManagementAddressHistory.vue'
 import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
@@ -719,6 +720,9 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
+                <SwitchManagementAddressHistory v-if="enrolledHistoryRead && detail.device.kind === 'switch' && currentDetailScope() && !detailError"
+                  :key="selected + ':' + (selectedPrimary?.address_id ?? '')" :site-id="expectedSiteId"
+                  :launch-id="expectedLaunchId" :device-id="selected" />
               </section>
               <section class="device-detail-section"><h3>端口</h3>
                 <p v-if="!detail.ports.items.length">暂无端口资料</p>

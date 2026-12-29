@@ -12,7 +12,7 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
-  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), registerPort: vi.fn(),
+  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), addressHistory: vi.fn(), registerPort: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -24,7 +24,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory, readExactSwitchHistory: m.switchFacts,
 }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, addRegisteredDevicePort: m.registerPort }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -56,8 +56,8 @@ const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: n
 const inventoryButton = { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' }
 const inventoryInput = { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' }
 
-function open(copyMenu = false, organizationRenameEnabled = false, organizationCreateEnabled = false) {
-  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled, organizationCreateEnabled }, global: {
+function open(copyMenu = false, organizationRenameEnabled = false, organizationCreateEnabled = false, enrolledHistoryRead = false) {
+  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled, organizationCreateEnabled, enrolledHistoryRead }, global: {
     provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
     stubs: {
@@ -546,6 +546,87 @@ describe('mature persistent inventory', () => {
     expect(history!.text()).toContain('this-task-port-raw ---- More ----')
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  const addressHistoryToggle = '[data-testid="switch-address-history-toggle"]'
+  const oldAddressId = '9007199254741011'
+  const oldAddressEntry = { address_id: oldAddressId, role: 'PRIMARY', address: '2001:db8::2',
+    opened_at_ns: null, closed_at_ns: '1797916500000000000' }
+  const oldAddressPage = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 8, launch_id: launch,
+    device_id: highId, items: [oldAddressEntry], next_cursor: null }
+
+  it('opens history and exact Raw for the old endpoint from the same switch detail', async () => {
+    m.addressHistory.mockReset().mockResolvedValue(oldAddressPage)
+    m.persistedHistory.mockResolvedValue({ site_id: '8', launch_id: launch, next_cursor: null, unknown_time_count: 0,
+      items: [{ task_id: 32, session_id: 42, operation: 'SWITCH_PORT_INVENTORY', state: 'RAW_ONLY',
+        source_id: 1, generation_id: 1, device_id: highId, address_id: oldAddressId, role: 'PRIMARY',
+        completed_at_ns: '1797916300000000000', outcome: 'RAW_ONLY', fact_count: null, raw_receipt_sha256: 'a'.repeat(64) }],
+    })
+    m.persistedRaw.mockResolvedValue(new TextEncoder().encode('previous-address raw'))
+    const wrapper = open(false, false, false, true); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    const currentReads = m.lldp.mock.calls.length
+    expect(m.addressHistory).not.toHaveBeenCalled()
+    await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+    const history = wrapper.get('.closed-address-history')
+    expect(history.text()).toContain('关闭于')
+    expect(m.addressHistory).toHaveBeenCalledExactlyOnceWith('8', launch, highId, null, expect.any(AbortSignal))
+    await history.get('[data-testid="switch-closed-address-' + oldAddressId + '"]').trigger('click'); await flushPromises()
+    expect(history.text()).toContain('启用时间 未记录')
+    await history.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+    expect(m.persistedHistory).toHaveBeenCalledExactlyOnceWith({ siteId: '8', launchId: launch }, expect.objectContaining({
+      operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: highId, addressId: oldAddressId, role: 'PRIMARY' }, cursor: null,
+    }))
+    expect(history.find('[data-testid="switch-port-history-all"]').exists()).toBe(false)
+    expect(history.find('[data-testid="switch-lldp-history-all"]').exists()).toBe(false)
+    await history.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click'); await flushPromises()
+    expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: '8', launchId: launch }, '32', '42', 'a'.repeat(64), expect.any(AbortSignal))
+    expect(history.get('[data-testid="collection-history-raw"]').text()).toContain('previous-address raw')
+    m.persistedHistory.mockResolvedValueOnce({ ...oldAddressPage, items: [], unknown_time_count: 0 })
+    await history.findAll('button').find(button => button.text() === '读取 Tasks / History')!.trigger('click'); await flushPromises()
+    expect(m.persistedHistory).toHaveBeenLastCalledWith({ siteId: '8', launchId: launch }, expect.objectContaining({
+      operation: 'SWITCH_LLDP', target: { deviceId: highId, addressId: oldAddressId, role: 'PRIMARY' }, cursor: null,
+    }))
+    expect(m.lldp).toHaveBeenCalledTimes(currentReads)
+    await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('rejects mismatched old address history and clears an in-flight read when the detail closes', async () => {
+    m.addressHistory.mockReset().mockResolvedValueOnce({ ...oldAddressPage, device_id: '9007199254740994' })
+    const wrapper = open(false, false, false, true); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+    expect(wrapper.get('.closed-address-history').text()).toContain('历史管理地址读取失败')
+    expect(wrapper.text()).not.toContain(oldAddressEntry.address)
+    let finish!: (page: typeof oldAddressPage) => void
+    m.addressHistory.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await clickText(wrapper, '重试'); await flushPromises()
+    const signal: AbortSignal = m.addressHistory.mock.lastCall?.[4]
+    await wrapper.get('.device-detail-drawer').trigger('keydown.esc'); await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish(oldAddressPage); await flushPromises()
+    expect(wrapper.text()).not.toContain(oldAddressEntry.address)
+    wrapper.unmount()
+  })
+
+  it('uses the exact old-address cursor when retrying a failed older page', async () => {
+    const firstPage = Array.from({ length: 20 }, (_, index) => ({ ...oldAddressEntry,
+      address_id: String(BigInt(oldAddressId) + 20n - BigInt(index)), address: '192.0.2.' + (30 + index),
+    }))
+    const next = firstPage.at(-1)!.address_id
+    m.addressHistory.mockReset().mockResolvedValueOnce({ ...oldAddressPage, items: firstPage, next_cursor: next })
+      .mockRejectedValueOnce(new Error('history unavailable')).mockResolvedValueOnce(oldAddressPage)
+    const wrapper = open(false, false, false, true); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+    await clickText(wrapper, '下一页历史地址'); await flushPromises()
+    await clickText(wrapper, '重试'); await flushPromises()
+    expect(m.addressHistory.mock.calls.map(call => call[3])).toEqual([null, next, next])
+    expect(wrapper.get('.closed-address-history').text()).toContain(oldAddressEntry.address)
+    expect(wrapper.get('.closed-address-history').text()).not.toContain(firstPage[0]!.address)
     wrapper.unmount()
   })
 
