@@ -145,8 +145,11 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
         target_identity = target_cls(item.site_id, SourceDeviceKey(item.source_id,item.generation_id,source["local_device_id"]),
                                      item.device_id,item.address_id,item.role)
         with site.transaction_guard():
-            _current_address, exact = (read_exact_ac_mesh_task if ac else read_exact_mr_mesh_task)(
-                site,target_identity,item.task_id,item.session_id,**({} if ac else {"operation":item.operation}))
+            if ac:
+                _, exact = read_exact_ac_mesh_task(site, target_identity, item.task_id, item.session_id)
+            else:
+                _, exact = read_exact_mr_mesh_task(site, target_identity, item.task_id, item.session_id,
+                                                  operation=item.operation, allow_retired=raw_only)
             if exact != task:
                 raise ValueError("Mesh-Link exact admission changed")
         if raw_only:

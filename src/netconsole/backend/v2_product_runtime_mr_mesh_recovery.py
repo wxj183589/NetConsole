@@ -186,22 +186,19 @@ def _recover_ordinary_mr_dispatch(runtime, site, root, source):
             admitted = origin.admission
             after_task_id = admitted.task_id
             try:
-                target = resolve_runtime_target(site, admitted.device_id, admitted.address_id,
-                                                source_id=admitted.source_id, generation_id=admitted.generation_id)
-                if (target.kind, target.role, target.address) != ("mr", admitted.role, origin.address):
-                    raise PermissionError("ordinary MR dispatch target differs from its original endpoint")
                 with _hold_retired_mr_launch(runtime, origin.launch_id) as held:
                     raw, raw_id, receipt, receipt_id, directory_id = _hold_mr_raw_pair(
                         runtime, site, root, held, admitted.session_id,
                         domain_name=mr_command_contract(admitted.operation, origin.radio)[0],
                     )
                     pins = runtime.pins
+                    # The durable dispatch binds the original endpoint and local device ID.
+                    original_source = SourceDeviceKey(admitted.source_id, admitted.generation_id, origin.local_device_id)
                     slot = ApprovedMrMeshRawSlot(
                         pins.reservation,
-                        IntegerMrMeshTarget(admitted.site_id, SourceDeviceKey(target.source_id, target.generation_id,
-                                                                             target.local_device_id),
+                        IntegerMrMeshTarget(admitted.site_id, original_source,
                                             admitted.device_id, admitted.address_id, admitted.role),
-                        target.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
+                        origin.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id,
                         pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id,
                         operation=admitted.operation, radio=origin.radio,
                     )

@@ -21,13 +21,14 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.repositories import v2_mr_runtime_dispatch_origins as mr_origins
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
-from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     _tasks_transaction,
     confirm_collection_drain, finish_collection_task, read_collection_history_task, read_collection_task,
     transition_collection_task,
 )
+from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from netconsole.repositories.v2_persistent_mr_mesh_link import start_mr_mesh_dispatch
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_integer_catalog import isolated  # noqa: F401
@@ -77,6 +78,9 @@ def mr_admission(monkeypatch, tmp_path, enrolled, request):
 _ORDINARY_MR_RECOVERY_CASES = (
     ("empty", "FAILED"),
     ("sealed", "RAW_ONLY"),
+    ("retired-empty", "FAILED"),
+    ("replaced-sealed", "RAW_ONLY"),
+    ("replaced-wrong-task", "RUNNING"),
     ("partial-pair", "RUNNING"),
     ("wrong-task", "RUNNING"),
     ("wrong-operation", "RUNNING"),
@@ -103,6 +107,7 @@ _ORDINARY_MR_RECOVERY_CASES = (
     for proof in ("wrong-radio", "missing-origin", "missing-radio", "changed-radio", "radio-trigger")
 ] + [
     pytest.param(("MR_CHANNEL_BUSY", 2), "stopped-schema-upgrade", "RAW_ONLY", id="channel-busy-stopped-schema-upgrade"),
+    pytest.param(("MR_CHANNEL_BUSY", 2), "replaced-sealed", "RAW_ONLY", id="channel-busy-replaced-sealed"),
 ], indirect=["mr_admission"])
 def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admission, monkeypatch, tmp_path, proof, expected):
     old_runtime, owner, prior, calls, old = mr_admission
@@ -135,20 +140,23 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
         "MR_MESH_SWITCH_HISTORY": ("mr_mesh_switch_history_facts", "mr-mesh-switch-history"),
         "MR_CHANNEL_BUSY": ("mr_channel_busy_facts", "mr-channel-busy"),
     }[prior.operation]
+    receipt_ns = None
     with old_runtime.hold_site() as (site, root, _):
         assert read_collection_task(site, prior.task_id).state == "RUNNING"
         site_directory = site.directory
         raw = site.directory / "raw" / domain_name / f"session-{prior.session_id}" / "1.raw"
-        complete_pair = proof in {"sealed", "wrong-task", "wrong-operation", "wrong-radio", "stopped-schema-upgrade"}
+        complete_pair = proof in {"sealed", "wrong-task", "wrong-operation", "wrong-radio", "stopped-schema-upgrade",
+                                  "replaced-sealed", "replaced-wrong-task"}
         if complete_pair or proof == "partial-pair":
             raw.write_bytes(payload)
         if complete_pair:
-            receipt_slot = replace(slot, task_id=slot.task_id + 1) if proof == "wrong-task" else slot
+            receipt_slot = replace(slot, task_id=slot.task_id + 1) if proof in {"wrong-task", "replaced-wrong-task"} else slot
             if proof == "wrong-operation":
                 receipt_slot = replace(slot, operation=other_operation)
             if proof == "wrong-radio":
                 receipt_slot = replace(slot, radio=2)
-            raw.with_suffix(".receipt").write_bytes(mesh.canonical_mr_mesh_receipt(receipt_slot, payload, time_ns()))
+            receipt_ns = time_ns()
+            raw.with_suffix(".receipt").write_bytes(mesh.canonical_mr_mesh_receipt(receipt_slot, payload, receipt_ns))
         if proof in {"missing-radio", "changed-radio", "radio-trigger"}:
             with _tasks_transaction(site) as db:
                 table = "mr_channel_busy_dispatch_radios"
@@ -183,6 +191,19 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
 
         monkeypatch.setattr(type(root.api), "open_checked", replaced_file)
     _write_closed_launch_fixture(old_runtime, "8" * 32 if proof == "different-launch" else old_runtime.launch_id)
+    retired = proof.startswith(("retired-", "replaced-"))
+    replacement = None
+    if retired:
+        persistent = PersistentIntegerSite(old_runtime.enrollment.root, prior.site_id)
+        assert persistent.retire_managed_device(prior.device_id)
+        if proof.startswith("replaced-"):
+            detail = IntegerCatalog(_ReadOnlySite(site_directory, prior.site_id, Event())).get_device(prior.device_id)
+            backup = next(address.address for address in detail.addresses.items if address.role == "BACKUP")
+            replacement = register_device_replacement(
+                persistent, prior.device_id, expected_primary_address_id=prior.address_id,
+                name=detail.device.name, kind="mr", org_id=detail.device.org_id,
+                primary_address=slot.address, backup_address=backup,
+            )
     if proof == "stopped-schema-upgrade":
         backup = tmp_path / "stopped-backup"
         backup.mkdir()
@@ -226,6 +247,9 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
             )
             assert status.completed_at_ns == history.observed_at_ns
             assert history.raw_locator == (f"{domain_name}/session-{prior.session_id}/1.raw" if expected == "RAW_ONLY" else None)
+            if expected == "RAW_ONLY":
+                assert history.observed_at_ns == receipt_ns
+                assert (history.device_id, history.address_id, history.role) == (prior.device_id, prior.address_id, prior.role)
         with closing(site._open("history")) as db:
             assert db.execute(f"SELECT COUNT(*) FROM {facts_table}").fetchone() == (int(proof == "existing-facts"),)
             if switch_history:
@@ -260,13 +284,23 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
             assert response.headers["X-NetConsole-Raw-Receipt-SHA256"] == history.raw_receipt_sha256
             result = client.get(result_url, params=params, headers=headers).json()
             assert (result["operation"], result["outcome"]) == (prior.operation, "RAW_ONLY")
+            assert result["command"]["observed_address"] == slot.address
             for wrong in ({"session_id": str(prior.session_id + 1)}, {"receipt_sha256": "0" * 64}):
                 assert client.get(result_url + "/raw", params={**params, **wrong}, headers=headers).status_code == 403
+            if replacement is not None:
+                successor = IntegerCatalog(_ReadOnlySite(site_directory, prior.site_id, Event())).get_device(replacement)
+                primary = next(address for address in successor.addresses.items if address.role == "PRIMARY")
+                assert primary.address == slot.address and primary.address_id != prior.address_id
+                assert client.get(result_url + "/raw", params={**params, "device_id": str(replacement),
+                    "address_id": str(primary.address_id)}, headers=headers).status_code == 403
     with restart("3" * 32).hold_site() as (site, _, __):
         assert read_collection_task(site, prior.task_id) == status
         assert read_collection_history_task(site, prior.task_id) == history
     fresh = owner(current)
-    if expected == "RUNNING":
+    if retired:
+        with pytest.raises(PermissionError, match="selected management address is not current"):
+            fresh.prepare(11, 21, "5" * 32)
+    elif expected == "RUNNING":
         with pytest.raises(PermissionError, match="unconfirmed native MR dispatch"):
             fresh.prepare(11, 21, "5" * 32)
     else:
