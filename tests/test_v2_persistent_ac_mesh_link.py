@@ -847,21 +847,35 @@ def test_product_ac_mesh_host_child_catalog_and_aggregate_owners(formal_ac_owner
 
 
 @pytest.fixture
-def native_ac_runtime(native_ac, monkeypatch):
+def native_ac_runtime(native_ac, monkeypatch, tmp_path):
     from netconsole.backend import v2_persistent_catalog as product
     from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend import v2_product_ac_mesh_approval as approvals
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
-    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
+    from netconsole.storage import v2_catalog_operator_receipt as controls
 
     site,old_slot,old_raw,old_receipt,events,host=native_ac
     old_enrollment=old_slot.reservation.enrollment
     rootpath=old_enrollment.root
-    # The protected control read is replaced below; use a distinct canonical profile ID.
-    control_dir=Path.cwd() / "NetConsole-V2-Operator" / "ac-runtime-control-profile"
-    receipt=ApprovedCatalogReceipt(rootpath,old_enrollment.approved_root_volume_id,old_enrollment.approved_root_file_id,
+    # Emulate the native CONTROL pin while reading the real journal in TEST.
+    control_dir = tmp_path / "control" / "ac-runtime-control-profile"
+    control_dir.mkdir(parents=True)
+    with monkeypatch.context() as test_control:
+        test_control.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+        location = controls.TrustedCatalogReceiptLocation(control_dir, "a" * 16, "9" * 32)
+
+    @contextmanager
+    def protected_profile(directory):
+        assert directory == control_dir
+        with mesh.pin_persistent_windows_root(rootpath) as root:
+            yield SimpleNamespace(api=root.api, acl=root.acl, canonical_root=control_dir,
+                                  volume_id=location.volume_id, file_id=location.file_id)
+
+    monkeypatch.setattr(resident, "_protected_profile", protected_profile)
+    receipt=controls.ApprovedCatalogReceipt(rootpath,old_enrollment.approved_root_volume_id,old_enrollment.approved_root_file_id,
         site.site_id,_SCHEMA_VERSION,old_enrollment.approved_snapshot_sha256,old_enrollment.approved_ready_marker_sha256)
-    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(control_dir,"a"*16,"9"*32),site.site_id)
+    selection=controls.ApprovedCatalogSelection(location,site.site_id)
     # Match native pins without relying on the preexisting fixture's old reservation object.
     @contextmanager
     def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
@@ -911,7 +925,10 @@ def native_ac_runtime(native_ac, monkeypatch):
     return selection, receipt, local_source
 
 
-def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(native_ac, native_ac_runtime, monkeypatch):
+@pytest.mark.parametrize("resident_journal_unreadable", [False, True], ids=["empty-journal", "staged-journal"])
+def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(
+    native_ac, native_ac_runtime, monkeypatch, resident_journal_unreadable,
+):
     """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -988,6 +1005,12 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
     path="/api/v2/integer/catalog/ac-mesh-link"
     headers={"x-netconsole-session":token}
+    stop_scope = {"site_id": "8", "launch_id": launch}
+    stop_path = "/api/v2/integer/unattended/stop"
+    staged_event = selection.location.directory / "unattended-resident-plan-8-.stage-fixture"
+    assert admission.read_resident_plan_intent() is None
+    if resident_journal_unreadable:
+        staged_event.touch()
     with product.open_v2_persistent_catalog(old_enrollment,session_token=token,launch_id=launch,
         live_static_enrollment=admission.live_static_enrollment,runtime_admission=admission,
         runtime_finite_owners={"AC_MESH_LINK":owner}) as app:
@@ -1159,12 +1182,25 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert state["rounds_completed"]==1 and state["state"]=="waiting"
         observed_cycle=owner.read_collection_evidence(int(state["last"]["task_id"]))
         assert observed_cycle.payload==_RESPONSE.encode() and observed_cycle.item.outcome=="OBSERVED" and state["last"]["raw_receipt_sha256"]==observed_cycle.item.raw_receipt_sha256
-        stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
+        stopped = client.post(stop_path, params=stop_scope, headers=headers)
+        if resident_journal_unreadable:
+            assert stopped.status_code == 202 and stopped.json()["state"] == "DRAIN_PENDING", stopped.text
+            assert stopped.json()["cycle"]["fault"] == "RESIDENT_JOURNAL_READ_UNCONFIRMED"
+            deadline = monotonic() + 4
+            while not owner.shutdown_drained and monotonic() < deadline:
+                sleep(.02)
+            assert owner.shutdown_drained
+            still_pending = client.post(stop_path, params=stop_scope, headers=headers)
+            assert still_pending.status_code == 202 and still_pending.json()["state"] == "DRAIN_PENDING", still_pending.text
+            staged_event.unlink()
         deadline=monotonic()+4
         while stopped.status_code==202 and monotonic()<deadline:
-            sleep(.02);stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
-        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED"
+            sleep(.02)
+            stopped = client.post(stop_path, params=stop_scope, headers=headers)
+        assert stopped.status_code==200 and stopped.json()["owners"]["ac_mesh_link"]["drain"]=="DRAINED", stopped.text
+        assert stopped.json()["state"] == "DRAINED"
         assert not owner.cycle.active and owner.cycle.shutdown_drained
+        assert admission.read_resident_plan_intent() is None
     assert owner.shutdown_drained
     # Fresh trusted launch, no installed cycle/finite owner; same exact
     # cycle task is independently queryable through persistent Tasks.
