@@ -109,6 +109,97 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
   } finally {wrapper.unmount()}
 })
 
+it('retries the exact pending terminal close without credentials and discards the handle on site replacement', async () => {
+  const originalSite = m.site, originalLaunch = m.launch
+  const selectSite = () => setActiveSiteContext({site_id:m.site,display_name:'Synthetic',revision:m.launch})
+  setSiteContextMode('v2-product')
+  selectSite()
+  const device = {device_id:10,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,
+    primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
+  const empty = {items:[],next_cursor:null,has_more:false}
+  const binding = {site_id:m.site,launch_id:m.launch}
+  const drain = {...binding,session_handle:'9007199254740993',device_id:'10',address_id:'12',
+    role:'BACKUP',address:'192.0.2.2',protocol:'SSH',state:'DRAIN_UNCONFIRMED'}
+  const exactClosePath = `/api/v2/integer/terminal/sessions/${drain.session_handle}?site_id=${m.site}&requested_launch_id=${m.launch}`
+  const openedPath = `/api/v2/integer/terminal/sessions/16?site_id=${m.site}&requested_launch_id=${m.launch}`
+  let closeCalls = 0
+  let finishClose: (result:unknown) => void = () => undefined
+  m.api.mockImplementation(async (path:string, options:RequestInit={}) => {
+    const current = {site_id:m.site,launch_id:m.launch}
+    if (path.includes('/catalog/devices?')) return {...current,items:[device],next_cursor:null,has_more:false}
+    if (path.includes('/catalog/devices/10')) return {...current,device,ports:empty,fit_aps:empty,
+      addresses:{...empty,items:[{address_id:12,role:'BACKUP',address:drain.address}]}}
+    if (path === exactClosePath && options.method === 'DELETE') {
+      if (++closeCalls === 1) return {...binding,status:'drain_pending'}
+      return new Promise(resolve => {finishClose=resolve})
+    }
+    if (path.includes('/16/output?')) return {...binding,sequence:0,data:''}
+    if (path === openedPath && options.method === 'DELETE') return {...binding,status:'closed'}
+    throw new Error('unexpected '+path)
+  })
+  const wrapper = mount(ConsoleEntry)
+  const button = (label:string) => wrapper.findAll('button').find(item => item.text() === label)!
+  try {
+    await flushPromises()
+    await wrapper.get('.native-console-device').trigger('click')
+    await flushPromises()
+    m.open.mockResolvedValueOnce({status:'unconfirmed', drain:{...drain,launch_id:'f'.repeat(32)}})
+    await button('连接控制台').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="关闭未确认的终端"]').exists()).toBe(false)
+    expect(closeCalls).toBe(0)
+
+    m.open.mockResolvedValue({status:'unconfirmed',drain})
+    await button('连接控制台').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="关闭未确认的终端"]').text()).toContain('Synthetic switch · 192.0.2.2 · SSH')
+    expect(button('连接控制台').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.terminal-host').exists()).toBe(false)
+    expect(wrapper.findComponent(NativeSftpPanel).exists()).toBe(false)
+    await button('重试关闭').trigger('click')
+    await flushPromises()
+    expect(button('重试关闭')).toBeDefined()
+    expect(closeCalls).toBe(1)
+    await button('重试关闭').trigger('click')
+    await flushPromises()
+    expect(button('正在关闭…').attributes('disabled')).toBeDefined()
+    expect(closeCalls).toBe(2)
+    expect(m.open).toHaveBeenCalledTimes(2)
+    finishClose({...binding,status:'closed'})
+    await flushPromises()
+    expect(wrapper.find('[aria-label="关闭未确认的终端"]').exists()).toBe(false)
+    expect(button('连接控制台').attributes('disabled')).toBeUndefined()
+
+    m.open.mockResolvedValueOnce({status:'opened',session:{session_handle:16,device_id:10,address_id:12,
+      role:'BACKUP',address:drain.address,protocol:'SSH',state:'OPEN'}})
+    await button('连接控制台').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
+    await wrapper.get('[aria-label="关闭终端"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(false)
+    expect(m.api.mock.calls).toContainEqual([openedPath,{method:'DELETE'}])
+
+    await button('连接控制台').trigger('click')
+    await flushPromises()
+    await button('重试关闭').trigger('click')
+    await flushPromises()
+    expect(closeCalls).toBe(3)
+    m.site='8';m.launch='b'.repeat(32)
+    selectSite()
+    await flushPromises()
+    finishClose({...binding,status:'closed'})
+    await flushPromises()
+    expect(wrapper.find('[aria-label="关闭未确认的终端"]').exists()).toBe(false)
+    expect(m.api.mock.calls.filter(([path])=>path.includes(`/terminal/sessions/${drain.session_handle}`))).toEqual(
+      Array.from({length:3}, () => [exactClosePath,{method:'DELETE'}]),
+    )
+  } finally {
+    wrapper.unmount()
+    m.site=originalSite;m.launch=originalLaunch
+  }
+})
+
 it('opens the retained SFTP file browser only for an active native SSH session',async()=>{
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
   const binding={site_id:m.site,launch_id:m.launch}

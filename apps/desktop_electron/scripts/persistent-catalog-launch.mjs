@@ -1044,7 +1044,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           await response.body?.cancel()
         }
       } catch { /* The child still owns the exact handle until drain is confirmed. */ }
-      return 'unconfirmed'
+      if (shutdown.requested() || childExited || protocolFailure) return 'unconfirmed'
+      const drain = Object.freeze({
+        ...result, session_handle: String(result.session_handle), device_id: deviceId, address_id: addressId,
+        site_id: prepared.site_id, launch_id: prepared.launch_id,
+      })
+      return Object.freeze({ status: 'unconfirmed', drain })
     }
     return {
       scope: prepared,

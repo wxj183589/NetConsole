@@ -171,8 +171,17 @@ export interface V2NativeTerminalSession {
   readonly protocol: 'SSH' | 'TELNET'
   readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
 }
+export interface V2NativeTerminalDrain extends V2NativeTerminalSession {
+  readonly site_id: string
+  readonly launch_id: string
+  readonly session_handle: string
+  readonly device_id: string
+  readonly address_id: string
+  readonly state: 'DRAIN_UNCONFIRMED'
+}
 export type V2NativeTerminalResult = { readonly status: 'opened'; readonly session: V2NativeTerminalSession }
-  | { readonly status: 'failed' | 'unconfirmed' | 'cancelled' }
+  | { readonly status: 'unconfirmed'; readonly drain?: V2NativeTerminalDrain }
+  | { readonly status: 'failed' | 'cancelled' }
 export type V2ConfigBatchTarget = Omit<V2OpticalBatchTarget, "ac_id">
 export type V2AcResourceBatchTarget = Omit<V2OpticalBatchTarget, "device_id" | "ac_id"> & { readonly ac_id: string }
 export interface V2OpticalBatchTarget {

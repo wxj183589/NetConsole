@@ -46,6 +46,15 @@ export async function openNativeTerminal(scope:NativeTerminalScope, request:V2Na
       ||String(session.address_id)!==request.addressId||session.protocol!==request.protocol||session.state!=='OPEN') {
       throw new Error('终端未确认选定连接')
     }
+  } else if (result.status === 'unconfirmed' && result.drain !== undefined) {
+    const { drain } = result
+    if (!drain || Object.keys(drain).length !== 9 || drain.site_id !== scope.siteId || drain.launch_id !== scope.launchId
+        || typeof drain.session_handle !== 'string' || !validId(drain.session_handle)
+        || drain.device_id !== request.deviceId || drain.address_id !== request.addressId
+        || !['PRIMARY', 'BACKUP'].includes(drain.role) || !['SSH', 'TELNET'].includes(drain.protocol)
+        || typeof drain.address !== 'string' || drain.state !== 'DRAIN_UNCONFIRMED') {
+      throw new Error('终端关闭范围无效')
+    }
   } else if (!['failed','cancelled','unconfirmed'].includes(result.status)) throw new Error('终端连接结果无效')
   return result
 }

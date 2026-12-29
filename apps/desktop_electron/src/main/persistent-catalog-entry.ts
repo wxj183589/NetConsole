@@ -25,7 +25,7 @@ import { createPersistentShellScope, createPersistentNativeCollectionScope, fini
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
+import { launchApprovedCatalog, type ApprovedCatalogActivation, type NativeTerminalOpenResult, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { promptFirstSiteName } from './first-site-name-dialog'
 import { resolveDesktopStorageContext } from './development-data-root'
 import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
@@ -1612,6 +1612,19 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       const prepared = await owned.prepareRuntimeTerminal!(request.deviceId,request.addressId,request.protocol)
       if (typeof prepared === 'string') return {status:prepared}
       if (!isCurrent()) { await prepared.cancel(); return {status:'cancelled'} }
+      const terminalResult = (result: NativeTerminalOpenResult): V2NativeTerminalResult => {
+        if (!isCurrent()) return {status:'unconfirmed'}
+        if (typeof result === 'string') return {status:result}
+        if ('drain' in result) {
+          const { drain } = result
+          if (drain.site_id !== owned.siteId || drain.launch_id !== owned.launchId
+              || drain.device_id !== request.deviceId || drain.address_id !== request.addressId
+              || drain.role !== prepared.scope.role || drain.address !== prepared.scope.address
+              || !id(drain.session_handle)) return {status:'unconfirmed'}
+          return result
+        }
+        return {status:'opened',session:result}
+      }
       if (request.protocol==='SSH' && owned.localSshStatus) {
         const saved=await owned.localSshStatus(request.deviceId,request.addressId)
         if (!isCurrent()) { await prepared.cancel(); return {status:'cancelled'} }
@@ -1625,20 +1638,17 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
           })
           if (!isCurrent() || choice.response===0) { await prepared.cancel(); return {status:'cancelled'} }
           if (choice.response===1) {
-            const result=await prepared.useSaved(saved.scope_key)
-            if (typeof result==='string') return {status:result}
-            return isCurrent()?{status:'opened',session:result}:{status:'unconfirmed'}
+            return terminalResult(await prepared.useSaved(saved.scope_key))
           }
         }
       }
-      let opened: V2NativeTerminalResult | undefined
+      let connection: V2NativeTerminalResult | undefined
       const outcome = await promptFitApCredential(window,prepared.scope,isCurrent,async credential=>{
-        const result = await prepared.provide(credential)
-        if (typeof result==='string') return result
-        opened={status:'opened',session:result}
-        return 'accepted'
+        connection = terminalResult(await prepared.provide(credential))
+        if (connection.status === 'opened') return 'accepted'
+        return connection.status === 'unconfirmed' ? 'unconfirmed' : 'failed'
       })
-      if (opened && isCurrent()) return opened
+      if (connection && isCurrent()) return connection
       await prepared.cancel().catch(()=>undefined)
       return {status:outcome==='cancelled'?'cancelled':outcome==='unconfirmed'?'unconfirmed':'failed'}
     })()

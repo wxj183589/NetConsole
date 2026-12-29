@@ -9,6 +9,7 @@ import { getRuntimeConfig } from '../../platform/runtime'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
 import { openNativeTerminal, closeNativeTerminal, releaseNativeSftp, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
+import type { V2NativeTerminalDrain } from '../../../../desktop_electron/src/shared/bridge'
 
 const props=withDefaults(defineProps<{workspaceVisible?:boolean;fileManager?:boolean}>(),{workspaceVisible:true,fileManager:false})
 const route = inject(routeLocationKey, undefined)
@@ -24,6 +25,8 @@ const loading=ref(false)
 const opening=ref(false)
 const error=ref(''),targetError=ref('')
 const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean;disconnected:boolean}>>([])
+type PendingTerminal = { scope: NativeTerminalScope; drain: V2NativeTerminalDrain; deviceName: string; closing: boolean }
+const pendingTerminals = ref<PendingTerminal[]>([])
 const activeTab=ref('')
 const sftpTab=ref('')
 const sftpBusy=ref(false),sftpClosing=ref(false)
@@ -107,7 +110,12 @@ async function connect() {
     || !addresses.value.some(item=>String(item.address_id)===selectedAddress.value)) return
   await openSession(current, String(device.device_id), selectedAddress.value, props.fileManager?'SSH':protocol.value, device.name)
 }
+function terminalAwaitingClose(deviceId: string | number, addressId: string | number) {
+  return pendingTerminals.value.some(({scope: pendingScope, drain}) => same(pendingScope)
+    && drain.device_id === String(deviceId) && drain.address_id === String(addressId))
+}
 async function openSession(current: NativeTerminalScope, deviceId: string, addressId: string, protocol: 'SSH' | 'TELNET', deviceName: string) {
+  if (terminalAwaitingClose(deviceId, addressId)) return false
   opening.value=true;error.value=''
   try {
     const result=await openNativeTerminal(current,{ deviceId, addressId, protocol })
@@ -120,12 +128,27 @@ async function openSession(current: NativeTerminalScope, deviceId: string, addre
       activeTab.value=id
       if(props.fileManager)sftpTab.value=id
       return true
+    } else if (result.status === 'unconfirmed' && result.drain && !disposed && same(current)) {
+      pendingTerminals.value.push({scope:current, drain:result.drain, deviceName, closing:false})
     } else if (result.status!=='cancelled' && same(current)) {
       error.value=result.status==='unconfirmed'?'连接状态未确认，请勿自动重试':'终端连接未成功'
     }
   } catch { if (same(current)) error.value='设备连接未确认' }
   finally { opening.value=false }
   return false
+}
+async function closePendingTerminal(terminal: PendingTerminal) {
+  if (terminal.closing || disposed || !same(terminal.scope)) return
+  terminal.closing = true
+  error.value = ''
+  try {
+    const status = await closeNativeTerminal(terminal.scope, terminal.drain.session_handle)
+    if (disposed || !same(terminal.scope)) return
+    if (status === 'closed') pendingTerminals.value = pendingTerminals.value.filter(item => item !== terminal)
+    else error.value = '终端尚未释放，请再次尝试关闭'
+  } catch {
+    if (!disposed && same(terminal.scope)) error.value = '终端关闭未确认'
+  } finally { terminal.closing = false }
 }
 function sftpBlocksClose(id:string) {return sftpTab.value===id && (sftpBusy.value||sftpClosing.value)}
 async function selectSftp(next:string) {
@@ -189,9 +212,14 @@ function discard() {
   request?.abort();detailRequest?.abort()
   sftpCloseGeneration++
   const previous=tabs.value
+  const pending=pendingTerminals.value
+  pendingTerminals.value=[]
   tabs.value=[];activeTab.value='';sftpTab.value='';sftpBusy.value=false;sftpClosing.value=false;selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
   for (const tab of previous) {
     if (!tab.disconnected) void drainSession(tab.scope, tab.id).catch(() => undefined)
+  }
+  for (const terminal of pending) {
+    if (!terminal.closing && same(terminal.scope)) void drainSession(terminal.scope, terminal.drain.session_handle).catch(() => undefined)
   }
 }
 watch([()=>activeSiteContext.value?.siteId,()=>activeSiteContext.value?.revision],([site,launch])=>{
@@ -223,7 +251,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
       <small v-if="props.fileManager">远程文件浏览、上传、下载与维护；本地目录及历史下载尚未接管。</small>
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
-      <button v-if="selectedSession?.disconnected" :disabled="opening||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="reconnect(selectedSession)">重新连接</button>
+      <button v-if="selectedSession?.disconnected" :disabled="opening||terminalAwaitingClose(selectedSession.session.device_id, selectedSession.session.address_id)||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="reconnect(selectedSession)">重新连接</button>
       <button v-else-if="selectedSession" :disabled="selectedSession.closing || sftpBlocksClose(selectedSession.id)" @click="closeTab(selectedSession.id, true)">断开连接</button>
       <button v-if="selectedSession?.session.protocol==='SSH' && !selectedSession.disconnected" :disabled="selectedSession.closing||sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
     </header>
@@ -245,9 +273,17 @@ onBeforeUnmount(()=>{disposed=true;discard()})
           <strong>{{ selected.device.name }}</strong>
           <label>管理地址<select v-model="selectedAddress"><option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)">{{ address.role==='PRIMARY'?'主用':'备用' }} · {{address.address}}</option></select></label>
           <label v-if="!props.fileManager">协议<select v-model="protocol"><option>SSH</option><option value="TELNET">Telnet</option></select></label>
-          <button type="button" :disabled="!selectedAddress||opening||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="connect">{{opening?'正在连接…':props.fileManager?'连接远程文件管理':'连接控制台'}}</button>
+          <button type="button" :disabled="!selectedAddress||opening||terminalAwaitingClose(selected.device.device_id, selectedAddress)||(props.fileManager&&tabs.some(tab=>!tab.disconnected))" @click="connect">{{opening?'正在连接…':props.fileManager?'连接远程文件管理':'连接控制台'}}</button>
         </div>
-        <p v-if="targetError||error" role="alert">{{targetError||error}}</p>
+        <div v-if="pendingTerminals.length||targetError||error">
+          <ul v-if="pendingTerminals.length" class="native-console-pending" aria-label="关闭未确认的终端">
+            <li v-for="terminal in pendingTerminals" :key="terminal.drain.session_handle">
+              <span>{{terminal.deviceName}} · {{terminal.drain.address}} · {{terminal.drain.protocol}}</span>
+              <button type="button" :disabled="terminal.closing||!same(terminal.scope)" @click="closePendingTerminal(terminal)">{{terminal.closing?'正在关闭…':'重试关闭'}}</button>
+            </li>
+          </ul>
+          <p v-if="targetError||error" role="alert">{{targetError||error}}</p>
+        </div>
       </aside>
       <div class="native-console-main">
         <div class="terminal-tabs">
@@ -277,6 +313,9 @@ onBeforeUnmount(()=>{disposed=true;discard()})
 .native-console-devices {overflow:auto;} .native-console-device {display:grid; text-align:left; width:100%; background:transparent; color:inherit; border:0; border-bottom:1px solid var(--nc-border); padding:8px; cursor:pointer;}
 .native-console-device.selected {background:color-mix(in srgb,var(--nc-primary) 15%,transparent);}
 .native-console-connect {display:grid; gap:8px;} .native-console-connect label {display:grid; gap:4px;}
+.native-console-pending {list-style:none; max-height:10rem; overflow:auto; margin:0; padding:0;}
+.native-console-pending li {display:grid; gap:4px; padding:8px 0; border-top:1px solid var(--nc-border);}
+.native-console-pending button {justify-self:start;}
 .native-console-main {display:grid; grid-template-rows:auto minmax(0,1fr); min-height:0; overflow:hidden;}
 .terminal-tabs {display:flex; overflow:auto; min-height:35px; background:var(--nc-bg-code-header);}
 .terminal-tab {display:flex; align-items:center; gap:7px; height:35px; padding:0 10px; border-right:1px solid var(--nc-border-code); color:var(--nc-text-code-success); white-space:nowrap;}
