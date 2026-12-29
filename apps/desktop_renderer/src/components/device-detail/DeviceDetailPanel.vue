@@ -852,8 +852,9 @@ async function loadRecentChanges(kind: RecentChangesPage['kind'], objectName: st
   recentVisible.value = true
   recentLoading.value = true
   recentError.value = ''
-  const previousPage = recentPage.value
-  recentPage.value = null
+  const previousPage = recentPage.value?.kind === kind && recentPage.value.object_name === objectName
+    ? recentPage.value : null
+  recentPage.value = previousPage
   const generation = ++recentLoadGeneration
   try {
     const result = await getDeviceRecentChanges(props.deviceUuid, kind, objectName, 1, 10)

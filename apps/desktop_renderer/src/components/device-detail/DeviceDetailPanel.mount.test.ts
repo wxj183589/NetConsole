@@ -331,11 +331,12 @@ describe('Device detail recent-change states', () => {
 
   it('keeps verified recent rows when a later history read fails', async () => {
     mocks.getDeviceRecentChangeCounts.mockResolvedValue({
-      items: [{ kind: 'interface', object_name: 'GE1/0/1', recent_count: 1 }],
+      items: [{ kind: 'interface', object_name: 'GE1/0/1', recent_count: 1 },
+        { kind: 'interface', object_name: 'GE1/0/2', recent_count: 2 }],
     })
     mocks.getDeviceDetailSection.mockResolvedValue({
-      items: [{ interface_name: 'GE1/0/1', link_status: 'up' }],
-      total: 1,
+      items: [{ interface_name: 'GE1/0/1', link_status: 'up' }, { interface_name: 'GE1/0/2' }],
+      total: 2,
       page: 1,
       page_size: 50,
       total_pages: 1,
@@ -365,6 +366,11 @@ describe('Device detail recent-change states', () => {
     expect(mocks.getDeviceRecentChanges).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[title="HISTORY_API_ERROR"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('共 1 条最近变化')
+    mocks.getDeviceRecentChanges.mockRejectedValueOnce(new Error('OTHER_PORT_ERROR'))
+    await wrapper.findAll('button').find(button => button.text() === '最近变化 (2)')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[title="OTHER_PORT_ERROR"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('共 1 条最近变化')
     wrapper.unmount()
   })
 })
