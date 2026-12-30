@@ -147,9 +147,12 @@ def test_direct_quick_ping_stop_settles_original_prelaunch_task(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("entry", ["direct", "batch"])
-@pytest.mark.parametrize("fault", ["verified-prefix", "empty-prefix", "damaged-receipt", "busy-after-commit", "unproven-exit"])
+@pytest.mark.parametrize("fault", ["verified-prefix", "empty-prefix", "damaged-receipt", "busy-after-commit", "unproven-exit",
+                                   "verified-prefix-cutover"])
 def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, enrolled, entry, fault):
-    owned, leaf, control, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    cutover = fault == "verified-prefix-cutover"
+    verified_prefix = cutover or fault == "verified-prefix"
+    owned, leaf, control, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=cutover)
     for module in (facts, raw, provision, runner):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
     for module in (raw, provision):
@@ -193,22 +196,23 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
     monkeypatch.setattr(native, "_spawn_desktop", spawn)
     headers = {"x-netconsole-session": "a" * 32}
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
-    target = {"device_id": "11", "address_id": "22"}
+    source_target = {"device_id": "11", "address_id": "22"}
+    target = {"device_id": "33", "address_id": "23"} if cutover else source_target
     base = "/api/v2/integer/"
     route = base + ("quick-ping/batch" if entry == "batch" else "quick-ping")
     request = {"targets": [target]} if entry == "batch" else target
-    expected_failure = fault in {"verified-prefix", "busy-after-commit", "unproven-exit"}
+    expected_failure = verified_prefix or fault in {"busy-after-commit", "unproven-exit"}
     admitted_from_ns = time_ns()
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
         runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=target).status_code == 200
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=source_target).status_code == 200
         original_current = (leaf / "dynamic.sqlite3").read_bytes()
         needs_retry = busy or not exit_confirmed
         try:
             result = client.post(route + "/start", params=scope, headers=headers, json=request)
-            assert result.status_code == (200 if entry == "batch" or fault == "verified-prefix" else 503), result.text
+            assert result.status_code == (200 if entry == "batch" or verified_prefix else 503), result.text
             status = client.get(route + "/status", params=scope, headers=headers).json()
             observed = status["items"][0] if entry == "batch" else status
             task, session = int(observed["task_id"]), int(observed["session_id"])
@@ -282,7 +286,7 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
         assert download.status_code == 200 and download.content == payload
         assert download.headers["X-NetConsole-Raw-Receipt-SHA256"] == receipt_digest
         assert download.headers["X-NetConsole-Raw-Payload-SHA256"] == sha256(payload).hexdigest()
-        if fault != "verified-prefix":
+        if not verified_prefix:
             return
         assert client.get(raw_route, params=raw_query).status_code == 401
         for mismatch in ({"receipt_sha256": "e" * 64}, {"probe_sequence": 1}, {"session_id": str(session + 1)},
@@ -318,6 +322,59 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
         saved_task, = task_page.json()["items"]
         assert (saved_task["task_id"], saved_task["session_id"], saved_task["quick_ping_deadline_capture_launch_id"],
                 saved_task["quick_ping_fact_evidence"], saved_task["fact_count"]) == (task, session, owned.launch_id, None, None)
+        if cutover:
+            change_route = base + "catalog/devices/33/change-primary-address"
+            change_scope = {"site_id": scope["site_id"], "requested_launch_id": successor.launch_id}
+            change = {"expected_primary_address_id": "23", "expected_primary_address": "192.0.2.3",
+                      "replacement_primary_address": "192.0.2.103"}
+            static_before = (leaf / "static.sqlite3").read_bytes()
+
+            def reject_cutover(database, damage, restore, *, damage_args=(task,), restore_args=(task,)):
+                with closing(sqlite3.connect(leaf / f"{database}.sqlite3")) as db, db:
+                    assert db.execute(damage, damage_args).rowcount == 1
+                try:
+                    rejected = client.post(change_route, params=change_scope, headers=headers, json=change)
+                    assert rejected.status_code == 409, rejected.text
+                    assert (leaf / "static.sqlite3").read_bytes() == static_before
+                finally:
+                    with closing(sqlite3.connect(leaf / f"{database}.sqlite3")) as db, db:
+                        assert db.execute(restore, restore_args).rowcount == 1
+
+            reject_cutover("tasks", "UPDATE collection_admissions SET error_code='UNCONFIRMED' WHERE task_id=?",
+                           "UPDATE collection_admissions SET error_code='QUICK_PING_NATIVE_DEADLINE' WHERE task_id=?")
+            reject_cutover("history", "UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE task_id=?",
+                           "UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?")
+            reject_cutover("tasks", "UPDATE quick_ping_admissions SET address_id=address_id+1 WHERE session_id=?",
+                           "UPDATE quick_ping_admissions SET address_id=address_id-1 WHERE session_id=?",
+                           damage_args=(session,), restore_args=(session,))
+            reject_cutover("tasks", "DELETE FROM quick_ping_runtime_origins WHERE task_id=?",
+                           "INSERT INTO quick_ping_runtime_origins(task_id,session_id,launch_id) VALUES (?,?,?)",
+                           restore_args=(task, session, owned.launch_id))
+            with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+                original_admission = db.execute("SELECT * FROM collection_admissions WHERE task_id=?", (task,)).fetchone()
+            placeholders = ",".join("?" for _ in original_admission)
+            reject_cutover("tasks", "DELETE FROM collection_admissions WHERE task_id=?",
+                           f"INSERT INTO collection_admissions VALUES ({placeholders})", restore_args=original_admission)
+
+            changed = client.post(change_route, params=change_scope, headers=headers, json=change)
+            assert changed.status_code == 200, changed.text
+            new_id = str(changed.json()["address_id"])
+            assert new_id != target["address_id"]
+            assert (leaf / "dynamic.sqlite3").read_bytes() == original_current
+            retained = client.get(raw_route, params=raw_query | capture_scope, headers=headers)
+            assert retained.status_code == 200 and retained.content == payload
+            preview = base + "quick-ping/target"
+            target_scope = scope | {"launch_id": successor.launch_id, "device_id": target["device_id"]}
+            assert client.get(preview, params=target_scope | {"address_id": target["address_id"]}, headers=headers).status_code == 403
+            next_target = client.get(preview, params=target_scope | {"address_id": new_id}, headers=headers)
+            assert next_target.status_code == 200 and next_target.json()["address"] == change["replacement_primary_address"]
+            next_selection = target | {"address_id": new_id}
+            next_run = client.post(route + "/start", params=scope | {"launch_id": successor.launch_id}, headers=headers,
+                                   json={"targets": [next_selection]} if entry == "batch" else next_selection)
+            assert next_run.status_code == 200, next_run.text
+            assert len(launches) == 2 and launches[-1][0] == change["replacement_primary_address"]
+            assert (leaf / "dynamic.sqlite3").read_bytes() == original_current
+            return
         origin, = control.glob("quick-ping-runtime-*-origin.proof")
         original_origin = origin.read_bytes()
         forged_origin = json.loads(original_origin)
