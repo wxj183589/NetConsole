@@ -108,12 +108,19 @@ export async function readNativeVehicleQualityExport(scope: ExportScope, taskId:
   return verified(scope, await apiRequest<NativeVehicleQualityExport>(path(scope, '/' + taskId), { coalesce: false }), taskId)
 }
 
-export async function listNativeVehicleQualityExports(scope: ExportScope, cursor?: string) {
+export async function listNativeVehicleQualityExports(scope: ExportScope, cursor?: string, signal?: AbortSignal) {
   const result = await apiRequest<{ site_id: string; launch_id: string; items: NativeVehicleQualityExportRecord[]; next_before_task_id: string | null }>(
-    path(scope, '', cursor), { coalesce: false },
+    path(scope, '', cursor), { coalesce: false, signal },
   )
   if (result.site_id !== scope.siteId || result.launch_id !== scope.launchId) throw new Error('车辆探测报告局点已变化')
-  return { items: result.items.map(record => verifiedHistoryRecord(scope, record)), cursor: result.next_before_task_id }
+  const items = result.items.map(record => verifiedHistoryRecord(scope, record))
+  const next = result.next_before_task_id
+  if (items.length > 20 || (next !== null && (items.length !== 20 || next !== items.at(-1)?.task_id))
+    || items.some((row, index) => {
+      const before = index ? items[index - 1].task_id : cursor
+      return before !== undefined && BigInt(row.task_id) >= BigInt(before)
+    })) throw new Error('车辆报告分页顺序未核实，请刷新导出记录。')
+  return { items, cursor: next }
 }
 
 export async function cancelNativeVehicleQualityExport(scope: ExportScope, taskId: string) {

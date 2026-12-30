@@ -42,6 +42,14 @@ const exportSaving = ref(false)
 const exportError = ref('')
 const exportTasks = shallowRef<NativeVehicleQualityExportRecord[]>()
 const exportCursor = ref<string>()
+const exportPages = ref<string[]>([])
+const readingExports = ref(false)
+let exportRequest: AbortController | undefined
+function stopExportRead() {
+  exportRequest?.abort()
+  exportRequest = undefined
+  readingExports.value = false
+}
 const { pending } = useUserSelectedExport()
 const activeExport = computed(() => pending.value.filter(binding => binding.action === action
   && binding.context.siteId === props.siteId && binding.context.launchId === props.launchId).at(-1))
@@ -397,15 +405,22 @@ async function retryQualityExport(): Promise<void> {
 
 async function loadQualityExports(cursor?: string): Promise<void> {
   const scope = currentScope()
+  stopExportRead()
+  const current = exportRequest = new AbortController()
+  readingExports.value = true
   exportError.value = ''
   try {
-    const result = await listNativeVehicleQualityExports(scope, cursor)
-    if (isCurrentScope(scope)) {
+    const result = await listNativeVehicleQualityExports(scope, cursor, current.signal)
+    if (exportRequest === current && isCurrentScope(scope)) {
+      const index = cursor ? exportPages.value.indexOf(cursor) : -1
+      exportPages.value = !cursor ? [] : index < 0 ? [...exportPages.value, cursor] : exportPages.value.slice(0, index + 1)
       exportTasks.value = result.items
       exportCursor.value = result.cursor ?? undefined
     }
   } catch (cause) {
-    if (isCurrentScope(scope)) exportError.value = cause instanceof Error ? cause.message : '车辆探测报告记录读取失败。'
+    if (exportRequest === current && isCurrentScope(scope)) exportError.value = cause instanceof Error ? cause.message : '车辆探测报告记录读取失败。'
+  } finally {
+    if (exportRequest === current) readingExports.value = false
   }
 }
 
@@ -431,12 +446,14 @@ async function saveHistoryExport(task: NativeVehicleQualityExport): Promise<void
 watch([assignmentId, kind, range], resetPage, { flush: 'sync' })
 watch(() => rawPreview.value?.item, item => { if (item) rawPanel.value?.focus() }, { flush: 'post' })
 watch(() => [props.siteId, props.launchId], () => {
+  stopExportRead()
+  exportPages.value = []
   exportTasks.value = undefined
   exportCursor.value = undefined
   exportError.value = ''
   void loadCatalog()
 }, { immediate: true, flush: 'sync' })
-onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw() })
+onBeforeUnmount(() => { stopExportRead(); catalogRequest?.abort(); pageRequest?.abort(); closeRaw() })
 </script>
 
 <template>
@@ -455,7 +472,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
       <el-button native-type="submit" type="primary" :loading="loadingPage" :disabled="!assignment">查询</el-button>
       <el-button :loading="exportSaving" :disabled="!assignment || ['task_running', 'saving', 'artifact_ready'].includes(activeExport?.state ?? '')"
         @click="startQualityExport">导出 XLSX</el-button>
-      <el-button @click="loadQualityExports()">导出记录</el-button>
+      <el-button :loading="readingExports" @click="loadQualityExports()">导出记录</el-button>
     </form>
     <p v-if="activeExport" role="status">
       {{ exportStatus[activeExport.state] }}{{ activeExport.error ? ' · ' + activeExport.error : '' }}
@@ -483,7 +500,9 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           <p v-else-if="task.status === 'COMPLETED'">实际接收时间与观测数未知</p>
         </li>
       </ul>
-      <el-button v-if="exportCursor" @click="loadQualityExports(exportCursor)">更早的记录</el-button>
+      <span>导出记录第 {{ exportPages.length + 1 }} 页</span>
+      <el-button v-if="exportPages.length" :disabled="readingExports" @click="loadQualityExports(exportPages.at(-2))">较新的记录</el-button>
+      <el-button v-if="exportCursor" :disabled="readingExports" @click="loadQualityExports(exportCursor)">更早的记录</el-button>
     </section>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-if="loadingCatalog" role="status">正在读取车辆地址目录</p>

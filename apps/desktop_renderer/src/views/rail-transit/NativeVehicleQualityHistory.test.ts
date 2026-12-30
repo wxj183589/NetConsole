@@ -230,6 +230,36 @@ const exportEvidence = {
   received_from: '2026-12-22T01:10:00.000Z', received_before: '2026-12-22T01:50:00.000Z', observation_count: 0,
 }
 
+it('returns to newer export records and retains the trusted page on cursor mismatch', async () => {
+  const items = Array.from({length:20}, (_,i) => {
+    const task_id = String(112-i)
+    return {...exportRecord,task_id,artifact_download:{...exportArtifact,artifact_id:task_id,
+      api_path:exportRoute+'/'+task_id+'/artifacts/'+task_id}}
+  })
+  const first = {...exportScope,items,next_before_task_id:'93'}
+  api.request.mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({...exportScope,items:[exportRecord],next_before_task_id:null})
+    .mockResolvedValueOnce({...first,next_before_task_id:'91'})
+    .mockResolvedValueOnce(first)
+  const wrapper = mountPage()
+  const click = async (name:string) => {
+    await wrapper.findAll('button').find(b=>b.text()===name)!.trigger('click')
+    await flushPromises()
+  }
+  try {
+    await flushPromises()
+    await click('导出记录')
+    await click('更早的记录')
+    expect(api.request.mock.lastCall?.[0]).toContain('before_task_id=93')
+    expect(wrapper.text()).toContain('导出记录第 2 页')
+    await click('较新的记录')
+    expect(wrapper.text()).toContain('导出记录第 2 页')
+    await click('较新的记录')
+    expect(wrapper.text()).toContain('导出记录第 1 页')
+    expect(api.request.mock.lastCall?.[0]).not.toContain('before_task_id')
+  } finally {wrapper.unmount()}
+})
+
 it('distinguishes verified empty exports from older records and re-saves the chosen exact artifact', async () => {
   const second = { ...exportRecord, task_id: '91', artifact_download: { ...exportArtifact, artifact_id: '91',
     api_path: `${exportRoute}/91/artifacts/91`, sha256: 'e'.repeat(64) }, selection: { ...exportRecord.selection,
