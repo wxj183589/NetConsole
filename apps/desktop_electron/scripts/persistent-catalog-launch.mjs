@@ -1119,8 +1119,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     return result === 'unconfirmed' ? Object.freeze({status:'unconfirmed',batchId:requestId}) : result
   }
   async function startMeshCycle(request) {
+    const radioScoped = ['mr-channel-busy', 'mr-radio-statistics'].includes(request.operation)
     if (!meshCycleAvailable || !localSshConfiguration || !runtimeCollectionOperations.includes(request.operation) ||
-      (request.operation === 'mr-channel-busy' && (!request.target || request.targets !== undefined || ![1, 2, 3].includes(request.target.radio)))) return 'failed'
+      (radioScoped && (!request.target || request.targets !== undefined || ![1, 2, 3].includes(request.target.radio)))) return 'failed'
     const requestId=randomBytes(16).toString('hex')
     const line=JSON.stringify({command:'start-mesh-cycle',request_id:requestId,site_id:siteId,launch_id:launchId,
       operation:request.operation,...(request.targets?{targets:request.targets}:{target:request.target}),period_seconds:request.periodSeconds})+'\n'
@@ -1547,7 +1548,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             }
             if (msg.runtime_mesh_cycle !== undefined) {
               if (surface!=='product'||copyReadonly||msg.runtime_mesh_cycle!==true||!localSshConfiguration||
-                !runtimeCollectionOperations.some(operation=>['mr-mesh-link','ac-mesh-link','mr-channel-busy'].includes(operation))) throw new Error('Invalid trusted native cycle capability')
+                !runtimeCollectionOperations.some(operation=>['mr-mesh-link','ac-mesh-link','mr-channel-busy','mr-radio-statistics'].includes(operation))) throw new Error('Invalid trusted native cycle capability')
               meshCycleAvailable=true
             }
             if (msg.import_site_id !== undefined || msg.import_preview !== undefined) {
