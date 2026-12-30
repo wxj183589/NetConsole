@@ -36,8 +36,27 @@ Product 和 Catalog 跳过项要求显式 Windows 原生 CONTROL 启用与一次
 
 在 `22141e392` 上，干净 Python 进程导入 Product child 载入 307 个 NetConsole 模块，退役模块名单命中 0 个。`NETCONSOLE_RENDERER_PROFILE=v2-product` 构建图包含 442 个源码模块，覆盖启动、业务和共享依赖。正式 Product 归档仍须按最终制品身份再查。[Product child](../../src/netconsole/backend/v2_persistent_product_child.py) · [Build Spec](../../scripts/build/clean_build_spec.py)
 
-## Windows 制品与退役退出条件
+## Windows 制品与运行验收
 
-- 历史 Workspace 制品 `release/candidates/nc-v2-3264f5f3` 含 Portable、NSIS 及 schema v2 的构建元数据，来源提交 `3264f5f3cf72b4c39ccab6f682030afe5f416bf0`。本轮只读元数据。当前打包规范使用 v3 schema，同源新制品归档验证和启动为 **NOT RUN**。[打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs)
-- CW 来源 `2d10a4d9b` 的关于页显示 Renderer HTML 构建身份、时间和 Electron 应用版本。`/api/v2/integer/ready` 确认当前子进程的站点、启动代次、profile 与租约。关于页进程身份仍需核验。Python 已有 `read_embedded_build_metadata()` 读取 Backend 随包构建元数据，Electron 打包验证绑定 Backend 可执行文件及两端构建元数据的 SHA。运行验收须把实际启动的 Backend 与对应包内身份关联起来。[Backend 元数据](../../src/netconsole/core/build_metadata.py) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs)
-- Windows GUI、安装、升级、卸载保数、真实设备和长稳分别为 **NOT VERIFIED**。ROG 保留真实 Electron 和同 SHA 制品的证据，现场负责人分别交付真实设备及长稳回执。V1 资产清单、校验和、独立恢复和末次写入证据归档后，再确认 V1 源树退役及工具清单。真实历史导入另按保全计划决策。[保全完成条件](V1-Data-Preservation-Plan.md#保全完成条件)
+G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 2026-12-30 独立回读 GitHub `nc-v2@50f8c680a0727e6ead1bccb31ac4f30935255dae`。受查的 Workspace 候选和构建报告均未提供绑定该回读提交的正式可交互制品。以下 Windows 验收证据绑定各自的来源提交。
+
+| 范围 | 状态 | 复核结果 |
+| --- | --- | --- |
+| H019 历史制品与 Windows 客体 | **限定范围 PASS** | `release/candidates/nc-v2-b830db37` 的 v3 构建元数据将 Backend 和 Renderer 绑定 `b830db370bbf6322e353cdca72de074e5fc0adec`。本轮复算 Portable `4cbba9a22d5596a8d906da7c76dc23be2240e89d75d490ff2ea7a9db287fca86` 与 NSIS `9f848b7a82300dff4af251d82d666c0a55ea99ed84f6973b28e3200bfb1acc3d`，均与清单相符。`reports/build/H019-v2-windows-b830db37/acceptance.md` 对 NC-LowIO 合成局点的首登写入与冷读、Portable 搬移、NSIS 图形安装和卸载保数、同版本跨构建覆盖记录 PASS。跨软件版本升级 NOT RUN。 |
+| 当前主线同源制品与 GUI | **NOT VERIFIED** | 回读提交缺同 SHA 的正式双包与实际 Windows GUI 验收。需要从同一制品证明交互首登、正常关闭、冷重开、安装和卸载的数据保护，以及无 V1 环境中的独立运行。真实设备、生产数据、物理 Windows 和 72 小时长稳继续待验。 |
+| 受管 Backend 构建身份 | **源码及定向验证 PASS，正式制品 NOT VERIFIED** | G034 已合入 `096b811b05c75705481b960a27aef52527dd7c1b`。固定 Product Backend 从冻结包内读取元数据，Electron 经当前子进程的已认证 ready 后通过 `getAppInfo()` 返回构建身份。仍需在同源正式制品启动后核对该字段与包内 Backend 身份。 |
+
+[打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
+
+## V1 资产保全证据
+
+保全核对使用现有清单、摘要和回执。本轮未访问业务内容、迁移或修改真实资产。现有保全记录位于 Workspace 的 `test-data/NetConsole/_evidence/G-v1-retirement-readback/20261229-1446`。
+
+| 范围 | 状态 | 复核结果 |
+| --- | --- | --- |
+| 冻结源码 | **PASS** | 本轮独立回读 `github/main` 与 `github/nc-v1` 均为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，源码版本为 `v1.5.30`。`v1-git-backup-readback-20261229.md` 记录原始提交和 v1.5.30 发布提交均为冻结提交祖先。 |
+| 九局点历史备份摘要 | **PARTIAL** | `provenance-reconciliation.md` 记录历史清单的 45,174 项中，有 45,161 项与升级前快照的 SHA-256 一致，v1.5.23 对照备份补齐 12 项，共 45,173 项具备匹配载体。余下原 `runtime/logs/app.log` 的 72,736 字节和 SHA-256 `a18830dc0629f7c49de4c0c6aacc387608eda491c11365a7b945c00cf25c01fc` 由两份历史清单记录，当前未找到可读载体或对应保管回执。上述覆盖分布于两份快照。 |
+| 隔离恢复 | **历史演练 PASS，最终退役归档 NOT VERIFIED** | `retirement-evidence.md` 记录 2026-12-08 历史备份的逐项 SHA-256 对照、657 个 SQLite 按边车成组隔离还原和目录回滚，D2.1.1 的另一项隔离核验记录了 45 个关键库通过 `quick_check`。原报告记录的生产备份和演练目录当前均不在相应位置。最终停用归档仍缺可读取的来源绑定、权限与 WAL 回读、应用恢复和现场签收。[历史目录回滚](../autonomous-development/DATA_MIGRATION_FINAL_REPORT.md) · [关键库隔离核验](../investigations/D2_1_1_ARCHIVE_BASELINE.md) |
+| 现场停用、末次采集和持久化 | **NOT VERIFIED** | 既有本机观察记录当时未识别到 V1 进程、服务和计划任务。`retirement-evidence.md` 与 `e1-additional-carriers-readback.md` 均记载未找到覆盖现场部署的停用签收、末次成功采集及末次已提交写入回执。 |
+
+V1 最终实物保全继续标记 **NOT VERIFIED**。现场停用回执及末次采写、归档去向与隔离恢复签收由保全负责人交付。V1 历史批量导入暂缓。[保全完成条件](V1-Data-Preservation-Plan.md#保全完成条件)
