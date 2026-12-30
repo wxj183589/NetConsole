@@ -52,11 +52,17 @@ test('real Vite build hook uses the invocation version for each product profile'
       'build_time_utc', 'build_dirty', 'build_source', 'build_number', 'published']) {
       assert.equal(productMeta[key], legacy[key])
     }
-    assert.match(productPlugin.transformIndexHtml(originalHtml), /<title>NetConsole V2 1\.6\.0-dev\.0<\/title>/u)
+    const productHtml = productPlugin.transformIndexHtml(originalHtml)
+    assert.match(productHtml.html, /<title>NetConsole V2 1\.6\.0-dev\.0<\/title>/u)
+    assert.deepEqual(productHtml.tags, [{ tag: 'meta', attrs: {
+      name: 'nc-renderer-build', content: productMeta.build_id, 'data-time': productMeta.build_time_utc,
+    } }])
     assert.deepEqual(JSON.parse(process.env.NETCONSOLE_BUILD_METADATA_JSON), v2Invocation)
 
     process.env.NETCONSOLE_BUILD_METADATA_JSON = JSON.stringify({ ...v2Invocation, frontend_commit: 'b'.repeat(40) })
-    assert.throws(() => renderMetadata(productPlugin), /统一构建元数据不一致/u)
+    assert.deepEqual(renderMetadata(productPlugin), productMeta)
+    const mismatchedProductPlugin = await readPlugin('v2-product')
+    assert.throws(() => renderMetadata(mismatchedProductPlugin), /统一构建元数据不一致/u)
   } finally {
     if (previous === undefined) delete process.env.NETCONSOLE_BUILD_METADATA_JSON
     else process.env.NETCONSOLE_BUILD_METADATA_JSON = previous
