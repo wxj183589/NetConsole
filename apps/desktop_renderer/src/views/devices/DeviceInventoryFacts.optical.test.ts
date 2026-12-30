@@ -79,7 +79,7 @@ describe('FIT-AP optical facts in device inventory', () => {
   it('keeps the verified page and retry cursor when a refresh page fails', async () => {
     m.optical.mockResolvedValueOnce(opticalPage('2', 'GE1'))
       .mockRejectedValueOnce(new Error('temporary history failure'))
-      .mockResolvedValueOnce(opticalPage(null, 'GE2'))
+      .mockResolvedValueOnce(opticalPage('3', 'GE2'))
     const wrapper = open()
 
     await button(wrapper, '主 · 192.0.2.3').trigger('click')
@@ -99,5 +99,12 @@ describe('FIT-AP optical facts in device inventory', () => {
       { after: '2', signal: expect.any(AbortSignal) },
     )
     expect(wrapper.text()).toContain('GE2')
+    m.optical.mockResolvedValueOnce(opticalPage(null,'GE3')).mockResolvedValueOnce(opticalPage('3','GE2'))
+    await button(wrapper, '下一页').trigger('click')
+    await flushPromises()
+    await button(wrapper, '上一页').trigger('click')
+    await flushPromises()
+    expect(m.optical.mock.lastCall?.[1].after).toBe('2')
+    expect(wrapper.text()).toContain('第 2 页')
   })
 })

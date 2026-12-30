@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { verifiedCursorTrail } from './verifiedCursorTrail'
 import { computed, onUnmounted, ref, watch } from 'vue'
 
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -32,6 +33,7 @@ const addressId = ref('')
 const selectedAddress = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value))
 const addressRole = computed(() => selectedAddress.value?.role)
 const page = ref<SwitchLldpPage>()
+const lldpCursors = ref<string[]>([])
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const continuationFailed = ref(false)
 const refreshFailed = ref(false)
@@ -129,6 +131,7 @@ function reset() {
   portCompared.value = false
   portChanges.value = []
   page.value = undefined
+  lldpCursors.value = []
   continuationFailed.value = false
   refreshFailed.value = false
   state.value = 'idle'
@@ -505,6 +508,7 @@ async function load(cursor?: string) {
   try {
     const result = await getSwitchLldpPage(scope, { cursor, signal: current.signal })
     if (request !== current || current.signal.aborted) return
+    lldpCursors.value = verifiedCursorTrail(lldpCursors.value, cursor)
     page.value = result
     state.value = 'ready'
     if (lldpReadback.value) {
@@ -723,6 +727,8 @@ onUnmounted(reset)
         </li>
       </ul>
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
+      <span>第 {{ lldpCursors.length + 1 }} 页</span>
+      <button v-if="lldpCursors.length" data-testid="switch-lldp-previous" type="button" :disabled="collecting" @click="load(lldpCursors.at(-2))">上一页</button>
       <button v-if="page.next_cursor !== null" data-testid="switch-lldp-next-page" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
     </template>

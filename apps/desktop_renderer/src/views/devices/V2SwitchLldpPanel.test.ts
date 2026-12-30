@@ -311,6 +311,12 @@ it('preserves the verified LLDP page when a continuation request fails', async (
   await flushPromises()
   expect(wrapper.text()).toContain('verified second-page peer')
   expect(wrapper.text()).not.toContain('verified first-page peer')
+  mocks.getSwitchLldpPage.mockResolvedValueOnce({...observed,next_cursor:cursor})
+  await wrapper.get('[data-testid="switch-lldp-previous"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getSwitchLldpPage.mock.lastCall?.[1].cursor).toBeUndefined()
+  expect(wrapper.text()).toContain('第 1 页')
+  expect(wrapper.find('[data-testid="switch-lldp-previous"]').exists()).toBe(false)
   wrapper.unmount()
 })
 

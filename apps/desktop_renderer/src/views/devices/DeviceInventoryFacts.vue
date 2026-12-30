@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { verifiedCursorTrail } from './verifiedCursorTrail'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
-import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { canRequestV2NativeCollection, fitApOpticalSelection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
@@ -15,15 +14,10 @@ import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail; enrolledHistoryRead?: boolean }>()
 const selectedAddress = ref('')
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
-const lldp = ref<SwitchLldpPage>()
 const optical = ref<FitApOpticalPage>()
 const opticalAddress = ref('')
 const opticalRetryCursor = ref<string>()
-const collectionAvailable = ref(false)
-const collectionState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
-const collecting = ref(false)
-const collectionResult = ref<SwitchLldpCollectionResult>()
-const collectionUnconfirmed = ref(false)
+const opticalCursors = ref<string[]>([])
 const opticalCollecting = ref(false)
 const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>()
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
@@ -32,27 +26,18 @@ const retiredSwitch = computed(() => kind.value === 'switch' && props.detail.dev
 const retiredOptical = computed(() => kind.value === 'fit_ap' && props.detail.device.retired)
 const heading = computed(() => retiredSwitch.value ? '交换机历史' : kind.value === 'switch' ? '当前 LLDP 邻居'
   : retiredOptical.value ? 'AP 光衰历史' : '当前 AP 光功率')
-const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
+const next = computed(() => optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
-let collectionRequest: AbortController | undefined
 let opticalCollectionGeneration = 0
-function isActiveRead(controller: AbortController) { return request === controller && !controller.signal.aborted }
 
 function resetFacts(resetOpticalCollection = false) {
   request?.abort()
   request = undefined
-  collectionRequest?.abort()
-  collectionRequest = undefined
-  lldp.value = undefined
   optical.value = undefined
   opticalAddress.value = ''
   opticalRetryCursor.value = undefined
-  collectionAvailable.value = false
-  collectionState.value = 'idle'
-  collecting.value = false
-  collectionResult.value = undefined
-  collectionUnconfirmed.value = false
   if (resetOpticalCollection) {
+    opticalCursors.value = []
     opticalCollectionGeneration++
     opticalCollecting.value = false
     opticalCollectionResult.value = undefined
@@ -94,15 +79,6 @@ const selectedAddressId = computed(() => {
   } catch { return '' }
 })
 
-function switchScope(): SwitchLldpScope {
-  return {
-    siteId: props.siteId,
-    launchId: props.launchId,
-    deviceId: props.detail.device.device_id,
-    addressId: selectedAddress.value,
-  }
-}
-
 const opticalCollectionApproved = computed(() => {
   if (kind.value !== 'fit_ap' || retiredOptical.value || !selectedAddress.value) return false
   try {
@@ -143,45 +119,6 @@ async function collectOptical(): Promise<void> {
   }
 }
 
-async function readCollectionAvailability(scope: SwitchLldpScope, controller: AbortController): Promise<void> {
-  try {
-    const result = await getSwitchLldpCollectionStatus(scope, controller.signal)
-    if (request !== controller || controller.signal.aborted || collecting.value) return
-    collectionAvailable.value = result.collection_available === true
-    collectionState.value = 'ready'
-  } catch {
-    if (request === controller && !controller.signal.aborted) {
-      collectionAvailable.value = false
-      collectionState.value = 'unavailable'
-    }
-  }
-}
-
-async function collectSwitch(): Promise<void> {
-  if (kind.value !== 'switch' || !selectedAddress.value || !collectionAvailable.value || collecting.value) return
-  const scope = switchScope()
-  request?.abort()
-  request = undefined
-  const controller = collectionRequest = new AbortController()
-  collecting.value = true
-  collectionAvailable.value = false
-  collectionResult.value = undefined
-  collectionUnconfirmed.value = false
-  try {
-    const result = await collectSwitchLldp(scope, controller.signal)
-    if (collectionRequest !== controller || controller.signal.aborted) return
-    const refreshed = await readOptical()
-    if (refreshed && isActiveRead(refreshed)) collectionResult.value = result
-  } catch {
-    if (collectionRequest === controller && !controller.signal.aborted) collectionUnconfirmed.value = true
-  } finally {
-    if (collectionRequest === controller) {
-      collectionRequest = undefined
-      collecting.value = false
-    }
-  }
-}
-
 async function readOptical(cursor?: string) {
   if (retiredOptical.value) return
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
@@ -200,6 +137,7 @@ async function readOptical(cursor?: string) {
     if (request !== controller || controller.signal.aborted) return
     if (!current(site, launch, device, address)) { state.value = 'error'; return }
     if (response.items.some(row => String(row.ac_id) !== String(props.detail.controller_id))) throw new Error('FIT-AP 光衰归属已变化')
+    opticalCursors.value = verifiedCursorTrail(opticalCursors.value, cursor)
     optical.value = response
     opticalAddress.value = address
     opticalRetryCursor.value = undefined
@@ -215,7 +153,9 @@ async function readOptical(cursor?: string) {
       state.value = 'error'
     }
   }
-}function selectAddress(id: string) {
+}
+function selectAddress(id: string) {
+  if (id !== selectedAddress.value) opticalCursors.value = []
   opticalCollectionGeneration++
   opticalCollecting.value = false
   opticalCollectionResult.value = undefined
@@ -260,6 +200,8 @@ async function readOptical(cursor?: string) {
       </dl>
     </template>
     <div v-if="selectedAddress && kind !== 'switch' && !retiredOptical && state !== 'loading'" class="fact-actions">
+      <span v-if="optical">第 {{ opticalCursors.length + 1 }} 页</span>
+      <el-button v-if="optical && opticalCursors.length" link @click="readOptical(opticalCursors.at(-2))">上一页</el-button>
       <el-button link @click="readOptical(opticalRetryCursor)">重新读取</el-button>
       <el-button v-if="state !== 'error' && next !== null" link @click="readOptical(next)">下一页</el-button>
     </div>
