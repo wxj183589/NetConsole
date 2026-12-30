@@ -50,6 +50,8 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 
 独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
 
+在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
+
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
 在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
