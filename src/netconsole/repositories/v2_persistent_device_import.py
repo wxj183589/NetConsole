@@ -11,6 +11,7 @@ from ipaddress import ip_address
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_ENGINEERING_REASON_DDL,
+    _installation_identity_role_filter,
     _management_address,
     _name,
     _require_empty_address_evidence_layers,
@@ -38,6 +39,7 @@ _WRITE_MODES = {"CREATE_ONLY", "UPDATE_ONLY", "UPSERT"}
 _CLEAR = "__CLEAR__"
 _ADDRESS_FIELDS = (("PRIMARY", "primary_address"), ("BACKUP", "backup_address"))
 _INSTALLATION_IDENTITY_CONFLICT = "相同名称、类型、组织及主地址已存在（包括退役）"
+_BACKUP_INSTALLATION_IDENTITY_CONFLICT = "相同名称、类型、组织及仅备用地址的设备身份冲突（包括退役）"
 
 
 class DeviceImportRejected(ValueError):
@@ -356,6 +358,51 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
     return plan, changes
 
 
+def _new_backup_installation_addresses(db, row):
+    preserved = row.get("_preserved_addresses", {})
+    if row["primary_address"] is not None or "PRIMARY" in preserved:
+        return set()
+
+    expected = row["_expected_addresses"]
+    removed_primary_id, _ = expected.get("PRIMARY", (None, None))
+    # A closed PRIMARY still reserves the registered installation identity.
+    if db.execute(
+        "SELECT 1 FROM management_addresses WHERE device_id=? AND role='PRIMARY' AND address_id IS NOT ? LIMIT 1",
+        (row["device_id"], removed_primary_id),
+    ).fetchone():
+        return set()
+
+    if "BACKUP" in preserved:
+        requested = {address for _, address in preserved["BACKUP"]}
+        previous = requested
+    else:
+        requested = {row["backup_address"]}
+        previous = {expected.get("BACKUP", (None, None))[1]}
+    if removed_primary_id is None and row["name"] == row["_expected_name"]:
+        return requested - previous
+    return requested
+
+
+def _backup_installation_conflicts(db, rows):
+    proposed = {}
+    conflicting_lines = set()
+    for row in rows:
+        line = row["line"]
+        for address in _new_backup_installation_addresses(db, row):
+            key = (row["name"], row["kind"], row["org_id"], address)
+            earlier = proposed.setdefault(key, line)
+            if earlier != line:
+                conflicting_lines.update((earlier, line))
+            if db.execute(
+                "SELECT 1 FROM devices d JOIN management_addresses a USING(device_id) "
+                "WHERE d.device_id<>? AND d.name=? AND d.kind=? AND d.org_id IS ? "
+                f"AND a.address=? AND a.role='BACKUP' AND {_installation_identity_role_filter('a')} LIMIT 1",
+                (row["device_id"], *key),
+            ).fetchone():
+                conflicting_lines.add(line)
+    return [{"line": line, "message": _BACKUP_INSTALLATION_IDENTITY_CONFLICT} for line in sorted(conflicting_lines)]
+
+
 def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
     org = _validate_destination(db, destination)
     header, source_rows, errors = _read_rows(text)
@@ -405,6 +452,7 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
             errors.append(error)
     if errors:
         return rows, errors, None, False
+    errors.extend(_backup_installation_conflicts(db, rows))
     final_primary = {}
     active = active_management_address_filter(db)
     for device_id, address in db.execute(
