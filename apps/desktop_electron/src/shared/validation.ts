@@ -122,9 +122,12 @@ const OPENABLE_ARTIFACT_SUFFIXES = [
 const DOWNLOAD_SEGMENT = String.raw`(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 const GROUND_ARCHIVE_ID = String.raw`[A-Za-z0-9][A-Za-z0-9_-]{0,159}`
 export const v2LocalMeshReportDownloadPath = /^\/api\/v2\/integer\/local-mesh-log\/inspect\/reports\/[a-f0-9]{32}$/
+export const v2LocalMeshRawDownloadPath = /^\/api\/v2\/integer\/local-mesh-log\/inspect\/history\/([1-9][0-9]{0,18})\/raw$/
+const localMeshRawQuery = new Set(['site_id', 'requested_launch_id', 'session_id', 'origin_launch_id', 'raw_sha256'])
 export const v2VehicleQualityExportPath = /^\/api\/v2\/integer\/vehicle-quality\/exports\/([1-9][0-9]{0,18})\/artifacts\/\1$/
 const DOWNLOAD_ENDPOINTS = [
   { pattern: v2LocalMeshReportDownloadPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: v2LocalMeshRawDownloadPath, query: localMeshRawQuery, required: localMeshRawQuery },
   { pattern: v2VehicleQualityExportPath, query: new Set(['site_id', 'requested_launch_id']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: new RegExp('^/api/v2/integer/catalog/devices/batch-create/template$'), query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/file-management\/workspace\/files\/[a-f0-9]{32}$/, query: new Set<string>(), required: new Set<string>() },
@@ -833,6 +836,7 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   })
   const apiPath = validateBackendApiPath(record.apiPath)
   const isLocalMeshReport = v2LocalMeshReportDownloadPath.test(apiPath)
+  const isLocalMeshRaw = v2LocalMeshRawDownloadPath.test(apiPath)
   const query = record.query === undefined ? undefined : validateQuery(record.query)
   const expectedSizeBytes = record.expectedSizeBytes === undefined
     ? undefined
@@ -879,6 +883,11 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   if (isLocalMeshReport && (expectedSizeBytes === undefined || expectedSizeBytes < 1 || expectedSizeBytes > 100 * 1024 * 1024)) {
     throw new TypeError('V2 local MESH analysis report size is invalid')
+  }
+  if (isLocalMeshRaw && (record.destinationPath !== undefined || expectedSizeBytes === undefined
+    || expectedSizeBytes < 1 || expectedSizeBytes > 100 * 1024 * 1024 || expectedSha256 !== query?.raw_sha256
+    || (artifactSuffix !== '.log' && artifactSuffix !== '.gz'))) {
+    throw new TypeError('V2 local MESH original log requires exact integrity metadata and an independent Save As')
   }
   return {
     apiPath,
@@ -1342,6 +1351,13 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   if (v2LocalMeshReportDownloadPath.test(apiPath)) {
     if (!/^[1-9][0-9]{0,18}$/.test(query.site_id) || BigInt(query.site_id) > 9223372036854775807n
       || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)) throw new TypeError('invalid local MESH report scope')
+  }
+  const localMeshRaw = v2LocalMeshRawDownloadPath.exec(apiPath)
+  if (localMeshRaw) {
+    if (![localMeshRaw[1], query.site_id, query.session_id].every(id =>
+      /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n)
+      || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{32}$/.test(query.origin_launch_id)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256)) throw new TypeError('invalid local MESH raw history scope')
   }
   if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') {
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})

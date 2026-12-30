@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -19,14 +20,21 @@ afterEach(async () => {
 })
 
 describe('backend download manager', () => {
-  it.each(['json', 'zip'])('saves an exact local MESH %s report through the persistent product action', async (format) => {
+  it.each([
+    { format: 'json', mime: 'application/json', raw: false },
+    { format: 'zip', mime: 'application/zip', raw: false },
+    { format: 'log', mime: 'application/octet-stream', raw: true },
+    { format: 'gz', mime: 'application/gzip', raw: true },
+  ])('saves an exact local MESH $format file through the persistent product action', async ({ format, mime, raw }) => {
     const scope = { siteId: '19', launchId: 'a'.repeat(32) }
-    const payload = Buffer.from('synthetic report')
+    const text = Buffer.from('synthetic MESH evidence')
+    const payload = format === 'gz' ? gzipSync(text) : text
     const digest = createHash('sha256').update(payload).digest('hex')
     const request = {
-      apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + 'b'.repeat(32),
-      query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
-      suggestedName: 'mesh-analysis.' + format,
+      apiPath: '/api/v2/integer/local-mesh-log/inspect/' + (raw ? 'history/9007199254740999/raw' : 'reports/' + 'b'.repeat(32)),
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId,
+        ...(raw ? { session_id: '2', origin_launch_id: 'b'.repeat(32), raw_sha256: digest } : {}) },
+      suggestedName: 'mesh-evidence.' + format,
       expectedSizeBytes: payload.length, expectedSha256: digest,
     }
     const scopedRequest = validatePersistentArtifactRequest(request, scope)
@@ -34,7 +42,15 @@ describe('backend download manager', () => {
       { ...request.query, extra: 'value' }]) {
       expect(() => validatePersistentArtifactRequest({ ...request, query }, scope)).toThrow()
     }
-    expect(() => validatePersistentArtifactRequest({ ...request, destinationPath: 'C:/unauthorized.zip' }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, destinationPath: `C:/unauthorized.${format}` }, scope)).toThrow()
+    if (raw) {
+      for (const invalid of [
+        { expectedSha256: '0'.repeat(64) },
+        { query: { ...request.query, session_id: '02' } },
+        { query: { ...request.query, origin_launch_id: 'unverified' } },
+        { apiPath: request.apiPath.replace('9007199254740999', '9223372036854775808') },
+      ]) expect(() => validatePersistentArtifactRequest({ ...request, ...invalid }, scope)).toThrow()
+    }
     const directory = await tempDirectory()
     let target = resolve(directory, request.suggestedName)
     let wrongFormat = false
@@ -48,7 +64,7 @@ describe('backend download manager', () => {
       expect(url.pathname).toBe(request.apiPath)
       expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
       res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': payload.length,
-        'Content-Type': wrongFormat ? 'application/octet-stream' : 'application/' + format,
+        'Content-Type': wrongFormat ? 'application/pdf' : mime,
         'X-Content-SHA256': digest })
       res.end(wrongBytes ? Buffer.alloc(payload.length) : payload)
     })

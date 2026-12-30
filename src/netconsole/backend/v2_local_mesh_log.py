@@ -366,18 +366,19 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
         response.headers.update(_HEADERS)
         return {"site_id": site_id, "launch_id": launch_id, **result}
 
-    def download_persisted(report_id: str):
+    def download_persisted(read_evidence, *, unavailable, unverified):
         acquire()
         with ExitStack() as cleanup:
             cleanup.callback(active.release)
             payload = cleanup.enter_context(SpooledTemporaryFile(max_size=_INPUT_SPOOL_MEMORY_BYTES,
                                                                   prefix="netconsole-mesh-download-"))
             try:
-                result = history.get(report_id=report_id, check_active=require_open, copy_to=payload)
+                result = read_evidence(payload)
             except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
-                raise HTTPException(503, "MESH report could not be verified", headers=_HEADERS) from None
+                raise HTTPException(503, unverified, headers=_HEADERS) from None
             if result is None:
-                raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+                raise HTTPException(404, unavailable, headers=_HEADERS)
+            mime, size, digest = result
             payload.seek(0)
 
             def chunks():
@@ -388,9 +389,26 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
                     yield chunk
 
             stream_cleanup = cleanup.pop_all()
-            return _ReportDownload(chunks(), release=stream_cleanup.close, media_type="application/" + result["report_format"],
-                                   headers={**_HEADERS, "Content-Length": str(result["report_size"]),
-                                            "X-Content-SHA256": result["report_sha256"]})
+            return _ReportDownload(chunks(), release=stream_cleanup.close, media_type=mime,
+                                   headers={**_HEADERS, "Content-Length": str(size), "X-Content-SHA256": digest})
+
+    @app.get(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/raw")
+    def download_history_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
+                             session_id: str, origin_launch_id: str, raw_sha256: str):
+        require_history_scope(request, site_id, requested_launch_id, ("session_id", "origin_launch_id", "raw_sha256"))
+        if (any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > SQLITE_MAX_ID
+                for value in (task_id, session_id)) or re.fullmatch(r"[a-f0-9]{32}", origin_launch_id) is None
+                or _SHA256.fullmatch(raw_sha256) is None):
+            raise HTTPException(400, "invalid MESH raw history identity", headers=_HEADERS)
+        if history is None:
+            raise HTTPException(404, "MESH original log is unavailable", headers=_HEADERS)
+
+        def read(payload):
+            return history.read_raw(task_id=int(task_id), session_id=int(session_id), origin_launch_id=origin_launch_id,
+                                    raw_sha256=raw_sha256, check_active=require_open, copy_to=payload)
+
+        return download_persisted(read, unavailable="MESH original log is unavailable",
+                                  unverified="MESH original log could not be verified")
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
@@ -408,7 +426,14 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
             clear_reports()
             raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
         if history is not None:
-            return download_persisted(report_id)
+            def read(payload):
+                result = history.get(report_id=report_id, check_active=require_open, copy_to=payload)
+                if result is None:
+                    return None
+                return "application/" + result["report_format"], result["report_size"], result["report_sha256"]
+
+            return download_persisted(read, unavailable="MESH report is unavailable",
+                                      unverified="MESH report could not be verified")
         with report_lock:
             if stopping.is_set():
                 raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)

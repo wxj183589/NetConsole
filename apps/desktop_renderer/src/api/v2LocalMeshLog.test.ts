@@ -13,7 +13,7 @@ it('binds history paging and replay to the current launch and exact integer Task
   const scope = { siteId: '41', launchId: 'a'.repeat(32) }
   const signal = new AbortController().signal
   const item: LocalMeshHistoryItem = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
-    origin_launch_id: 'd'.repeat(32), raw_size: 4, raw_sha256: 'e'.repeat(64),
+    origin_launch_id: 'd'.repeat(32), input_format: 'text', raw_size: 4, raw_sha256: 'e'.repeat(64),
     state: 'COMPLETED', report_id: 'f'.repeat(32) }
   const page = { site_id: '41', launch_id: scope.launchId, available: true, items: [item], next_before_task: item.task_id }
   mocks.apiRequest.mockResolvedValueOnce(page)
@@ -21,6 +21,8 @@ it('binds history paging and replay to the current launch and exact integer Task
   expect(new URL(mocks.apiRequest.mock.calls[0][0], 'http://localhost').searchParams.get('before_task'))
     .toBe('9007199254741000')
   mocks.apiRequest.mockResolvedValueOnce({ ...page, launch_id: 'b'.repeat(32) })
+  await expect(localMeshHistory(scope, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+  mocks.apiRequest.mockResolvedValueOnce({ ...page, items: [{ ...item, input_format: 'zip' }] })
   await expect(localMeshHistory(scope, signal)).rejects.toThrow('返回的文件范围或摘要无效')
   const report = { site_id: scope.siteId, launch_id: scope.launchId, task_id: item.task_id, session_id: item.session_id,
     origin_launch_id: item.origin_launch_id, report_id: item.report_id, report_sha256: '1'.repeat(64), report_format: 'json',

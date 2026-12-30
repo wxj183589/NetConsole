@@ -160,6 +160,7 @@ export interface LocalMeshHistoryItem {
   session_id: string
   origin_launch_id: string
   source_name: string
+  input_format: 'text' | 'gzip'
   raw_size: number
   raw_sha256: string
   report_id: string | null
@@ -187,6 +188,7 @@ export async function localMeshHistory(scope: MeshScope, signal: AbortSignal, be
     || !Array.isArray(result.items) || result.items.length > 20
     || result.items.some(item => !item || !validTask(item.task_id) || !validTask(item.session_id)
       || !reportId.test(item.origin_launch_id) || !sha256.test(item.raw_sha256) || typeof item.source_name !== 'string'
+      || (item.input_format !== 'text' && item.input_format !== 'gzip')
       || !Number.isSafeInteger(item.raw_size) || item.raw_size < 1 || item.raw_size > MAX_LOCAL_MESH_BYTES
       || !['STAGING_RAW', 'RAW_READY', 'COMPLETED', 'RAW_ONLY', 'CANCELLED', 'UNCONFIRMED'].includes(item.state)
       || !(item.state === 'COMPLETED' ? item.report_id && reportId.test(item.report_id) : item.report_id === null))
