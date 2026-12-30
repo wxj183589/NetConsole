@@ -28,7 +28,7 @@ def _owner(runtime, operation):
     )
 
 
-def _write_closed_launch_fixture(runtime, launch_id):
+def _write_closed_launch_fixture(runtime, launch_id, *, successor=None):
     receipt = runtime._receipt
     issued = int(time()) - 10
     record = {
@@ -43,7 +43,13 @@ def _write_closed_launch_fixture(runtime, launch_id):
     (control / f"{prefix}-retired.json").write_bytes(native_launch._canonical(record))
     (control / f"{prefix}-consumed.proof").write_bytes(consumed)
     closed = control / f"{prefix}-closed.proof"
-    closed.write_bytes(native_launch._closed_bytes(receipt, launch_id, record, consumed))
+    proof = (
+        native_launch._closed_bytes(receipt, launch_id, record, consumed)
+        if successor is None else native_launch._catalog_successor_closed_bytes(
+            receipt, launch_id, record, consumed, successor, runtime_successor=True,
+        )
+    )
+    closed.write_bytes(proof)
     return closed
 
 

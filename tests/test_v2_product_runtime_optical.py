@@ -1,8 +1,10 @@
 """Runtime FIT-AP ordinary parent selection, real SQLite/Raw; native handles emulated."""
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -11,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import IntegerPersistentBootstrapPin, _marker_bytes
 from netconsole.backend import v2_product_fit_ap_optical_approval as fixed
 from netconsole.backend import v2_product_runtime_admission as admission_module
 from netconsole.backend import v2_product_local_source as profile
@@ -18,13 +21,14 @@ from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSe
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
+from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.backend.v2_product_runtime_optical import (
     ProductRuntimeOpticalCoordinator, _require_parent_child_admission_metadata,
     _resolve_parent_optical_frozen_target,
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
@@ -88,6 +92,38 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
         TrustedCatalogReceiptLocation(control_dir, enrollment.approved_root_volume_id, identity(control_dir).hex()),
         site.site_id,
     )
+
+    parse_receipt = controls._parse
+
+    def publish_static_fixture():
+        """Update the emulated enrollment after an isolated Static fixture edit."""
+        nonlocal receipt
+        digest = sha256(site._export_complete_static_snapshot()).hexdigest()
+        pin = IntegerPersistentBootstrapPin(receipt.root_volume_id, receipt.root_file_id, site.site_id, digest)
+        marker = _marker_bytes(pin, state="READY")
+        (receipt.root / ".netconsole-v2-persistent").write_bytes(marker)
+        receipt = replace(receipt, static_snapshot_sha256=digest, ready_marker_sha256=sha256(marker).hexdigest())
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+        (control_dir / controls._RECEIPT).write_bytes(canonical({
+            "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "state": "READY",
+            "site_id": encode_id(receipt.site_id), "site_schema": receipt.site_schema, "root": str(receipt.root),
+            "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
+            "static_snapshot_sha256": digest, "ready_marker_sha256": receipt.ready_marker_sha256,
+        }))
+        def parse_fixture_receipt(raw, location, expected_site_id, expected_site_schema, **kwargs):
+            value = json.loads(raw)
+            assert raw == canonical(value) and value["root"] == str(receipt.root)
+            # The production parser excludes the isolated DATA directory beneath _runs.
+            value["root"] = str(Path(receipt.root.anchor) / "synthetic-data-root")
+            parsed = parse_receipt(canonical(value), location, expected_site_id, expected_site_schema, **kwargs)
+            return replace(parsed, root=receipt.root)
+
+        monkeypatch.setattr(controls, "_parse", parse_fixture_receipt)
+        return receipt
+
     class Driver:
         def open_checked(self, path, stack, **options):
             if not path.exists():
@@ -127,7 +163,8 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
 
     @contextmanager
     def reserve(reservation, *, approved_static_file_id, **_kw):
-        assert reservation.enrollment == enrollment and approved_static_file_id == identity(site.directory / "static.sqlite3").hex()
+        assert reservation.enrollment == enrollment_for_receipt(receipt)
+        assert approved_static_file_id == identity(site.directory / "static.sqlite3").hex()
         broker = reservation.runtime_guard
         with broker.hold(reservation) if broker else nullcontext():
             view = _ReadOnlySite(site.directory, site.site_id, Event(),_transaction_gate=broker.transaction_gate if broker else None)
@@ -235,7 +272,8 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     yield SimpleNamespace(site=site, runtime=runtime, coordinator=coordinator, calls=calls,
         payload=payload, host=host, private=private, launch=launch, ap=old.request.fit_ap_id,
         backup=backup, other_address=other_address, output=output, profile_path=profile_path,
-        relay_routes=relay_routes, optical_selection=optical_selection, ac=old.request.ac_id, other_ac=other_ac)
+        relay_routes=relay_routes, optical_selection=optical_selection, ac=old.request.ac_id, other_ac=other_ac,
+        publish_static_fixture=publish_static_fixture)
 
 
 @pytest.fixture
