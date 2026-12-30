@@ -10,6 +10,7 @@ import { getRuntimeConfig } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, type V2MeshPreviewCheckpoint } from '../../../../desktop_electron/src/shared/bridge'
 
+const props = defineProps<{ historyOnly?: boolean }>()
 const file = shallowRef<File>()
 const expected = ref('')
 const result = shallowRef<LocalMeshInspection>()
@@ -70,8 +71,9 @@ function restoreLocalCheckpoint(siteId: string): V2MeshPreviewCheckpoint | undef
 function readScope() {
   const runtime = getRuntimeConfig()
   const binding = runtime.integerPersistentReadOnly
+  const site = activeSiteContext.value
   return runtime.hostType === 'electron' && binding && siteContextState.value === 'ready'
-    && activeSiteContext.value?.siteId === binding.siteId ? binding : undefined
+    && site?.siteId === binding.siteId && (!props.historyOnly || site.revision === binding.launchId) ? binding : undefined
 }
 
 function cancelRead() {
@@ -192,8 +194,8 @@ async function readHistory(selection?: LocalMeshHistoryItem | string) {
   busy.value = true
   error.value = ''
   try {
+    if (props.historyOnly || (selection && typeof selection !== 'string')) analysis.value = undefined
     if (selection && typeof selection !== 'string') {
-      analysis.value = undefined
       const value = await replayLocalMeshHistory(binding, selection, own.signal)
       if (current()) analysis.value = value
     } else {
@@ -278,6 +280,10 @@ function eventLabel(eventType: string): string {
 watch(scope, async (binding, _previous, onCleanup) => {
   resetInspection()
   historyPage.value = undefined
+  if (props.historyOnly) {
+    if (binding) void readHistory()
+    return
+  }
   file.value = undefined
   expected.value = ''
   checkpoint.value = binding ? restoreLocalCheckpoint(binding.siteId) : undefined
@@ -301,8 +307,8 @@ onBeforeUnmount(resetInspection)
 
 <template>
   <section class="local-mesh-log">
-    <h1>{{ t('mesh_local.title', 'MR 原始 MESH 日志预览') }}</h1>
-    <form @submit.prevent="inspect()">
+    <h1 v-if="!historyOnly">{{ t('mesh_local.title', 'MR 原始 MESH 日志预览') }}</h1>
+    <form v-if="!historyOnly" @submit.prevent="inspect()">
       <label>
         {{ t('mesh_local.choose', '选择日志') }}
         <input type="file" accept=".log,.txt,.gz" :disabled="!scope" @change="selectFile">
@@ -319,11 +325,11 @@ onBeforeUnmount(resetInspection)
         <button v-if="busy" type="button" @click="cancelRead">{{ t('mesh_local.cancel', '取消读取') }}</button>
       </div>
     </form>
-    <p v-if="busy" role="status">{{ t('mesh_local.reading', '正在读取日志并计算摘要…') }}</p>
+    <p v-if="busy" role="status">{{ historyOnly ? '正在读取 MESH 分析任务…' : t('mesh_local.reading', '正在读取日志并计算摘要…') }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div class="actions">
-      <button type="button" data-testid="mesh-full-analysis-button" :disabled="busy || !file || !scope" @click="analyze">完整分析</button>
-      <button type="button" data-testid="mesh-analysis-history" :disabled="busy || saving || !scope" @click="readHistory()">分析历史</button>
+      <button v-if="!historyOnly" type="button" data-testid="mesh-full-analysis-button" :disabled="busy || !file || !scope" @click="analyze">完整分析</button>
+      <button type="button" data-testid="mesh-analysis-history" :disabled="busy || saving || !scope" @click="readHistory()">{{ historyOnly ? '刷新分析任务' : '分析历史' }}</button>
     </div>
     <section v-if="analysis" aria-label="完整 MESH 分析" data-testid="mesh-full-analysis">
       <h2>完整分析</h2>
@@ -336,11 +342,11 @@ onBeforeUnmount(resetInspection)
     <section v-if="historyPage" aria-label="MESH 分析历史">
       <p v-if="!historyPage.available">当前局点的持久分析历史不可用。</p>
       <p v-else-if="!historyPage.items.length">当前局点尚无分析历史。</p>
-      <table v-else>
-        <thead><tr><th>原始日志</th><th>任务</th><th>状态</th><th>操作</th></tr></thead>
+      <div v-else class="mesh-table"><table>
+        <thead><tr><th>原始日志</th><th>任务</th><th>会话</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="item in historyPage.items" :key="item.task_id">
-            <td>{{ item.source_name }}</td><td>{{ item.task_id }}</td><td>{{ historyStatus(item) }}</td>
+            <td>{{ item.source_name }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ historyStatus(item) }}</td>
             <td>
               <button v-if="item.state === 'COMPLETED'" type="button" :disabled="busy || saving"
                 @click="readHistory(item)">回放分析</button>
@@ -349,7 +355,7 @@ onBeforeUnmount(resetInspection)
             </td>
           </tr>
         </tbody>
-      </table>
+      </table></div>
       <button v-if="historyPage.next_before_task" type="button" :disabled="busy || saving"
         @click="readHistory(historyPage.next_before_task)">更早记录</button>
     </section>

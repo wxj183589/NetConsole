@@ -31,6 +31,7 @@ import { useConfirm } from '../../components/feedback/useConfirm'
 
 const DeviceTaskCreateDialog = defineAsyncComponent(() => import('./DeviceTaskCreateDialog.vue'))
 const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskResultDialog.vue'))
+const V2LocalMeshLogView = defineAsyncComponent(() => import('../rail-transit/V2LocalMeshLogView.vue'))
 
 const route = useRoute()
 const props = defineProps<{ initialKind?: DeviceTaskKind }>()
@@ -104,6 +105,7 @@ const v2PriorTracksideParent = ref<OpticalParentStatus['parent_task_id']>(null)
 const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
 const v2HistoryCopyReadonly = ref(true)
+const v2LocalMeshHistoryOpen = ref(false)
 const v2ResourceLabel = computed(() => ({
   NORMAL: '资源正常', DEFER_ANALYSIS: '资源偏紧，优先采集落地',
   STOP_CAPTURE: '资源不足或未确认，暂停新增采集',
@@ -911,6 +913,12 @@ function residentProgressLabel(task: TaskItem): string {
           </template>
           <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
             :key="String(v2Scope.siteId)+':'+v2Scope.launchId+':'+v2HistoryCopyReadonly+':'+v2PriorLaunchCloseProofMissing" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="v2HistoryCopyReadonly" :closed-raw-replay="v2PriorLaunchCloseProofMissing" />
+          <section v-if="!v2HistoryCopyReadonly && v2ScopeMatches() && isFeatureEnabled('module.mesh_analysis')"
+            aria-label="离线 MESH 分析任务">
+            <el-button data-testid="v2-local-mesh-tasks" :aria-expanded="v2LocalMeshHistoryOpen"
+              @click="v2LocalMeshHistoryOpen = !v2LocalMeshHistoryOpen">离线 MESH 分析任务</el-button>
+            <V2LocalMeshLogView v-if="v2LocalMeshHistoryOpen" history-only />
+          </section>
         </div>
       </div>
     </template>
