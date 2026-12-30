@@ -108,8 +108,7 @@ def _hold_retired_launch(runtime, launch_id):
     with _protected_profile(location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("ordinary AC Mesh-Link CONTROL identity changed")
-        # The managed startup admits at most one verified abruptly exited writer.
-        abrupt_writer_exit = getattr(runtime, "recovered_writer_launch_id", None) == launch_id
+        abrupt_writer_exit = runtime.is_recovered_writer(launch_id)
         if not abrupt_writer_exit:
             require_retired_launch_closed(
                 runtime._selection, runtime._receipt, control, held, launch_id=launch_id,

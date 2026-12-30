@@ -55,7 +55,8 @@ class ProductRuntimeAdmission:
     """Created only after the actual protected parent launch was consumed."""
 
     def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
-                 verified_primary_anchor=None, recovered_writer_launch_id: str | None = None):
+                 verified_primary_anchor=None, recovered_writer_launch_id: str | None = None,
+                 intermediate_writer_launch_ids: tuple[str, ...] = ()):
         if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
                 or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
                 or not _hex(launch_id, 32)):
@@ -65,8 +66,18 @@ class ProductRuntimeAdmission:
             or recovered_writer_launch_id in {"0" * 32, launch_id}
         ):
             raise PermissionError("abrupt writer differs from exact selected-site predecessor")
+        if type(intermediate_writer_launch_ids) is not tuple or (
+            intermediate_writer_launch_ids and (
+                not selection.additive or recovered_writer_launch_id is None
+                or any(not _hex(prior, 32) or prior in {"0" * 32, launch_id, recovered_writer_launch_id}
+                       for prior in intermediate_writer_launch_ids)
+                or len(set(intermediate_writer_launch_ids)) != len(intermediate_writer_launch_ids)
+            )
+        ):
+            raise PermissionError("abrupt intermediate writers differ from exact selected-site handoff")
         self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
         self._recovered_writer_launch_id = recovered_writer_launch_id
+        self._intermediate_writer_launch_ids = frozenset(intermediate_writer_launch_ids)
         from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
         self.enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
         self._check_receipt()
@@ -236,6 +247,10 @@ class ProductRuntimeAdmission:
     def recovered_writer_launch_id(self) -> str | None:
         """Exact prior writer evidenced by the current fixed Product startup."""
         return self._recovered_writer_launch_id
+
+    def is_recovered_writer(self, launch_id: str) -> bool:
+        """Whether this startup proved the selected site's specific writer exited."""
+        return launch_id == self.recovered_writer_launch_id or launch_id in self._intermediate_writer_launch_ids
 
     @property
     def live_static_enrollment(self):
