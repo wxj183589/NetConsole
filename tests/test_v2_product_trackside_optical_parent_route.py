@@ -1005,6 +1005,82 @@ def test_route_rejects_changed_idempotency_scope_and_invalid_role(route_runtime,
     assert client.post(f"{base}?{scope}", headers={"Idempotency-Key": "223456789abc123456789abc12345678"}, json={**primary, "role": "BOTH"}).status_code == 422
 
 
+@pytest.mark.parametrize("damaged_binding", [None, "session", "target"])
+def test_start_rejects_only_targets_with_an_admitted_prior_owner(route_runtime, monkeypatch, damaged_binding):
+    from sqlite3 import connect
+
+    from netconsole.repositories.v2_parent_child_journal import (
+        admit_parent_child_attempt, read_parent_children, read_parent_journal,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history_task, read_collection_task,
+    )
+
+    site, runtime = route_runtime
+    primary = "PRIMARY"
+    for label, address in (("affected", 42), ("independent", 45)):
+        ac = site.register_device(f"{label} AC", kind="ac")
+        site.register_management_address(ac, primary, f"192.0.2.{address}")
+        ap = site.register_device(f"{label} AP", kind="fit_ap")
+        site.enroll_fit_ap(ap, ac)
+        site.register_management_address(ap, primary, f"192.0.2.{address + 1}")
+        if label == "affected":
+            site.register_management_address(ac, "BACKUP", "192.0.2.61")
+            site.register_management_address(ap, "BACKUP", "192.0.2.62")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    path = "/api/v2/integer/catalog/fit-ap-optical/parent/start"
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+
+    def start(client, scope, label, key, role=primary):
+        return client.post(path, params=scope, headers={"Idempotency-Key": key * 32},
+                           json={"role": role, "ap_name": f"{label} AP"})
+
+    with closing(_client(site, runtime, monkeypatch)) as original:
+        initial = start(original, scope, "affected", "a")
+        assert initial.status_code == 202, initial.text
+        parent_id = int(initial.json()["parent_task_id"])
+        child, = [row for row in read_parent_children(view, parent_id) if row.identity.child_kind == "AC_RESOURCES"]
+        owner = admit_parent_child_attempt(
+            view, parent_id, child.child_ref, expected_revision=0, source_id=1, generation_id=1,
+        ).admission
+        # This launch still owns the admitted parent, so its existing admission policy applies.
+        assert start(original, scope, "affected", "b").status_code == 202
+
+    tasks_path = site.directory / "tasks.sqlite3"
+    if damaged_binding == "session":
+        with closing(connect(tasks_path)) as db, db:
+            assert db.execute("UPDATE parent_child_attempts SET owner_session_id=? WHERE owner_task_id=?",
+                              (owner.session_id + 1000, owner.task_id)).rowcount == 1
+    if damaged_binding == "target":
+        with closing(connect(tasks_path)) as db, db:
+            assert db.execute("UPDATE parent_child_journals SET target_id=? WHERE parent_task_id=? AND child_ref=?",
+                              (owner.device_id + 1000, parent_id, child.child_ref)).rowcount == 1
+    parent_before = read_parent_journal(view, parent_id)
+    task_before = read_collection_task(view, owner.task_id)
+    before = tasks_path.read_bytes()
+    second_scope = scope | {"requested_launch_id": "b" * 32}
+    with closing(_client(site, runtime, monkeypatch, launch_id="b" * 32)) as next_launch:
+        replay = start(next_launch, second_scope, "affected", "a")
+        assert replay.status_code == (409 if damaged_binding else 202), replay.text
+        if not damaged_binding:
+            assert int(replay.json()["parent_task_id"]) == parent_id
+        refused = start(next_launch, second_scope, "affected", "c")
+        assert refused.status_code == 409 and refused.headers["Cache-Control"] == "no-store", refused.text
+        detail = refused.json()["detail"]
+        assert detail["code"] == "TRACKSIDE_TARGET_DRAIN_UNCONFIRMED"
+        assert {key: int(value) for key, value in detail["details"].items()} == {
+            "parent_task_id": parent_id, "task_id": owner.task_id, "session_id": owner.session_id,
+        }
+        assert tasks_path.read_bytes() == before
+        disjoint = start(next_launch, second_scope, "independent", "d")
+        assert disjoint.status_code == 202 and int(disjoint.json()["parent_task_id"]) != parent_id, disjoint.text
+        backup = start(next_launch, second_scope, "affected", "e", role="BACKUP")
+        assert backup.status_code == 202 and int(backup.json()["parent_task_id"]) != parent_id, backup.text
+        assert read_parent_journal(view, parent_id) == parent_before
+        assert read_collection_task(view, owner.task_id) == task_before
+        assert read_collection_history_task(view, owner.task_id) is None
+
+
 def test_start_matches_case_insensitive_ap_name_preview_and_exact_descendant_scope(route_runtime, monkeypatch):
     site, runtime = route_runtime
     organization_id = site.register_organization("Station", "station")

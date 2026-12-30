@@ -70,6 +70,16 @@ class ParentJournalConflict(RuntimeError):
     """The persisted parent or ownerless child changed before the write."""
 
 
+class TracksideTargetDrainConflict(ParentJournalConflict):
+    """An earlier Trackside parent still has an admitted owner for a requested target."""
+
+    def __init__(self, parent_task_id: int, task_id: int, session_id: int):
+        super().__init__("prior Trackside target drain is unconfirmed")
+        self.parent_task_id = parent_task_id
+        self.task_id = task_id
+        self.session_id = session_id
+
+
 @dataclass(frozen=True, slots=True)
 class ResidentOpticalRound:
     cycle_id: str
@@ -391,6 +401,44 @@ def resident_optical_round_launch(site: _ReadOnlySite, parent_task_id: int) -> s
         return None if row is None else row[0]
 
 
+def _require_prior_trackside_targets_drained(db, site_id, identities, current_parent_ids):
+    targets = {
+        (item["child_kind"], _owner_operation(item["child_kind"]),
+         item["target_id"], item["address_id"], item["address_role"])
+        for item in identities
+    }
+    # A damaged journal may disagree with the admitted target or Session.
+    # Match either exact target and use the Tasks admission for the response.
+    conflict = db.execute(
+        """WITH requested AS (
+               SELECT json_extract(value,'$[0]') AS kind, json_extract(value,'$[1]') AS operation,
+                      json_extract(value,'$[2]') AS device_id, json_extract(value,'$[3]') AS address_id,
+                      json_extract(value,'$[4]') AS role
+                 FROM json_each(?)
+           )
+           SELECT p.parent_task_id, a.owner_task_id, COALESCE(ca.session_id,a.owner_session_id)
+             FROM parent_task_journals p JOIN parent_child_attempts a USING(parent_task_id)
+             LEFT JOIN parent_child_journals c USING(parent_task_id,child_ref)
+             LEFT JOIN collection_admissions ca ON ca.task_id=a.owner_task_id
+             LEFT JOIN tasks t ON t.task_id=a.owner_task_id
+            WHERE p.site_id=? AND p.operation='FIT_AP_OPTICAL_PARENT'
+              AND p.aggregate_state IN ('PENDING','RUNNING')
+              AND p.parent_task_id NOT IN (SELECT value FROM json_each(?))
+              AND (a.state IN ('RUNNING','DRAIN_UNCONFIRMED')
+                   OR (c.latest_attempt=a.attempt_number AND c.state IN ('RUNNING','DRAIN_UNCONFIRMED'))
+                   OR t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING','DRAIN_UNCONFIRMED'))
+              AND EXISTS (
+                  SELECT 1 FROM requested r
+                   WHERE (r.kind,r.device_id,r.address_id,r.role)=(c.child_kind,c.target_id,c.address_id,c.address_role)
+                      OR (r.operation,r.device_id,r.address_id,r.role)=(ca.operation,ca.device_id,ca.address_id,ca.role)
+              )
+            ORDER BY p.parent_task_id, a.owner_task_id LIMIT 1""",
+        (_canonical(sorted(targets)), site_id, _canonical(current_parent_ids)),
+    ).fetchone()
+    if conflict is not None:
+        raise TracksideTargetDrainConflict(*conflict)
+
+
 def create_parent_journal(
     site: _ReadOnlySite,
     *,
@@ -400,6 +448,7 @@ def create_parent_journal(
     children: Sequence[ParentChildIdentity],
     created_at_ns: int | None = None,
     resident_round: ResidentOpticalRound | None = None,
+    current_trackside_parent_ids: tuple[int, ...] = (),
 ) -> ParentJournal:
     """Atomically persist the parent, expected children and any resident round binding."""
     scope_json, scope_id, static_revision, role, scope_site = _scope_values(scope)
@@ -447,6 +496,8 @@ def create_parent_journal(
                     or _latest_resident_optical_round(db, resident_round.cycle_id) != (resident_round, result.parent_task_id)):
                 raise PermissionError("resident optical parent binding changed")
             return result
+        if operation == "FIT_AP_OPTICAL_PARENT" and resident_round is None:
+            _require_prior_trackside_targets_drained(db, scope_site, identities, current_trackside_parent_ids)
         if resident_round is not None:
             if not _resident_optical_round_schema(db) or _resident_optical_cycle(db, resident_round.cycle_id) != (
                 resident_round.launch_id, resident_round.activation_sha256, resident_round.source_id,
