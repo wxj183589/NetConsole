@@ -24,11 +24,14 @@ from test_v2_persistent_collector_lease import enrolled  # noqa: F401
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
 
 
-@pytest.mark.parametrize("case", ("never-admitted", "known-orphan", "orphan-control", "changed-admission"))
-def test_retired_quick_ping_empty_selection_requires_absence_of_admission_evidence(monkeypatch, tmp_path, enrolled, case):
+@pytest.mark.parametrize(
+    "case", ("never-admitted", "known-orphan", "orphan-control", "changed-admission", "changed-control-admission"),
+)
+def test_retired_quick_ping_empty_selection_requires_absence_of_admission_evidence(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
     owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     owned.register_local_source(11, 22)
     admitted_from_ns = time_ns()
+    missing_runtime_origin = case in {"orphan-control", "changed-control-admission"}
     if case != "never-admitted":
         monkeypatch.setattr("netconsole.backend.electron_integer_quick_ping.runtime_mode", lambda: RuntimeMode.DESKTOP)
         monkeypatch.setattr("netconsole.application.rail_transit.v2_persistent_quick_ping_native.runtime_mode",
@@ -38,11 +41,11 @@ def test_retired_quick_ping_empty_selection_requires_absence_of_admission_eviden
             monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
         owned.prepare_quick_ping(11, 22)
         with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
-            if case == "changed-admission":
+            if case in {"changed-admission", "changed-control-admission"}:
                 db.execute("UPDATE collection_admissions SET address_id=address_id+1")
             else:
                 db.execute("DELETE FROM collection_admissions")
-            if case == "orphan-control":
+            if missing_runtime_origin:
                 db.execute("DELETE FROM quick_ping_runtime_origins")
     successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
     successor._recovered_writer_launch_id = owned.launch_id
@@ -61,7 +64,7 @@ def test_retired_quick_ping_empty_selection_requires_absence_of_admission_eviden
                 verify()
             verify(allow_unadmitted=True)
         else:
-            expected = "CONTROL origin" if case == "orphan-control" else "Quick Ping origin"
+            expected = "CONTROL origin" if missing_runtime_origin else "Quick Ping origin"
             with pytest.raises(PermissionError, match=f"{expected} lacks its original collection admission"):
                 verify(allow_unadmitted=True)
 
