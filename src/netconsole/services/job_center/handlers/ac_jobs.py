@@ -25,6 +25,10 @@ from netconsole.services.ac.ac_optical_service import AcOpticalRefreshCancelled,
 from netconsole.services.ac.ac_resource_service import AcResourceRefreshCancelled
 from netconsole.services.ac.ac_resource_service import AcResourceService
 from netconsole.services.ac.ac_service import AcService
+from netconsole.services.ac.ac_overview_service import (
+    build_ac_overview,
+    save_ac_overview_history_snapshot,
+)
 from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.handlers.common import legacy_handler
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
@@ -48,7 +52,6 @@ def _string_list(value: object, fallback: object = None) -> list[str]:
 
 
 omnipeek_name_table_preview = legacy_handler(legacy_tasks._omnipeek_name_table_preview)
-ac_overview_history_snapshot = legacy_handler(legacy_tasks._ac_overview_history_snapshot)
 
 
 def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
@@ -142,12 +145,20 @@ def _overview_terminal_payload(result: dict[str, object]) -> dict[str, object]:
 
 
 def ac_overview_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_overview_refresh(
+    result = build_ac_overview(
         context.params,
         context.progress_callback,
         context.should_cancel,
     )
     return _overview_terminal_payload(result)
+
+
+def ac_overview_history_snapshot(context: JobContext) -> dict[str, object]:
+    return save_ac_overview_history_snapshot(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
 
 
 def ac_trackside_business_refresh(context: JobContext) -> dict[str, object]:
