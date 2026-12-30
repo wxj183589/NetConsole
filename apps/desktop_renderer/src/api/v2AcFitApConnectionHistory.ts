@@ -134,7 +134,7 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     && typeof record.device_time === 'string' && hasAcFitApConnectionRaw(row)
     && (row.fit_ap_id === undefined || integerQuickPingIdText(row.fit_ap_id) !== null)
     && (assignment || row.fit_ap_assignment_period === undefined || (integerQuickPingIdText(row.fit_ap_id) !== null
-      && integerQuickPingIdText(row.fit_ap_assignment_period) !== null))
+      && (row.fit_ap_assignment_period === '0' || integerQuickPingIdText(row.fit_ap_assignment_period) !== null)))
 }
 
 export function connectionHistoryMac(value: string): string | null {

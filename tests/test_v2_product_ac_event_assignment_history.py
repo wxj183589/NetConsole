@@ -105,6 +105,9 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         prior_proof = owner.read_collection_evidence(prior_task)
         prior_raw = prior_proof.payload
         assert capture.read_capture_fit_ap_identity_periods(json.loads(prior_raw))[fingerprint] == (ap, 0)
+        online = not prior_online
+        prior_transition_task = collect(owner, client, params, "6" * 32)
+        prior_transition = owner.read_collection_evidence(prior_transition_task)
 
     replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
                               "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=0, allow_history_schema=True)
@@ -129,7 +132,18 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         assert (original_recording["role"], original_recording["address"]) == ("BACKUP", "192.0.2.45")
         observation, = original_recording["observations"]
         assert str(observation["fit_ap_id"]) == str(ap)
+        assert observation["fit_ap_assignment_period"] == "0"
         assert observation["record"]["device_time"] == "12-24 10:00:00"
+        earlier_events = client.get(path + "/history-events", params=params | {
+            "from_ns": str(prior_transition.item.observed_at_ns),
+            "before_ns": str(prior_transition.item.observed_at_ns + 1),
+        }, headers=headers)
+        assert earlier_events.status_code == 200, earlier_events.text
+        first_transition, = earlier_events.json()["events"]
+        assert first_transition["event_kind"] == ("AP_OFFLINE" if prior_online else "AP_ONLINE")
+        assert (first_transition["fit_ap_id"], first_transition["fit_ap_assignment_period"]) == (ap, "0")
+        assert first_transition["previous_task_id"] == prior_task
+        assert first_transition["task_id"] == prior_transition_task
         online, record_time = True, "10:00:02"
         new_task = collect(owner, client, params, "c" * 32)
         new_proof = owner.read_collection_evidence(new_task)
@@ -283,8 +297,9 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
 
         old_assignment = client.get(assignment_path, params=assignment_query | {"assignment_period": "0"}, headers=headers)
         assert old_assignment.status_code == 200, old_assignment.text
-        old_ap_observation, = old_assignment.json()["observations"]
-        assert (old_ap_observation["task_id"], old_ap_observation["fit_ap_assignment_period"]) == (str(prior_task), "0")
+        assert [(row["task_id"], row["fit_ap_assignment_period"]) for row in old_assignment.json()["observations"]] == [
+            (str(prior_task), "0"), (str(prior_transition_task), "0"),
+        ]
         reused_mac = client.get(assignment_path, params=assignment_query | {
             "ac_id": str(other_ac), "assignment_period": "3",
         }, headers=headers)

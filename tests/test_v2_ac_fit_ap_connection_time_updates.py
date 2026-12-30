@@ -75,8 +75,8 @@ def test_connection_replay_requires_one_capture_host_clock(second_token, stored_
     pytest.param({"replay": (datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -8, 0, "02-29 00:00",
                               "2024-02-29 00:00:02", None)}, True, id="host-zone-changes-leap-day-resolution"),
 ])
-def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F811
-    enrolled_fit_ap, later, expected_update, monkeypatch,
+def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(
+    enrolled_fit_ap, later, expected_update, monkeypatch,  # noqa: F811
 ):
     site, approval, *_ = enrolled_fit_ap
     ac_id = approval.request.ac_id
@@ -210,7 +210,7 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F
             "apid": 7, "ap_name": "AP-01", "ap_mac": shared_mac.replace("-", ""),
             "device_time_source": "AC_CONNECTION_RECORD", "observed_at_source": "AC_RESOURCE_CAPTURE",
             "previous_device_time": previous_device_time, "device_time": current_device_time,
-            **({"fit_ap_id": expected_id} if expected_id is not None else {}),
+            **({"fit_ap_id": expected_id, "fit_ap_assignment_period": "0"} if expected_id is not None else {}),
             **{f"previous_{key}": value for key, value in prior_proof.items()}, **current_proof,
         }
         for prefix, original in (("previous_", prior_raw), ("", current_raw)):

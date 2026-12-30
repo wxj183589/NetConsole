@@ -547,8 +547,7 @@ def read_ac_connection_observation(
     if assignment is None and original_assignment is not None:
         fit_ap_id, period = original_assignment
         verified_capture["fit_ap_id"] = encode_id(fit_ap_id)
-        if period:
-            verified_capture["fit_ap_assignment_period"] = encode_id(period)
+        verified_capture["fit_ap_assignment_period"] = encode_id(period) if period else "0"
     return {**verified_capture, "reason": None, "record": {
         "ap_name": name, "apid": str(apid), "state": record["connection_state"],
         "ip": record["connection_ip"], "device_time": record["connection_time"],
