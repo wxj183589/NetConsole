@@ -18,7 +18,7 @@ from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fi
 from netconsole.services.netmiko_params import (
     H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, build_netmiko_params, encoding_for_vendor,
 )
-from netconsole.services.v2_native_ssh_budget import reserve_native_ssh_slot
+from netconsole.services.v2_native_ssh_budget import reserve_native_ssh_slot, take_native_ssh_dispatch_slot
 from netconsole.services.v2_site_ssh_relay import (
     SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshRelayTransport, SiteSshRelayUnavailable, SiteSshTargetKey,
 )
@@ -225,7 +225,9 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
     ))
     params.pop("_netconsole_protocol")
     try:
-        release = reserve_native_ssh_slot(stop, wait=True)
+        release = take_native_ssh_dispatch_slot(stop)
+        if release is None:
+            release = reserve_native_ssh_slot(stop, wait=True)
         try:
             session, owned = _establish_target_ssh(address, credential.port, stop, params, connector, relay)
         except HostFitApSshCloseUnconfirmed as error:

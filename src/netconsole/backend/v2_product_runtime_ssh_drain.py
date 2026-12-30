@@ -586,7 +586,8 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
             device_id=device_id,lease_active=lease_active,runtime_shared_owner=runtime_owner is not None,
-            run=capture,owner_token=exact_owner,connection_hold_stop=connection_hold_stop)
+            run=capture,owner_token=exact_owner,connection_hold_stop=connection_hold_stop,
+            native_ssh=runtime_owner is not None or fixed_owner._session is None)
     except CatalogCollectionNotStarted:
         # Resource checks can reject a duplicate before the scheduler reports ALREADY_ACTIVE.
         if runtime_owner is not None and not scheduler.owns_job(

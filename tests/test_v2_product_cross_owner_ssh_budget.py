@@ -70,7 +70,7 @@ def test_lldp_and_port_inventory_share_ssh_slot_and_stop_independently(ordinary,
     class Slots(BoundedSemaphore):
         def acquire(self, blocking=True, timeout=None):
             acquired = super().acquire(blocking=blocking, timeout=timeout)
-            if not acquired and timeout:
+            if not acquired:
                 ssh_waited.set()
             return acquired
 
@@ -176,12 +176,15 @@ def test_lldp_and_port_inventory_share_ssh_slot_and_stop_independently(ordinary,
                 assert ssh_waited.wait(5), "LLDP never waited for the occupied native SSH slot"
                 assert [ip for ip, _, _ in dials] == [holder_ip]
                 ready = client.get("/api/v2/integer/ready", headers=headers).json()
-                assert ready["collection_finite_budget"]["dispatched_slots"] == 2
+                assert ready["collection_finite_budget"]["dispatched_slots"] == 1
+                assert ready["collection_finite_budget"]["pending_tickets"] == 1
+                assert ready["collection_finite_budget"]["reserved_raw_bytes"] == 8 * 1024 * 1024
                 active = client.get("/api/v2/integer/unattended/tasks", params=scope, headers=headers).json()
                 port_task, = active["switch_port_tasks"]
                 lldp_run = next(run for run in active["other_runs"] if run["owner"] == "switch_lldp")
                 lldp_task, = lldp_run["tasks"]
-                assert port_task["state"] == lldp_task["state"] == "RUNNING"
+                assert port_task["state"] == "RUNNING"
+                assert lldp_task["state"] == "ADMITTED"
                 assert port_task["session_id"] != lldp_task["session_id"]
                 cancelled = post(waiter if stop_waiter else holder, "/stop")
                 assert cancelled.status_code in {200, 202}, cancelled.text
