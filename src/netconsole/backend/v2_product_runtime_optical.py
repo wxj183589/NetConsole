@@ -476,7 +476,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         if task is None or (task.task_id,task.session_id,task.operation)!=(a.task_id,a.session_id,"FIT_AP_OPTICAL"):
             raise PermissionError("exact optical persisted task unavailable")
         key=catalog_collection_job_id(self.operation,a.site_id,item.device_id)
-        active=scheduler.owns_job(key,owner) or self.batch is not None and self.batch.owns_active_dispatch(item.request_id)
+        active = scheduler.owns_job(key, owner) or self.batch is not None and (
+            self.batch.owns_active_dispatch(item.request_id) or self.batch.owns_parked_owner(owner)
+        )
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,"state":task.state,
                 "outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"},
                 **({"raw_receipt_sha256":owner.failed_raw_receipt(site,task)} if task.state=="FAILED" else {})}
@@ -664,7 +666,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     def recover_target(self,dispatch,device_id,address_id,scheduler):
         with self._lock:
             owner = self._get(dispatch, device_id, address_id).owner
-        if self.batch is not None and self.batch.owns_parked_owner(owner):
+        if self.batch is not None and (self.batch.owns_active_dispatch(dispatch) or self.batch.owns_parked_owner(owner)):
             return False
         key = f"{self._admission.enrollment.site_id}:{device_id}"
         if not owner.ordinary_preparation or scheduler.owns_parked_device(key, owner):
@@ -682,6 +684,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             if not owner.ordinary_preparation:
                 return False
             scheduler = self.batch.scheduler if self.batch is not None else None
+            if self.batch is not None and (self.batch.owns_active_dispatch(dispatch) or self.batch.owns_parked_owner(owner)):
+                return False
             if scheduler is not None and scheduler.owns_job(
                 catalog_collection_job_id(self.operation, admission.site_id, device_id), owner
             ):
