@@ -2551,6 +2551,8 @@ def test_heartbeat_successor_blocks_duplicate_fping_for_the_unconfirmed_device(m
 @pytest.mark.parametrize("case", [
     "before-fact", "last-fact", "raw-only", "unconfirmed-tail", "damaged-terminal-raw",
     "missing-terminal-history", "nonempty-cancelled", "missing-cancelled-task", "no-window-evidence",
+    "intermediate-before-fact", "intermediate-partial-tail", "intermediate-orphan-seal",
+    "intermediate-unverified", "intermediate-duplicate-window",
 ])
 def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_path, enrolled, case):
     import multiprocessing
@@ -2569,10 +2571,11 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
     reservation, _, guard, _, _ = enrolled
     admitted_from_ns = time_ns()
     raw_only = case == "raw-only"
+    intermediate = case.startswith("intermediate-")
     child = multiprocessing.get_context("spawn").Process(
         target=_heartbeat_exit_after_capture_boundary,
         args=(tmp_path, replace(reservation, enrollment=owned.enrollment), leaf, guard),
-        kwargs={"one_slot": case == "last-fact", "before_fact_commit": case == "before-fact", "raw_only": raw_only},
+        kwargs={"one_slot": case == "last-fact", "before_fact_commit": case in {"before-fact", "intermediate-before-fact"}, "raw_only": raw_only},
     )
     child.start()
     try:
@@ -2588,9 +2591,13 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
     window, = control.glob("heartbeat-runtime-*-window-*.proof")
     original = json.loads(window.read_bytes())
     task_pairs = [(int(task), int(session)) for task, session, _, _ in original["slots"]]
-    if case == "unconfirmed-tail":
+    if case in {"unconfirmed-tail", "intermediate-partial-tail"}:
         # A surviving payload without its receipt remains visible on disk and pending.
         (run / "2.raw").write_bytes(b"original output interrupted before its receipt")
+    if case == "intermediate-orphan-seal":
+        # The expected original empty objects survive alongside an independent indication
+        # that a writer started this slot. Missing a task proof cannot make it unstarted.
+        (control / f"heartbeat-runtime-site-{owned.enrollment.site_id}-{run.name}-slot-2.proof").write_bytes(b"{}")
     original_raw = {path: path.read_bytes() for path in run.iterdir()}
     receipt_sha = hashlib.sha256(original_raw[run / "1.receipt"]).hexdigest()
     with monkeypatch.context() as patch:
@@ -2598,9 +2605,44 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
         # managed-launch tests exercise that inspection independently.
         patch.setattr(runtime.ProductRuntimeAdmission, "_recover_heartbeat_completions", lambda _self: None)
         successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
-    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id",
-                        property(lambda instance: owned.launch_id if instance is successor else None), raising=False)
-    expected_pending = int(case == "unconfirmed-tail")
+    if intermediate:
+        successor._recovered_writer_launch_id = "c" * 32
+        if case != "intermediate-unverified":
+            successor._intermediate_writer_launch_ids = frozenset({owned.launch_id})
+    else:
+        successor._recovered_writer_launch_id = owned.launch_id
+    if case == "intermediate-duplicate-window":
+        # Two verified launch IDs do not grant authority over the same Tasks.
+        old_consumed = control / f"heartbeat-runtime-site-{owned.enrollment.site_id}-{run.name}-consumed.proof"
+        duplicate_run = str(int(original["run_id"]) + 1)
+        origin = successor.recovered_writer_launch_id
+        duplicate = {**original, "run_id": duplicate_run, "launch_id": origin}
+        duplicate_window = window.with_name(window.name.replace(f"launch-{owned.launch_id}", f"launch-{origin}"))
+        duplicate_window.write_bytes(json.dumps(duplicate, sort_keys=True, separators=(",", ":")).encode())
+        duplicate_consumed = old_consumed.with_name(old_consumed.name.replace(run.name, f"run-{duplicate_run}"))
+        duplicate_consumed.write_bytes(json.dumps({**json.loads(old_consumed.read_bytes()),
+                                                   "run_id": duplicate_run, "launch_id": origin},
+                                                  sort_keys=True, separators=(",", ":")).encode())
+    if case in {"intermediate-unverified", "intermediate-duplicate-window"}:
+        files = [*leaf.glob("*.sqlite3"), *run.iterdir(), *control.glob("heartbeat-runtime-*.proof")]
+        untouched = {path: path.read_bytes() for path in files}
+        if case == "intermediate-unverified":
+            assert recover_prior_heartbeat_completions(successor) == (0, len(task_pairs))
+            with (successor.hold_site() as (site, root, _),
+                  hold_profile(successor) as (protected_control, _, identity, _),
+                  pytest.raises(PermissionError, match="requires the exact retired writer")):
+                owner = {"launch_id": owned.launch_id, "source_id": identity.source_id,
+                         "generation_id": identity.generation_id,
+                         "plan": {"heartbeat": [{"device_id": 11, "address_id": 22}]}}
+                require_retired_resident_heartbeat_terminal(
+                    successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
+                )
+        else:
+            with pytest.raises(PermissionError, match="differs from its original Task scope"):
+                recover_prior_heartbeat_completions(successor)
+        assert {path: path.read_bytes() for path in files} == untouched
+        return
+    expected_pending = int(case in {"unconfirmed-tail", "intermediate-partial-tail", "intermediate-orphan-seal"})
     assert recover_prior_heartbeat_completions(successor) == (len(task_pairs) - expected_pending, expected_pending)
     assert recover_prior_heartbeat_completions(successor) == (0, expected_pending)
     with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
@@ -2617,6 +2659,8 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
     assert {path: path.read_bytes() for path in run.iterdir()} == original_raw
     terminal_error = {
         "unconfirmed-tail": "lacks a terminal History record",
+        "intermediate-partial-tail": "lacks a terminal History record",
+        "intermediate-orphan-seal": "lacks a terminal History record",
         "damaged-terminal-raw": "differs from independently retained seal",
         "missing-terminal-history": "lacks a terminal History record",
         "nonempty-cancelled": "contains unconfirmed capture evidence",

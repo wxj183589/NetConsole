@@ -177,7 +177,7 @@ def _recover_slot(runtime, site, root, control, identity, candidate, *, prior_wr
             task = _read_proof(control, control.canonical_root / name, held, forbidden)
         except FileNotFoundError:
             if prior_writer is not None and window is not None:
-                return _cancel_empty_window_slot(site, root, held, forbidden, identity, candidate, window)
+                return _cancel_empty_window_slot(site, root, control, held, forbidden, identity, candidate, window)
             raise PermissionError("Heartbeat recovery task proof is missing") from None
         captured = _read_captured_slot(runtime, site, root, control, held, forbidden, identity, candidate, task,
                                        prior_writer=prior_writer, window=window)
@@ -223,8 +223,15 @@ def _recover_slot(runtime, site, root, control, identity, candidate, *, prior_wr
         return outcome
 
 
-def _require_empty_window_slot(site, root, held, forbidden, window):
+def _require_empty_window_slot(site, root, control, held, forbidden, window):
     run, sequence, directory_id, raw_id, receipt_id = window
+    seal = control.canonical_root / f"heartbeat-runtime-site-{site.site_id}-run-{run}-slot-{sequence}.proof"
+    try:
+        _pin_raw_object(control, seal, held)
+    except FileNotFoundError:
+        pass
+    else:
+        raise PermissionError("Heartbeat unstarted slot has a retained capture seal")
     folder = site.directory / "raw" / "heartbeat" / f"run-{run}"
     _, actual_dir = _pin_raw_object(root, folder, held, directory=True)
     raw, actual_raw = _pin_raw_object(root, folder / f"{sequence}.raw", held)
@@ -238,8 +245,8 @@ def _require_empty_window_slot(site, root, held, forbidden, window):
         raise PermissionError("Heartbeat slot contains unconfirmed capture evidence")
 
 
-def _cancel_empty_window_slot(site, root, held, forbidden, identity, candidate, window):
-    _require_empty_window_slot(site, root, held, forbidden, window)
+def _cancel_empty_window_slot(site, root, control, held, forbidden, identity, candidate, window):
+    _require_empty_window_slot(site, root, control, held, forbidden, window)
     session, task, device, address, role = candidate
     admission = CollectionAdmission(site.site_id, task, session, "HEARTBEAT", identity.source_id,
                                     identity.generation_id, device, address, role)
@@ -247,13 +254,13 @@ def _cancel_empty_window_slot(site, root, held, forbidden, identity, candidate, 
     return "CANCELLED"
 
 
-def _iter_writer_windows(runtime, root, control, identity, prior_writer, *, wanted):
+def _iter_writer_windows(runtime, root, control, identity, *, accepts_writer, wanted):
     p = runtime.pins
     site = runtime.enrollment.site_id
-    pattern = re.compile(rf"heartbeat-runtime-site-{site}-launch-{prior_writer}-window-([1-9][0-9]{{0,18}})-([1-9][0-9]{{0,18}})\.proof")
+    pattern = re.compile(rf"heartbeat-runtime-site-{site}-launch-([0-9a-f]{{32}})-window-([1-9][0-9]{{0,18}})-([1-9][0-9]{{0,18}})\.proof")
     scope = {
         "kind": "netconsole-v2-runtime-heartbeat-window", "schema": 1, "site_id": str(site),
-        "launch_id": prior_writer, "source_id": str(identity.source_id), "generation_id": str(identity.generation_id),
+        "source_id": str(identity.source_id), "generation_id": str(identity.generation_id),
         "tasks_file_id": p.tasks_file_id, "history_file_id": p.history_file_id, "raw_layer_id": p.raw_layer_id,
         "source_profile_file_id": runtime._local_profile_id,
     }
@@ -261,15 +268,17 @@ def _iter_writer_windows(runtime, root, control, identity, prior_writer, *, want
     with scandir(control.canonical_root) as entries:
         for entry in entries:
             match = pattern.fullmatch(entry.name)
-            if match is None:
+            if match is None or not accepts_writer(match[1]):
                 continue
-            first, last = (int(value) for value in match.groups())
+            launch_id = match[1]
+            first, last = int(match[2]), int(match[3])
             if not wanted(first, last):
                 continue
             with ExitStack() as held:
                 record = _read_proof(control, control.canonical_root / entry.name, held, forbidden.copy())
             if (type(record.get("schema")) is not int or
-                    record.keys() != scope.keys() | {"run_id", "device_id", "address_id", "role", "directory_id", "slots"}
+                    record.keys() != scope.keys() | {"launch_id", "run_id", "device_id", "address_id", "role", "directory_id", "slots"}
+                    or record["launch_id"] != launch_id
                     or any(record[key] != expected for key, expected in scope.items())
                     or not _hex(record["directory_id"], 32) or record["directory_id"] in forbidden
                     or type(record["slots"]) is not list or not 1 <= len(record["slots"]) <= _SLOT_COUNT):
@@ -292,23 +301,38 @@ def _iter_writer_windows(runtime, root, control, identity, prior_writer, *, want
                 bindings.append((task, session, (run, sequence, record["directory_id"], raw_id, receipt_id)))
             if (window_tasks[0], window_tasks[-1]) != (first, last) or window_tasks != sorted(set(window_tasks)):
                 raise PermissionError("Heartbeat window does not preserve its ordered Task identities")
-            yield (device, address, record["role"]), bindings
+            yield launch_id, (device, address, record["role"]), bindings
 
 
-def _read_writer_windows(runtime, root, control, identity, candidates, prior_writer):
-    """Match a bounded Tasks page to its prior launch's immutable window proofs."""
+def _require_window_consumption(runtime, root, control, identity, launch_id, target, bindings):
+    run = bindings[0][2][0]
+    site_id = runtime.enrollment.site_id
+    prefix = f"heartbeat-runtime-site-{site_id}-run-{run}"
+    device, address, role = target
+    scope = dict(schema=1, site_id=str(site_id), launch_id=launch_id, run_id=str(run),
+                 source_id=str(identity.source_id), generation_id=str(identity.generation_id),
+                 device_id=str(device), address_id=str(address), role=role)
+    with ExitStack() as pins:
+        if _read_consumed_window(control, pins, _proof_exclusions(runtime, root, control),
+                                 prefix=prefix, scope=scope) != len(bindings):
+            raise PermissionError("retired Heartbeat evidence omits slots from the consumed window")
+
+
+def _read_writer_windows(runtime, root, control, identity, candidates):
+    """Match a bounded Tasks page to a unique, proven writer and consumed window per slot."""
     pending = {task: (session, device, address, role) for session, task, device, address, role in candidates}
     result = {}
-    for (device, address, role), bindings in _iter_writer_windows(
-        runtime, root, control, identity, prior_writer,
+    for launch_id, target, bindings in _iter_writer_windows(
+        runtime, root, control, identity, accepts_writer=runtime.is_recovered_writer,
         wanted=lambda first, last: any(first <= task <= last for task in pending),
     ):
+        _require_window_consumption(runtime, root, control, identity, launch_id, target, bindings)
         for task, session, window in bindings:
             if task not in pending:
                 continue
-            if pending[task] != (session, device, address, role) or task in result:
+            if pending[task] != (session, *target) or task in result:
                 raise PermissionError("Heartbeat window differs from its original Task scope")
-            result[task] = window
+            result[task] = (launch_id, window)
     return result
 
 
@@ -322,13 +346,13 @@ def _require_retired_slot(runtime, site, root, control, identity, prior_writer, 
             if (item.fact_count is not None or item.raw_locator is not None or
                     error_code not in {"HEARTBEAT_WINDOW_STOPPED", "HEARTBEAT_WRITER_INTERRUPTED"}):
                 raise PermissionError("retired Heartbeat cancelled slot has ambiguous terminal evidence")
-            for path in (task_path, control.canonical_root / f"{prefix}-run-{run}-slot-{sequence}.proof"):
-                try:
-                    _pin_raw_object(control, path, pins)
-                except FileNotFoundError:
-                    continue
+            try:
+                _pin_raw_object(control, task_path, pins)
+            except FileNotFoundError:
+                pass
+            else:
                 raise PermissionError("retired Heartbeat cancelled slot has capture proof")
-            _require_empty_window_slot(site, root, pins, forbidden, window)
+            _require_empty_window_slot(site, root, control, pins, forbidden, window)
             return
         if item.outcome not in {"OBSERVED", "RAW_ONLY"} or error_code is not None:
             raise PermissionError("retired Heartbeat window has a failed or unsettled slot")
@@ -368,7 +392,7 @@ def require_retired_resident_heartbeat_terminal(runtime, site, root, control, ow
     """Prove all selected Heartbeat slots are terminal under an exactly retired writer."""
     prior_writer = owner["launch_id"]
     if (not _hex(prior_writer, 32) or prior_writer == runtime.launch_id
-            or prior_writer != runtime.recovered_writer_launch_id):
+            or not runtime.is_recovered_writer(prior_writer)):
         raise PermissionError("resident Heartbeat recovery requires the exact retired writer")
     targets = {(item["device_id"], item["address_id"]) for item in owner["plan"]["heartbeat"]}
     admitted_from_ns = require_id(admitted_from_ns)
@@ -385,23 +409,16 @@ def require_retired_resident_heartbeat_terminal(runtime, site, root, control, ow
                  AND device_id=? AND address_id=? AND admitted_at_ns>=?""",
             (identity.source_id, identity.generation_id, device, address, admitted_from_ns),
         ).fetchone()[0] for device, address in targets)
-        for target, bindings in _iter_writer_windows(runtime, root, control, identity, prior_writer,
-                                                      wanted=lambda _first, _last: True):
+        for launch_id, target, bindings in _iter_writer_windows(
+            runtime, root, control, identity, accepts_writer=lambda writer: writer == prior_writer,
+            wanted=lambda _first, _last: True,
+        ):
             if target[:2] not in targets:
                 continue
             admitted, error_codes = _read_retired_window_tasks(db, identity, target, bindings)
             if admitted < admitted_from_ns:
                 continue
-            run = bindings[0][2][0]
-            prefix = f"heartbeat-runtime-site-{site.site_id}-run-{run}"
-            device, address, role = target
-            scope = dict(schema=1, site_id=str(site.site_id), launch_id=prior_writer, run_id=str(run),
-                         source_id=str(identity.source_id), generation_id=str(identity.generation_id),
-                         device_id=str(device), address_id=str(address), role=role)
-            with ExitStack() as pins:
-                if _read_consumed_window(control, pins, _proof_exclusions(runtime, root, control),
-                                         prefix=prefix, scope=scope) != len(bindings):
-                    raise PermissionError("retired Heartbeat evidence omits slots from the consumed window")
+            _require_window_consumption(runtime, root, control, identity, launch_id, target, bindings)
             items = []
             for task, _, _ in bindings:
                 if task in checked:
@@ -434,14 +451,21 @@ def recover_prior_heartbeat_completions(runtime):
             candidates, cursor = read_pending_heartbeat_recovery_page(
                 site, source_id=identity.source_id, generation_id=identity.generation_id, before_session_id=cursor,
             )
-            windows = _read_writer_windows(runtime, root, control, identity, candidates, prior_writer) if prior_writer and candidates else {}
+            windows = _read_writer_windows(runtime, root, control, identity, candidates) if prior_writer and candidates else {}
             for candidate in candidates:
                 try:
                     if prior_writer is None:
                         outcome = _recover_slot(runtime, site, root, control, identity, candidate)
                     else:
+                        proven = windows.get(candidate[1])
+                        if proven is None:
+                            unconfirmed += 1
+                            continue
+                        launch_id, window = proven
                         outcome = _recover_slot(runtime, site, root, control, identity, candidate,
-                                                prior_writer=prior_writer, window=windows.get(candidate[1]))
+                                                prior_writer=launch_id, window=window)
+                        if outcome is None:
+                            unconfirmed += 1
                 except _ERRORS as exc:
                     if _is_sqlite_busy(exc):
                         # Contention leaves this candidate pending for the next runtime.
