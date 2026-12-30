@@ -86,6 +86,56 @@ it('exports the current exact switch optical History page through the managed Ar
   expect(wrapper.get('[role="status"]').text()).toContain('已保存')
   wrapper.unmount()
 })
+it('saves the selected original command with its exact task, session and receipt even when the port value is absent', async () => {
+  const selected = { ...page.items[1]!, session_id: '9007199254740996', receipt_sha256: 'e'.repeat(64) }
+  mocks.apiRequest.mockReset().mockResolvedValueOnce({ ...page, items: [item, selected] })
+  mocks.downloadBackendResource.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('[aria-label="收光历史开始"]').setValue('2026-12-20T09:00')
+  await wrapper.get('[aria-label="收光历史结束"]').setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+
+  const rawButton = wrapper.get('[aria-label="保存任务 9007199254740994 的原始回显"]')
+  await rawButton.trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+    apiPath: '/api/v2/integer/tasks/history/9007199254740994/raw',
+    query: { site_id: '901', requested_launch_id: props.launchId, session_id: selected.session_id, receipt_sha256: selected.receipt_sha256 },
+    suggestedName: 'NetConsole-V2-Switch-Optical-9007199254740994.raw',
+    filters: [{ name: '原始命令响应', extensions: ['raw'] }],
+  })
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+  await rawButton.trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource.mock.calls[1]).toEqual(mocks.downloadBackendResource.mock.calls[0])
+  expect(wrapper.get('[role="status"]').text()).toBe('交换机端口原始回显已保存。')
+  wrapper.unmount()
+})
+
+it('ignores an obsolete Raw save result when the exact port changes', async () => {
+  mocks.apiRequest.mockReset().mockResolvedValueOnce(page)
+  let finish!: (result: { status: string; error?: string }) => void
+  mocks.downloadBackendResource.mockReset().mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('[aria-label="收光历史开始"]').setValue('2026-12-20T09:00')
+  await wrapper.get('[aria-label="收光历史结束"]').setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="switch-optical-history-raw"]').trigger('click')
+  expect(wrapper.get('[data-testid="switch-optical-history-export"]').attributes('disabled')).toBeDefined()
+  await wrapper.setProps({ interfaceName: 'GE1/0/2' })
+  finish({ status: 'failed', error: '旧端口回显保存失败' })
+  await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="switch-optical-history-raw"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('rejects wrong scope and hides obsolete in-flight result on changed port',async()=>{
   mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,address_id:'904'})
   const wrapper=mount(Panel,{props})
