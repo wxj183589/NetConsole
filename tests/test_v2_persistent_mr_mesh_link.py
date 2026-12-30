@@ -199,6 +199,8 @@ def test_mr_radio_cycle_admission_rolls_back_tasks_and_original_round_on_lock(na
 def test_resident_mr_radio_cycle_proves_zero_and_every_admitted_round(native_mr):
     from sqlite3 import OperationalError
 
+    from netconsole.backend.v2_product_runtime_resident_mr_radio import require_resident_mr_radio_terminal
+    from netconsole.backend.v2_product_runtime_resident_plan import _canonical
     from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
         admit_mr_radio_cycle_round, bind_resident_mr_radio_cycle, require_mr_radio_cycle_terminal,
     )
@@ -210,7 +212,17 @@ def test_resident_mr_radio_cycle_proves_zero_and_every_admitted_round(native_mr)
     target = slot.target
     endpoint = dict(source_id=target.source.source_id, generation_id=target.source.generation_id,
                     device_id=target.device_id, address_id=target.address_id, role=target.role)
-    revision = "c" * 64
+    pending = {
+        "action": "START_PENDING", "site_id": str(site.site_id), "launch_id": cycle["launch_id"],
+        "source_id": target.source.source_id, "generation_id": target.source.generation_id,
+        "mr_radio_cycle_id": cycle["cycle_id"], "sequence": 1, "plan_generation": 8,
+        "plan": {"period_seconds": 5, "mr_radio_statistics": [{
+            "device_id": target.device_id, "address_id": target.address_id, "role": target.role,
+            "address": slot.address, "radio": slot.radio,
+        }]},
+    }
+    active = pending | {"action": "ACTIVE", "sequence": 2}
+    revision = sha256(_canonical(pending)).hexdigest()
 
     def terminal(**overrides):
         return require_mr_radio_cycle_terminal(view, **(cycle | endpoint | {"resident_plan_sha256": revision} | overrides))
@@ -222,6 +234,11 @@ def test_resident_mr_radio_cycle_proves_zero_and_every_admitted_round(native_mr)
         terminal()
     bind_resident_mr_radio_cycle(view, **cycle, **endpoint, plan_sha256=revision)
     assert terminal() == ()
+    assert require_resident_mr_radio_terminal(None, view, None, pending, pending) == ()
+    with pytest.raises(PermissionError, match="differs from its original plan claim"):
+        require_resident_mr_radio_terminal(None, view, None, active | {"plan_generation": 9}, pending)
+    with pytest.raises(PermissionError, match="original plan binding"):
+        require_resident_mr_radio_terminal(None, view, None, active, pending | {"sequence": 8})
     with pytest.raises(PermissionError, match="already used"):
         bind_resident_mr_radio_cycle(view, **cycle, **endpoint, plan_sha256=revision)
     for wrong_scope in ({"resident_plan_sha256": "d" * 64}, {"resident_plan_sha256": None},
@@ -253,6 +270,12 @@ def test_resident_mr_radio_cycle_proves_zero_and_every_admitted_round(native_mr)
         (first.task_id, first.session_id, "CANCELLED", None),
         (second.task_id, second.session_id, "FAILED", None),
     ]
+    reopened = _ReadOnlySite(site.directory, site.site_id, Event())
+    assert [(item.task_id, item.session_id) for item in require_resident_mr_radio_terminal(
+        None, reopened, None, active, pending,
+    )] == [(first.task_id, first.session_id), (second.task_id, second.session_id)]
+    with pytest.raises(PermissionError, match="unactivated"):
+        require_resident_mr_radio_terminal(None, reopened, None, pending, pending)
 
     with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
         db.execute("DELETE FROM mr_radio_statistics_cycle_rounds WHERE task_id=?", (second.task_id,))

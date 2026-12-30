@@ -21,7 +21,7 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
 from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
-    bind_resident_mr_radio_cycle, require_mr_radio_cycle_terminal,
+    bind_resident_mr_radio_cycle,
 )
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
@@ -642,19 +642,16 @@ class ProductMeshCycleGroup:
         """Reconcile a radio cycle's original Tasks, Sessions and immutable Raw."""
         if self.coordinator.operation != MR_RADIO_STATISTICS or type(target) is not MeshCycleTarget:
             raise ValueError("MR radio cycle terminal requires its exact native owner and endpoint")
-        from netconsole.backend.v2_product_runtime_mr_mesh_recovery import require_mr_radio_cycle_raw
+        from netconsole.backend.v2_product_runtime_resident_mr_radio import read_radio_cycle_evidence
 
         runtime = self._slots[0].runtime
         with runtime.hold_site() as (site, root, _), runtime.hold_local_source(site) as identity:
-            evidence = require_mr_radio_cycle_terminal(
-                site, launch_id=origin_launch_id, cycle_id=cycle_id, source_id=identity.source_id,
+            return read_radio_cycle_evidence(
+                runtime, site, root, launch_id=origin_launch_id, cycle_id=cycle_id, source_id=identity.source_id,
                 generation_id=identity.generation_id, device_id=int(target.device_id), address_id=int(target.address_id),
                 role=target.role, address=target.address, radio=target.radio, period_seconds=period_seconds,
                 resident_plan_sha256=resident_plan_sha256,
             )
-            for item, origin in evidence:
-                require_mr_radio_cycle_raw(runtime, site, root, item, origin)
-            return tuple(item for item, _ in evidence)
 
     def stop(self,cycle_id=None):
         with self._lock:

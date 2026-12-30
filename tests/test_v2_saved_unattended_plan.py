@@ -1,4 +1,7 @@
 """Saved configuration is canonical, bounded, site-specific and never authority."""
+from hashlib import sha256
+import json
+
 import pytest
 from netconsole.backend.v2_persistent_unattended import parse_unattended_selection
 from netconsole.backend.v2_unattended_plan import (
@@ -46,6 +49,44 @@ def test_mr_mesh_saved_selection_has_bounded_distinct_mr_devices_and_five_second
     for mutation in ({"period_seconds":4},{"mr_mesh_targets":[{"device_id":"11","address_id":"21"}]*2},
         {"mr_mesh_targets":[{"device_id":str(i+11),"address_id":str(i+21)} for i in range(3)]}):
         with pytest.raises(ValueError):parse_saved_unattended_plan(valid|mutation)
+
+
+def test_optional_mr_radio_preserves_existing_plan_revisions():
+    previous = {"site_id": 8, "syslog_enabled": True, "period_seconds": 7,
+                "quick_ping": [{"device_id": 11, "address_id": 21}, {"device_id": 11, "address_id": 22}],
+                "heartbeat": [{"device_id": 9007199254740993, "address_id": 9223372036854775807}], "mr_mesh_link": []}
+    old_revision = sha256(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    for payload in (sample(), sample() | {"mr_radio_targets": []}):
+        plan = parse_saved_unattended_plan(payload)
+        assert plan.repository_payload(8) == previous
+        assert plan.payload() == sample()
+        assert plan.revision(8) == old_revision
+
+
+def test_saved_mr_radio_requires_one_exact_standalone_target():
+    from netconsole.core.v2_unattended_plan_contract import validate_unattended_plan
+
+    target = {"device_id": "9007199254740993", "address_id": "21", "role": "BACKUP", "address": "192.0.2.12", "radio": 3}
+    wire = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [],
+            "syslog": False, "period_seconds": 5, "mr_radio_targets": [target]}
+    plan = parse_saved_unattended_plan(wire)
+    assert plan.payload() == wire
+    saved = plan.repository_payload(8)
+    assert saved["mr_radio_statistics"] == [target | {"device_id": 9007199254740993, "address_id": 21}]
+    assert validate_unattended_plan(saved) == saved
+    assert plan.revision(8) != parse_saved_unattended_plan(wire | {"mr_radio_targets": [target | {"radio": 2}]}).revision(8)
+    for invalid in (
+        {"mr_radio_targets": [target, target]},
+        {"mr_radio_targets": [target | {"device_id": "01"}]},
+        {"mr_radio_targets": [target | {"address": "239.0.0.1"}]},
+        {"mr_radio_targets": [target | {"role": "AUTO"}]},
+        {"mr_radio_targets": [target | {"radio": True}]},
+        {"mr_radio_targets": [target | {"radio": 4}]},
+        {"period_seconds": 4}, {"period_seconds": None}, {"syslog": True},
+        {"quick_ping_targets": [{"device_id": "11", "address_id": "21"}]},
+    ):
+        with pytest.raises(ValueError):
+            parse_saved_unattended_plan(wire | invalid)
 
 
 @pytest.mark.parametrize("expected,syslog",[("x", "b"*64),(None,None),(None,"b"*64+"\n")])

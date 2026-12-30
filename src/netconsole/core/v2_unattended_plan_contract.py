@@ -12,6 +12,8 @@ SWITCH_PLAN_FIELD = "switch_targets"
 OPTICAL_PLAN_FIELD = "fit_ap_optical_targets"
 AC_MESH_PLAN_FIELD = "ac_mesh_link"
 AC_MESH_WIRE_FIELD = "ac_mesh_targets"
+MR_RADIO_PLAN_FIELD = "mr_radio_statistics"
+MR_RADIO_WIRE_FIELD = "mr_radio_targets"
 DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
 PLAN_GENERATION_TABLE = "unattended_plan_generation"
 OPTICAL_TARGET_LIMIT = 32
@@ -20,7 +22,7 @@ DEDICATED_TARGET_LIMIT = OPTICAL_TARGET_LIMIT + AC_MESH_TARGET_LIMIT
 OPTICAL_TARGET_IDS = ("device_id", "address_id", "ac_id", "ac_address_id")
 OPTICAL_TARGET_FIELDS = (*OPTICAL_TARGET_IDS, "role", "address", "ac_address")
 DEDICATED_PLAN_FIELDS = ("operation", "position", *OPTICAL_TARGET_FIELDS)
-_OPTIONAL_SOURCES = {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD}
+_OPTIONAL_SOURCES = {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD, MR_RADIO_PLAN_FIELD}
 SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
 
@@ -128,6 +130,23 @@ def validate_unattended_ac_mesh_targets(targets):
     return selected
 
 
+def validate_unattended_mr_radio_targets(targets):
+    if type(targets) is not list or len(targets) > 1:
+        raise ValueError("select one exact MR radio endpoint")
+    if not targets:
+        return []
+    target, = targets
+    if type(target) is not dict or target.keys() != {"device_id", "address_id", "role", "address", "radio"}:
+        raise ValueError("an exact MR management endpoint and radio are required")
+    endpoint = validate_unattended_ac_target({key: target[key] for key in ("device_id", "address_id", "role", "address")})
+    ip = ip_address(endpoint["address"])
+    radio = target["radio"]
+    if (type(radio) is not int or not 1 <= radio <= 3 or ip.is_unspecified or ip.is_multicast
+            or endpoint["address"] == "255.255.255.255"):
+        raise ValueError("MR radio requires a usable management endpoint and radio 1–3")
+    return [endpoint | {"radio": radio}]
+
+
 def dedicated_plan_targets(rows):
     """Read persisted ordered targets shared by Static and snapshot consumers."""
     result = {}
@@ -203,6 +222,12 @@ def validate_unattended_plan(plan):
         if type(period) is not int or period < 5:
             raise ValueError("AC Mesh-Link requires a periodic plan of at least five seconds")
         result[AC_MESH_PLAN_FIELD] = mesh_ac_targets
+        probes = True
+    radio_targets = validate_unattended_mr_radio_targets(plan.get(MR_RADIO_PLAN_FIELD, []))
+    if radio_targets:
+        if probes or enabled or type(period) is not int or not 5 <= period <= 3600:
+            raise ValueError("MR radio requires a standalone periodic plan of 5–3600 seconds")
+        result[MR_RADIO_PLAN_FIELD] = radio_targets
         probes = True
     if not (probes or enabled):
         raise ValueError("unattended plan requires at least one selected source")
