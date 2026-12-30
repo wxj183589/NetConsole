@@ -6,7 +6,9 @@ from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     _native_capture_from_receipt, verify_ac_resource_readback,
 )
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import ParentChildEvidence
-from netconsole.backend.v2_product_runtime_ground_switch_recovery import _hold_empty_dispatch_raw
+from netconsole.backend.v2_product_runtime_ground_switch_recovery import (
+    _hold_empty_dispatch_raw, confirm_retired_ground_switch_drain,
+)
 from netconsole.backend.v2_product_switch_cycle import _TERMINAL_OUTCOMES, read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD, is_unattended_switch_ac_plan
@@ -157,8 +159,12 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
     for dispatch, evidence in members:
         if not isinstance(evidence, ParentChildEvidence) or evidence.outcome not in _TERMINAL_OUTCOMES:
             if settle_interrupted and not completed:
-                _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
-                finish_retired_ground_switch_dispatch(site, dispatch, current_launch_id=runtime.launch_id)
+                if (isinstance(evidence, ParentChildEvidence) and evidence.outcome == "DRAIN_UNCONFIRMED"
+                        and evidence.raw_receipt_sha256 is not None):
+                    confirm_retired_ground_switch_drain(runtime, site, root, held, dispatch, evidence.raw_receipt_sha256)
+                else:
+                    _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
+                    finish_retired_ground_switch_dispatch(site, dispatch, current_launch_id=runtime.launch_id)
                 continue
             raise PermissionError("resident switch dispatch lacks its original terminal evidence")
         if completed and evidence.outcome != "OBSERVED":

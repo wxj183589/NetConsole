@@ -1,15 +1,19 @@
-"""Settle Ground switch dispatches with exact retired launch and empty Raw evidence."""
+"""Settle Ground switch dispatches after exact retired launch confirmation."""
 
 from contextlib import ExitStack
 from itertools import islice
 from logging import getLogger
 from sqlite3 import DatabaseError
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
     GROUND_SWITCH_RECOVERY_PAGE_SIZE, finish_retired_ground_switch_dispatch,
     read_ground_switch_dispatch_origins, read_retired_ground_switch_candidates,
+)
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, confirm_collection_drain, read_collection_raw_evidence, verify_native_switch_raw_receipt,
 )
 from netconsole.storage import v2_catalog_operator_receipt
 
@@ -18,7 +22,7 @@ _logger = getLogger(__name__)
 _RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
 
 
-def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
+def _pin_dispatch_raw_pair(runtime, site, root, held, admission):
     base = site.directory / "raw" / admission.operation.lower()
     folder = base / f"session-{admission.session_id}"
     pins = runtime.pins
@@ -32,11 +36,46 @@ def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
     names = ("1.raw", "1.receipt")
     if {path.name for path in islice(folder.iterdir(), len(names) + 1)} != set(names):
         raise PermissionError("Ground switch dispatch lacks its original Raw pair")
+    pair = []
     for name in names:
         handle, file_id = _pin_raw_object(root, folder / name, held)
-        if file_id in identities or root.api.snapshot_length(handle, 0) != 0:
-            raise PermissionError("Ground switch dispatch has retained Raw evidence")
+        if file_id in identities:
+            raise PermissionError("Ground switch Raw slot aliases protected evidence")
         identities.add(file_id)
+        pair.append((handle, file_id))
+    return tuple(pair)
+
+
+def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
+    pair = _pin_dispatch_raw_pair(runtime, site, root, held, admission)
+    if any(root.api.snapshot_length(handle, 0) != 0 for handle, _ in pair):
+        raise PermissionError("Ground switch dispatch has retained Raw evidence")
+
+
+def confirm_retired_ground_switch_drain(runtime, site, root, held, origin, receipt_sha256):
+    """Confirm a retired dispatch's committed close failure while pinning its original Raw pair."""
+    if origin.launch_id == runtime.launch_id:
+        raise PermissionError("Ground switch drain confirmation requires a retired launch")
+    admission = origin.admission
+    try:
+        history, payload, receipt = read_collection_raw_evidence(site, admission.task_id)
+    except LookupError as exc:
+        raise PermissionError("Ground switch drain lacks its original indexed Raw") from exc
+    if (history.outcome != "DRAIN_UNCONFIRMED" or history.fact_count is not None
+            or history.raw_receipt_sha256 != receipt_sha256 or CollectionAdmission(
+                history.site_id, history.task_id, history.session_id, history.operation, history.source_id,
+                history.generation_id, history.device_id, history.address_id, history.role,
+            ) != admission):
+        raise PermissionError("Ground switch drain differs from its original dispatch")
+    (raw, raw_file_id), (index, receipt_file_id) = _pin_dispatch_raw_pair(runtime, site, root, held, admission)
+    locator = f"{admission.operation.lower()}/session-{admission.session_id}/1.raw"
+    if (history.raw_locator, history.raw_file_id, history.receipt_file_id) != (locator, raw_file_id, receipt_file_id):
+        raise PermissionError("Ground switch drain Raw differs from the original native slots")
+    if (not payload or root.api.read_snapshot(raw, root.api.snapshot_length(raw, 4 * 1024 * 1024)) != payload
+            or root.api.read_snapshot(index, root.api.snapshot_length(index, 4096)) != receipt
+            or verify_native_switch_raw_receipt(history, payload, receipt) != origin.address):
+        raise PermissionError("Ground switch drain Raw receipt differs from its captured endpoint")
+    confirm_collection_drain(site, admission, confirmed_at_ns=time_ns())
 
 
 def recover_prior_ground_switch_dispatches(runtime):
