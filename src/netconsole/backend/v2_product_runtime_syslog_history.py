@@ -1,12 +1,12 @@
 """Ordinary enrolled Syslog replay using automatically retained native stop proofs."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from heapq import nlargest
 import json
 import os
 import re
 import sqlite3
-from time import sleep
+from time import sleep, time_ns
 from secrets import token_hex
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _rename_no_replace
@@ -18,17 +18,21 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import Tru
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
     _canonical, _pin_run_directory, _pin_segment_directory, _read_held_segment_evidence,
 )
+from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
 from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, _runtime_syslog_proof_prefix
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
     has_unfinished_syslog_admission,
     read_native_syslog_raw_only_runs, read_syslog_finalization_binding, read_collection_history_task, read_collection_task,
     read_native_syslog_abandoned_prefix,
 )
-from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    read_stopped_copy_syslog_facts, require_unused_native_syslog_scope,
+)
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 from netconsole.services.local_network_services.syslog_facts_parser import matches_verified_syslog_fact
 from netconsole.storage.v2_catalog_operator_receipt import _hex, _protected_profile
@@ -138,6 +142,105 @@ def require_resident_syslog_allocation(runtime, site, control, held, owner):
     if (allocation["ready_marker_sha256"], allocation["static_snapshot_sha256"]) != (
             receipt.ready_marker_sha256, receipt.static_snapshot_sha256):
         raise PermissionError("resident Syslog allocation differs from the current Static receipt")
+
+
+def _bind_unavailable_proof(runtime, control, allocation, raw_id, ended_at_ns):
+    pins = runtime.pins
+    return {
+        "kind": "netconsole-v2-syslog-bind-unavailable", "schema": 1,
+        "allocation_sha256": sha256(_canonical(allocation)).hexdigest(),
+        "ended_at_ns": require_id(ended_at_ns), "run_directory_id": raw_id,
+        "control_file_id": control.file_id, "tasks_file_id": pins.tasks_file_id,
+        "history_file_id": pins.history_file_id, "raw_layer_id": pins.raw_layer_id,
+    }
+
+
+def _bind_unavailable_forbidden(runtime, control, root):
+    pins = runtime.pins
+    return {control.file_id, root.file_id, pins.static_file_id, pins.dynamic_file_id,
+            pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id, pins.reservation.guard_file_id,
+            runtime._local_profile_id}
+
+
+def _require_empty_syslog_bind_run(site, root, held, scope, raw_layer_id, raw_id, forbidden):
+    if raw_id in forbidden:
+        raise PermissionError("Syslog bind failure Raw aliases an approved object")
+    path = _pin_run_directory(site, root, held, scope, raw_layer_id, raw_id, forbidden=forbidden)
+    with os.scandir(path) as entries:
+        if next(entries, None) is not None:
+            raise PermissionError("Syslog bind failure has Raw artifacts")
+    require_unused_native_syslog_scope(site, scope.run_id, scope.session_id, scope.raw_stream_id)
+
+
+def retain_syslog_bind_unavailable(runtime, scope):
+    """Persist the exact native pre-admission bind failure after all handles release."""
+    ended_at_ns = time_ns()
+    with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
+          hold_profile(runtime) as (control, _, source, _), ExitStack() as held):
+        allocation = _read_runtime_allocation(runtime, control, held, site, scope.run_id)
+        _require_resident_syslog_owner(allocation, {
+            "launch_id": runtime.launch_id, "syslog_revision": allocation["revision"],
+            "source_id": source.source_id, "generation_id": source.generation_id,
+        })
+        path = site.directory / "raw" / "syslog" / f"run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}"
+        _, raw_id = _pin_raw_object(root, path, data_held, directory=True)
+        forbidden = _bind_unavailable_forbidden(runtime, control, root)
+        _require_empty_syslog_bind_run(site, root, data_held, scope, runtime.pins.raw_layer_id, raw_id, forbidden)
+        prefix = _runtime_syslog_proof_prefix(site.site_id, scope.run_id, runtime.launch_id)
+        final = control.canonical_root / f"{prefix}-bind-unavailable.proof"
+        stage = final.with_suffix(f".stage-{token_hex(12)}")
+        _write_proof(control, stage, _bind_unavailable_proof(runtime, control, allocation, raw_id, ended_at_ns),
+                     forbidden | {raw_id})
+        _rename_no_replace(stage, final)
+
+
+def has_resident_syslog_bind_unavailable(runtime, site, root, data_held, control, held, owner, run_id):
+    """Verify positive bind-failure evidence and its unchanged, unadmitted scope."""
+    prefix = _runtime_syslog_proof_prefix(site.site_id, run_id, owner["launch_id"])
+    try:
+        handle, file_id = _pin_raw_object(control, control.canonical_root / f"{prefix}-bind-unavailable.proof", held)
+    except FileNotFoundError:
+        return False
+    body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    proof = json.loads(body)
+    allocation = _read_runtime_allocation(runtime, control, held, site, run_id)
+    _require_resident_syslog_owner(allocation, owner)
+    forbidden = _bind_unavailable_forbidden(runtime, control, root)
+    if type(proof) is not dict or not _hex(raw_id := proof.get("run_directory_id"), 32):
+        raise PermissionError("Syslog bind failure Raw identity differs")
+    ended_at_ns = require_id(proof.get("ended_at_ns"))
+    if (file_id in forbidden | {raw_id} or ended_at_ns < owner["created_at_ns"]
+            or _canonical(_bind_unavailable_proof(runtime, control, allocation, raw_id, ended_at_ns)) != body):
+        raise PermissionError("Syslog bind failure proof differs from its original owner")
+    if not runtime.is_recovered_writer(owner["launch_id"]):
+        from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+
+        try:
+            _interrupted_run_proof(runtime, control, allocation, held)
+        except FileNotFoundError:
+            require_retired_launch_closed(
+                runtime._selection, runtime._receipt, control, held, launch_id=owner["launch_id"],
+                static_file_id=runtime.pins.static_file_id,
+            )
+    if os.path.lexists(control.canonical_root / f"{prefix}-closed.proof"):
+        raise PermissionError("Syslog bind failure conflicts with a closed witness")
+    scope = IntegerSyslogRawAdmission(site.site_id, run_id, run_id, run_id)
+    _require_empty_syslog_bind_run(site, root, data_held, scope, runtime.pins.raw_layer_id, raw_id, forbidden)
+    locator = f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/"
+    with closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        _verify_collection_schema(tasks, "tasks")
+        _verify_collection_schema(history, "history")
+        upper = locator[:-1] + "0"
+        if tasks.execute(
+            """SELECT 1 FROM collection_admissions WHERE operation='SYSLOG'
+               AND (admitted_at_ns BETWEEN ? AND ? OR raw_locator>=? AND raw_locator<?) LIMIT 1""",
+            (owner["created_at_ns"], ended_at_ns, locator, upper),
+        ).fetchone() or history.execute(
+            "SELECT 1 FROM collection_history_index WHERE operation='SYSLOG' AND raw_locator>=? AND raw_locator<? LIMIT 1",
+            (locator, upper),
+        ).fetchone():
+            raise PermissionError("Syslog bind failure has a Task or History admission")
+    return True
 
 
 def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, *, verify_archive=False):
