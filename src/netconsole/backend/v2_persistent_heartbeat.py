@@ -28,7 +28,13 @@ _FIELDS = ("role", "received_at", "outcome", "rtt_ms", "timeout_ms")
 class _HeartbeatProductOwner:
     """One explicit Host-approved application; never construct from status/GET."""
 
-    def __init__(self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None, *, lease_active=lambda: True):
+    def __init__(
+        self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None, *,
+        lease_active=lambda: True, resident_execution=None,
+    ):
+        if resident_execution is not None and runtime is None:
+            raise ValueError("resident Heartbeat requires the enrolled runtime")
+        self._resident_execution = resident_execution
         self._factory = factory if runtime is None else None
         self._runtime = runtime
         self._scheduler = scheduler if runtime is not None else None
@@ -272,7 +278,8 @@ class _HeartbeatProductOwner:
                         raise RuntimeError("Heartbeat stopped during window preparation")
                     self._factory = fresh
                     self._application = None
-                application = self._factory()
+                application = (self._factory() if self._resident_execution is None
+                               else self._factory(resident_execution=self._resident_execution))
                 if type(application) is not IntegerHeartbeatDesktopApplication:
                     raise ValueError("invalid trusted Heartbeat host application")
                 self._application = application

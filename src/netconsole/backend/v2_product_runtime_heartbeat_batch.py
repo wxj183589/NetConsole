@@ -174,11 +174,11 @@ class ProductHeartbeatBatch:
         self._update(row,**counts)
         return bool(tasks) and pending==0 and all(task["outcome"]!="DRAIN_UNCONFIRMED" for task in tasks)
 
-    def _dispatch(self,row,target,stop):
+    def _dispatch(self, row, target, stop, *, resident_execution=None):
         if self._stop.is_set() or stop.is_set() or not self._lease_active():
             self._update(row,state="NOT_STARTED",reason="STOPPED_BEFORE_DISPATCH")
             return
-        owner = _HeartbeatProductOwner(None,self._runtime)
+        owner = _HeartbeatProductOwner(None, self._runtime, resident_execution=resident_execution)
         key=(target.device_id,target.address_id)
         with self._lock:
             self._owners[key]=(owner,row)
@@ -221,6 +221,7 @@ class ProductHeartbeatBatch:
         self, targets, *, defer_devices=frozenset(), peer_complete: Event | None = None,
         release_peer_slot: Event | None = None, peer_device_ready=None, yield_peer_slot=None,
         cancel_before_start: Event | None = None, connection_hold_stop: Event | None = None,
+        resident_execution=None,
     ):
         def admission_active():
             return self._lease_active() and (connection_hold_stop is None or not connection_hold_stop.is_set())
@@ -229,7 +230,7 @@ class ProductHeartbeatBatch:
             if connection_hold_stop is not None and connection_hold_stop.is_set():
                 self._update(row,state="NOT_STARTED",reason="STOPPED_BEFORE_DISPATCH")
                 return
-            self._dispatch(row,target,stop)
+            self._dispatch(row, target, stop, resident_execution=resident_execution)
         if (defer_devices and peer_complete is None or peer_device_ready is not None and not callable(peer_device_ready)
                 or yield_peer_slot is not None and not callable(yield_peer_slot)):
             raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')

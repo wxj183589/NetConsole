@@ -640,6 +640,117 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     return owned, leaf, control, pin, protected
 
 
+@pytest.mark.parametrize("case", ["batch", "stopped_activation", "second_slot_conflict"])
+def test_resident_heartbeat_links_whole_native_window_before_dispatch(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
+    import sqlite3
+    from contextlib import closing
+
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    from netconsole.repositories import v2_resident_probe_execution as origin
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
+    monkeypatch.setattr(resident, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    create_event, pin_event = resident._create_file, resident._pin_raw_object
+
+    def create(control, path, held, forbidden):
+        handle, _ = create_event(control, path, held, forbidden)
+        return handle, "d" * 32
+
+    def pin(control, path, held, **kwargs):
+        handle, file_id = pin_event(control, path, held, **kwargs)
+        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
+
+    monkeypatch.setattr(resident, "_create_file", create)
+    monkeypatch.setattr(resident, "_pin_raw_object", pin)
+    monkeypatch.setattr(runtime_hb, "_SLOT_COUNT", 2)
+    owned.register_local_source(11, 22)
+    with owned.hold_site() as (site, _, __), owned.hold_local_source(site) as source:
+        identity = {"source_id": source.source_id, "generation_id": source.generation_id}
+    targets = ((11, 22), (44, 24))
+    plan = {
+        "site_id": owned.enrollment.site_id, "syslog_enabled": False, "period_seconds": 60,
+        "quick_ping": [], "heartbeat": [{"device_id": d, "address_id": a} for d, a in targets], "mr_mesh_link": [],
+    }
+    event_scope = {"plan": plan, "syslog_revision": None, **identity}
+    pending = owned.append_resident_plan_event("START_PENDING", **event_scope)
+    active = owned.append_resident_plan_event("ACTIVE", prior=pending, **event_scope)
+    execution = origin.ResidentProbeExecution(active, 7)
+    assert owned.read_resident_plan_intent() == active
+
+    dispatched = []
+
+    def fping(**kwargs):
+        address = kwargs["target"]
+        dispatched.append(address)
+        kwargs["process_observer"](_Child())
+        payload = json.dumps({"resp": {"host": address, "seq": 1, "rtt": 2.25}}).encode()
+        kwargs["persist_timed_output"](payload, _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    if case == "batch":
+        scheduler = CollectionScheduler(max_active=2)
+        batch = ProductHeartbeatBatch(owned, scheduler, lambda: True)
+        try:
+            selected = tuple(owned.preview_target(device_id, address_id) for device_id, address_id in targets)
+            result = batch.run(selected, resident_execution=execution)
+        finally:
+            scheduler.shutdown()
+        assert not batch.busy
+        assert sorted(dispatched) == ["127.0.0.1", "192.0.2.4"]
+        windows = {(int(row["device_id"]), int(row["address_id"])): int(row["run_id"]) for row in result["items"]}
+        assert len(set(windows.values())) == 2
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as tasks:
+            rows = tasks.execute(
+                "SELECT r.device_id,r.address_id,r.run_id,r.slot_number,r.launch_id,r.activation_sequence,"
+                "r.activation_sha256,r.round_number,r.source_id,r.generation_id,a.outcome "
+                "FROM resident_probe_executions r JOIN collection_admissions a "
+                "ON a.task_id=r.task_id AND a.session_id=r.session_id "
+                "JOIN sessions s ON s.session_id=r.session_id AND s.task_id=r.task_id "
+                "JOIN tasks t ON t.task_id=r.task_id AND t.parent_task_id IS NULL "
+                "WHERE a.operation='HEARTBEAT' AND a.device_id=r.device_id AND a.address_id=r.address_id "
+                "AND a.role=r.role ORDER BY r.device_id,r.slot_number",
+            ).fetchall()
+        assert rows == [
+            (device_id, address_id, windows[device_id, address_id], sequence, active.launch_id, active.sequence,
+             active.record_sha256, 7, active.source_id, active.generation_id, outcome)
+            for device_id, address_id in targets
+            for sequence, outcome in [(1, "OBSERVED"), (2, "CANCELLED")]
+        ]
+        manual = runtime_hb.prepare_runtime_heartbeat(owned, 11, 21)()
+        manual.start()
+        assert manual.stop()
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as tasks:
+            assert tasks.execute("SELECT COUNT(*) FROM resident_probe_executions").fetchone() == (4,)
+        return
+
+    factory = runtime_hb.prepare_runtime_heartbeat(owned, *targets[0])
+    application = factory(resident_execution=execution)
+    if case == "stopped_activation":
+        owned.append_resident_plan_event("STOP_REQUESTED", prior=active, **event_scope)
+        with pytest.raises(PermissionError, match="activation changed"):
+            application.start()
+    else:
+        record = origin.record_resident_probe_admission
+
+        def fail_after_second_slot(db, execution, admission, *, run_id, slot_number):
+            record(db, execution, admission, run_id=run_id, slot_number=slot_number)
+            if slot_number == 2:
+                raise sqlite3.IntegrityError("fixture second slot conflict")
+
+        monkeypatch.setattr(origin, "record_resident_probe_admission", fail_after_second_slot)
+        with pytest.raises(sqlite3.IntegrityError, match="second slot conflict"):
+            application.start()
+    assert not dispatched and application.drained
+    assert not list(control.glob("heartbeat-runtime-*-window-*.proof"))
+    assert bool(list(control.glob("heartbeat-runtime-*-consumed.proof"))) is (case == "second_slot_conflict")
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as tasks:
+        for table in ("tasks", "sessions", "collection_admissions"):
+            assert tasks.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+        assert not origin.resident_probe_execution_schema(tasks)
+
+
 @pytest.mark.parametrize("additive", [False, True])
 def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled, additive):
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
