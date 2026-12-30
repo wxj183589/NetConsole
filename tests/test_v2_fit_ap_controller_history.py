@@ -155,6 +155,7 @@ def test_catalog_witnesses_exact_controller_assignment_and_keeps_it_after_restar
     restore_root.mkdir()
     restored = initialize_integer_site_from_snapshot(restore_root, 8, snapshot)
     assert restored._export_complete_static_snapshot() == snapshot
-    items, cursor = history.read_fit_ap_controller_history(restored, ap)
-    assert cursor is None and items[0].previous_ac_id == old_ac and items[0].ac_id == new_ac
+    items, cursor, unwitnessed = history.read_fit_ap_controller_history(restored, ap)
+    assert cursor is unwitnessed is None
+    assert items[0].previous_ac_id == old_ac and items[0].ac_id == new_ac
     assert any(row["device_id"] == ap and row["retired"] for row in parsed.records["devices"])

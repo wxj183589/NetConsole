@@ -16,7 +16,9 @@ from netconsole.repositories.v2_integer_foundation import (
     _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
-from netconsole.repositories.v2_persistent_fit_ap_controller_history import fit_ap_controller_history_schema_present
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
+    fit_ap_controller_history_schema_present, read_unwitnessed_fit_ap_assignment,
+)
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
@@ -402,7 +404,8 @@ def read_fit_ap_resource_snapshot_event_page(
             if type(period) is not int or period < 0:
                 raise ValueError("invalid FIT-AP assignment period")
             bounds = None
-            if fit_ap_controller_history_schema_present(static):
+            history_present = fit_ap_controller_history_schema_present(static)
+            if history_present:
                 bounds = static.execute(
                     """SELECT t.effective_from_ns, following.effective_from_ns
                        FROM fit_ap_controller_transitions t
@@ -420,6 +423,11 @@ def read_fit_ap_resource_snapshot_event_page(
                            WHERE fit_ap_id=? AND assignment_period-1=? AND previous_ac_id=?""",
                         (ap_id, period, ac_id),
                     ).fetchone()
+            if bounds is None and period == 0:
+                current = read_unwitnessed_fit_ap_assignment(static, ap_id, history_present=history_present)
+                if current is not None and current.ac_id == ac_id:
+                    # Static authorizes the scope. Original Raw still has to prove the assignment for each observation.
+                    bounds = (from_ns, None)
             if bounds is None:
                 raise LookupError("FIT-AP assignment history target is unavailable")
             from_ns = max(from_ns, bounds[0])

@@ -151,6 +151,7 @@ it('links the exact prior and succeeding ACs from a retired FIT-AP archive', asy
   const observed = '1797990123456789012'
   m.taskRequest.mockResolvedValueOnce({
     ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device, next_cursor: null,
+    unwitnessed_assignment: null,
     items: [
       { assignment_period: '1', previous_ac_id: oldAc, previous_ac_name: '旧 AC', ac_id: newAc, ac_name: '新 AC',
         effective_from_ns: changed, effective_until_ns: null },
@@ -203,6 +204,45 @@ it('links the exact prior and succeeding ACs from a retired FIT-AP archive', asy
       apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
       query: { site_id: site, requested_launch_id: launch, session_id: '9', receipt_sha256: digest },
     }))
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
+})
+
+it('replays exact AC evidence for an existing FIT-AP without a witnessed assignment start', async () => {
+  const original = await m.detail(site, device)
+  m.detail.mockResolvedValue({ ...original, device: { ...row, kind: 'fit_ap' } })
+  const ac = '9007199254740994'
+  m.taskRequest.mockResolvedValueOnce({
+    ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device, next_cursor: null, items: [],
+    unwitnessed_assignment: { assignment_period: '0', ac_id: ac, ac_name: '既有 AC' },
+  }).mockImplementationOnce(async request => {
+    const url = new URL(request, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/catalog/ac-fit-ap-resources/assignment-connection-history')
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      site_id: site, requested_launch_id: launch, ac_id: ac, fit_ap_id: device, assignment_period: '0', limit: '16',
+    })
+    const before = url.searchParams.get('before_ns')!
+    const observed = String(BigInt(before) - 1n)
+    return { ...scope, model: 'netconsole-v2-fit-ap-assignment-connection-history', schema_version: 1,
+      ac_id: ac, fit_ap_id: device, fit_ap_assignment_period: '0', before_ns: before,
+      from_ns: url.searchParams.get('from_ns'), time_basis: 'VERIFIED_AC_OBSERVATION_NS_BEFORE_EXCLUSIVE',
+      scanned_snapshots: 1, next_cursor: null,
+      observations: [{ ac_id: ac, fit_ap_id: device, fit_ap_assignment_period: '0', ap_mac: '001122334455',
+        address_id: backup, address: '192.0.2.56', role: 'BACKUP', source_id: 1, generation_id: 1,
+        task_id: task, session_id: '9', observed_at_ns: observed, reason: null, fact_count: 1,
+        raw_receipt_sha256: digest, raw_sha256: 'b'.repeat(64),
+        record: { ap_name: '原接入点', apid: '8', state: 'Run', ip: '192.0.2.61', device_time: '12-24 10:00:00' } }],
+    }
+  })
+  const wrapper = await render(site)
+  try {
+    await button(wrapper, '查看 AC 归属历史').trigger('click'); await flushPromises()
+    const section = wrapper.get('[aria-label="AC 归属历史"]')
+    expect(section.get(`a[href="/devices/${ac}?site_id=${site}"]`).text()).toContain('既有 AC #' + ac)
+    expect(section.text()).toContain('起始时间未知')
+    expect(section.text()).not.toContain('首次登记')
+    await button(wrapper, '查看接入记录').trigger('click'); await flushPromises()
+    expect(section.get('[data-testid="ac-fit-ap-connection-history"]').text()).toContain('原接入点 / 8')
     assertNoLegacy()
   } finally { wrapper.unmount() }
 })
