@@ -3,7 +3,7 @@ import type { IntegerCatalogOrganization, IntegerWireId } from '../../api/v2Inte
 export interface OrganizationTreeItem { id: string; label: string; children: OrganizationTreeItem[] }
 
 export function supportsManagementAddressChange(kind: string): boolean {
-  return kind === 'switch' || kind === 'mr' || kind === 'ac'
+  return kind === 'switch' || kind === 'mr' || kind === 'ac' || kind === 'other'
 }
 
 export function identity(value: IntegerWireId | null): string {

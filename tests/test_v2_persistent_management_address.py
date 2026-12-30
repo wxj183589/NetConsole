@@ -573,6 +573,94 @@ def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remai
         assert (admitted_other.address_id, admitted_other.role) == (other_id, other_role)
 
 
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_other_device_address_change_preserves_identity_and_quick_ping_target(admitted, role):
+    owner = admitted.owner
+    devices_path = "/api/v2/integer/catalog/devices"
+    target_path = "/api/v2/integer/quick-ping/target"
+    headers = {"x-netconsole-session": "a" * 32}
+    site_scope = {"site_id": "8"}
+    scope = site_scope | {"requested_launch_id": owner.launch_id}
+    primary, backup, replacement = "192.0.2.50", "192.0.2.51", "192.0.2.52"
+    field = role.lower() + "_address"
+    directory = admitted.site.directory
+    databases = [directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history")]
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        registration = client.post(devices_path, params=site_scope, headers=headers, json={
+            "name": "Station equipment", "kind": "other", "org_id": str(admitted.line),
+            "primary_address": primary, "backup_address": backup,
+        })
+        assert registration.status_code == 200, registration.text
+        device = registration.json()["device_id"]
+        detail_path = f"{devices_path}/{device}"
+        detail_scope = site_scope | {"inventory": "true"}
+        original = client.get(detail_path, params=detail_scope, headers=headers).json()
+        old, = (item for item in original["addresses"]["items"] if item["role"] == role)
+        unchanged, = (item for item in original["addresses"]["items"] if item["role"] != role)
+        target_scope = site_scope | {"launch_id": owner.launch_id, "device_id": str(device)}
+        old_target = target_scope | {"address_id": str(old["address_id"])}
+        current = client.get(target_path, params=old_target, headers=headers)
+        assert current.status_code == 200, current.text
+        assert (current.json()["address"], current.json()["role"]) == (old["address"], role)
+
+        change_path = f"{detail_path}/change-{role.lower()}-address"
+        change = {f"expected_{field}_id": str(old["address_id"]), f"expected_{field}": old["address"],
+                  f"replacement_{field}": replacement}
+        protected = {path: path.read_bytes() for path in (*databases, admitted.marker, admitted.receipt_path)}
+        conflict = client.post(change_path, params=scope, headers=headers, json=change | {
+            f"replacement_{field}": unchanged["address"],
+        })
+        assert conflict.status_code == 409, conflict.text
+        assert all(path.read_bytes() == previous for path, previous in protected.items())
+
+        changed = client.post(change_path, params=scope, headers=headers, json=change)
+        assert changed.status_code == 200, changed.text
+        result = changed.json()
+        successor = result["address_id"]
+        assert (result["device_id"], result["old_address_id"], result[field]) == (device, old["address_id"], replacement)
+        assert type(successor) is int and successor > max(old["address_id"], unchanged["address_id"])
+        receipt = owner.static_receipt
+        repeated = client.post(change_path, params=scope, headers=headers, json=change)
+        assert repeated.status_code == 200 and repeated.json() == result
+        assert owner.static_receipt == receipt
+        assert all(path.read_bytes() == protected[path] for path in databases[1:])
+
+    reopened = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        detail = client.get(detail_path, params=detail_scope, headers=headers)
+        assert detail.status_code == 200, detail.text
+        saved = detail.json()
+        assert saved["device"] == original["device"]
+        assert sorted(saved["addresses"]["items"], key=lambda row: row["address_id"]) == [
+            unchanged, {"address_id": successor, "role": role, "address": replacement},
+        ]
+        inventory = client.get(devices_path, params=detail_scope | {"kind": "other"}, headers=headers)
+        assert inventory.status_code == 200, inventory.text
+        row, = inventory.json()["items"]
+        assert (row["device_id"], row[field]) == (device, replacement)
+        history = client.get(f"{detail_path}/management-address-history",
+                             params=scope | {"requested_launch_id": reopened.launch_id}, headers=headers)
+        assert history.status_code == 200, history.text
+        previous, = history.json()["items"]
+        assert (previous["address_id"], previous["role"], previous["address"]) == (old["address_id"], role, old["address"])
+        assert previous["opened_at_ns"] is None and int(previous["closed_at_ns"]) > 0
+        old_target = old_target | {"launch_id": reopened.launch_id}
+        assert client.get(target_path, params=old_target, headers=headers).status_code == 403
+        new_target = client.get(target_path, params=old_target | {"address_id": str(successor)}, headers=headers)
+        assert new_target.status_code == 200, new_target.text
+        target = new_target.json()
+        assert (target["device_id"], target["address_id"], target["role"], target["address"]) == (
+            device, successor, role, replacement,
+        )
+
+
 def test_management_address_history_checks_exact_scope_and_paginates_after_repeated_moves(admitted, monkeypatch):
     owner = admitted.owner
     device = admitted.device
