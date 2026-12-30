@@ -8,7 +8,7 @@ import type {
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), heartbeatRaw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), apEvents: vi.fn(), apRaw: vi.fn(), syslog: vi.fn(), syslogRaw: vi.fn(), raw: vi.fn(), heartbeatRaw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
 
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history, getVehicleOnlineMrRounds: requests.rounds }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
@@ -20,6 +20,14 @@ vi.mock('../../api/v2CollectionHistory', () => ({
 }))
 vi.mock('../../api/v2NativeMrHistory', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/v2NativeMrHistory')>(), getNativeMrArchiveRawEvidence: requests.mrRaw,
+}))
+vi.mock('../../api/v2ApConnectionEvidence', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2ApConnectionEvidence')>(),
+  readApConnectionEvents: requests.apEvents, readApConnectionRaw: requests.apRaw,
+}))
+vi.mock('../../api/v2CopySyslogHistory', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2CopySyslogHistory')>(),
+  getEnrolledSyslogHistory: requests.syslog, readEnrolledSyslogRaw: requests.syslogRaw,
 }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: requests.download }))
 
@@ -112,6 +120,8 @@ function historyPage(query: NativeVehicleHistoryQuery, taskId: string, more = fa
 
 function mountTimeline(stubNavigator = true, catalog?: RailBaseData) {
   const [assignment] = assignmentCatalog.vehicle_assignments
+  if (!requests.apEvents.getMockImplementation()) requests.apEvents.mockResolvedValue({ items: [], next_cursor: null })
+  if (!requests.syslog.getMockImplementation()) requests.syslog.mockResolvedValue({ items: [], next_cursor: null })
   requests.catalog.mockImplementation(async (scope: typeof binding) => catalog ?? { ...assignmentCatalog,
     site_id: scope.siteId, launch_id: scope.launchId, vehicle_assignments: [assignment,
     { ...assignment, assignment_id: '82', address_id: '24', role: 'BACKUP' },
@@ -170,6 +180,72 @@ it('distinguishes a historical MR assignment from an identically named replaceme
   await wrapper.get('form').trigger('submit')
   await flushPromises()
   expect(requests.history).toHaveBeenCalledWith(expect.objectContaining({ vehicleId: '71', assignmentId: '80' }), expect.any(AbortSignal))
+  wrapper.unmount()
+})
+
+it('merges the bounded native sources for one vehicle window and keeps source status visible', async () => {
+  const ids: Record<string, string> = {
+    QUICK_PING: '1', HEARTBEAT: '2', MR_MESH_LINK: '3', MR_MESH_SWITCH_HISTORY: '4', MR_CHANNEL_BUSY: '5',
+  }
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, ids[query.kind]!))
+  requests.rounds.mockResolvedValue({
+    site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81', device_id: '21', address_id: '23',
+    role: 'PRIMARY', admitted_from: '2026-12-22T00:00:00.000Z', admitted_before: '2026-12-23T00:00:00.000Z',
+    items: [], next_cursor: null,
+  })
+  requests.apEvents.mockResolvedValue({
+    items: [{ raw_session_id: '301', raw_stream_id: '302', sequence: '1', received_ns: '1797897601000000000',
+      reported_event_type: 'APMGR_AP_ONLINE', event_kind: 'AP_ONLINE', evidence_state: 'PARSED', task_id: '303',
+      task_session_id: '304', device_id: '21', address_id: '23', current_catalog_role: 'PRIMARY', raw_sha256: 'a'.repeat(64),
+      ap_name: 'AP-1', peer_mac: null, interface_name: null, source_ip: '192.0.2.2', transport: 'TCP' }], next_cursor: null,
+  })
+  requests.syslog.mockResolvedValue({
+    items: [{ session_id: '401', raw_stream_id: '402', sequence: '1', received_ns: '1797897602000000000', run_id: '403',
+      segment_id: '404', transport: 'TCP', source_ip: '192.0.2.2', source_port: 514, parse_state: 'PARSED', format: 'rfc5424',
+      priority: 134, message: 'link event', reported_time_text: null, device_time_with_offset: null, device_id: '21', address_id: '23',
+      mapping_state: 'MAPPED', radio_event: null }], next_cursor: null,
+  })
+  const wrapper = mountTimeline(false)
+  await flushPromises()
+  await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+
+  expect(requests.history).toHaveBeenCalledTimes(5)
+  expect(requests.rounds).toHaveBeenCalledTimes(1)
+  expect(wrapper.findAll('[data-testid="vehicle-history-row"]')).toHaveLength(7)
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Quick Ping：已接入')
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Online MR 轮次：已接入')
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('AC/FIT-AP 接入事件：已接入')
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Syslog：已接入')
+  wrapper.unmount()
+})
+
+it('keeps successful source pages and exposes a retry cursor after one source fails', async () => {
+  let heartbeatAvailable = false
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
+    if (query.kind === 'HEARTBEAT' && !heartbeatAvailable) throw new Error('Heartbeat 暂不可用')
+    return historyPage(query, query.kind === 'HEARTBEAT' ? '2' : '1')
+  })
+  requests.rounds.mockResolvedValue({
+    site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81', device_id: '21', address_id: '23',
+    role: 'PRIMARY', admitted_from: '2026-12-22T00:00:00.000Z', admitted_before: '2026-12-23T00:00:00.000Z',
+    items: [], next_cursor: null,
+  })
+  const wrapper = mountTimeline(false)
+  await flushPromises()
+  await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.findAll('[data-testid="vehicle-history-row"]')).toHaveLength(4)
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Heartbeat：不可用')
+  expect(wrapper.find('.more button').exists()).toBe(true)
+
+  heartbeatAvailable = true
+  await wrapper.get('.more button').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAll('[data-testid="vehicle-history-row"]')).toHaveLength(5)
+  expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Heartbeat：已接入')
   wrapper.unmount()
 })
 
