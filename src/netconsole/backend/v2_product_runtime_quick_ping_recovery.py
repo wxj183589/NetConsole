@@ -331,9 +331,11 @@ def _require_no_orphaned_quick_ping_origins(runtime, site, control, identity, db
             if match is None:
                 continue
             task, session = (require_id(int(value)) for value in match.groups())
-            if db.execute(
-                "SELECT 1 FROM collection_admissions WHERE task_id=? AND session_id=? AND operation='QUICK_PING'",
-                (task, session),
+            # The admission alone cannot disprove an unmatched protected origin.
+            if origins_ready and db.execute(
+                """SELECT 1 FROM collection_admissions c JOIN quick_ping_runtime_origins o USING (task_id,session_id)
+                   WHERE c.task_id=? AND c.session_id=? AND c.operation='QUICK_PING' AND o.launch_id=?""",
+                (task, session, launch),
             ).fetchone():
                 continue
             path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
