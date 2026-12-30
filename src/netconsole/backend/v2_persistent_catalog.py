@@ -776,12 +776,14 @@ def open_v2_persistent_catalog(
         from netconsole.backend.v2_persistent_peer_source import install_peer_source_routes
         install_peer_source_routes(app,site,launch_id,runtime_admission)
         from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries, install_persisted_task_history
+        prior_launch_readonly = (prior_launch_close_proof_missing and runtime_admission is None
+                                 and write_session is None and live_static_enrollment is None)
         vehicle_quality_exports = None
         if runtime_admission is not None:
             install_persisted_task_history(app, site, launch_id, runtime_admission)
             from netconsole.backend.v2_vehicle_quality_exports import install_vehicle_quality_exports
             vehicle_quality_exports = install_vehicle_quality_exports(app, runtime_admission, lease_active=site.active)
-        elif prior_launch_close_proof_missing and write_session is None and live_static_enrollment is None:
+        elif prior_launch_readonly:
             install_closed_task_summaries(app, site, launch_id)
 
         if runtime_admission is not None:
@@ -1311,7 +1313,7 @@ def open_v2_persistent_catalog(
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
                 **({"launch_fallback_reason": "PRIOR_LAUNCH_CLOSE_PROOF_MISSING"}
-                   if prior_launch_close_proof_missing and runtime_admission is None and write_session is None else {}),
+                   if prior_launch_readonly else {}),
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_archive_metadata_edit_enabled": ordinary_static_write,
@@ -3296,6 +3298,12 @@ def open_v2_persistent_catalog(
 
         # Register the nested collector router after pruning direct Catalog write routes.
         trackside_parent_drained = None
+        if prior_launch_readonly:
+            from netconsole.backend.v2_product_trackside_optical_parent_route import (
+                install_readonly_trackside_optical_parent_reads, read_unfinished_trackside_parents,
+            )
+
+            install_readonly_trackside_optical_parent_reads(app, site, launch_id)
         if (runtime_admission is not None and switch_collection_service is not None
                 and all(owner is not None for owner in (
                     runtime_optical, runtime_ac_resources, runtime_switch_lldp, runtime_switch_ports,
@@ -3576,6 +3584,15 @@ def open_v2_persistent_catalog(
                     return "BUSY"
             return state
 
+        def prior_trackside_drain_unconfirmed() -> bool:
+            if not prior_launch_readonly:
+                return False
+            try:
+                return bool(read_unfinished_trackside_parents(site, limit=1))
+            except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                # A failed read also cannot establish that old work drained.
+                return True
+
         def unattended_snapshot() -> dict:
             # Status does not construct any lazy applications, read grant files,
             # or perform a stop/probe. Busy means operation in flight, which
@@ -3681,7 +3698,9 @@ def open_v2_persistent_catalog(
             if not stopping and syslog_drain is not None:
                 observations["syslog"] = syslog_drain
             configured_count = sum(configured.values())
+            prior_trackside_pending = prior_trackside_drain_unconfirmed()
             state = (
+                "DRAIN_PENDING" if prior_trackside_pending else
                 "EMPTY" if configured_count == 0 else
                 "DRAINED" if result == "closed" else
                 "DRAIN_FAILED" if result == "failed" else
@@ -3712,7 +3731,8 @@ def open_v2_persistent_catalog(
                     if aggregate_switch_cycle is not None:
                         reserved_owners.extend(aggregate_switch_cycle.reserved_owners)
             return {
-                "state": state, "terminal_for_launch": stopping,
+                "state": state, "terminal_for_launch": stopping or prior_trackside_pending,
+                **({"prior_trackside_drain_unconfirmed": True} if prior_trackside_pending else {}),
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
                     and not aggregate_pending and not cycle_reserved and not switch_reserved
@@ -5428,7 +5448,8 @@ def open_v2_persistent_catalog(
                 return result
 
         install_persistent_unattended_routes(
-            app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=stop_unattended_and_revoke,
+            app, binding, lease_active=site.active, snapshot=unattended_snapshot,
+            drain=None if prior_launch_readonly else stop_unattended_and_revoke,
             tasks_snapshot=unattended_tasks_snapshot,
             start_plan=start_unattended_plan if runtime_admission is not None else None,
             stop_finite_plan=stop_finite_unattended_plan if runtime_admission is not None else None,

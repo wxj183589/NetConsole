@@ -19,6 +19,7 @@ import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { getIntegerUnattendedTasks, getIntegerUnattendedStatus, isExactGroundSyslogTerminalRecovery, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type IntegerUnattendedStatus, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getOpticalParentCurrent, type OpticalParentStatus } from '../../api/v2OpticalParent'
 import { stopOpticalBatch } from '../../api/v2OpticalBatch'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -99,6 +100,7 @@ let pageActive = false
 let pendingTaskId = ''
 const v2Snapshot = ref<IntegerUnattendedTasks>()
 const v2PriorLaunchCloseProofMissing = ref(false)
+const v2PriorTracksideParent = ref<OpticalParentStatus['parent_task_id']>(null)
 const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
 const v2HistoryCopyReadonly = ref(true)
@@ -340,6 +342,7 @@ function stopPolling(): void {
   v2StatusVersion+=1;v2StatusReading.value=false
   v2Loading.value = false
   v2PriorLaunchCloseProofMissing.value = false
+  v2PriorTracksideParent.value = null
   v2Budget.value = undefined
   v2Resources.value = undefined
   v2HistoryCopyReadonly.value = true
@@ -448,8 +451,13 @@ async function refreshV2Tasks(): Promise<void> {
       v2ObservedStatus.value = undefined
       v2StatusVersion += 1
       v2StatusReading.value = false
+      const parent = await getOpticalParentCurrent(scope).catch(() => undefined)
+      if (version === v2RequestVersion && v2ScopeReady()) {
+        v2PriorTracksideParent.value = parent?.status === 'drain_unconfirmed' ? parent.parent_task_id : null
+      }
       return
     }
+    v2PriorTracksideParent.value = null
     v2LiveTaskReadVersion = version
     void refreshV2StopStatus()
     const tasks = await getIntegerUnattendedTasks(scope)
@@ -678,6 +686,7 @@ watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSite
     v2Snapshot.value = undefined
     v2ObservedStatus.value=undefined
     v2PriorLaunchCloseProofMissing.value = false
+    v2PriorTracksideParent.value = null
     if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false;v2IndividualReceipts.value.clear()}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
@@ -855,7 +864,9 @@ function residentProgressLabel(task: TaskItem): string {
           </div>
           <el-alert v-if="v2PriorLaunchCloseProofMissing" data-testid="v2-task-prior-launch-notice"
             :title="t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。')"
-            :description="t('job_center.prior_launch_summaries', '可查询已保存的任务摘要。当前无法停止旧任务或回放历史 Raw。')"
+            :description="v2PriorTracksideParent === null
+              ? t('job_center.prior_launch_summaries', '可查询已保存的任务摘要。当前无法停止旧任务或回放历史 Raw。')
+              : t('job_center.prior_trackside_parent', '轨旁光衰父任务 {task} 等待排空确认。可查询已保存的任务摘要。当前无法停止旧任务或回放历史 Raw。').replace('{task}', String(v2PriorTracksideParent))"
             type="warning" :closable="false" show-icon />
           <el-skeleton v-else-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>

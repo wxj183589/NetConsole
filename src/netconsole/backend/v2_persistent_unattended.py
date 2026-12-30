@@ -21,7 +21,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 def install_persistent_unattended_routes(
     app: FastAPI, binding: dict, *, lease_active: Callable[[], bool],
-    snapshot: Callable[[], dict], drain: Callable[[], str], tasks_snapshot: Callable[[], dict],
+    snapshot: Callable[[], dict], drain: Callable[[], str] | None, tasks_snapshot: Callable[[], dict],
     start_plan: Callable[..., list[dict]] | None = None,
     read_saved_plan: Callable[[], dict] | None = None, save_saved_plan: Callable[..., dict] | None = None,
     stop_finite_plan: Callable[[int], bool] | None = None,
@@ -54,11 +54,14 @@ def install_persistent_unattended_routes(
     @app.post(f"{_PATH}/stop")
     def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
         require_scope(request, response, site_id, launch_id)
-        result = drain()
+        result = drain() if drain is not None else None
+        observed = snapshot()
+        if drain is None:
+            result = "pending" if observed.get("prior_trackside_drain_unconfirmed") else "closed"
         # Pending always retains the same owner/lease; a durable finalization
         # failure is not a clean drain even when all native resources closed.
         response.status_code = {"pending": 202, "closed": 200, "failed": 503}[result]
-        return {**binding, **snapshot()}
+        return {**binding, **observed}
 
     if stop_finite_plan is not None:
         @app.post(f"{_PATH}/cycle/stop")

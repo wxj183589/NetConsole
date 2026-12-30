@@ -76,6 +76,7 @@ const en: Record<string, string> = {
   'infrastructure.ap_details': 'AP details',
   'infrastructure.related_tasks': 'Related tasks',
   'shell.runtime_logs': 'Runtime logs',
+  'job_center.prior_trackside_parent': 'Trackside optical parent task {task} is awaiting drain confirmation. Saved task summaries are available. Stopping tasks from the previous session and replaying historical Raw are unavailable.',
   'job_center.prior_launch_summaries': 'Saved task summaries are available. Stopping tasks from the previous session and replaying historical Raw are unavailable.',
   'runtime_self_check.prior_launch_title': 'Read-only site',
   'runtime_self_check.prior_launch_missing': 'The previous product session has no saved shutdown proof. This site is read-only.',

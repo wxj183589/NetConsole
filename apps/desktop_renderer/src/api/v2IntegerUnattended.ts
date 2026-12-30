@@ -50,6 +50,7 @@ export interface IntegerUnattendedStatus {
   terminal_for_launch: boolean
   aggregate_start_available: boolean
   aggregate_request_pending?: boolean
+  prior_trackside_drain_unconfirmed?: true
   ground_syslog_run?: {run_id:IntegerWireId;session_id:IntegerWireId;state:'STOP_AVAILABLE'|'UNCONFIRMED'|'ARCHIVED'}
   ground_syslog_terminal_recovery?: {
     run_id: IntegerWireId; session_id: IntegerWireId
@@ -119,7 +120,11 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     if (owner.configured) configured++
   }
   const availability = configured === 0 ? 'EMPTY' : configured === UNATTENDED_OWNERS.length ? 'ALL_CONFIGURED' : 'PARTIAL'
-  if ((result.aggregate_request_pending && (result.aggregate_start_available || result.state==='DRAINED'||result.state==='DRAIN_FAILED')) || (result.aggregate_start_available && (result.state !== 'OPEN' || !result.owners.quick_ping.configured || !result.owners.heartbeat.configured || !result.owners.syslog.configured)) || result.availability !== availability || (configured === 0) !== (result.state === 'EMPTY')
+  const priorTracksidePending = result.prior_trackside_drain_unconfirmed === true
+  if ((result.aggregate_request_pending && (result.aggregate_start_available || result.state==='DRAINED'||result.state==='DRAIN_FAILED')) || (result.aggregate_start_available && (result.state !== 'OPEN' || !result.owners.quick_ping.configured || !result.owners.heartbeat.configured || !result.owners.syslog.configured)) || result.availability !== availability
+    || (configured === 0) !== (result.state === 'EMPTY' || priorTracksidePending)
+    || (result.prior_trackside_drain_unconfirmed !== undefined
+      && (!priorTracksidePending || result.state !== 'DRAIN_PENDING' || result.aggregate_request_pending))
     || (result.state !== 'EMPTY' && result.terminal_for_launch !== (result.state !== 'OPEN'))
     || (result.state === 'DRAINED' && UNATTENDED_OWNERS.some(name => {
       const owner = result.owners[name]
