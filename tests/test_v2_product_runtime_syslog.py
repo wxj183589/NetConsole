@@ -465,7 +465,6 @@ def _seed_wmesh_position(writer, monkeypatch, reported_at, position_case):
     from netconsole.repositories import v2_persistent_fit_ap_controller_history as controller_history
     from netconsole.repositories import v2_persistent_rail_placement as placement
     from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller
-    from netconsole.repositories.v2_persistent_fit_ap_mac_periods import add_fit_ap_mac_period
 
     event_ns = history_epoch_nanos(reported_at.isoformat(timespec="milliseconds"))
     opened_ns = history_epoch_nanos((reported_at - timedelta(seconds=1)).isoformat(timespec="milliseconds"))
@@ -489,7 +488,7 @@ def _seed_wmesh_position(writer, monkeypatch, reported_at, position_case):
     with monkeypatch.context() as clock:
         clock.setattr(controller_history, "time_ns", lambda: opened_ns)
         clock.setattr(placement, "_assignment_timestamp", lambda: opened_utc)
-        for device_id, name, mac in devices:
+        for device_id, name, _ in devices:
             writer.mutate(lambda site, **options: register_fit_ap_controller(site, device_id, name, None, ac_id,
                           "WMESH-Test-AC", None, None, None, **options), fit_ap_controller_history=True)
         writer.mutate(lambda site, **options: placement.add_rail_placement(site, ap_id, segment_id, **options),
@@ -498,17 +497,42 @@ def _seed_wmesh_position(writer, monkeypatch, reported_at, position_case):
             other = writer.mutate(lambda site: site.register_rail_segment(right, left, "DOWN"))
             writer.mutate(lambda site: placement.add_rail_placement(site, ap_id, other))
 
-    for device_id, _, mac in devices:
-        writer.mutate(lambda site: add_fit_ap_mac_period(site, device_id, ac_id, assignment_period=0,
-                      vendor="H3C", mac=mac, effective_from_ns=opened_ns,
-                      effective_until_ns=event_ns if position_case == "expired_mac" else None,
-                      evidence_reference="Isolated WMESH regression verification", allow_mac_period_schema=True))
-    if position_case == "expired_mac":
-        writer.mutate(lambda site: add_fit_ap_mac_period(site, ap_id, ac_id, assignment_period=0,
-                      vendor="H3C", mac="0200000055a0", effective_from_ns=event_ns, effective_until_ns=None,
-                      evidence_reference="Isolated WMESH regression MAC change"))
-    return {"ap_device_id": ap_id, "segment_id": segment_id, "event_time_ns": str(event_ns),
-            "from_station_id": left, "to_station_id": right}
+    return ({"ap_device_id": ap_id, "segment_id": segment_id, "event_time_ns": str(event_ns),
+             "from_station_id": left, "to_station_id": right}, ac_id, devices, opened_ns, event_ns)
+
+
+def _register_wmesh_mac_through_catalog(client, headers, scope, monkeypatch, position_case, seed):
+    from netconsole.repositories import v2_persistent_fit_ap_mac_periods as mac_periods
+
+    expected_position, ac_id, devices, opened_ns, event_ns = seed
+    query = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
+             "ac_id": str(ac_id), "assignment_period": "0"}
+    evidence_reference = "Isolated WMESH field record"
+    with monkeypatch.context() as clock:
+        clock.setattr(mac_periods, "time_ns", lambda: opened_ns)
+        for device_id, _, mac in devices:
+            path = f"/api/v2/integer/catalog/devices/{device_id}/fit-ap-mac-period"
+            evidence = {"vendor": "H3C", "mac": mac, "evidence_reference": evidence_reference}
+            assert client.post(path, params=query, json=evidence).status_code == 401
+            response = client.post(path, params=query, headers=headers, json=evidence)
+            assert response.status_code == 200, response.text
+            period = response.json()["period"]
+            assert (period["mac"], period["effective_from_ns"], period["evidence_reference"]) == (
+                mac, str(opened_ns), evidence_reference,
+            )
+            assert client.get(path, params=query, headers=headers).json()["period"] == period
+        if position_case == "expired_mac":
+            clock.setattr(mac_periods, "time_ns", lambda: event_ns)
+            response = client.put(path, params=query, headers=headers, json={
+                "period_id": str(period["period_id"]), "evidence_reference": "Fixture field retirement at event",
+            })
+            assert response.status_code == 200, response.text
+            assert response.json()["period"]["effective_until_ns"] == str(event_ns)
+            assert client.get(path, params=query, headers=headers).json()["period"] is None
+            response = client.post(path, params=query, headers=headers, json=evidence | {"mac": "0200000055a0"})
+            assert response.status_code == 200, response.text
+            assert response.json()["period"]["effective_from_ns"] == str(event_ns)
+    return expected_position
 
 
 @pytest.mark.parametrize(("additive", "clock_case", "position_case"), [
@@ -597,7 +621,10 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
         assert registration.status_code == 200, registration.text
         if position_case is not None:
             with owned.metadata_writer().open(runtime=owned) as writer:
-                expected_position = _seed_wmesh_position(writer, monkeypatch, reported_at, position_case)
+                seed = _seed_wmesh_position(writer, monkeypatch, reported_at, position_case)
+            expected_position = _register_wmesh_mac_through_catalog(
+                client, headers, scope, monkeypatch, position_case, seed,
+            )
         assert client.get(url+"/status",params=scope,headers=headers).json()["runtime_admission"] is True
         original = client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]
         payload = {**first.as_settings(),"expected_revision":original["revision"]}
