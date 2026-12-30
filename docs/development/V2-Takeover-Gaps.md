@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本报告核对 `nc-v2@1271ecc38ad66c99a253086eed87898345b2702b` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+本报告核对 `nc-v2@bb22eb324643ccb6bd6d963943c7762bb8c1dc85` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
@@ -44,6 +44,14 @@
 | 车辆质量 | E205 将通过核证的 MR 射频轮次接入正式多源历史、统计、时间轴与同窗 XLSX。E198 核验同址换车后的观测时点旧车辆与原证据 | 实际覆盖率、完整现场样本及长窗口性能 |
 
 ### 本轮交付与待验证事项
+
+- **常驻 MR 与设备退役。** B204 来源 `3efd08ca8`，主线 `731d42137`。新启动实例尚未接管常驻 MR Radio 时，旧持久计划仍保护原设备。单台和批量退役均返回 409。排空后可合法退役并在再次冷启动时回读原 Task、Session 和 Raw。主线定向 2 PASS，默认条件下的 9 项跳过另在 `bb22eb324` 的 12 项 Windows CONTROL 邻接复验覆盖，全部 PASS。第一次本机邻接调用因 CONTROL 路径格式在夹具阶段失败，修正为专用路径后完成。证据 `B204`、`ROG-B204-integration`。[Catalog 退役回归](../../tests/test_v2_unattended_device_retirement.py)
+
+- **离线 MESH 已封存日志续作。** E206 来源 `ba888b574`，主线 `ddfa532f5`。正式历史与任务中心可对报告失败或中断的原任务显式重试。后端核证局点、当前启动域、原 Task/Session、原启动代次和 Raw 摘要，再使用原日志完成报告。错误证据拒绝，重复请求回放原报告。主线 Python 52 PASS、Renderer 102 PASS、类型检查 PASS。证据 `E206-offline-mesh-sealed-report-retry`、`ROG-E206-integration`。[离线分析回归](../../tests/test_v2_local_mesh_log.py)
+
+- **未关联 Syslog 原始报文。** F196 来源 `017b69025`，主线 `bb22eb324`。Ground 查询从已核证的未关联历史页选择单条报文，保存原字节前复核停采租约、来源、保存态、原分页键及证据摘要。整封段回放仍走任务原入口。主线 Python 5 PASS、Renderer 22 PASS、Electron 150 PASS、3 项既有条件 SKIP，Electron 类型检查通过。覆盖本机 TCP/UDP、混合封段边界及机器回传后冷读。证据 `ROG-F196-integration`。[历史索引路由](../../src/netconsole/backend/v2_persistent_history_index.py) · [Ground 单条入口](../../apps/desktop_renderer/src/components/ground-unattended/GroundCopyUnassociatedSyslog.vue)
+
+- **Heartbeat Current 存储登记。** G039 来源 `19d3b0640`，主线 `0389f426e`。登记 Dynamic 的 `heartbeat_current` 表级归属，主线存储规则、Current 保护与受管进程冷恢复 46 PASS。存储门诊断 40 → 39，只少了该项。热路径及 schema 无变更。证据 `G039-heartbeat-current-storage`、`ROG-G039-integration`。[存储登记](../../config/storage_registry.yaml)
 
 - **基础设备批量导入。** B203 `28dbe2784ea322205f3224056dcf6d898476a1d2` 在正式预览与提交中拒绝仅备用地址的安装身份冲突，覆盖同批、既有及退役设备。拒绝后隔离 SQLite 与回执不变，合法范围可提交及冷读。主线四个设备导入和组织消费者模块 **117 PASS**。证据 `ROG-B203-integration/28dbe2784-mainline`。[导入契约](../../tests/test_v2_device_batch_import.py)
 

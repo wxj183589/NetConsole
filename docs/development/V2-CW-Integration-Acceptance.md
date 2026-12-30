@@ -1,6 +1,8 @@
 # NetConsole V2 CW 集成验收
 
-当前主线为 GitHub `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252`。源码验收使用 Windows、Node.js 24.18 和 Python 3.14。CW 来源止于 `0688208c090cf9ad7ddf7b9d9b11cb58793fe63e`。首先以 A178 正式提交 `30463468913bc5cdb00b63e362c532e1002a455b` 为父逐笔应用，再以包含 J001 的 `ceba9233feb8185bf49c17c29716c4925f122ec7` 为父重组最终候选。两次均无 cherry-pick 冲突，最终六笔改动与来源一致，`git range-diff` 仅显示来源尾注差异。[CW 原始验收记录](../investigations/CW-product-acceptance.md)
+原集成验收记录基线为 GitHub `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252`。源码验收使用 Windows、Node.js 24.18 和 Python 3.14。CW 来源止于 `0688208c090cf9ad7ddf7b9d9b11cb58793fe63e`。首先以 A178 正式提交 `30463468913bc5cdb00b63e362c532e1002a455b` 为父逐笔应用，再以包含 J001 的 `ceba9233feb8185bf49c17c29716c4925f122ec7` 为父重组最终候选。两次均无 cherry-pick 冲突，最终六笔改动与来源一致，`git range-diff` 仅显示来源尾注差异。[CW 原始验收记录](../investigations/CW-product-acceptance.md)
+
+后续 GitHub 回读 `bb22eb324643ccb6bd6d963943c7762bb8c1dc85` 继续包含六项集成和独立 Backend Build ID。另核对 `cw/w240d-w241-35a55ba@12ea70ebb792021502e1e36bf07b4c0495ac2248`，唯一独有提交只修改文档，未见新增交付记录。该候选需将旧 `--electron-backend` 修正为正式 `--v2-product-child`，并区分普通 Backend 环境变量与 Product 首次局点选择、后续授权回读。本次未合入这批候选文档。[正式启动器](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [打包入口检查](../../apps/desktop_electron/scripts/package-smoke.mjs)
 
 | 来源 | 线性集成 |
 | --- | --- |

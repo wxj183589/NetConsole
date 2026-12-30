@@ -65,6 +65,8 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 
 D191 合入 `1271ecc38ad66c99a253086eed87898345b2702b` 后，Windows 主线恢复轮全参数和两项受管 Host 停止与排空验证 **19 PASS**。证据 `ROG-D191-integration`。
 
+Syslog 重开规模探针使用 `0389f426ecbb2fe1b72bb1f2645852e4fa7c18b9`。每档 24 次正式 HTTP 启动及真实 TCP/UDP 绑定，含两个已封账运行和 40 条真实回环事实，其余为无 Raw/Tasks 的合成 Facts。5,000 → 592,300 行时，到双协议绑定的 P95 为 59.795 → 834.235 ms，绑定前局点 gate 分段持有合计 P95 为 26.980 → 801.644 ms，最长单段 P95 为 4.093 → 195.829 ms。原高水位与三次精确排重仍有全表扫描。该结果定位了启动延迟，现场设备、持续写入及长稳尚未验证。A 测试在同一受保护快照取分配高水位的最小变更，保留 Raw 写入准备及绑定前的后两道核查。证据 `A-GateA-syslog-scale/0389f426-592300/scale.json`。[监听 Owner](../../src/netconsole/backend/v2_product_runtime_syslog.py) · [高水位与排重](../../src/netconsole/repositories/v2_persistent_syslog_facts.py)
+
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
 | 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
