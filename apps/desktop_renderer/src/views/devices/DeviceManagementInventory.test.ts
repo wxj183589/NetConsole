@@ -562,9 +562,9 @@ describe('mature persistent inventory', () => {
   const oldAddressPage = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 8, launch_id: launch,
     device_id: highId, items: [oldAddressEntry], next_cursor: null }
 
-  it('reads diagnostic Raw and software Facts for the closed backup on a retired switch', async () => {
+  it.each(['switch', 'other'])('reads diagnostic Raw and software Facts for the closed backup on a retired %s device', async kind => {
     const closedBackup = { ...oldAddressEntry, role: 'BACKUP', address: '198.51.100.8' }
-    const retired = { ...device, retired: true }
+    const retired = { ...device, kind, retired: true }
     m.list.mockResolvedValue(page([retired], null))
     const fixture = await m.detail()
     m.detail.mockResolvedValue({ ...fixture, device: retired, addresses: { ...fixture.addresses,
@@ -2325,12 +2325,12 @@ describe('mature inventory write authorization', () => {
     return wrapper
   }
 
-  it.each(['missing permission', 'different launch', 'retired switch', 'non-switch', 'missing primary'])('hides primary address change for %s', async reason => {
+  it.each(['missing permission', 'different launch', 'retired switch', 'FIT-AP', 'missing primary'])('hides primary address change for %s', async reason => {
     const { original } = primaryAddressFixture()
     if (reason === 'missing permission') m.ready.mockResolvedValue(ready)
     if (reason === 'different launch') m.ready.mockResolvedValue({ ...primaryAddressCapability, launch_id: 'b'.repeat(32) })
     if (reason === 'retired switch') m.detail.mockResolvedValue({ ...original, device: { ...device, retired: true } })
-    if (reason === 'non-switch') m.detail.mockResolvedValue({ ...original, device: { ...device, kind: 'other' } })
+    if (reason === 'FIT-AP') m.detail.mockResolvedValue({ ...original, device: { ...device, kind: 'fit_ap' } })
     if (reason === 'missing primary') m.detail.mockResolvedValue({ ...original, addresses: { ...original.addresses, items: [] } })
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
@@ -2339,7 +2339,7 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it.each(['switch', 'mr', 'ac'])('changes the selected %s primary only after confirmation and exact independent readback', async kind => {
+  it.each(['switch', 'mr', 'ac', 'other'])('changes the selected %s primary only after confirmation and exact independent readback', async kind => {
     const { original, successor } = primaryAddressFixture()
     m.detail.mockResolvedValue({ ...original, device: { ...original.device, kind } })
     const wrapper = await openPrimaryAddressChange()
@@ -2367,8 +2367,14 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it.each([false, true])('changes only the backup and verifies the original primary (changed: %s)', async primaryChanged => {
+  it.each([
+    { kind: 'switch', primaryChanged: false },
+    { kind: 'switch', primaryChanged: true },
+    { kind: 'other', primaryChanged: false },
+  ])('changes only the $kind backup (primary changed: $primaryChanged)', async ({ kind, primaryChanged }) => {
     const { original } = primaryAddressFixture()
+    const selected = { ...device, kind }
+    m.detail.mockResolvedValue({ ...original, device: selected })
     const newBackupId = '9007199254741013'
     const newBackup = '192.0.2.49'
     m.changeBackupAddress.mockReset().mockResolvedValue({ model: ready.model, schema_version: 1, site_id: 8,
@@ -2381,7 +2387,7 @@ describe('mature inventory write authorization', () => {
       await wrapper.get('[data-testid="inventory-change-backup-address"]').trigger('click')
       expect(wrapper.get('.primary-address-current').text()).toBe(device.backup_address)
       await wrapper.get('[data-testid="inventory-new-backup-address"]').setValue(newBackup)
-      const successor = { ...original, device: { ...device, backup_address: newBackup }, addresses: { ...original.addresses,
+      const successor = { ...original, device: { ...selected, backup_address: newBackup }, addresses: { ...original.addresses,
         items: original.addresses.items.map(item => item.role === 'BACKUP' ? { ...item, address_id: newBackupId, address: newBackup }
           : { ...item, address_id: primaryChanged ? successorPrimaryId : item.address_id }),
       } }

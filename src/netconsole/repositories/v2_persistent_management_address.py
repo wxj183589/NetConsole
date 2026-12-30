@@ -76,7 +76,7 @@ class ClosedManagementAddress:
 
 
 MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE = 20
-MANAGEMENT_ADDRESS_CHANGE_KINDS = ("switch", "mr", "ac")
+MANAGEMENT_ADDRESS_CHANGE_KINDS = ("switch", "mr", "ac", "other")
 
 
 def read_closed_management_addresses(
@@ -255,7 +255,7 @@ def change_management_address(
         db.execute("BEGIN IMMEDIATE")
         device = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone()
         if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS or device[1]:
-            raise DeviceEditConflict("management address change requires an active switch or MR")
+            raise DeviceEditConflict("management address change requires an active device with a supported kind")
         active_filter = active_management_address_filter(db)
         addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?"
                      + active_filter)
