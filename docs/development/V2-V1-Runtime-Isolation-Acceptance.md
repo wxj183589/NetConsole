@@ -58,6 +58,8 @@ J006 在主线 Windows 复验 **15 PASS、38 项原有 POSIX SKIP**，入口 smo
 
 J007 来源 `4403ff74f4589702af80acd65e2f6717360b42c2`，主线 `2b7755797c6910d703e66437971287fcefdf74a4`。普通和 Product 的 Main source map 先在父基线复现保留旧启动配置，正式分支删除只有旧测试调用的配置装配，保留窗口安全背景及主题。主线两条构建回归 2 PASS，启动合同 68 PASS、13 项既有条件 SKIP，Electron 消费者 90 PASS、3 项既有条件 SKIP，类型检查 PASS。源码及构建证据不包含 Portable/NSIS 实装。[Main 构建回归](../../apps/desktop_electron/scripts/v2-product-build.test.mjs) · [主题回归](../../apps/desktop_electron/tests/config.test.ts)
 
+J008 来源 `04d9dfcfe`，主线 `88e659afb`。TEST replay 直接复用 `desktop_session`，两条真实命令预检在独立进程中核对旧 API、启动环境、Database 和 Tasks 模块均未加载。普通 Desktop 的恢复回执和原子退出继续通过回归。终态回执装配仍通过 `GroundUnattendedError` 导入旧应用依赖，实际读取的是受保护的封账 JSON。合成 Syslog 另有旧共享接收模块依赖，核对其使用收集模式和 V2 收据。两者均为 TEST 路径。Windows 主线 199 PASS、36 个既有 POSIX SKIP，POSIX sidecar 完整运行待验。[TEST 入口](../../src/netconsole/backend/electron_runtime.py) · [入口回归](../../tests/test_electron_runtime.py)
+
 独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
 
 在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
@@ -91,7 +93,7 @@ V1 最终实物保全继续标记 **NOT VERIFIED**。现场停用回执及末次
 | --- | --- | --- |
 | 旧模块引用关系完整 | PARTIAL | CW 索引与正式调用链已核对。仍需覆盖剩余普通 Backend、测试和维护工具的动态消费者。 |
 | 六类调用来源已区分 | PASS | 上文六类消费者表记录了入口、用途及隔离边界。 |
-| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。独立 TEST replay 仍从旧 Electron 模块启动，后者加载旧 Backend API。保留 replay 的原始证据和私有排空协议，先断开 TEST 导入，再核对旧仓储、任务夹具和迁移消费者。 |
+| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。J008 已断开 TEST replay 启动对旧 Backend API 的加载。TEST 终态回执、合成 Syslog 和普通 Backend 仍有隔离消费者。保留原始证据与私有排空协议，按实际消费者处理旧仓储、任务夹具和迁移工具。 |
 | Product 无旧 Runtime 依赖 | PARTIAL | Windows 源码 Product Backend 与冷启动通过。当前同源 Electron 的实际运行待验。 |
 | Backend 无旧服务依赖 | PASS（受管源码路径） | 三个来源版本的六次受管运行加载集合一致，退役名单零命中。 |
 | 正式业务无旧数据库依赖 | PASS（受管源码路径） | SQLite 打开审计仅观察到获准的 V2 四库，首启及冷启检查通过。 |
