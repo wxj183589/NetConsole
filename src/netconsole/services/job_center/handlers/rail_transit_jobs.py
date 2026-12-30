@@ -4,11 +4,17 @@ from collections.abc import Mapping
 
 from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.handlers.common import legacy_handler
+from netconsole.services.job_center.job_context import JobContext
 from netconsole.services.rail_transit.car_network_diagnostic_job import run_car_network_diagnostic
 from netconsole.services.rail_transit.switch_vendor_sample_job import (
     run_switch_vendor_sample_collect,
 )
 from netconsole.services.rail_transit.trackside_ap_update_job import run_trackside_ap_optical_update
+from netconsole.services.rail_transit.trackside_ap_plan_jobs import (
+    run_trackside_ap_plan_import,
+    run_trackside_ap_plan_refresh,
+    run_trackside_ap_plan_save,
+)
 from netconsole.services.rail_transit.vehicle_mr_online_collection_job import run_vehicle_mr_online_collection
 from netconsole.services.wps_trackside_ap_sync import TracksideApWpsSyncService, WPS_SYNC_TASK_TYPE
 
@@ -16,9 +22,30 @@ car_network_point_table_import = legacy_handler(legacy_tasks._car_network_point_
 car_network_refresh_all = legacy_handler(legacy_tasks._car_network_refresh_all)
 car_network_generate_point_table = legacy_handler(legacy_tasks._car_network_generate_point_table)
 car_network_save_point_table = legacy_handler(legacy_tasks._car_network_save_point_table)
-trackside_ap_plan_import = legacy_handler(legacy_tasks._trackside_ap_plan_import)
-trackside_ap_plan_refresh = legacy_handler(legacy_tasks._trackside_ap_plan_refresh)
-trackside_ap_plan_save = legacy_handler(legacy_tasks._trackside_ap_plan_save)
+
+
+def trackside_ap_plan_import(context: JobContext) -> dict[str, object]:
+    return run_trackside_ap_plan_import(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
+
+
+def trackside_ap_plan_refresh(context: JobContext) -> dict[str, object]:
+    return run_trackside_ap_plan_refresh(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
+
+
+def trackside_ap_plan_save(context: JobContext) -> dict[str, object]:
+    return run_trackside_ap_plan_save(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
 
 HANDLERS = {
     name: globals()[name]
