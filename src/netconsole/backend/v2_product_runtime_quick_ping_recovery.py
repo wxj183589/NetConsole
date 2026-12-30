@@ -1,0 +1,189 @@
+"""Settle ordinary Quick Ping claims from an exactly retired writer."""
+
+from contextlib import ExitStack, closing
+from dataclasses import asdict
+from hashlib import sha256
+from ipaddress import ip_address
+import json
+from os import scandir
+import re
+from sqlite3 import DatabaseError
+
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
+    TrustedQuickPingRawSlot, _MAX_RECEIPT, _MAX_SEQUENCE, canonical_quick_ping_receipt,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.backend.v2_product_local_source import hold_profile
+from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
+from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, finish_collection_task
+from netconsole.repositories.v2_persistent_quick_ping_admission import (
+    AdmittedQuickPing, QuickPingAdmission, read_exact_quick_ping_task_state,
+)
+from netconsole.repositories.v2_persistent_quick_ping_facts import _has_completion_evidence
+from netconsole.storage.v2_catalog_operator_receipt import _hex
+
+
+def _proof_scope(runtime, identity, launch):
+    p = runtime.pins
+    return dict(schema=1, launch_id=launch, tasks_file_id=p.tasks_file_id, history_file_id=p.history_file_id,
+                raw_layer_id=p.raw_layer_id, source_profile_file_id=runtime._local_profile_id,
+                site_id=runtime.enrollment.site_id, source_id=identity.source_id, generation_id=identity.generation_id)
+
+
+def _protected_ids(runtime, control):
+    p = runtime.pins
+    return {control.file_id, runtime._local_profile_id, p.reservation.guard_file_id, p.static_file_id,
+            p.dynamic_file_id, p.tasks_file_id, p.history_file_id, p.raw_layer_id,
+            runtime.enrollment.approved_root_file_id}
+
+
+def _origin_name(site_id, launch, task_id, session_id):
+    return f"quick-ping-runtime-site-{site_id}-launch-{launch}-task-{task_id}-session-{session_id}-origin.proof"
+
+
+def retain_runtime_quick_ping_origin(runtime, start, slots):
+    """Bind the original admitted Task and Raw allocation before dispatch is exposed."""
+    admitted, request = start.approved_admission, start.scope.approved_request
+    if (not 4 <= len(slots) <= _MAX_SEQUENCE or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start
+            for slot in slots) or [slot.sequence for slot in slots] != list(range(1, len(slots) + 1))
+            or len({slot.directory_id for slot in slots}) != 1):
+        raise ValueError("Quick Ping origin requires the complete original Raw allocation")
+    with hold_profile(runtime) as (control, _, identity, file_id):
+        if identity is None or file_id != runtime._local_profile_id or (request.source_id, request.generation_id) != (
+            identity.source_id, identity.generation_id,
+        ):
+            raise PermissionError("Quick Ping origin source differs from the admitted task")
+        values = {
+            **_proof_scope(runtime, identity, runtime.launch_id), "kind": "netconsole-v2-quick-ping-runtime-origin",
+            "admitted": asdict(admitted), "target": asdict(request), "address": start.approved_address,
+            "directory_id": slots[0].directory_id,
+            "slots": [[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
+        }
+        forbidden = _protected_ids(runtime, control) | {slots[0].directory_id} | {
+            value for slot in slots for value in (slot.raw_file_id, slot.receipt_file_id)
+        }
+        path = control.canonical_root / _origin_name(admitted.site_id, runtime.launch_id, admitted.task_id, admitted.session_id)
+        _write_proof(control, path, values, forbidden)
+
+
+def _read_origin(runtime, control, path, held, identity, launch, task, session):
+    handle, proof_id = _pin_raw_object(control, path, held)
+    data = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    record = json.loads(data)
+    scope = _proof_scope(runtime, identity, launch)
+    extra = {"kind", "admitted", "target", "address", "directory_id", "slots"}
+    if (type(record) is not dict or record.keys() != scope.keys() | extra
+            or record["kind"] != "netconsole-v2-quick-ping-runtime-origin"
+            or json.dumps(record, sort_keys=True, separators=(",", ":")).encode() != data
+            or any(type(record[key]) is not type(expected) or record[key] != expected for key, expected in scope.items())
+            or type(record["admitted"]) is not dict or type(record["target"]) is not dict):
+        raise PermissionError("Quick Ping origin differs from the recovered writer scope")
+    admitted = AdmittedQuickPing(**record["admitted"])
+    target = QuickPingAdmission(**record["target"])
+    address = record["address"]
+    slots = record["slots"]
+    if ((admitted.site_id, admitted.task_id, admitted.session_id) != (scope["site_id"], task, session)
+            or (target.site_id, target.admission_id, target.source_id, target.generation_id) != (
+                admitted.site_id, admitted.admission_id, identity.source_id, identity.generation_id,
+            ) or type(address) is not str or str(ip_address(address)) != address
+            or type(slots) is not list or not 4 <= len(slots) <= _MAX_SEQUENCE
+            or any(type(pair) is not list or len(pair) != 2 for pair in slots)):
+        raise PermissionError("Quick Ping origin differs from the original Task and Session")
+    objects = (proof_id, record["directory_id"], *(value for pair in slots for value in pair))
+    if (any(not _hex(value, 32) for value in objects) or len(set(objects)) != len(objects)
+            or set(objects) & _protected_ids(runtime, control)):
+        raise PermissionError("Quick Ping origin objects alias protected data")
+    return record, admitted, target, sha256(data).hexdigest(), objects
+
+
+def _verified_probe_receipts(site, root, held, record, admitted, target):
+    directory = site.directory / "raw" / "quick_ping" / f"task-{admitted.task_id}-session-{admitted.session_id}"
+    if _pin_raw_object(root, directory, held, directory=True)[1] != record["directory_id"]:
+        raise PermissionError("Quick Ping interrupted Raw directory changed")
+    receipts, empty = [], False
+    for sequence, pair in enumerate(record["slots"], 1):
+        raw, raw_id = _pin_raw_object(root, directory / f"{sequence}.raw", held)
+        receipt, receipt_id = _pin_raw_object(root, directory / f"{sequence}.receipt", held)
+        if [raw_id, receipt_id] != pair:
+            raise PermissionError("Quick Ping interrupted Raw pair changed")
+        raw_size = root.api.snapshot_length(raw, FPING_OUTPUT_LIMIT)
+        receipt_size = root.api.snapshot_length(receipt, _MAX_RECEIPT)
+        if not raw_size and not receipt_size:
+            empty = True
+            continue
+        if empty or not raw_size or not receipt_size:
+            raise PermissionError("Quick Ping has an unconfirmed Raw tail")
+        body = root.api.read_snapshot(receipt, receipt_size)
+        fields = json.loads(body)
+        if type(fields) is not dict:
+            raise ValueError("Quick Ping original receipt metadata is invalid")
+        payload = root.api.read_snapshot(raw, raw_size)
+        canonical, seal = canonical_quick_ping_receipt(sequence, admitted, target, record["address"], payload,
+                                                     fields.get("received_at"), fields.get("timeout_ms"))
+        if canonical != body:
+            raise PermissionError("Quick Ping receipt differs from its original probe")
+        receipts.append(asdict(seal))
+    return receipts
+
+
+def _settle_origin(runtime, site, root, control, path, identity, launch, task, session):
+    with ExitStack() as held:
+        record, admitted, target, digest, objects = _read_origin(runtime, control, path, held, identity, launch, task, session)
+        state = read_exact_quick_ping_task_state(site, target, admitted)
+        if state not in ("ADMITTED", "DISPATCH_CLAIMED"):
+            return False
+        with closing(site._open("history")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            # Once Facts exist, only the positive normal-completion recovery may
+            # advance this Task. An invalid completion is still real evidence.
+            if (not _has_completion_evidence(db) or
+                    db.execute("SELECT 1 FROM quick_ping_completion_evidence WHERE session_id=?", (session,)).fetchone() or
+                    db.execute("SELECT 1 FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone()):
+                raise PermissionError("Quick Ping has existing or unconfirmed completion evidence")
+        receipts = _verified_probe_receipts(site, root, held, record, admitted, target)
+        if state == "ADMITTED" and receipts:
+            raise PermissionError("An unclaimed Quick Ping already contains probe evidence")
+        interrupted_path = path.with_name(path.name.removesuffix("origin.proof") + "interrupted.proof")
+        proof = {**_proof_scope(runtime, identity, launch), "kind": "netconsole-v2-quick-ping-interrupted",
+                 "task_id": task, "session_id": session, "origin_sha256": digest, "receipts": receipts}
+        forbidden = _protected_ids(runtime, control) | set(objects)
+        try:
+            _write_proof(control, interrupted_path, proof, forbidden)
+        except FileExistsError:
+            handle, proof_id = _pin_raw_object(control, interrupted_path, held)
+            saved = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+            if proof_id in forbidden or saved != json.dumps(proof, sort_keys=True, separators=(",", ":")).encode():
+                raise PermissionError("Quick Ping interrupted proof differs from original Raw") from None
+        admission = CollectionAdmission(admitted.site_id, task, session, "QUICK_PING", target.source_id,
+                                        target.generation_id, target.device_id, target.address_id, target.role)
+        finish_collection_task(site, admission, outcome="CANCELLED", error_code="QUICK_PING_WRITER_INTERRUPTED")
+        return True
+
+
+def recover_verified_writer_quick_ping(runtime):
+    """Settle the former worker's original Tasks without certifying observed Facts."""
+    prior = getattr(runtime, "recovered_writer_launch_id", None)
+    if prior is None:
+        return 0, 0
+    if not _hex(prior, 32) or prior == runtime.launch_id:
+        raise PermissionError("Quick Ping requires a distinct proven prior writer")
+    site_id = runtime.enrollment.site_id
+    pattern = re.compile(rf"quick-ping-runtime-site-{site_id}-launch-{prior}-task-([1-9][0-9]{{0,18}})-session-([1-9][0-9]{{0,18}})-origin.proof")
+    confirmed = unconfirmed = 0
+    with (runtime.hold_site(exclusive=True) as (site, root, _), runtime.hold_local_source(site) as identity,
+          hold_profile(runtime) as (control, _, local, file_id), site.transaction_guard(), scandir(control.canonical_root) as entries):
+        if identity != local or file_id != runtime._local_profile_id:
+            raise PermissionError("Quick Ping recovery source provenance changed")
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if match is None:
+                continue
+            try:
+                task, session = (require_id(int(value)) for value in match.groups())
+                confirmed += _settle_origin(runtime, site, root, control, control.canonical_root / entry.name,
+                                            identity, prior, task, session)
+            except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
+                unconfirmed += 1
+    return confirmed, unconfirmed

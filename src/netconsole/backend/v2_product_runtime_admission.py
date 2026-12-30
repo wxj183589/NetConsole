@@ -109,12 +109,17 @@ class ProductRuntimeAdmission:
             _logger.info("Heartbeat terminal recovery restored %d task(s)", recovered)
 
     def _recover_quick_ping_completions(self):
+        from netconsole.backend.v2_product_runtime_quick_ping_recovery import recover_verified_writer_quick_ping
+
         try:
             with self.hold_site(exclusive=True) as (site, root, _), self.hold_local_source(site) as identity:
                 recovered, unconfirmed = recover_local_quick_ping_completions(
                     site, root, source_id=identity.source_id, generation_id=identity.generation_id,
                     current_launch_id=self.launch_id,
                 )
+            finished, pending = recover_verified_writer_quick_ping(self)
+            recovered += finished
+            unconfirmed += pending
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
             _logger.warning("Quick Ping terminal recovery unavailable: %s", type(exc).__name__)
             return
@@ -442,6 +447,8 @@ class ProductRuntimeAdmission:
                                           source_id=identity.source_id, generation_id=identity.generation_id)
 
     def prepare_quick_ping(self, device_id, address_id):
+        from netconsole.backend.v2_product_runtime_quick_ping_recovery import retain_runtime_quick_ping_origin
+
         p = self.pins
         self.allocate_target(device_id, address_id)
         with self.hold_site() as (site, _, __), self.hold_local_source(site) as identity:
@@ -455,6 +462,7 @@ class ProductRuntimeAdmission:
         try:
             self._check_receipt()
             slots = provision_persistent_quick_ping_raw(dispatch, approved_raw_layer_id=p.raw_layer_id, slot_count=4)
+            retain_runtime_quick_ping_origin(self, dispatch, slots)
             return IntegerQuickPingDesktopApplication(
                 TrustedQuickPingFactsApproval(dispatch, self.launch_id, p.history_file_id, slots),
                 preparation=preparation,
