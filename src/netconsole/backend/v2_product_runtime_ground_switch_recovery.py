@@ -1,4 +1,4 @@
-"""Settle Ground switch dispatches after exact retired launch confirmation."""
+"""Settle Ground switch dispatches after exact retired writer confirmation."""
 
 from contextlib import ExitStack
 from itertools import islice
@@ -8,9 +8,10 @@ from time import time_ns
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+from netconsole.backend.v2_product_runtime_switch_recovery import _capture_item
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
-    GROUND_SWITCH_RECOVERY_PAGE_SIZE, finish_retired_ground_switch_dispatch,
-    read_ground_switch_dispatch_origins, read_retired_ground_switch_candidates,
+    GROUND_SWITCH_RECOVERY_PAGE_SIZE, archive_retired_ground_switch_raw, finish_retired_ground_switch_dispatch,
+    read_ground_switch_dispatch_origins, read_retired_ground_switch_candidates, read_running_ground_switch_raw_origin,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, confirm_collection_drain, read_collection_raw_evidence, verify_native_switch_raw_receipt,
@@ -50,6 +51,22 @@ def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
     pair = _pin_dispatch_raw_pair(runtime, site, root, held, admission)
     if any(root.api.snapshot_length(handle, 0) != 0 for handle, _ in pair):
         raise PermissionError("Ground switch dispatch has retained Raw evidence")
+
+
+def _recover_sealed_dispatch_raw(runtime, site, root, held, origin):
+    raw, receipt = _pin_dispatch_raw_pair(runtime, site, root, held, origin.admission)
+    raw_length = root.api.snapshot_length(raw[0], 4 * 1024 * 1024)
+    receipt_length = root.api.snapshot_length(receipt[0], 4096)
+    if not (raw_length or receipt_length):
+        return False
+    raw_origin, started_at = read_running_ground_switch_raw_origin(site, origin)
+    if (raw[1], receipt[1]) != (raw_origin.raw_file_id, raw_origin.receipt_file_id) or not receipt_length:
+        raise PermissionError("Ground switch Raw slots changed or the receipt was never sealed")
+    captured = _capture_item(root, raw_origin, started_at, (*raw, raw_length), (*receipt, receipt_length),
+                             allow_partial_receipt=False)
+    archive_retired_ground_switch_raw(site, origin, current_launch_id=runtime.launch_id, raw_origin=raw_origin,
+                                      started_at=started_at, captured=captured)
+    return True
 
 
 def confirm_retired_ground_switch_drain(runtime, site, root, held, origin, receipt_sha256):
@@ -100,6 +117,11 @@ def recover_prior_ground_switch_dispatches(runtime):
                     admission = origin.admission
                     if (admission.source_id, admission.generation_id) != (source.source_id, source.generation_id):
                         raise PermissionError("Ground switch dispatch source changed")
+                    if runtime.is_recovered_writer(launch_id):
+                        with ExitStack() as held:
+                            if _recover_sealed_dispatch_raw(runtime, site, root, held, origin):
+                                recovered += 1
+                                continue
                     with v2_catalog_operator_receipt._protected_profile(location.directory) as control, ExitStack() as held:
                         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
                             raise PermissionError("Ground switch recovery CONTROL identity changed")

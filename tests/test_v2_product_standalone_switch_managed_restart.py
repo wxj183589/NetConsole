@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -17,7 +18,7 @@ import pytest
 
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_collection_history, read_collection_raw_evidence, read_collection_task,
+    read_collection_history, read_collection_history_task, read_collection_raw_evidence, read_collection_task,
     read_unfinished_collection_admissions_page,
 )
 from test_v2_native_launch_lifecycle_child import _HEADERS
@@ -26,11 +27,10 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 from test_v2_product_trackside_optical_parent_route import _SWITCH_ID, route_runtime  # noqa: F401
 
 
-def _force_recovery_commit_reader(patch, *, release_on_busy):
-    from netconsole.backend import v2_product_runtime_switch_recovery as recovery
+def _force_recovery_commit_reader(patch, recovery, *, recover_name, release_on_busy):
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
 
-    recover = recovery._recover_task
+    recover = getattr(recovery, recover_name)
     commit = tasks._commit_collection_transaction
 
     def commit_with_reader(db, site, scope, *, wait_for_readers):
@@ -66,7 +66,7 @@ def _force_recovery_commit_reader(patch, *, release_on_busy):
             reader_patch.setattr(tasks, "_commit_collection_transaction", commit_with_reader)
             return recover(*args)
 
-    patch.setattr(recovery, "_recover_task", recover_with_reader)
+    patch.setattr(recovery, recover_name, recover_with_reader)
 
 
 def _serve_switch(operator, renderer, resources, *, first, operation, window, reader_lock=None):
@@ -82,7 +82,10 @@ def _serve_switch(operator, renderer, resources, *, first, operation, window, re
 
     with pytest.MonkeyPatch.context() as patch:
         if reader_lock is not None:
-            _force_recovery_commit_reader(patch, release_on_busy=reader_lock == "release")
+            from netconsole.backend import v2_product_runtime_switch_recovery as recovery
+
+            _force_recovery_commit_reader(patch, recovery, recover_name="_recover_task",
+                                          release_on_busy=reader_lock == "release")
         if first and window == "sealed":
             patch.setattr(owner, "_record_close_failure", park)
         if first and window in {"unsealed", "partial-receipt"}:
@@ -107,6 +110,46 @@ def _serve_switch(operator, renderer, resources, *, first, operation, window, re
                 return publish(*args, **kwargs)
 
             patch.setattr(module, "_publish_approved_empty_pair", publish_interrupted)
+        return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=operation)
+
+
+def _serve_ground_switch(operator, renderer, resources, *, first, operation, reader_lock):
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_native, v2_persistent_switch_lldp, v2_persistent_switch_port_capture,
+    )
+    from netconsole.backend import v2_product_runtime_ground_switch_recovery as recovery
+
+    class Probe:
+        def __init__(self, target):
+            self.target = target
+
+        def records(self):
+            stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            for sequence in range(3):
+                yield json.dumps({"resp": {"host": self.target, "seq": sequence, "rtt": 0.1}}).encode(), stamp, 100
+            yield json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}).encode(), stamp, 100
+
+        def request_stop(self):
+            pass
+
+        def finish(self):
+            return 0
+
+    module = v2_persistent_switch_port_capture if operation == "SWITCH_PORT_INVENTORY" else v2_persistent_switch_lldp
+    publish = module._publish_approved_empty_pair
+
+    def publish_then_park(*args, **kwargs):
+        publish(*args, **kwargs)
+        if kwargs["payload"] is not None:
+            _park_until_exit(operator.parent / "switch-sealed")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v2_persistent_quick_ping_native, "_spawn_desktop", lambda target, *_: Probe(target))
+        if first:
+            patch.setattr(module, "_publish_approved_empty_pair", publish_then_park)
+        if reader_lock:
+            _force_recovery_commit_reader(patch, recovery, recover_name="_recover_sealed_dispatch_raw",
+                                          release_on_busy=reader_lock == "release")
         return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=operation)
 
 
@@ -148,12 +191,14 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
     site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
 
     @contextmanager
-    def running(operation, window, *, first=False, reader_lock=None):
+    def running(operation, window, *, first=False, reader_lock=None, ground=False):
+        serve = "_serve_ground_switch" if ground else "_serve_switch"
+        window_arg = "" if ground else f"window={window!r}, "
         entry = (
             "from pathlib import Path; import sys; "
-            "from test_v2_product_standalone_switch_managed_restart import _serve_switch; "
-            f"raise SystemExit(_serve_switch(Path(sys.argv[1]), Path(sys.argv[2]), {((_SWITCH_ID, address),)!r}, "
-            f"first={first!r}, operation={operation!r}, window={window!r}, reader_lock={reader_lock!r}))"
+            f"from test_v2_product_standalone_switch_managed_restart import {serve}; "
+            f"raise SystemExit({serve}(Path(sys.argv[1]), Path(sys.argv[2]), {((_SWITCH_ID, address),)!r}, "
+            f"first={first!r}, operation={operation!r}, {window_arg}reader_lock={reader_lock!r}))"
         )
         events = Queue()
         stderr = control_temp / ("first.log" if first else "successor.log")
@@ -347,4 +392,118 @@ def test_standalone_switch_recovers_after_managed_writer_exits(
         assert (history(), admissions()) == final
         assert _request(event, "GET", raw_path, scope(event) | identity)[0] == raw_status
         assert read_collection_task(site, old.task_id) == task
+        close(child, events)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
+@pytest.mark.parametrize(("operation", "window", "reader_lock"), [
+    ("SWITCH_PORT_INVENTORY", "exact", None),
+    ("SWITCH_LLDP", "exact", "release"),
+    ("SWITCH_LLDP", "exact", "hold"),
+    ("SWITCH_PORT_INVENTORY", "replaced-receipt", None),
+    ("SWITCH_LLDP", "missing-binding", None),
+])
+def test_ground_switch_recovers_sealed_raw_from_original_dispatch(fixed_switch, operation, window, reader_lock):
+    running, site, address, marker = fixed_switch
+    base, ground = "/api/v2/integer", "/api/v2/integer/unattended"
+    target = {"device_id": str(_SWITCH_ID), "address_id": str(address)}
+    plan = {"syslog": False, "period_seconds": 3600, "quick_ping_targets": [target], "heartbeat_targets": [],
+            "switch_targets": [target | {"operation": operation, "role": "PRIMARY", "address": "192.0.2.33"}]}
+    exact = window == "exact" and reader_lock != "hold"
+
+    def scope(event, launch_field="launch_id"):
+        return {"site_id": str(site.site_id), launch_field: event["launch_id"]}
+
+    def wait_for(read, seconds=20):
+        deadline = monotonic() + seconds
+        while not (value := read()):
+            assert monotonic() < deadline, "Ground switch did not reach the expected state"
+            sleep(0.035)
+        return value
+
+    def history():
+        return read_collection_history(site, operation=operation, device_id=_SWITCH_ID, address_id=address, limit=8)
+
+    def status(event):
+        code, result = _request(event, "GET", ground + "/status", scope(event))
+        assert code == 200, result
+        return result
+
+    def close(child, events):
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
+
+    with running(operation, window, first=True, ground=True) as (child, _, event):
+        wait_for(lambda: _request(event, "GET", base + "/ready")[0] == 200)
+        request_headers = _HEADERS | {"Idempotency-Key": "5" * 32, "Content-Type": "application/json"}
+        code, saved = _request(event, "PUT", ground + "/plan", scope(event),
+                               {"plan": plan, "expected_revision": None, "syslog_revision": None}, request_headers)
+        assert code == 200, saved
+        code, started = _request(event, "POST", ground + "/start", scope(event), plan | {"syslog_revision": None},
+                                 request_headers)
+        assert code == 202, started
+        wait_for(marker.exists)
+        old, = read_unfinished_collection_admissions_page(site, operation=operation, limit=4)
+        assert read_collection_task(site, old.task_id).state == "RUNNING"
+        assert history() == ()
+        child.kill()
+        assert child.wait(timeout=10) != 0
+
+    folder = site.directory / "raw" / operation.lower() / f"session-{old.session_id}"
+    raw, receipt = (folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()
+    assert raw and receipt
+    if window == "replaced-receipt":
+        original_receipt_id = (folder / "1.receipt").stat().st_ino
+        replacement = folder / "replacement.receipt"
+        replacement.write_bytes(receipt)
+        replacement.replace(folder / "1.receipt")
+        assert (folder / "1.receipt").stat().st_ino != original_receipt_id
+    if window == "missing-binding":
+        with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
+            assert db.execute("DELETE FROM switch_runtime_origins WHERE task_id=?", (old.task_id,)).rowcount == 1
+
+    history_route = f"{base}/tasks/history/{old.task_id}"
+    raw_route = history_route + "/raw"
+    current_table = "switch_port_current" if operation == "SWITCH_PORT_INVENTORY" else "switch_lldp_current"
+    raw_scope = {"session_id": str(old.session_id), "receipt_sha256": sha256(receipt).hexdigest()}
+    with running(operation, window, reader_lock=reader_lock, ground=True) as (child, events, event):
+        task = read_collection_task(site, old.task_id)
+        recovered = read_collection_history_task(site, old.task_id)
+        current = []
+        if exact:
+            assert (task.state, task.session_id, task.fact_count) == ("RAW_ONLY", old.session_id, None)
+            assert recovered.outcome == "RAW_ONLY" and recovered.fact_count is None
+            assert read_collection_raw_evidence(site, old.task_id) == (recovered, raw, receipt)
+            assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope) == (200, raw)
+            facts_route = "switch-port-facts" if operation == "SWITCH_PORT_INVENTORY" else "switch-lldp-neighbors"
+            assert _request(event, "GET", history_route + "/" + facts_route,
+                            scope(event, "requested_launch_id") | raw_scope)[0] == 409
+            wait_for(lambda: status(event)["cycle"]["rounds_completed"] == 1)
+            retained, fresh = history()
+            assert retained == recovered
+            assert fresh.outcome == "OBSERVED" and fresh.task_id > old.task_id and fresh.session_id > old.session_id
+            current = [(fresh.observed_at_ns,)]
+            def drain():
+                code, stopped = _request(event, "POST", ground + "/stop", scope(event))
+                assert code in {200, 202}, stopped
+                return stopped if code == 200 else None
+
+            assert wait_for(drain)["state"] == "DRAINED"
+        else:
+            assert task.state == "RUNNING" and recovered is None
+            assert status(event)["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            assert read_unfinished_collection_admissions_page(site, operation=operation, limit=4) == (old,)
+        with closing(site._open("dynamic")) as db:
+            assert db.execute(f"SELECT observed_at_ns FROM {current_table}").fetchall() == current
+        assert ((folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()) == (raw, receipt)
+        final_history = history()
+        close(child, events)
+
+    with running(operation, window, ground=True) as (child, events, event):
+        assert history() == final_history
+        assert read_collection_task(site, old.task_id) == task
+        assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope)[0] == (
+            200 if exact else 404
+        )
         close(child, events)

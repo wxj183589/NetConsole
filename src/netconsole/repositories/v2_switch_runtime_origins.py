@@ -1,4 +1,4 @@
-"""Original writer and captured endpoint for ordinary native switch Tasks."""
+"""Original writer, endpoint and Raw slot identities for native switch Tasks."""
 
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -7,7 +7,9 @@ from json import dumps
 from time import time_ns
 
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
-from netconsole.repositories.v2_integer_foundation import _finite_batch_origin_schema_ready, _verify_collection_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _finite_batch_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
@@ -41,17 +43,31 @@ class SwitchRuntimeOrigin:
     raw_file_id: str | None = None
     receipt_file_id: str | None = None
 
-    def proof(self):
+    def proof(self, *, ground_dispatch=None):
         a = self.admission
-        return sha256(dumps((
+        scope = (
             a.site_id, a.task_id, a.session_id, a.operation, a.source_id, a.generation_id,
             a.device_id, a.address_id, a.role, self.launch_id, self.local_device_id, self.address,
             self.vendor, self.admitted_at_ns, self.raw_file_id, self.receipt_file_id,
-        ), separators=(",", ":")).encode("ascii")).hexdigest()
+        )
+        if ground_dispatch is not None:
+            scope += ("GROUND", ground_dispatch.cycle_id, ground_dispatch.round_number,
+                      ground_dispatch.position, ground_dispatch.dispatch_id)
+        return sha256(dumps(scope, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def switch_runtime_origin_schema_ready(db, *, create=False):
-    return _finite_batch_origin_schema_ready(db, _TABLE, _DDL, "standalone switch origin", create=create)
+    return _finite_batch_origin_schema_ready(db, _TABLE, _DDL, "switch runtime origin", create=create)
+
+
+def _insert_switch_runtime_origin(db, origin, *, ground_dispatch=None):
+    switch_runtime_origin_schema_ready(db, create=True)
+    a = origin.admission
+    db.execute(
+        "INSERT INTO switch_runtime_origins VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (a.task_id, a.session_id, origin.launch_id, origin.local_device_id, origin.address, origin.vendor,
+         origin.raw_file_id, origin.receipt_file_id, origin.proof(ground_dispatch=ground_dispatch)),
+    )
 
 
 def admit_runtime_switch_task(site, *, operation, target, launch_id, vendor):
@@ -63,14 +79,9 @@ def admit_runtime_switch_task(site, *, operation, target, launch_id, vendor):
     )
     stamp = time_ns()
     with tasks._tasks_transaction(site) as db:
-        switch_runtime_origin_schema_ready(db, create=True)
         admission = tasks._insert_collection_admission(db, values, operation, target.role, stamp)
         origin = SwitchRuntimeOrigin(admission, launch_id, target.local_device_id, target.address, vendor, stamp)
-        db.execute(
-            "INSERT INTO switch_runtime_origins VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
-            (admission.task_id, admission.session_id, launch_id, target.local_device_id, target.address, vendor,
-             origin.proof()),
-        )
+        _insert_switch_runtime_origin(db, origin)
         tasks._require_committed_admission(db, admission)
     return origin
 
@@ -101,14 +112,17 @@ def read_retired_switch_origins(site, *, current_launch_id, source_id, generatio
         if not switch_runtime_origin_schema_ready(db):
             return ()
         _verify_collection_schema(db, "tasks")
+        standalone = ""
+        if _ground_switch_dispatch_origin_schema_ready(db):
+            standalone = "AND NOT EXISTS (SELECT 1 FROM ground_switch_dispatch_origins g WHERE g.task_id=o.task_id)"
         return db.execute(
-            """SELECT o.task_id,o.session_id,o.launch_id,o.local_device_id,o.address,o.vendor,
+            f"""SELECT o.task_id,o.session_id,o.launch_id,o.local_device_id,o.address,o.vendor,
                        o.raw_file_id,o.receipt_file_id,o.proof_sha256,
                        a.operation,a.device_id,a.address_id,a.role,a.admitted_at_ns,a.started_at_ns,t.state
                 FROM switch_runtime_origins o JOIN tasks t USING(task_id)
                 JOIN collection_admissions a USING(task_id)
                 WHERE o.launch_id<>? AND a.source_id=? AND a.generation_id=? AND o.task_id>?
-                  AND t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING','DRAIN_UNCONFIRMED')
+                  AND t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING','DRAIN_UNCONFIRMED') {standalone}
                 ORDER BY o.task_id LIMIT 64""",
             (current_launch_id, source_id, generation_id, after_task_id),
         ).fetchall()
