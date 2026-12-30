@@ -1237,6 +1237,9 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     ("dispatched-replaced", "RUNNING"), ("dispatched-missing-close", "RUNNING"),
     ("dispatched-retired-ac", "RAW_ONLY"), ("dispatched-retired-ac-empty", "RUNNING"),
     ("dispatched-retired-ac-altered-receipt", "RUNNING"),
+    ("abrupt-pre-dispatch", "CANCELLED"), ("dispatched-abrupt-raw", "RAW_ONLY"),
+    ("dispatched-abrupt-empty", "FAILED"), ("dispatched-abrupt-unsealed", "RUNNING"),
+    ("dispatched-abrupt-other-launch", "RUNNING"), ("dispatched-abrupt-control-changed", "RUNNING"),
 ])
 def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     native_ac, native_ac_runtime, fixed_ac_prepare, monkeypatch, tmp_path, evidence, expected_state,
@@ -1312,9 +1315,9 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     elif evidence == "nonempty-raw":
         (folder / "1.raw").write_bytes(b"preserved")
     projection = None
-    if evidence.startswith("dispatched-") and evidence not in {"dispatched-empty", "dispatched-retired-ac-empty"}:
+    if evidence.startswith("dispatched-") and not evidence.endswith("-empty"):
         projection = _capture(ordinary, host)
-    if evidence == "dispatched-unsealed":
+    if evidence.endswith("-unsealed"):
         (folder / "1.receipt").write_bytes(b"")
     if evidence == "dispatched-replaced":
         pin = recovery._pin_raw_object
@@ -1360,7 +1363,8 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
     consumed = native._consumed_bytes(receipt, prior_launch, record)
     prefix.with_name(prefix.name + "-retired.json").write_bytes(native._canonical(record))
     prefix.with_name(prefix.name + "-consumed.proof").write_bytes(consumed)
-    if evidence not in {"missing-close", "dispatched-missing-close"}:
+    abrupt = "abrupt" in evidence
+    if not abrupt and evidence not in {"missing-close", "dispatched-missing-close"}:
         closed = native._closed_bytes(receipt, prior_launch, record, consumed)
         prefix.with_name(prefix.name + "-closed.proof").write_bytes(closed if evidence != "invalid-close" else b"invalid")
 
@@ -1376,7 +1380,8 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
                 snapshot_length = root.api.snapshot_length
                 read_snapshot = root.api.read_snapshot
 
-            yield SimpleNamespace(api=ControlApi(), acl=root.acl, volume_id=location.volume_id, file_id=location.file_id)
+            file_id = "f" * 32 if evidence == "dispatched-abrupt-control-changed" else location.file_id
+            yield SimpleNamespace(api=ControlApi(), acl=root.acl, volume_id=location.volume_id, file_id=file_id)
 
     monkeypatch.setattr(recovery, "_protected_profile", protected_profile)
     if evidence == "terminal-rollback":
@@ -1401,6 +1406,10 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
         monkeypatch.setattr(runtime, "hold_profile", current_profile)
 
     new_launch = prior_launch if evidence == "same-launch" else "c" * 32
+    if abrupt:
+        recovered_launch = "e" * 32 if evidence == "dispatched-abrupt-other-launch" else prior_launch
+        # Exercise the production consumer of the startup's exact process-exit witness.
+        monkeypatch.setattr(ProductRuntimeAdmission, "recovered_writer_launch_id", recovered_launch, raising=False)
     observed_at = None
     for _ in range(2):
         cold = ProductRuntimeAdmission(selection, receipt, new_launch)
@@ -1424,6 +1433,16 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
                 if observed_at is not None:
                     assert history.observed_at_ns == observed_at
                 observed_at = history.observed_at_ns
+                if abrupt:
+                    reason = {
+                        "CANCELLED": "OWNER_EXITED_BEFORE_DISPATCH",
+                        "FAILED": "RETIRED_WRITER_EXITED_WITHOUT_RAW",
+                        "RAW_ONLY": "RETIRED_WRITER_EXITED_WITH_RAW",
+                    }
+                    with closing(view._open("tasks")) as db:
+                        assert db.execute(
+                            "SELECT error_code FROM collection_admissions WHERE task_id=?", (ordinary.task_id,),
+                        ).fetchone() == (reason[expected_state],)
             else:
                 assert history is None
             for task_id in (fixed_task, legacy.task_id):
@@ -1432,6 +1451,8 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
             assert read_collection_task(view, slot.task_id).state == "DISPATCH_CLAIMED"
     raw_after = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
     assert raw_after == raw_before
+    if abrupt:
+        assert not prefix.with_name(prefix.name + "-closed.proof").exists()
     assert len(host.calls) == int(projection is not None)
     if expected_state == "RAW_ONLY":
         from fastapi.testclient import TestClient
