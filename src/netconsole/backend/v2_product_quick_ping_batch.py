@@ -5,6 +5,8 @@ scheduler. This is not another pool. Device identity stays exclusive, while
 the trusted runtime owns one physical site guard for active native owners. A queued or
 unattempted selection is never represented as a persisted Task.
 """
+from __future__ import annotations
+
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, TimeoutError
 from dataclasses import dataclass, field, fields
@@ -12,6 +14,7 @@ import re
 from threading import Event, Lock
 from sqlite3 import DatabaseError, OperationalError
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     PublishedQuickPingCompletion, TrustedQuickPingPreparationApproval,
@@ -29,6 +32,9 @@ from netconsole.backend.v2_product_runtime_quick_ping_recovery import read_faile
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import encode_id, require_id
+
+if TYPE_CHECKING:
+    from netconsole.repositories.v2_resident_probe_execution import ResidentProbeExecution
 
 _MAX_TARGETS = 64
 
@@ -71,6 +77,7 @@ class _TargetOutcome:
     raw_records: int | None = None
     reason: str | None = None
     _pending_cancel: QuickPingStopped | None = field(default=None, repr=False, compare=False)
+    _resident_execution: ResidentProbeExecution | None = field(default=None, repr=False, compare=False)
 
     def wire(self):
         result = {}
@@ -269,7 +276,7 @@ class ProductQuickPingBatch:
     def start(
         self, payload, *, peer_complete: Event | None = None,
         on_device_complete: Callable[[int], None] | None = None, cancel_before_start: Event | None = None,
-        connection_hold_stop: Event | None = None,
+        connection_hold_stop: Event | None = None, resident_execution: ResidentProbeExecution | None = None,
     ):
         def admission_active():
             return self._lease_active() and (connection_hold_stop is None or not connection_hold_stop.is_set())
@@ -286,7 +293,10 @@ class ProductQuickPingBatch:
                 self._stop.set()
             self._sequence += 1
             self._state = "RUNNING"
-            self._rows = [_TargetOutcome(item.device_id,item.address_id) for item in targets]
+            self._rows = [
+                _TargetOutcome(item.device_id, item.address_id, _resident_execution=resident_execution)
+                for item in targets
+            ]
         try:
             remaining = list(self._rows)
             device_rows={}
@@ -516,7 +526,9 @@ class ProductQuickPingBatch:
                     # its exact ID, but must never launch an unowned child.
                     row.state, row.admission = "ADMITTING", "PREPARING_DURABLE_TASK"
                 try:
-                    application = self._runtime.prepare_quick_ping(row.device_id,row.address_id)
+                    application = self._runtime.prepare_quick_ping(
+                        row.device_id, row.address_id, resident_execution=row._resident_execution,
+                    )
                     if type(application) is not IntegerQuickPingDesktopApplication:
                         raise TypeError("invalid native Quick Ping batch application")
                     admitted = application.approval.start.approved_admission
