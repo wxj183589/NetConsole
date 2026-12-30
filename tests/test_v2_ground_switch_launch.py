@@ -1,7 +1,7 @@
 from contextlib import closing, contextmanager
 from functools import partial
 import sqlite3
-from threading import Event
+from threading import Event, current_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -23,7 +23,7 @@ from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwit
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
 from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
-from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
@@ -200,6 +200,100 @@ def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runt
                             lambda response: response.status_code == 200)
             assert stopped.json()["cycle"]["last_results"] == result["cycle"]["last_results"]
             assert stopped.json()["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
+        finally:
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+
+
+@pytest.mark.parametrize("operation", [_PORT_OPERATION, _LLDP_OPERATION])
+@pytest.mark.parametrize("action", ["release", "task_stop", "cycle_stop", "launch_stop", "disk_stop"])
+def test_ground_http_switch_cycle_settles_original_task_through_connection_hold(
+    switch_runtime, monkeypatch, operation, action,
+):
+    f, guard, owners, payload, _, budget, _ = switch_runtime
+    worker_blocked, waiting, resolved = Event(), Event(), Event()
+    normal = decide_pressure(ResourceSample(budget.disk_soft_bytes + 1), budget)
+    held = decide_pressure(ResourceSample(budget.disk_soft_bytes + 1, open_connections=budget.max_connections), budget)
+    stopped = decide_pressure(ResourceSample(budget.disk_reserve_bytes), budget)
+
+    def resource_pressure(_probe):
+        if resolved.is_set():
+            return stopped if action == "disk_stop" else normal
+        if not guard.connections:
+            return normal
+        if current_thread().name.startswith("v2-collection-"):
+            worker_blocked.set()
+        elif worker_blocked.is_set():
+            waiting.set()
+        return held if worker_blocked.is_set() else normal
+
+    monkeypatch.setattr(catalog.CatalogRuntimeResourceProbe, "__call__", resource_pressure)
+    targets = sorted(payload["switch_targets"], key=lambda target: target["operation"] == operation)
+    with catalog.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, path, *, params=None, **kwargs):
+            return client.request(method, _GROUND + path, params=guard.scope | (params or {}),
+                                  headers=guard.headers, **kwargs)
+
+        def status():
+            response = request("GET", "/status")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        try:
+            start = request("POST", "/start", json={**payload, "switch_targets": targets})
+            assert start.status_code == 202, start.text
+            generation = start.json()["cycle"]["generation"]
+            assert waiting.wait(5), status()
+            with closing(f.site._open("tasks")) as db:
+                (cycle_id,), = db.execute("SELECT cycle_id FROM ground_switch_cycle_origins").fetchall()
+            scope = {"launch_id": f.launch, "cycle_id": cycle_id, "round_number": 1}
+            (first_origin, first_item), (original, pending) = read_ground_switch_round_evidence(f.runtime, **scope)
+            task = original.admission
+            assert task.operation == operation and pending.state == "ADMITTED"
+            assert status()["cycle"]["active"]
+            assert first_item.outcome == "OBSERVED"
+            assert guard.connections == [(first_item.operation, first_item.session_id)]
+            with f.runtime.hold_site() as (site, _, __):
+                first_raw = read_collection_raw_evidence(site, first_item.task_id)
+            raw_dir = f.site.directory / "raw" / operation.lower() / f"session-{task.session_id}"
+            assert [(raw_dir / name).read_bytes() for name in ("1.raw", "1.receipt")] == [b"", b""]
+
+            if action == "task_stop":
+                cancelled = _wait(lambda: request(
+                    "POST", f"/tasks/{task.task_id}/cancel",
+                    params={"session_id": str(task.session_id), "operation": task.operation},
+                ), lambda response: response.status_code == 200)
+                assert cancelled.json()["state"] == "CANCELLED"
+            elif action == "cycle_stop":
+                _wait(lambda: request("POST", "/cycle/stop", json={"generation": generation}),
+                      lambda response: response.status_code == 200)
+            elif action == "launch_stop":
+                _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+            else:
+                resolved.set()
+
+            expected = "OBSERVED" if action == "release" else "CANCELLED"
+            final = _wait(status, lambda state: state["cycle"]["rounds_completed"] == 1 if action == "release"
+                          else not state["cycle"]["active"])
+            assert final["cycle"]["rounds_started"] == 1
+            old, (last_origin, item) = read_ground_switch_round_evidence(f.runtime, **scope)
+            assert old == (first_origin, first_item)
+            assert last_origin == original
+            assert (item.operation, item.task_id, item.session_id, item.outcome) == (operation, task.task_id,
+                                                                                  task.session_id, expected)
+            with f.runtime.hold_site() as (site, _, __):
+                assert read_collection_raw_evidence(site, first_item.task_id) == first_raw
+                if action == "release":
+                    indexed, raw, receipt = read_collection_raw_evidence(site, task.task_id)
+                    assert indexed.session_id == task.session_id and raw and receipt
+                    assert guard.connections == [(first_item.operation, first_item.session_id), (operation, task.session_id)]
+                else:
+                    assert item.raw_receipt_sha256 is None
+                    assert [(raw_dir / name).read_bytes() for name in ("1.raw", "1.receipt")] == [b"", b""]
+                    assert guard.connections == [(first_item.operation, first_item.session_id)]
         finally:
             _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
 

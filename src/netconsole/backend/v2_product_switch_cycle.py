@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 from secrets import token_hex
 from sqlite3 import DatabaseError
-from threading import Lock
+from threading import Event, Lock
 
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
     ParentChildEvidence,
@@ -73,9 +73,8 @@ class SwitchCollectionCycle:
         self._round_number = 0
         self._lock = Lock()
         self._admission_lock = Lock()
-        self._admission_closed = False
+        self._stop_requested = Event()
         self._running = False
-        self._stopped = False
         self._released = False
         self._attempt = None
         self._last_round_evidence = ()
@@ -100,7 +99,7 @@ class SwitchCollectionCycle:
     def persist_origin(self, runtime, expected_source):
         """Record the reviewed selection before publishing the Ground cycle to its caller."""
         with self._lock, runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
-            if self._origin is not None or self._running or self._stopped:
+            if self._origin is not None or self._running or self._stop_requested.is_set():
                 raise PermissionError("Ground switch cycle origin cannot be rebound")
             if (source.source_id, source.generation_id) != expected_source:
                 raise PermissionError("Ground switch cycle source changed during admission")
@@ -128,7 +127,7 @@ class SwitchCollectionCycle:
 
     def _require_available_round(self):
         self._service._require_cycle(self)
-        if self._running or self._stopped or self._attempt is not None:
+        if self._running or self._stop_requested.is_set() or self._attempt is not None:
             raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
 
     def _start_origin_round(self, *, ac_batch_id=None, activation_sha256=None):
@@ -158,7 +157,7 @@ class SwitchCollectionCycle:
                 self._start_origin_round()
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
-                    if self._stopped or (confirm_listener is not None and not confirm_listener()):
+                    if self._stop_requested.is_set() or (confirm_listener is not None and not confirm_listener()):
                         break
                     dispatch = GroundSwitchDispatch(self._cycle_id, self._round_number, position, token_hex(16))
                     attempt = self._prepare(operation, device_id, address_id, expected_target, dispatch)
@@ -203,7 +202,7 @@ class SwitchCollectionCycle:
         def admit_ground(site, target):
             # Only the Tasks transaction shares the stop lock. Owner and Raw setup follow it.
             with self._admission_lock:
-                if self._admission_closed:
+                if self._stop_requested.is_set():
                     raise PermissionError("Ground switch cycle admission is closed")
                 attempt.admission = admit_ground_switch_dispatch(
                     site, launch_id=coordinator._admission.launch_id, dispatch=dispatch,
@@ -227,7 +226,7 @@ class SwitchCollectionCycle:
     def close_admission(self):
         """Fence new dispatches and leave any committed Task to drain."""
         with self._admission_lock:
-            self._admission_closed = True
+            self._stop_requested.set()
 
     def _dispatch(self, attempt):
         prepared, coordinator = attempt.prepared, attempt.coordinator
@@ -235,12 +234,13 @@ class SwitchCollectionCycle:
         try:
             provide_saved_switch_credentials(coordinator, prepared, attempt.admission.role)
             rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
-            with self._lock:
-                stopped = self._stopped
-            if stopped:
+            if self._stop_requested.is_set():
                 prepared.owner.request_shutdown()
                 return
-            self._service._run(coordinator, prepared.device_id, prepared.address_id, prepared.request_id)
+            self._service._run(
+                coordinator, prepared.device_id, prepared.address_id, prepared.request_id,
+                connection_hold_stop=self._stop_requested,
+            )
         except _COLLECTION_ERRORS:
             if not prepared.owner.reject_unstarted(error_code=rejection):
                 raise
@@ -273,7 +273,7 @@ class SwitchCollectionCycle:
         with self._lock:
             if self._released:
                 return True
-            self._stopped = True
+            self.close_admission()
             attempt = self._attempt
             if attempt is not None:
                 try:

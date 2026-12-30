@@ -559,6 +559,12 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
     key = f"{site.site_id}:{device_id}"
     exact_owner=runtime_owner.exact_dispatch_owner(device_id,address_id,dispatch_id) if runtime_owner is not None else None
 
+    def lease_active():
+        # An exact task cancel also ends its connection wait before launch.
+        return site.active() and (
+            connection_hold_stop is None or exact_owner is None or not exact_owner._stop.is_set()
+        )
+
     def capture():
         if runtime_owner is not None:
             try:
@@ -576,7 +582,7 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
 
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
-            device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,
+            device_id=device_id,lease_active=lease_active,runtime_shared_owner=runtime_owner is not None,
             run=capture,owner_token=exact_owner,connection_hold_stop=connection_hold_stop)
     except CatalogCollectionNotStarted:
         # Resource checks can reject a duplicate before the scheduler reports ALREADY_ACTIVE.

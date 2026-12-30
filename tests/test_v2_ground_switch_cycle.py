@@ -174,9 +174,9 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         dispatches = []
         run = service._run
 
-        def record_dispatch(owner, device_id, address_id, dispatch_id):
+        def record_dispatch(owner, device_id, address_id, dispatch_id, *, connection_hold_stop):
             dispatches.append(dispatch_id)
-            return run(owner, device_id, address_id, dispatch_id)
+            return run(owner, device_id, address_id, dispatch_id, connection_hold_stop=connection_hold_stop)
 
         monkeypatch.setattr(service, "_run", record_dispatch)
         with pytest.raises(PermissionError, match="current switch"):
