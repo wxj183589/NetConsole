@@ -564,7 +564,7 @@ def _require_resident_terminal(runtime, site, root, control, held, owner, *, pen
     ))
     abrupt_mr_heartbeat = (retired and mr_with_optional_heartbeat and bool(plan["heartbeat"])
                            and owner["action"] == "ACTIVE"
-                           and owner["launch_id"] == runtime.recovered_writer_launch_id)
+                           and runtime.is_recovered_writer(owner["launch_id"]))
     # Managed rotation verifies the exact interrupted writer and holds its
     # successor guard. The exact cycle and terminal Tasks still gate recovery.
     if abrupt_mr_heartbeat:
