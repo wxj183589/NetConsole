@@ -22,8 +22,6 @@ class _Scheduler:
 def test_one_scheduler_rejection_does_not_halt_independent_batch_target(batch_type, target_type, first_key):
     batch = batch_type(SimpleNamespace(_admission=object()), _Scheduler(), lambda: True)
     batch._rows = [{"state": "waiting"}, {"state": "waiting"}]
-    batch._pending = {}
-    batch._dispatch = {}
     targets = (
         target_type("11", "12", "PRIMARY", "192.0.2.11")
         if first_key == "ac_id" else
@@ -42,8 +40,12 @@ def test_one_scheduler_rejection_does_not_halt_independent_batch_target(batch_ty
         future.set_result(True)
         return f"job-{index}", future, monotonic() + 5
 
-    batch._submit = submit
-    batch._run_waves(targets, ("scope-1", "scope-2"), None)
+    if batch_type is ProductAcResourceBatch:
+        batch._run_target = lambda index, target, key, store, _origin: submit(index, target, key, store)
+        batch._run_waves(targets, ("scope-1", "scope-2"), None, None)
+    else:
+        batch._submit = submit
+        batch._run_waves(targets, ("scope-1", "scope-2"), None)
 
     assert batch._rows[0]["state"] == "not_submitted"
     assert batch._rows[1]["state"] == "observed"

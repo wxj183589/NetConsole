@@ -415,11 +415,14 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         if not before["individual_cancel_available"]:
             return {**before, "drain": "DRAINED"}
         grouped = self.batch is not None and self.batch.cancel_exact_owner(owner, item.request_id, item.device_id)
+        key = catalog_collection_job_id(self.operation, self._admission.enrollment.site_id, item.device_id)
         if not grouped:
             owner.request_shutdown()
-            scheduler.cancel_owned(catalog_collection_job_id(self.operation, self._admission.enrollment.site_id, item.device_id), owner)
+            scheduler.cancel_owned(key, owner)
         after = self._control_status(item, scheduler)
-        drained = owner.shutdown_drained and after["state"] in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}
+        drained = owner.shutdown_drained and not after["individual_cancel_available"] and after["state"] in {
+            "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED",
+        }
         return {**after, "drain": "DRAINED" if drained else "DRAIN_PENDING"}
 
     def _control_status(self, item, scheduler):
@@ -441,7 +444,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             except (OSError, RuntimeError, ValueError, LookupError, DatabaseError):
                 pass
         key = catalog_collection_job_id(self.operation, admission.site_id, item.device_id)
-        active = scheduler.owns_job(key, owner)
+        active = scheduler.owns_job(key, owner) or scheduler.owns_parked_device(f"{admission.site_id}:{item.device_id}", owner)
         cancelable = active or task.state in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "DRAIN_UNCONFIRMED"}
         return {
             "task_id": encode_id(task.task_id), "session_id": encode_id(task.session_id),

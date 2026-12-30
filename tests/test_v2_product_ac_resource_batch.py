@@ -2,14 +2,14 @@
 
 from io import StringIO
 import json
-from concurrent.futures import Future
-from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
 
 from netconsole.backend.v2_product_ac_resource_batch import (
-    AcResourceBatchTarget, ProductAcResourceBatch, ac_resource_batch_private_command, parse_targets,
+    AcResourceBatchTarget, ProductAcResourceBatch, _ActiveTarget, ac_resource_batch_private_command, parse_targets,
 )
 
 
@@ -59,52 +59,44 @@ def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
         max_active = 3
 
     batch = ProductAcResourceBatch(None, Scheduler(), lambda: True)
-    batch._rows = [{"state": "waiting"} for _ in range(4)]
-    batch._pending = {}
-    batch._dispatch = {}
-    observed = []
+    lock = Lock()
+    full, release = Event(), Event()
+    entered = []
 
-    def submit(index, target, key, store, origin):
-        assert origin is None
-        future = Future()
-        batch._change(index, state="queued")
-        return object(), future, monotonic() + 10
+    def run(index, *_args):
+        with lock:
+            entered.append(index)
+            if len(entered) == Scheduler.max_active:
+                full.set()
+        assert release.wait(5)
 
-    def release_one(futures, **_):
-        observed.append(len(futures))
-        next(future for future in futures if not future.done()).set_result(True)
-
-    monkeypatch.setattr(batch, "_submit", submit)
-    monkeypatch.setattr("netconsole.backend.v2_product_ac_resource_batch.wait", release_one)
-    batch._run_waves(
-        tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4)),
-        (None,) * 4,
-        None,
-        None,
-    )
-
-    assert max(observed) == 3
+    monkeypatch.setattr(batch, "_run_target", run)
+    targets = tuple(AcResourceBatchTarget(str(i + 1), str(i + 11), "PRIMARY", f"192.0.2.{i + 1}") for i in range(4))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        finished = executor.submit(batch._run_waves, targets, (None,) * 4, None, None)
+        try:
+            assert full.wait(5)
+            with lock:
+                assert sorted(entered) == [0, 1, 2]
+        finally:
+            release.set()
+        finished.result(timeout=5)
+    assert sorted(entered) == [0, 1, 2, 3]
 
 
 def test_ac_resource_batch_reads_terminal_task_after_confirmed_cancel():
     target = AcResourceBatchTarget("11", "12", "PRIMARY", "192.0.2.11")
     state = {"cancelled": False}
-    owner = object()
+    active = _ActiveTarget("a" * 32, 11, owner=object())
 
     class Coordinator:
         _admission = SimpleNamespace(enrollment=SimpleNamespace(site_id=7))
-
-        def prepare_batch_target(self, *_args):
-            return {"ac_id": "11", "address_id": "12",
-                    "role": "PRIMARY", "address": "192.0.2.11"}
-
-        def batch_owner_token(self, _dispatch):
-            return owner
 
         def provide(self, *_args):
             pass
 
         def run(self, *_args, **_kwargs):
+            active.stop.set()
             raise RuntimeError("native operation stopped")
 
         def cancel(self, _dispatch):
@@ -129,11 +121,9 @@ def test_ac_resource_batch_reads_terminal_task_after_confirmed_cancel():
 
     batch = ProductAcResourceBatch(Coordinator(), Scheduler(), lambda: True)
     batch._rows = [{"state": "running"}]
-    batch._individual_cancelled.add(0)
     batch._credential_key = lambda *_args, **_kwargs: ("scope", "AC-11")
-    result = batch._capture(0, target, "scope", Store(), origin=None)
+    batch._capture(0, target, "scope", Store(), active, _target())
 
-    assert result is True
     assert batch._rows[0]["state"] == "cancelled"
     assert batch._rows[0]["task_id"] == "21"
     assert batch._rows[0]["session_id"] == "22"
