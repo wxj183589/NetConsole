@@ -3,11 +3,9 @@
 from hashlib import sha256
 
 from netconsole.backend.v2_product_runtime_mr_mesh_recovery import require_mr_radio_cycle_raw
+from netconsole.backend.v2_product_runtime_resident_plan import MR_RADIO_CYCLE_FIELD, _PENDING_ACTIONS, _canonical
 from netconsole.core.v2_unattended_plan_contract import MR_RADIO_PLAN_FIELD, validate_unattended_mr_radio_targets
 from netconsole.repositories.v2_mr_runtime_dispatch_origins import require_mr_radio_cycle_terminal
-
-
-MR_RADIO_CYCLE_FIELD = "mr_radio_cycle_id"
 
 
 def read_radio_cycle_evidence(runtime, site, root, **scope):
@@ -19,11 +17,8 @@ def read_radio_cycle_evidence(runtime, site, root, **scope):
 
 def require_resident_mr_radio_terminal(runtime, site, root, owner, claim):
     """Verify the cycle of the protected launch claim before activation or replacement."""
-    from netconsole.backend.v2_product_runtime_resident_plan import _canonical
-
-    pending = {"START_PENDING", "RECOVERY_CLAIM"}
-    if (claim["action"] not in pending or owner["action"] not in pending | {"ACTIVE", "STOP_REQUESTED"}
-            or (owner["action"] in pending and owner != claim)
+    if (claim["action"] not in _PENDING_ACTIONS or owner["action"] not in _PENDING_ACTIONS | {"ACTIVE"}
+            or (owner["action"] in _PENDING_ACTIONS and owner != claim)
             or owner["site_id"] != str(site.site_id)
             or any(owner[key] != claim[key] for key in (
                 "site_id", "launch_id", "source_id", "generation_id", "plan", MR_RADIO_CYCLE_FIELD,
@@ -36,6 +31,6 @@ def require_resident_mr_radio_terminal(runtime, site, root, owner, claim):
         source_id=owner["source_id"], generation_id=owner["generation_id"], period_seconds=owner["plan"]["period_seconds"],
         resident_plan_sha256=sha256(_canonical(claim)).hexdigest(), **target,
     )
-    if owner["action"] in pending and evidence:
+    if owner["action"] in _PENDING_ACTIONS and evidence:
         raise PermissionError("an unactivated resident MR radio claim has an original round")
     return evidence

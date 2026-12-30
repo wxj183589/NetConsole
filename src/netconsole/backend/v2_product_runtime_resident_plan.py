@@ -22,6 +22,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD,
     AC_PLAN_FIELD,
+    MR_RADIO_PLAN_FIELD,
     OPTICAL_PLAN_FIELD,
     SWITCH_OPERATIONS,
     SWITCH_PLAN_FIELD,
@@ -45,7 +46,11 @@ _MR_CYCLE = "mr_cycle"
 _SWITCH_CYCLE_ID = "switch_cycle_id"
 _OPTICAL_CYCLE_ID = "optical_cycle_id"
 _AC_MESH_CYCLE_ID = "ac_mesh_cycle_id"
-_DEDICATED_CYCLES = ((OPTICAL_PLAN_FIELD, _OPTICAL_CYCLE_ID), (AC_MESH_PLAN_FIELD, _AC_MESH_CYCLE_ID))
+MR_RADIO_CYCLE_FIELD = "mr_radio_cycle_id"
+_DEDICATED_CYCLES = (
+    (OPTICAL_PLAN_FIELD, _OPTICAL_CYCLE_ID), (AC_MESH_PLAN_FIELD, _AC_MESH_CYCLE_ID),
+    (MR_RADIO_PLAN_FIELD, MR_RADIO_CYCLE_FIELD),
+)
 _SWITCH_SYSLOG_RUN_ID = "switch_syslog_run_id"
 _PLAN_GENERATION = "plan_generation"
 _STOP_REASON = "stop_reason"
@@ -76,6 +81,7 @@ class ResidentPlanIntent:
     ac_mesh_cycle_id: str | None = None
     plan_generation: int = 1
     stop_reason: str | None = None
+    mr_radio_cycle_id: str | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
@@ -83,6 +89,7 @@ class ResidentPlanIntent:
                                      and not (self.action == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(self.plan)
                                               and not self.plan.get(SWITCH_PLAN_FIELD)))
         return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
+                and (not self.plan.get(MR_RADIO_PLAN_FIELD) or self.mr_radio_cycle_id is not None)
                 and (not requires_pending_listener or self.switch_syslog_run_id is not None)
                 and _recoverable_prior(self.action, self.plan, self.mr_cycle,
                                        switch_syslog_run_id=self.switch_syslog_run_id))
@@ -198,8 +205,9 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
         record = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("resident plan event is not valid canonical JSON") from exc
-    if (type(record) is not dict or set(record) - {_MR_CYCLE, _SWITCH_CYCLE_ID, _SWITCH_SYSLOG_RUN_ID,
-                                                  _OPTICAL_CYCLE_ID, _AC_MESH_CYCLE_ID, _PLAN_GENERATION, _STOP_REASON} != _FIELDS
+    optional = {_MR_CYCLE, _SWITCH_CYCLE_ID, _SWITCH_SYSLOG_RUN_ID, _PLAN_GENERATION, _STOP_REASON}
+    optional.update(key for _, key in _DEDICATED_CYCLES)
+    if (type(record) is not dict or set(record) - optional != _FIELDS
             or _canonical(record) != raw):
         raise ValueError("resident plan event scope or schema differs")
     if (any(type(record[key]) is not type(value) or record[key] != value
@@ -403,7 +411,8 @@ def _read_pinned_resident_plan_intent(runtime, *, include_revoked=False) -> Resi
                               record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), syslog_run_id,
                               previous_sha256=record["previous_sha256"], optical_cycle_id=record.get(_OPTICAL_CYCLE_ID),
                               ac_mesh_cycle_id=record.get(_AC_MESH_CYCLE_ID),
-                              plan_generation=record.get(_PLAN_GENERATION, 1), stop_reason=record.get(_STOP_REASON))
+                              plan_generation=record.get(_PLAN_GENERATION, 1), stop_reason=record.get(_STOP_REASON),
+                              mr_radio_cycle_id=record.get(MR_RADIO_CYCLE_FIELD))
 
 
 def _require_retired_close(runtime, control, held, launch_id):
@@ -970,7 +979,7 @@ def _require_resident_terminal(runtime, site, root, control, held, owner, *, pen
         if pending is None:
             raise PermissionError("retired MR and Heartbeat plan lacks its original pending event")
         recovered_writer = True
-    elif plan.get(AC_MESH_PLAN_FIELD) or (mr_with_optional_heartbeat and not plan["heartbeat"]):
+    elif plan.get(AC_MESH_PLAN_FIELD) or plan.get(MR_RADIO_PLAN_FIELD) or (mr_with_optional_heartbeat and not plan["heartbeat"]):
         recovered_writer = runtime.is_recovered_writer(owner["launch_id"])
     else:
         recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
@@ -1001,6 +1010,13 @@ def _require_resident_terminal(runtime, site, root, control, held, owner, *, pen
         require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
     if plan.get("mr_mesh_link"):
         _require_resident_mr_terminal(site, owner, retired=retired)
+    if plan.get(MR_RADIO_PLAN_FIELD):
+        from netconsole.backend.v2_product_runtime_resident_mr_radio import require_resident_mr_radio_terminal
+
+        claim = owner if owner["action"] in _PENDING_ACTIONS else pending
+        if claim is None:
+            raise PermissionError("resident MR radio owner lacks its original plan claim")
+        require_resident_mr_radio_terminal(runtime, site, root, owner, claim)
     if abrupt_active:
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
 
@@ -1109,7 +1125,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raise ValueError("resident MR admission requires frozen native endpoints")
     has_switches = bool(plan.get(SWITCH_PLAN_FIELD))
     has_optical = bool(plan.get(OPTICAL_PLAN_FIELD))
-    dedicated = has_optical or bool(plan.get(AC_MESH_PLAN_FIELD))
+    has_mr_radio = bool(plan.get(MR_RADIO_PLAN_FIELD))
+    dedicated = any(plan.get(field) for field, _ in _DEDICATED_CYCLES)
     mixed_dedicated = is_combined_dedicated_plan(plan)
     mixed_syslog_probes = _is_mixed_syslog_probe_plan(plan) and not (has_switches or dedicated)
     if switch_syslog_run_id is not None:
@@ -1308,11 +1325,30 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raw = _canonical(event)
         if len(raw) > _LIMIT:
             raise ValueError("resident plan event exceeds storage bound")
-        if dedicated and action == "ACTIVE":
+        if dedicated and (action == "ACTIVE" or has_mr_radio and starting):
             from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
 
             if read_unattended_plan(site) != plan:
                 raise PermissionError("resident plan changed before activation")
+        if has_mr_radio and starting:
+            from netconsole.repositories.v2_mr_runtime_dispatch_origins import bind_resident_mr_radio_cycle
+            from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
+            target, = plan[MR_RADIO_PLAN_FIELD]
+            endpoint = preview_runtime_target(site, target["device_id"], target["address_id"])
+            if (endpoint.kind, endpoint.role, endpoint.address) != ("mr", target["role"], target["address"]):
+                raise PermissionError("resident MR radio endpoint changed before its claim")
+            # Every published claim must have a positive zero-round receipt.
+            # A failed publication cannot expose a cycle to the scheduler.
+            bind_resident_mr_radio_cycle(
+                site, launch_id=runtime.launch_id, cycle_id=event[MR_RADIO_CYCLE_FIELD],
+                source_id=source_id, generation_id=generation_id, period_seconds=plan["period_seconds"],
+                plan_sha256=sha256(raw).hexdigest(), **target,
+            )
+        if has_mr_radio and action == "ACTIVE":
+            from netconsole.backend.v2_product_runtime_resident_mr_radio import require_resident_mr_radio_terminal
+
+            require_resident_mr_radio_terminal(runtime, site, root, latest, latest)
         if has_optical and action == "ACTIVE":
             from netconsole.repositories.v2_parent_child_journal import ResidentOpticalRound, open_resident_optical_cycle
 
@@ -1341,4 +1377,5 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                               runtime.launch_id, sha256(raw).hexdigest(), binding, switch_cycle_id, switch_syslog_run_id,
                               previous_sha256=event["previous_sha256"], optical_cycle_id=event.get(_OPTICAL_CYCLE_ID),
                               ac_mesh_cycle_id=event.get(_AC_MESH_CYCLE_ID),
-                              plan_generation=event.get(_PLAN_GENERATION, 1), stop_reason=event.get(_STOP_REASON))
+                              plan_generation=event.get(_PLAN_GENERATION, 1), stop_reason=event.get(_STOP_REASON),
+                              mr_radio_cycle_id=event.get(MR_RADIO_CYCLE_FIELD))

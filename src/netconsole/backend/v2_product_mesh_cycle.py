@@ -20,9 +20,6 @@ from netconsole.backend.v2_product_runtime_mesh import MrCycleRoundPreparationFa
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
-from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
-    bind_resident_mr_radio_cycle,
-)
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
     list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
@@ -540,6 +537,13 @@ class ProductMeshCycleGroup:
             if not self.shutdown_drained:raise PermissionError("previous Mesh-Link group not drained")
             members=self._slots[:len(targets)]
             if any(cycle_id in slot._seen for slot in self._slots):raise PermissionError("Mesh-Link cycle identity reused")
+            if _resident_radio_plan_sha256 is not None:
+                selected, = targets
+                if self.read_radio_cycle_terminal(
+                    origin_launch_id=members[0].runtime.launch_id, cycle_id=cycle_id, target=selected,
+                    period_seconds=period, resident_plan_sha256=_resident_radio_plan_sha256,
+                ):
+                    raise PermissionError("resident MR radio cycle already has an original round")
             store=ProductSshCredentialStore(self._slots[0].runtime)
             keys=[member._credential(store,t) for member,t in zip(members,targets,strict=True)]
             tokens=[object() for _ in targets]
@@ -578,19 +582,6 @@ class ProductMeshCycleGroup:
                                  resident_ac=_resident and self.coordinator.operation == "AC_MESH_LINK",
                                  resident_radio_plan_sha256=_resident_radio_plan_sha256)
                     started.append(member)
-                if _resident_radio_plan_sha256 is not None:
-                    selected, = targets
-                    runtime = self._slots[0].runtime
-                    with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as identity, site.transaction_guard():
-                        endpoint = preview_runtime_target(site, int(selected.device_id), int(selected.address_id))
-                        if (endpoint.kind, endpoint.role, endpoint.address) != ("mr", selected.role, selected.address):
-                            raise PermissionError("resident MR radio endpoint changed before activation")
-                        bind_resident_mr_radio_cycle(
-                            site, launch_id=runtime.launch_id, cycle_id=cycle_id, source_id=identity.source_id,
-                            generation_id=identity.generation_id, device_id=endpoint.device_id, address_id=endpoint.address_id,
-                            role=endpoint.role, address=endpoint.address, radio=selected.radio, period_seconds=period,
-                            plan_sha256=_resident_radio_plan_sha256,
-                        )
                 if _before_dispatch is not None:
                     _before_dispatch()
             except BaseException:

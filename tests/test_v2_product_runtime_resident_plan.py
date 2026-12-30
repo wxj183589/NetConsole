@@ -90,6 +90,26 @@ def test_largest_ac_resident_selection_fits_the_journal_limit():
     assert _parse_event(encoded, _METADATA, sequence=1, previous_sha256="0" * 64) == event
 
 
+def test_resident_mr_radio_journal_requires_original_cycle_and_new_recovery_identity():
+    plan = _PLAN | {"quick_ping": [], "mr_radio_statistics": [{
+        "device_id": 10, "address_id": 11, "role": "BACKUP", "address": "192.0.2.2", "radio": 2,
+    }]}
+    pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    fields = {"mr_radio_cycle_id": "b" * 32}
+    for wrong in (pending, pending | {"mr_radio_cycle_id": True}, _event("START_PENDING", 1, "0" * 64) | fields):
+        with pytest.raises(ValueError, match="dedicated-source cycle"):
+            _parse_event(_canonical(wrong), _METADATA, sequence=1, previous_sha256="0" * 64)
+    pending |= fields
+    assert _parse_event(_canonical(pending), _METADATA, sequence=1, previous_sha256="0" * 64) == pending
+    active = _event("ACTIVE", 2, "1" * 64, plan=plan) | fields
+    recovery = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="f" * 32, plan=plan)
+    with pytest.raises(PermissionError, match="requires a new cycle"):
+        _verify_transitions([pending, active, recovery | fields])
+    with pytest.raises(PermissionError, match="changed during its lifecycle"):
+        _verify_transitions([pending, active | {"mr_radio_cycle_id": "c" * 32}])
+    _verify_transitions([pending, active, recovery | {"mr_radio_cycle_id": "c" * 32}])
+
+
 @pytest.mark.parametrize("with_syslog", [False, True])
 def test_resident_switch_intent_requires_exact_recovery_cycle(with_syslog):
     plan = _PLAN | {"syslog_enabled": with_syslog, "switch_targets": [{
