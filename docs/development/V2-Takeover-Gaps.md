@@ -362,6 +362,8 @@ E203 已在 `ea3bfd101985fdd5d4e58d02e677a90e4194cb88` 接通正式 Ground 独�
 
 ## 当前最高优先级
 
-1. 核心业务接管。E203 已完成 MR Radio 正式 Ground 保存、逐轮派发和隔离冷启验证。E 继续核对车辆质量消费者能否用原 Task、Session、观测时点和车辆身份读取射频证据。D189 机器转移及直接消费者 262 项通过，四库公共 Gate 已关闭。
-2. 统一采集引擎。继承 D176、A181、J003 和跨源回环验证，由 A、F 和 ROG 核对局点切换、跨账户和实际设备资源释放，再执行正式负载长稳。
+G038 在 `b12c8acf10072134ad131e25abfb5c8259df2266` 将 `mr_radio_statistics_resident_cycles` 精确登记为 Tasks 的原周期绑定及已准入轮数。主线 MR 与存储清单定向 **21 PASS**。静态差分确认新增生产存储项已处理，剩余 40 项存储报告来自基线，新增五条直接 SQLite 调用属于隔离测试。完整架构门仍为 **FAIL**。核验证据 `E203/G-static-audit-0c16e195-ea3bfd101`、`G038-e203-mr-resident-storage/mainline-result.json`。[存储清单](../../config/storage_registry.yaml)
+
+1. 核心业务接管。E203 已完成 MR Radio 正式 Ground 保存、逐轮派发和隔离冷启验证。E 线负责将原 Task、Session、观测时点和车辆归属接入车辆质量分页与同窗导出。D189 机器转移及直接消费者 262 项通过，四库公共 Gate 已关闭。
+2. 统一采集引擎。真实 Windows Product Backend 双局点四库隔离、Syslog 封账、端口释放和旧身份拒绝已通过隔离验证。ROG 继续收集真实 GUI、跨账户、真实设备资源释放及正式混合负载长稳证据。
 3. V1 运行隔离。J005 处理正式 prepared-dir 的 Backend 归档检查。ROG 在同源制品补实际运行身份、Windows GUI/DPI、Portable/NSIS 和现场保全回执，H019 的历史制品证据保留原 SHA。
