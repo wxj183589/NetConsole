@@ -188,6 +188,9 @@ class NativeDirectSshInteractiveTransport(_SshShellTransport):
     def connect(self, cols: int, rows: int) -> None:
         import paramiko
 
+        if self._release_ssh_slot is not None:
+            raise RuntimeError("native SSH connection already reserved")
+
         try:
             # The private terminal command must remain responsive while a slot is held.
             self._release_ssh_slot = reserve_native_ssh_slot(self._interrupted, wait=False)

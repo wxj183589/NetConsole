@@ -234,6 +234,9 @@ def test_native_direct_transport_real_localhost_shell_and_release(protocol):
         transport.connect(120,32)
         assert transport.target.password=="" and transport.target.username==""
         assert prompt in _wait_for_output(transport,prompt)
+        if protocol=="SSH":
+            with pytest.raises(RuntimeError, match="native SSH connection already reserved"):
+                transport.connect(120,32)
         # The localhost server only echoes bytes; it never executes commands.
         transport.write_input("system-view\r")
         _wait_for_output(transport,"system-view")
@@ -383,10 +386,24 @@ def test_native_terminal_and_scheduled_collection_share_ssh_slots_until_proven_c
             return owned
 
         monkeypatch.setattr(socket, "create_connection", connect)
+        stop = Event()
+        stop.set()
+        with pytest.raises(InterruptedError):
+            host._open_direct("192.0.2.50", credential, stop, connector=FiniteSession)
+        assert not opened
+        stop.clear()
+
+        def refuse_dial(*_args, **_kwargs):
+            raise OSError("simulated TCP dial failure")
+
+        with monkeypatch.context() as dial_failure:
+            dial_failure.setattr(socket, "create_connection", refuse_dial)
+            with pytest.raises(ConnectionError, match="FIT-AP SSH setup unavailable"):
+                host._open_direct("192.0.2.50", credential, stop, connector=FiniteSession)
+
         handle = terminal.open(selection, credential)["session_handle"]
         assert not terminal.close(handle)
         assert terminal.list_sessions()[0]["state"] == "DRAIN_UNCONFIRMED"
-        stop = Event()
         with catalog.open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
             def run():
                 session, owned = host._open_direct("192.0.2.50", credential, stop, connector=FiniteSession)
