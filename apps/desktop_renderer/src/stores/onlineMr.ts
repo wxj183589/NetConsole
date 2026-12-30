@@ -40,6 +40,10 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
   let rawTimer: number | null = null
   let overviewBusy = false
   let rawBusy = false
+  let overviewGeneration = 0
+  let rawGeneration = 0
+  let overviewController: AbortController | null = null
+  let rawController: AbortController | null = null
   let polling = false
   let rawExpanded = false
   let missingSessionConfirmations = 0
@@ -71,10 +75,14 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
 
   async function refreshOverview(): Promise<void> {
     if (overviewBusy) return
+    const generation = ++overviewGeneration
+    const controller = overviewController = new AbortController()
+    const isCurrent = (): boolean => overviewGeneration === generation && !controller.signal.aborted
     overviewBusy = true
     loading.value = !current.value
     try {
-      const activeSession = await getCurrentOnlineMrSession()
+      const activeSession = await getCurrentOnlineMrSession(controller.signal)
+      if (!isCurrent()) return
       if (!activeSession) {
         if (current.value && ACTIVE_STATES.includes(current.value.status.toUpperCase())) {
           missingSessionConfirmations += 1
@@ -113,19 +121,23 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
       }
       recordSuccess()
       const [collectorsResult, previewResult, rawFilesResult] = await Promise.allSettled([
-        listOnlineMrCollectors(activeSession.session_id),
-        getOnlineMrPreview(activeSession.session_id),
-        listOnlineMrRawFiles(activeSession.session_id),
+        listOnlineMrCollectors(activeSession.session_id, controller.signal),
+        getOnlineMrPreview(activeSession.session_id, controller.signal),
+        listOnlineMrRawFiles(activeSession.session_id, controller.signal),
       ] as const)
+      if (!isCurrent()) return
       applySettledResult(collectorsResult, '采集器状态', (value) => { collectors.value = value }, overviewErrors)
       applySettledResult(previewResult, '实时预览', (value) => { preview.value = value }, overviewErrors)
       applySettledResult(rawFilesResult, '原始文件', (value) => { rawFiles.value = value }, overviewErrors)
       if (rawExpanded) await refreshRawTail()
     } catch (cause) {
-      recordFailure(cause)
+      if (isCurrent()) recordFailure(cause)
     } finally {
-      overviewBusy = false
-      loading.value = false
+      if (overviewController === controller) overviewController = null
+      if (isCurrent()) {
+        overviewBusy = false
+        loading.value = false
+      }
     }
   }
 
@@ -135,6 +147,9 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
 
   async function refreshRawTail(): Promise<void> {
     if (!rawExpanded || !current.value || rawBusy) return
+    const generation = ++rawGeneration
+    const controller = rawController = new AbortController()
+    const isCurrent = (): boolean => rawGeneration === generation && !controller.signal.aborted
     rawBusy = true
     try {
       const sessionId = current.value.session_id
@@ -158,16 +173,18 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
         })
       }
       const results = await Promise.allSettled(
-        sources.map((source) => getOnlineMrRawTail(sessionId, source.name)),
+        sources.map((source) => getOnlineMrRawTail(sessionId, source.name, 200, controller.signal)),
       )
+      if (!isCurrent()) return
       results.forEach((result, index) => {
         const source = sources[index]
         if (source) applySettledResult(result, source.label, source.assign, rawErrors)
       })
     } catch (cause) {
-      rawErrors.value = { ...rawErrors.value, '原始输出': errorMessage(cause) }
+      if (isCurrent()) rawErrors.value = { ...rawErrors.value, '原始输出': errorMessage(cause) }
     } finally {
-      rawBusy = false
+      if (rawController === controller) rawController = null
+      if (isCurrent()) rawBusy = false
     }
   }
 
@@ -187,6 +204,12 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
 
   function setRawExpanded(value: boolean): void {
     rawExpanded = value
+    if (!value) {
+      rawGeneration++
+      rawController?.abort()
+      rawController = null
+      rawBusy = false
+    }
     if (rawTimer !== null) window.clearInterval(rawTimer)
     rawTimer = null
     if (value && polling) {
@@ -205,6 +228,15 @@ export const useOnlineMrStore = defineStore('online-mr', () => {
 
   function stopPolling(): void {
     polling = false
+    overviewGeneration++
+    rawGeneration++
+    overviewController?.abort()
+    rawController?.abort()
+    overviewController = null
+    rawController = null
+    overviewBusy = false
+    rawBusy = false
+    loading.value = false
     for (const timer of [overviewTimer, rawTimer]) {
       if (timer !== null) window.clearInterval(timer)
     }
