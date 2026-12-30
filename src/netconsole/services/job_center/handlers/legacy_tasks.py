@@ -41,8 +41,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_overview_history_snapshot(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "network_profile_store":
-        return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
 
 
@@ -644,33 +642,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from dataclasses import asdict
-    from netconsole.services.network_profile_store import AdapterMatch, AdapterProfile, NetworkProfileStore, SecondaryIp
-    from netconsole.services.route_profile_store import RouteProfile, RouteProfileEntry, RouteProfileStore
-
-    adapter_store = NetworkProfileStore(Path(str(params.get("adapter_path") or "")))
-    route_store = RouteProfileStore(Path(str(params.get("route_path") or "")))
-    action = str(params.get("action") or "load")
-    if action == "save_adapter":
-        row = dict(params.get("profile") or {})
-        match = dict(row.get("adapter_match") or {})
-        row["adapter_match"] = AdapterMatch(**match)
-        row["secondary_ips"] = [SecondaryIp(**dict(item)) for item in row.get("secondary_ips") or [] if isinstance(item, dict)]
-        adapter_store.upsert(AdapterProfile(**row))
-    elif action == "save_route":
-        row = dict(params.get("profile") or {})
-        row["routes"] = [RouteProfileEntry(**dict(item)) for item in row.get("routes") or [] if isinstance(item, dict)]
-        route_store.upsert(RouteProfile(**row))
-    elif action != "load":
-        raise ValueError("不支持的网络 Profile 操作")
-    return {
-        "action": action,
-        "adapter_profiles": [asdict(profile) for profile in adapter_store.load()],
-        "route_profiles": [asdict(profile) for profile in route_store.load()],
-    }
 
 
 def _read_named_table_file(
