@@ -1708,7 +1708,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
                 db.execute("SELECT * FROM mr_online_session_rounds ORDER BY online_session_id, round_number").fetchall(),
             )
 
-    if claim_failure:
+    if not abrupt:
         initial_receipt = owned.static_receipt
         original_ticket = consume(owned, initial_receipt)
     def lose_syslog_writer(self, *, clean):
@@ -1754,6 +1754,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             if with_syslog:
                 first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
                 first_task, = first_run["tasks"]
+        if not abrupt:
             _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
             successor = first_app.state.capture_catalog_successor()
     original = owned.read_resident_plan_intent()
@@ -1800,7 +1801,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
                 FROM collection_history_index WHERE operation='MR_MESH_LINK' AND outcome='OBSERVED'""").fetchall()
 
     receipt = owned.static_receipt
-    if claim_failure:
+    if not abrupt:
         native.persist_product_native_launch_closed(
             owned._selection, initial_receipt, owned.launch_id, catalog_successor=successor, runtime_successor=True,
         )
