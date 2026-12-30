@@ -14,6 +14,9 @@ from test_v2_persistent_fit_ap import enrolled_fit_ap
 
 @pytest.mark.parametrize("prior_online", [False, True])
 def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap, monkeypatch, prior_online):
+    from netmiko.exceptions import ReadTimeout
+
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
     from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
 
@@ -35,11 +38,14 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
 
     online = prior_online
     record_time = "10:00:00"
+    record_timeout = False
 
     class Host:
         host = "192.0.2.45"
 
         def send_command_timing(self, command, **_kwargs):
+            if record_timeout and command == capture.CONNECTION_RECORD_COMMAND:
+                raise ReadTimeout("synthetic connection-record timeout")
             result = _OUTPUTS[command].replace("AP-01", "same name AP").replace("10:00:00", record_time)
             return result if online else result.replace(" R/M ", " Idle ").replace(" Run ", " Offline ")
 
@@ -155,3 +161,45 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         second_observation, = second.json()["observations"]
         assert int(second_observation["task_id"]) == same_period_task
         assert second_observation["record"]["device_time"] == "12-24 10:00:03"
+
+        online, record_timeout = True, True
+        timeout_task = collect(owner, client, params, "1" * 32)
+        timeout_proof = owner.read_collection_evidence(timeout_task)
+
+    cold = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "2" * 32)
+    with open_client(cold) as (_, client, params):
+        detail = client.get(path + "/detail", params=params | {"fit_ap_id": str(ap)}, headers=headers)
+        assert detail.status_code == 200, detail.text
+        current = detail.json()
+        assert current["status"] == "observed", current
+        assert current["observed_at_ns"] == str(timeout_proof.item.observed_at_ns)
+        assert current["resource"]["serial_number"] == "SN-01"
+        assert "connection_record_status" not in current["resource"]
+
+        timeout_window = {"from_ns": current["observed_at_ns"],
+                          "before_ns": str(timeout_proof.item.observed_at_ns + 1)}
+        events = client.get(path + "/history-events", params=params | timeout_window, headers=headers)
+        assert events.status_code == 200, events.text
+        event, = events.json()["events"]
+        assert (event["event_kind"], int(event["task_id"])) == ("AP_ONLINE", timeout_task)
+        assert events.json()["capwap_establishment_updates"] == []
+
+        recordings = client.get(path + "/connection-history", params=params | timeout_window | {
+            "role": "BACKUP", "address": "192.0.2.45", "ap_mac": "001122334455",
+        }, headers=headers)
+        assert recordings.status_code == 200, recordings.text
+        unavailable, = recordings.json()["observations"]
+        assert unavailable["reason"] == "CONNECTION_RECORD_NOT_CAPTURED" and unavailable["record"] is None
+
+        with cold.hold_site() as (owned, _, __):
+            task = read_collection_task(owned, timeout_task)
+            history_item = read_collection_history_task(owned, timeout_task)
+        assert task.state == "COMPLETED" and history_item.outcome == "OBSERVED"
+        recovered = client.get(f"/api/v2/integer/tasks/history/{timeout_task}/raw", params={
+            "site_id": params["site_id"], "requested_launch_id": params["requested_launch_id"],
+            "session_id": str(task.session_id), "receipt_sha256": history_item.raw_receipt_sha256,
+        }, headers=headers)
+        assert recovered.status_code == 200 and recovered.content == timeout_proof.payload, recovered.text
+        timeout_results = recovered.json()
+        assert set(timeout_results) == {*capture.FIT_AP_RESOURCE_COMMANDS, capture.FIT_AP_CAPTURE_IDENTITY}
+        assert capture.read_capture_fit_ap_identity_periods(timeout_results)[fingerprint] == (ap, 2)
