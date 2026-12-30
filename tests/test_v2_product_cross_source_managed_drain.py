@@ -89,7 +89,7 @@ def _serve(operator, renderer, resources, boundary):
         return create_file(root, path, stack, forbidden)
 
     def pause_before_admission(cycle, operation, device_id, address_id, expected_target, origin):
-        if boundary == "no-admissions":
+        if boundary == "no-admissions" or (boundary == "single-admission" and origin.position == 2):
             _park_until_exit(gate / "switch-boundary")
         wait_for_stop(origin)
         return prepare(cycle, operation, device_id, address_id, expected_target, origin)
@@ -110,7 +110,7 @@ def _serve(operator, renderer, resources, boundary):
             patch.setattr(SwitchCollectionCycle, "run_round", pause_before_first_round)
         elif boundary == "before-revoke-stage":
             patch.setattr(resident_plan, "_create_file", pause_before_revoke_stage)
-        elif boundary in {"before-admission", "no-admissions"}:
+        elif boundary in {"before-admission", "no-admissions", "single-admission"}:
             patch.setattr(SwitchCollectionCycle, "_prepare", pause_before_admission)
         elif boundary:
             patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
@@ -200,6 +200,13 @@ def _seed(control, source):
     pytest.param("during-drain", "multiple-segments", id="multiple-segments"),
     pytest.param("during-drain", "first-segment", id="damaged-first-segment"),
     pytest.param("during-drain", "revoke-interrupted", id="interrupted-before-revoke-stage"),
+    pytest.param("single-admission", None, id="single-admission"),
+    pytest.param("single-admission", "dispatch-origin", id="missing-only-dispatch-origin"),
+    pytest.param("unfinished", "dispatch-origin", id="missing-tail-dispatch-origin"),
+    pytest.param("during-drain", "dispatch-token", id="changed-dispatch-token"),
+    pytest.param("no-admissions", "legacy-members", id="legacy-unproven-empty-round"),
+    pytest.param("single-admission", "legacy-members", id="legacy-unproven-short-round"),
+    pytest.param("during-drain", "legacy-members", id="legacy-full-round"),
 ])
 def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
     control_temp, route_runtime, boundary, missing_evidence, record_property,  # noqa: F811
@@ -248,6 +255,7 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
             raw_files(),
             rows("tasks", "SELECT * FROM tasks ORDER BY task_id"),
             rows("tasks", "SELECT * FROM sessions ORDER BY session_id"),
+            rows("tasks", "SELECT * FROM collection_admissions ORDER BY task_id"),
             rows("history", "SELECT * FROM collection_history_index ORDER BY task_id"),
             rows("history", "SELECT * FROM syslog_facts ORDER BY session_id, raw_stream_id, sequence"),
             rows("dynamic", "SELECT * FROM switch_lldp_current ORDER BY device_id"),
@@ -267,11 +275,14 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert events.get(timeout=5) == {"event": "closed"}
 
     no_switch_members = boundary in {"zero-rounds", "no-admissions"}
-    abrupt = no_switch_members or boundary in {"during-drain", "unfinished"}
+    blocked_before_second = boundary == "single-admission"
+    abrupt = no_switch_members or blocked_before_second or boundary in {"during-drain", "unfinished"}
     rounds_started = int(boundary != "zero-rounds")
     multi_segment = missing_evidence in {"multiple-segments", "first-segment"}
     interrupted_revoke = missing_evidence == "revoke-interrupted"
-    must_block = boundary == "unfinished" or missing_evidence in {"syslog-marker", "syslog-facts", "switch-raw", "first-segment"}
+    must_block = boundary == "unfinished" or missing_evidence in {
+        "syslog-marker", "syslog-facts", "switch-raw", "first-segment", "dispatch-origin", "dispatch-token",
+    } or (missing_evidence == "legacy-members" and (no_switch_members or blocked_before_second))
     payloads = tuple(_PAYLOAD + f" {n}".encode() for n in range(65)) if multi_segment else (_PAYLOAD,)
     with _running(operator, renderer, env, resources, boundary) as (child, events, first):
         code, saved = query(first, "PUT", _GROUND + "/plan", {"plan": plan, "expected_revision": None,
@@ -283,7 +294,9 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         original_lldp = tasks(_LLDP)
         assert [task[2] for task in original_lldp] == ([] if no_switch_members else ["COMPLETED"])
         admitted = tasks(_PORTS)
-        assert [task[2] for task in admitted] == ([] if no_switch_members or boundary == "before-admission" else ["ADMITTED"])
+        assert [task[2] for task in admitted] == (
+            [] if no_switch_members or boundary == "before-admission" or blocked_before_second else ["ADMITTED"]
+        )
         assert query(first, "POST", _API + "/heartbeat/start", heartbeat)[0] == 202
         _await((control_temp / "heartbeat-running").is_file)
 
@@ -303,10 +316,10 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert query(first, "GET", _API + "/heartbeat/status")[1]["state"] == "RUNNING"
         assert query(first, "POST", _API + "/heartbeat/stop")[0] == 200
         (control_temp / "release-switch").touch()
-        if abrupt and not no_switch_members:
+        if abrupt and not no_switch_members and not blocked_before_second:
             _await((control_temp / "switch-dispatched").is_file)
             assert query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"]
-        elif not no_switch_members:
+        elif not abrupt:
             _await(lambda: not query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"])
         final_ports = admitted if boundary == "unfinished" else [(*row[:2], "COMPLETED") for row in admitted]
         assert tasks(_PORTS) == final_ports
@@ -335,6 +348,29 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
     elif missing_evidence == "switch-raw":
         raw_path = site / "raw" / "switch_port_inventory" / f"session-{final_ports[0][1]}" / "1.raw"
         raw_path.write_bytes(b"damaged synthetic switch evidence")
+    elif missing_evidence == "dispatch-origin":
+        task_id, session_id, _ = (original_lldp if blocked_before_second else final_ports)[0]
+        with closing(sqlite3.connect(site / "tasks.sqlite3")) as db, db:
+            assert db.execute(
+                "DELETE FROM ground_switch_dispatch_origins WHERE task_id=? AND session_id=?",
+                (task_id, session_id),
+            ).rowcount == 1
+            assert db.execute(
+                """SELECT a.task_id,s.session_id FROM collection_admissions a
+                   JOIN tasks t ON t.task_id=a.task_id
+                   JOIN sessions s ON s.session_id=a.session_id AND s.task_id=t.task_id
+                   WHERE t.task_id=? AND s.session_id=?""",
+                (task_id, session_id),
+            ).fetchone() == (task_id, session_id)
+    elif missing_evidence == "dispatch-token":
+        with closing(sqlite3.connect(site / "tasks.sqlite3")) as db, db:
+            assert db.execute(
+                "UPDATE ground_switch_dispatch_origins SET dispatch_id=? WHERE task_id=? AND dispatch_id<>?",
+                ("f" * 32, final_ports[0][0], "f" * 32),
+            ).rowcount == 1
+    elif missing_evidence == "legacy-members":
+        with closing(sqlite3.connect(site / "tasks.sqlite3")) as db, db:
+            db.execute("DROP TABLE ground_switch_round_members")
     original_evidence = persisted_evidence()
     if abrupt:
         assert cycle_progress(first["launch_id"], cycle_id) == [(rounds_started, 0, None)]

@@ -125,6 +125,7 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
 
     # Reproduce an older V2 Tasks store containing only per-dispatch origins.
     with closing(f.site._open("tasks", writable=True)) as db, db:
+        db.execute("DROP TABLE ground_switch_round_members")
         db.execute("DROP TABLE ground_switch_cycle_origins")
         cycle_id, round_number = db.execute(
             "SELECT cycle_id,round_number FROM ground_switch_dispatch_origins WHERE task_id=?",

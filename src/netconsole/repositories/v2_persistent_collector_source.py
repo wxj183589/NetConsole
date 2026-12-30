@@ -17,7 +17,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
     _ac_resource_batch_origin_schema_ready, _optical_batch_origin_schema_ready, _quick_ping_runtime_origin_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
-    _ground_switch_ac_round_schema_ready,
+    _ground_switch_ac_round_schema_ready, _ground_switch_round_members_schema_ready,
     _mr_channel_busy_dispatch_radio_schema_ready, _mr_radio_statistics_dispatch_radio_schema_ready,
     _mr_runtime_dispatch_origin_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL, fit_ap_segment_period_schema_present,
@@ -146,6 +146,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ground_switch_dispatch_origins")
             if _ground_switch_cycle_origin_schema_ready(db):
                 expected.add("ground_switch_cycle_origins")
+            if _ground_switch_round_members_schema_ready(db):
+                expected.add("ground_switch_round_members")
             if _ground_switch_ac_round_schema_ready(db):
                 expected.add("ground_switch_ac_round_batches")
             if _resident_optical_round_schema(db):

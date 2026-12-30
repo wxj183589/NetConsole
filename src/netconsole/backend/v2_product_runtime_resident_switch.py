@@ -144,20 +144,21 @@ def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, sett
     if owner["action"] != "ACTIVE" and origin.rounds_started:
         raise PermissionError("pending resident Switch plan already owns a round")
     _require_terminal_round(
-        runtime, site, root, held, origin, verify_observations=not settle_interrupted,
+        runtime, site, root, held, origin, require_original_evidence=not settle_interrupted,
         settle_interrupted=settle_interrupted and origin.closed_at_ns is None,
     )
     if origin.closed_at_ns is None:
-        close_ground_switch_cycle(site, origin)
+        close_ground_switch_cycle(site, origin, require_membership=not settle_interrupted)
 
 
-def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, verify_observations=False):
+def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, require_original_evidence=False):
     if not origin.rounds_started:
         # The exact cycle read rejects dispatch rows beyond its started rounds.
         return
     try:
         members = read_ground_switch_round_evidence(
             runtime, launch_id=origin.launch_id, cycle_id=origin.cycle_id, round_number=origin.rounds_started,
+            require_membership=require_original_evidence,
         )
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch original round evidence is unconfirmed") from exc
@@ -179,5 +180,5 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
             raise PermissionError("resident switch completed round differs from its original observation")
         if evidence.raw_receipt_sha256 is None:
             _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
-        elif verify_observations and evidence.outcome == "OBSERVED":
+        elif require_original_evidence and evidence.outcome == "OBSERVED":
             _require_original_switch_observation(runtime, dispatch, evidence)

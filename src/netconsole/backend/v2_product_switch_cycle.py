@@ -27,11 +27,12 @@ _COLLECTION_ERRORS = (OSError, RuntimeError, ValueError, DatabaseError)
 _TERMINAL_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
 
 
-def read_ground_switch_round_evidence(runtime, *, launch_id, cycle_id, round_number):
+def read_ground_switch_round_evidence(runtime, *, launch_id, cycle_id, round_number, require_membership=False):
     """Read the exact admitted portion of a round. Launch closure requires separate proof."""
     with runtime.hold_site() as (site, _, __), site.transaction_guard():
         origins = read_ground_switch_dispatch_origins(
             site, launch_id=launch_id, cycle_id=cycle_id, round_number=round_number,
+            require_membership=require_membership,
         )
         return tuple((origin, _read_dispatch_evidence(runtime, site, origin)) for origin in origins)
 

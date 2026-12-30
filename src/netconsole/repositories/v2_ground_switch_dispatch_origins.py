@@ -9,7 +9,7 @@ from time import time_ns
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import validate_unattended_switch_targets
 from netconsole.repositories.v2_integer_foundation import (
-    _ground_switch_ac_round_schema_ready,
+    _ground_switch_ac_round_schema_ready, _ground_switch_round_members_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -122,7 +122,27 @@ def create_ground_switch_cycle_origin(site, *, launch_id, cycle_id, source_id, g
     return origin
 
 
-def _write_cycle_progress(site, origin, updated, members=None, *, ac_round=None):
+def _round_members(dispatches):
+    return [(item.dispatch.position, item.dispatch.dispatch_id, item.admission.task_id, item.admission.session_id)
+            for item in dispatches]
+
+
+def _require_round_membership(db, origin, members, *, allow_legacy=False):
+    recorded = None
+    if _ground_switch_round_members_schema_ready(db):
+        recorded = db.execute(
+            "SELECT round_number,members_json FROM ground_switch_round_members WHERE launch_id=? AND cycle_id=?",
+            (origin.launch_id, origin.cycle_id),
+        ).fetchone()
+    if recorded == (origin.rounds_started, json.dumps(members, separators=(",", ":"))):
+        return
+    if recorded is None and allow_legacy and len(members) == len(origin.targets):
+        # Earlier V2 releases proved a full ordered round through its saved endpoints.
+        return
+    raise PermissionError("Ground switch round differs from its original admitted membership")
+
+
+def _write_cycle_progress(site, origin, updated, members=None, *, ac_round=None, require_membership=False):
     with _tasks_transaction(site, wait_for_readers=members is not None) as db:
         key = origin.launch_id, origin.cycle_id
         if _read_cycle_origin(db, site.site_id, *key) != origin or origin.closed_at_ns is not None:
@@ -132,6 +152,24 @@ def _write_cycle_progress(site, origin, updated, members=None, *, ac_round=None)
             persisted = tuple((item.admission.task_id, item.admission.session_id) for item in dispatches)
             if len(dispatches) != len(origin.targets) or members != persisted:
                 raise PermissionError("Ground switch round members differ from the original cycle")
+            _require_round_membership(db, origin, _round_members(dispatches), allow_legacy=True)
+        if require_membership and origin.rounds_started:
+            dispatches = _read_dispatch_origins(db, site.site_id, *key, origin.rounds_started)
+            _require_round_membership(db, origin, _round_members(dispatches), allow_legacy=True)
+        if updated.rounds_started != origin.rounds_started:
+            if origin.rounds_started:
+                dispatches = _read_dispatch_origins(db, site.site_id, *key, origin.rounds_started)
+                _require_round_membership(db, origin, _round_members(dispatches), allow_legacy=True)
+            _ground_switch_round_members_schema_ready(db, create=True)
+            changed = db.execute(
+                """INSERT INTO ground_switch_round_members VALUES (?,?,?,'[]')
+                   ON CONFLICT (launch_id,cycle_id) DO UPDATE
+                   SET round_number=excluded.round_number,members_json=excluded.members_json
+                   WHERE ground_switch_round_members.round_number=?""",
+                (*key, updated.rounds_started, origin.rounds_started),
+            ).rowcount
+            if changed != 1:
+                raise PermissionError("Ground switch round membership could not advance")
         db.execute(
             """UPDATE ground_switch_cycle_origins SET rounds_started=?,rounds_completed=?,closed_at_ns=?
                WHERE launch_id=? AND cycle_id=?""",
@@ -204,8 +242,9 @@ def complete_ground_switch_round(site, origin, members):
     return _write_cycle_progress(site, origin, replace(origin, rounds_completed=origin.rounds_started), members)
 
 
-def close_ground_switch_cycle(site, origin):
-    return _write_cycle_progress(site, origin, replace(origin, closed_at_ns=max(time_ns(), origin.created_at_ns)))
+def close_ground_switch_cycle(site, origin, *, require_membership=False):
+    return _write_cycle_progress(site, origin, replace(origin, closed_at_ns=max(time_ns(), origin.created_at_ns)),
+                                 require_membership=require_membership)
 
 
 def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target, require_cycle_origin=False):
@@ -227,6 +266,8 @@ def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target
                         operation, target.device_id, target.address_id, target.role, target.address,
                     ) or (cycle.source_id, cycle.generation_id) != (target.source_id, target.generation_id)):
                 raise PermissionError("Ground switch dispatch differs from its exact open cycle round")
+            prior_members = _round_members(prior)
+            _require_round_membership(db, cycle, prior_members)
         _ground_switch_dispatch_origin_schema_ready(db, create=True)
         admission = _insert_collection_admission(db, values, operation, target.role, time_ns())
         db.execute(
@@ -235,10 +276,19 @@ def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target
              dispatch.position, dispatch.dispatch_id, operation, target.source_id, target.generation_id,
              target.device_id, target.address_id, target.role, target.address),
         )
+        if cycle is not None:
+            prior_members.append((dispatch.position, dispatch.dispatch_id, admission.task_id, admission.session_id))
+            changed = db.execute(
+                """UPDATE ground_switch_round_members SET members_json=?
+                   WHERE launch_id=? AND cycle_id=? AND round_number=?""",
+                (json.dumps(prior_members, separators=(",", ":")), launch_id, cycle.cycle_id, dispatch.round_number),
+            ).rowcount
+            if changed != 1:
+                raise PermissionError("Ground switch dispatch membership could not advance")
     return admission
 
 
-def read_ground_switch_dispatch_origins(site, *, launch_id, cycle_id, round_number):
+def read_ground_switch_dispatch_origins(site, *, launch_id, cycle_id, round_number, require_membership=False):
     """Cold-read only admissions for the exact launch and round in dispatch order."""
     if not _hex(launch_id, 32) or not _hex(cycle_id, 32):
         raise ValueError("exact Ground switch launch and cycle required")
@@ -247,7 +297,13 @@ def read_ground_switch_dispatch_origins(site, *, launch_id, cycle_id, round_numb
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
-        return _read_dispatch_origins(db, site.site_id, launch_id, cycle_id, round_number)
+        dispatches = _read_dispatch_origins(db, site.site_id, launch_id, cycle_id, round_number)
+        if require_membership:
+            origin = _read_cycle_origin(db, site.site_id, launch_id, cycle_id)
+            if origin is None or round_number != origin.rounds_started:
+                raise PermissionError("Ground switch membership requires the exact last started round")
+            _require_round_membership(db, origin, _round_members(dispatches), allow_legacy=True)
+        return dispatches
 
 
 def _read_dispatch_origins(db, site_id, launch_id, cycle_id, round_number):

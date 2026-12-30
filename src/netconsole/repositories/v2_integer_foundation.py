@@ -673,6 +673,14 @@ _GROUND_SWITCH_CYCLE_ORIGINS_DDL = """CREATE TABLE ground_switch_cycle_origins (
     PRIMARY KEY(launch_id, cycle_id),
     CHECK(rounds_started - rounds_completed <= 1)
 ) STRICT, WITHOUT ROWID"""
+_GROUND_SWITCH_ROUND_MEMBERS_DDL = """CREATE TABLE ground_switch_round_members (
+    launch_id TEXT NOT NULL,
+    cycle_id TEXT NOT NULL,
+    round_number INTEGER NOT NULL CHECK(round_number > 0),
+    members_json TEXT NOT NULL CHECK(length(members_json) BETWEEN 2 AND 512),
+    PRIMARY KEY(launch_id, cycle_id),
+    FOREIGN KEY(launch_id, cycle_id) REFERENCES ground_switch_cycle_origins(launch_id, cycle_id)
+) STRICT, WITHOUT ROWID"""
 _GROUND_SWITCH_AC_ROUND_BATCHES_DDL = """CREATE TABLE ground_switch_ac_round_batches (
     launch_id TEXT NOT NULL,
     cycle_id TEXT NOT NULL,
@@ -922,6 +930,16 @@ def _ground_switch_ac_round_schema_ready(db: sqlite3.Connection, *, create: bool
     if not _ground_switch_cycle_origin_schema_ready(db):
         raise ValueError("Ground switch AC round schema lacks its native cycle")
     return True
+
+
+def _ground_switch_round_members_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    ready = _finite_batch_origin_schema_ready(
+        db, "ground_switch_round_members", _GROUND_SWITCH_ROUND_MEMBERS_DDL, "Ground switch round members",
+        create=create,
+    )
+    if ready and not _ground_switch_cycle_origin_schema_ready(db):
+        raise ValueError("Ground switch round members lack their native cycle schema")
+    return ready
 
 
 def _mr_online_session_schema_ready(db: sqlite3.Connection) -> bool:
@@ -1563,6 +1581,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_radio_statistics_dispatch_radios": "SELECT 1 FROM mr_radio_statistics_dispatch_radios LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
+        "ground_switch_round_members": "SELECT 1 FROM ground_switch_round_members LIMIT 1",
         "ground_switch_ac_round_batches": "SELECT 1 FROM ground_switch_ac_round_batches LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
@@ -1678,6 +1697,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _mr_radio_statistics_dispatch_radio_schema_ready(db)
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
+                _ground_switch_round_members_schema_ready(db)
                 _ground_switch_ac_round_schema_ready(db)
                 optical_runtime_origin_schema_ready(db)
                 switch_runtime_origin_schema_ready(db)

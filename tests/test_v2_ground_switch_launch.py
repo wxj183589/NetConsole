@@ -139,7 +139,7 @@ def switch_runtime(ordinary, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
-@pytest.mark.parametrize("failure_point", ["origin", "commit"])
+@pytest.mark.parametrize("failure_point", ["origin", "members", "commit"])
 def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runtime, monkeypatch, operation, failure_point):
     f, guard, owners, payload, *_ = switch_runtime
     offered = next(target for target in payload["switch_targets"] if target["operation"] == operation)
@@ -153,8 +153,10 @@ def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runt
             nonlocal writes_origin
             inserting_origin = action == sqlite3.SQLITE_INSERT and argument == "ground_switch_dispatch_origins"
             writes_origin |= inserting_origin
+            updating_members = writes_origin and action == sqlite3.SQLITE_UPDATE and argument == "ground_switch_round_members"
             committing_origin = writes_origin and action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT"
-            if (inserting_origin and failure_point == "origin") or (committing_origin and failure_point == "commit"):
+            if ((inserting_origin and failure_point == "origin") or (updating_members and failure_point == "members")
+                    or (committing_origin and failure_point == "commit")):
                 attempted.append(failure_point)
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
@@ -169,7 +171,9 @@ def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runt
     def task_snapshot():
         with closing(connect(uri, uri=True)) as db:
             return (
-                db.execute("SELECT name FROM sqlite_schema WHERE name<>'ground_switch_cycle_origins' ORDER BY name").fetchall(),
+                db.execute("""SELECT name FROM sqlite_schema
+                              WHERE name NOT IN ('ground_switch_cycle_origins','ground_switch_round_members')
+                              ORDER BY name""").fetchall(),
                 db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
                 db.execute("SELECT * FROM sessions ORDER BY session_id").fetchall(),
                 db.execute("SELECT * FROM collection_admissions ORDER BY task_id").fetchall(),
@@ -189,13 +193,14 @@ def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runt
             launched = request("POST", "/start", json={**payload, "switch_targets": [offered]})
             assert launched.status_code == 202, launched.text
             result = _wait(lambda: request("GET", "/status").json(),
-                           lambda status: status["cycle"]["state"] in {"WAITING", "FAILED"})
+                           lambda status: status["cycle"]["state"] == "FAILED")
             assert (result["cycle"]["state"], guard.connections, task_snapshot()) == ("FAILED", [], before)
             assert attempted == [failure_point]
             with closing(connect(uri, uri=True)) as db:
                 assert db.execute(
                     "SELECT rounds_started,rounds_completed,closed_at_ns FROM ground_switch_cycle_origins"
                 ).fetchall() == [(1, 0, None)]
+                assert db.execute("SELECT round_number,members_json FROM ground_switch_round_members").fetchall() == [(1, "[]")]
             stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": result["cycle"]["generation"]}),
                             lambda response: response.status_code == 200)
             assert stopped.json()["cycle"]["last_results"] == result["cycle"]["last_results"]
