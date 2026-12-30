@@ -13,6 +13,7 @@ OPTICAL_PLAN_FIELD = "fit_ap_optical_targets"
 AC_MESH_PLAN_FIELD = "ac_mesh_link"
 AC_MESH_WIRE_FIELD = "ac_mesh_targets"
 DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
+PLAN_GENERATION_TABLE = "unattended_plan_generation"
 OPTICAL_TARGET_LIMIT = 32
 AC_MESH_TARGET_LIMIT = 2
 DEDICATED_TARGET_LIMIT = OPTICAL_TARGET_LIMIT + AC_MESH_TARGET_LIMIT

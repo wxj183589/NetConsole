@@ -3,6 +3,7 @@ from contextlib import closing,contextmanager
 from hashlib import sha256
 from io import StringIO
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -13,11 +14,14 @@ from netconsole.application.rail_transit import v2_integer_persistent_bootstrap 
 from netconsole.application.rail_transit import v2_static_catalog_upgrade as upgrade
 from netconsole.backend import v2_persistent_catalog_writer as writer
 from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticActions
-from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.core.v2_static_snapshot_validation import PLAN_GENERATION_SNAPSHOT_SCHEMA, preflight_static_snapshot
+from netconsole.core.v2_unattended_plan_contract import PLAN_GENERATION_TABLE
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_collector_source import _validate as validate_collector_store
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 from netconsole.repositories.v2_persistent_unattended_plan import (
-    _OPTIONS_DDL, read_unattended_plan, save_unattended_plan, unattended_plan_schema_present, plan_digest,
+    _OPTIONS_DDL, delete_unattended_plan, plan_digest, read_unattended_plan, read_unattended_plan_generation,
+    save_unattended_plan, unattended_plan_schema_present,
 )
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
@@ -27,6 +31,150 @@ def _plan(site,device):
         address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'",(device,)).fetchone()[0]
     return {"site_id":site.site_id,"syslog_enabled":True,"period_seconds":None,
         "quick_ping":[{"device_id":device,"address_id":address}],"heartbeat":[{"device_id":device,"address_id":address}],"mr_mesh_link":[]}
+
+
+def test_delete_plan_native_writer_preserves_authority_and_invalidates_same_content_witness(admitted):  # noqa: F811
+    site, owner = admitted.site, admitted.owner
+    assert read_unattended_plan_generation(site) == 1
+    plan = _plan(site, admitted.device)
+    digest = plan_digest(plan)
+    with owner.metadata_writer().open(runtime=owner) as session:
+        session.mutate(lambda current: save_unattended_plan(current, plan, None), unattended_plan=True)
+    before = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+    prior, marker_bytes, receipt_bytes = owner.static_receipt, admitted.marker.read_bytes(), admitted.receipt_path.read_bytes()
+    delete = {"unattended_plan": True, "unattended_plan_generation": True}
+    with owner.metadata_writer().open(runtime=owner) as session:
+        assert session.mutate(lambda current: delete_unattended_plan(current, digest, 1), **delete) == 2
+
+    backup = admitted.control / f"unattended-plan-generation-before-{site.site_id}-{prior.ready_marker_sha256}.sqlite3"
+    assert backup.read_bytes() == before[site.directory / "static.sqlite3"]
+    proof = json.loads(backup.with_suffix(".json").read_bytes())
+    assert proof["backup_sha256"] == sha256(backup.read_bytes()).hexdigest()
+    assert proof["marker"].encode() == marker_bytes and proof["receipt"].encode() == receipt_bytes
+    deleted_snapshot = writer._static_snapshot(site)
+    assert owner.static_receipt.static_snapshot_sha256 == sha256(deleted_snapshot).hexdigest()
+    assert all(path.read_bytes() == data for path, data in before.items() if path.name != "static.sqlite3")
+    reopened = admitted.admission()
+    with reopened.hold_site() as (scope, _, __):
+        assert read_unattended_plan(scope) is None and read_unattended_plan_generation(scope) == 2
+        assert export_static_catalog(scope, site_id=site.site_id) == deleted_snapshot
+
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        with pytest.raises(ValueError, match="changed"):
+            session.mutate(lambda current: delete_unattended_plan(current, digest, 2), **delete)
+        session.mutate(lambda current: save_unattended_plan(current, plan, None), unattended_plan=True)
+        assert read_unattended_plan_generation(site) == 2
+        receipt = reopened.static_receipt
+        for expected_digest, generation in ((digest, 1), ("0" * 64, 2)):
+            with pytest.raises(ValueError, match="changed"):
+                session.mutate(lambda current: delete_unattended_plan(current, expected_digest, generation), **delete)
+            assert read_unattended_plan(site) == plan and reopened.static_receipt == receipt
+        session.mutate(lambda current: save_unattended_plan(current, plan, digest), unattended_plan=True)
+        assert read_unattended_plan_generation(site) == 2 and reopened.static_receipt == receipt
+        assert session.mutate(lambda current: delete_unattended_plan(current, digest, 2), **delete) == 3
+    assert list(admitted.control.glob("unattended-plan-generation-before-*.sqlite3")) == [backup]
+
+
+def test_delete_preserves_target_schemas_and_rejects_generation_changes_in_static_upgrade(admitted, tmp_path):  # noqa: F811
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    site = admitted.site
+    old_ac = site.register_device("Old controller", kind="ac")
+    ac = site.register_device("Controller", kind="ac")
+    ap = site.register_device("FIT-AP", kind="fit_ap")
+    mr = site.register_device("MR", kind="mr")
+    site.register_management_address(old_ac, "PRIMARY", "192.0.2.43")
+    ac_address = site.register_management_address(ac, "PRIMARY", "192.0.2.44")
+    mr_address = site.register_management_address(mr, "PRIMARY", "192.0.2.45")
+    site.enroll_fit_ap(ap, old_ac)
+    replace_fit_ap_controller(site, ap, "FIT-AP", None, ac, "Controller", None, "192.0.2.44", None,
+                              expected_ac_id=old_ac, expected_assignment_period=0, allow_history_schema=True)
+    plan = {**_plan(site, admitted.device), "period_seconds": 5}
+    ac_endpoint = {"device_id": ac, "address_id": ac_address, "role": "PRIMARY", "address": "192.0.2.44"}
+    plan.update(
+        mr_mesh_link=[{"device_id": mr, "address_id": mr_address}],
+        ac_fit_ap_resources=[ac_endpoint], ac_mesh_link=[ac_endpoint],
+        switch_targets=[{"operation": "SWITCH_LLDP", "device_id": admitted.device,
+                         "address_id": plan["quick_ping"][0]["address_id"], "role": "PRIMARY", "address": "192.0.2.1"}],
+    )
+    save_unattended_plan(site, plan, None)
+    prior = writer._static_snapshot(site)
+    assert delete_unattended_plan(site, plan_digest(plan), 1) == 2
+    deleted = writer._static_snapshot(site)
+    records = preflight_static_snapshot(deleted, expected_site_id=site.site_id).records
+    old = preflight_static_snapshot(prior, expected_site_id=site.site_id).records
+    target_tables = {table for table in old if table.startswith("unattended_plan_")}
+    assert len(target_tables) == 6
+    assert all(old[table] and records[table] == () for table in target_tables)
+    assert records["fit_ap_controller_transitions"] == old["fit_ap_controller_transitions"]
+    assert records[PLAN_GENERATION_TABLE] == ({"site_id": site.site_id, "generation": 2},)
+    assert json.loads(deleted)["schema"] == PLAN_GENERATION_SNAPSHOT_SCHEMA
+
+    for previous, following in ((prior, deleted), (deleted, prior)):
+        with pytest.raises(ValueError, match="local unattended plan generation"):
+            upgrade.create_static_upgrade(previous, following, site_id=site.site_id)
+
+    replica_root = tmp_path / "deleted-plan-replica"
+    replica_root.mkdir()
+    replica = foundation.initialize_integer_site_from_snapshot(replica_root, site.site_id, deleted)
+    assert writer._static_snapshot(replica) == deleted
+    assert read_unattended_plan(replica) is None and read_unattended_plan_generation(replica) == 2
+    with closing(replica._open("static")) as db:
+        validate_collector_store(db, site.site_id, "static")
+
+    site.register_device("Independent new device", kind="other")
+    added = writer._static_snapshot(site)
+    package = upgrade.create_static_upgrade(deleted, added, site_id=site.site_id)
+    assert upgrade.apply_static_upgrade(replica, package, expected_base=sha256(deleted).hexdigest()) == {"devices": 1}
+    assert writer._static_snapshot(replica) == added and read_unattended_plan_generation(replica) == 2
+    save_unattended_plan(site, plan, None)
+    recreated = writer._static_snapshot(site)
+    package = upgrade.create_static_upgrade(added, recreated, site_id=site.site_id)
+    assert upgrade.apply_static_upgrade(replica, package, expected_base=sha256(added).hexdigest()) == {
+        "unattended_plan_changes": 1,
+    }
+    assert read_unattended_plan(replica) == plan and read_unattended_plan_generation(replica) == 2
+
+    for rows in ([], [{"site_id": site.site_id, "generation": 1}], [{"site_id": 999, "generation": 2}]):
+        invalid = json.loads(deleted)
+        invalid["records"][PLAN_GENERATION_TABLE] = rows
+        with pytest.raises(ValueError, match="generation is inconsistent"):
+            preflight_static_snapshot(upgrade._canonical(invalid), expected_site_id=site.site_id)
+    orphan = json.loads(deleted)
+    orphan["records"]["unattended_plan_mesh_targets"] = json.loads(prior)["records"]["unattended_plan_mesh_targets"]
+    with pytest.raises(ValueError, match="targets require saved options"):
+        preflight_static_snapshot(upgrade._canonical(orphan), expected_site_id=site.site_id)
+
+
+def test_delete_plan_rolls_back_on_lock_or_pending_snapshot_failure(admitted, monkeypatch):  # noqa: F811
+    site = foundation.PersistentIntegerSite(admitted.root, admitted.site.site_id)
+    plan = _plan(site, admitted.device)
+    save_unattended_plan(site, plan, None)
+    before = writer._static_snapshot(site)
+    original_open = foundation.PersistentIntegerSite._open
+    original_snapshot = foundation.PersistentIntegerSite._export_complete_static_snapshot
+
+    def open_with_short_timeout(current, domain, *, writable=False):
+        db = original_open(current, domain, writable=writable)
+        db.execute("PRAGMA busy_timeout=30")
+        return db
+
+    def reject_pending_snapshot(current, *, connection=None):
+        if connection is not None:
+            raise ValueError("fixture snapshot rejection")
+        return original_snapshot(current)
+
+    monkeypatch.setattr(foundation.PersistentIntegerSite, "_open", open_with_short_timeout)
+    with closing(site._open("static", writable=True)) as contender:
+        contender.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            delete_unattended_plan(site, plan_digest(plan), 1)
+    assert writer._static_snapshot(site) == before
+    monkeypatch.setattr(foundation.PersistentIntegerSite, "_export_complete_static_snapshot", reject_pending_snapshot)
+    with pytest.raises(ValueError, match="fixture snapshot rejection"):
+        delete_unattended_plan(site, plan_digest(plan), 1)
+    assert writer._static_snapshot(site) == before
+    assert read_unattended_plan(site) == plan and read_unattended_plan_generation(site) == 1
 
 
 def test_first_explicit_plan_save_backs_up_static_and_survives_cold_export_import(admitted):

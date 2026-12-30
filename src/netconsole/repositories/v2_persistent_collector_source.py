@@ -103,12 +103,14 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         from netconsole.repositories.v2_persistent_unattended_plan import (
-            DEDICATED_PLAN_TABLE, _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
+            DEDICATED_PLAN_TABLE, PLAN_GENERATION_TABLE, _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL,
+            _GENERATION_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
         )
         optional["unattended_plan_mesh_targets"]=_MESH_TARGETS_DDL
         optional["unattended_plan_ac_targets"]=_AC_TARGETS_DDL
         optional["unattended_plan_switch_targets"] = _SWITCH_TARGETS_DDL
         optional[DEDICATED_PLAN_TABLE] = _DEDICATED_TARGETS_DDL
+        optional[PLAN_GENERATION_TABLE] = _GENERATION_DDL
     expected = _expected_tables(domain)
     if domain == "history" and _syslog_reporter_role_schema_present(db):
         if db.execute(
