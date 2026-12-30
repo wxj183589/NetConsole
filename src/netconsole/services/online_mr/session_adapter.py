@@ -41,7 +41,7 @@ class SessionAdapter:
         if not path.exists():
             return
         splitter = OnlineMrRawBlockSplitter()
-        for block in splitter.split(path):
+        for block in splitter.iter_blocks(path):
             yield OnlineMrEvent(
                 timestamp=block.collected_at,
                 session_id=self.session_id,

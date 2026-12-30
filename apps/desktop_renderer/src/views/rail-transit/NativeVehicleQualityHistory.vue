@@ -58,7 +58,7 @@ const historyStatus: Record<NativeVehicleQualityExport['status'], string> = {
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const assignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
 const compositeSummaryRows = computed(() => compositePage.value
-  ? Object.entries(compositePage.value.stats).map(([source, row]) => ({
+  ? Object.entries(compositePage.value.stats ?? {}).map(([source, row]) => ({
     source, ...row, status: compositePage.value?.source_status[source]?.state ?? row.status,
     positionEvidence: `${row.position_evidence.matched} / ${row.position_evidence.ambiguous} / ${row.position_evidence.unknown}`,
   })) : [])
@@ -248,7 +248,7 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
       const result = await getCrossSourceVehicleQuality({
         siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
         assignmentId: String(target.assignment_id), receivedFrom: from.toISOString(),
-        receivedBefore: before.toISOString(), limit: 32,
+        receivedBefore: before.toISOString(), limit: 32, includeStats: true,
       }, request.signal)
       if (!request.signal.aborted) compositePage.value = result
     } catch (cause) {
@@ -315,11 +315,16 @@ async function loadCompositePage(after?: string): Promise<void> {
     const result = await getCrossSourceVehicleQuality({
       siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
       assignmentId: String(target.assignment_id), receivedFrom: selection.from.toISOString(),
-      receivedBefore: selection.before.toISOString(), limit: 32, cursor: after,
+      receivedBefore: selection.before.toISOString(), limit: 32, cursor: after, includeStats: false,
     }, request.signal)
     if (!request.signal.aborted) {
       compositePage.value = after && compositePage.value
-        ? { ...result, events: [...compositePage.value.events, ...result.events] }
+        ? {
+          ...result,
+          stats: result.stats ?? compositePage.value.stats,
+          stats_complete: result.stats_complete || compositePage.value.stats_complete,
+          events: [...compositePage.value.events, ...result.events],
+        }
         : result
     }
   } catch (cause) {

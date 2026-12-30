@@ -119,7 +119,7 @@ def _read_edge(control, selection, marker_digest, expected, *, read_hold):
     return record, file_id
 
 
-def publish_site_static_successor(selection, previous, successor):
+def publish_site_static_successor(selection, previous, successor, *, atomic=False):
     """Owner callback after actual native marker, receipt, Static digest readback.
 
     Caller must still hold the selected site's exclusive native writer scope.
@@ -149,9 +149,15 @@ def publish_site_static_successor(selection, previous, successor):
         try:
             old, _ = _read_edge(control, selection, previous.ready_marker_sha256, scope, read_hold=readers)
         except FileNotFoundError:
-            with ExitStack() as writer:
-                handle, file_id = _create_file(control, path, writer, {control.file_id, previous.root_file_id})
-                _write_marker_handle(handle, payload)
+            forbidden = {control.file_id, previous.root_file_id}
+            if atomic:
+                from netconsole.backend.v2_product_device_replacement_recovery import publish_control_record
+
+                file_id = publish_control_record(control, path, payload, forbidden)
+            else:
+                with ExitStack() as writer:
+                    handle, file_id = _create_file(control, path, writer, forbidden)
+                    _write_marker_handle(handle, payload)
             actual, read_id = _read_edge(control, selection, previous.ready_marker_sha256, scope, read_hold=readers)
             if actual != record or read_id != file_id:
                 raise PermissionError("Static successor native readback changed")
@@ -163,6 +169,10 @@ def publish_site_static_successor(selection, previous, successor):
 
 def verify_primary_anchor_successor(primary_selection, primary_receipt, additive_receipt):
     """Resolve the original additive anchor only along exact protected forward proofs."""
+    return _verify_primary_anchor_successor(primary_selection, primary_receipt, additive_receipt)
+
+
+def _verify_primary_anchor_successor(primary_selection, primary_receipt, additive_receipt, *, check_live_receipt=True):
     scope = _scope(primary_selection, primary_receipt)
     if (type(additive_receipt) is not ApprovedCatalogReceipt
             or additive_receipt.primary_site_id != primary_receipt.site_id
@@ -171,7 +181,7 @@ def verify_primary_anchor_successor(primary_selection, primary_receipt, additive
             or not _hex(additive_receipt.primary_ready_marker_sha256, 64)):
         raise PermissionError("additive receipt does not refer to this primary enrollment")
     original = additive_receipt.primary_ready_marker_sha256
-    _verify_static_chain(primary_selection, primary_receipt, original, None, scope)
+    _verify_static_chain(primary_selection, primary_receipt, original, None, scope, check_live_receipt=check_live_receipt)
     return VerifiedPrimaryAnchor(
         primary_receipt.site_id, primary_receipt.root_volume_id, primary_receipt.root_file_id,
         original, primary_receipt.ready_marker_sha256, primary_receipt.static_snapshot_sha256,
@@ -190,8 +200,9 @@ def verify_site_static_ancestor(selection, receipt, marker_sha256, static_sha256
     _verify_static_chain(selection, receipt, marker_sha256, static_sha256, scope)
 
 
-def _verify_static_chain(selection, receipt, cursor, previous_static, scope):
-    _read_receipt(selection, receipt)
+def _verify_static_chain(selection, receipt, cursor, previous_static, scope, *, check_live_receipt=True):
+    if check_live_receipt:
+        _read_receipt(selection, receipt)
     if cursor == receipt.ready_marker_sha256:
         if previous_static is not None and previous_static != receipt.static_snapshot_sha256:
             raise PermissionError("Static ancestor snapshot differs from receipt")
@@ -213,7 +224,8 @@ def _verify_static_chain(selection, receipt, cursor, previous_static, scope):
             if cursor == receipt.ready_marker_sha256:
                 if previous_static != receipt.static_snapshot_sha256:
                     raise PermissionError("Static successor final snapshot differs from receipt")
-                _read_receipt(selection, receipt)
+                if check_live_receipt:
+                    _read_receipt(selection, receipt)
                 return
         raise PermissionError("Static successor chain exceeds bounded history")
 
@@ -241,7 +253,7 @@ def validate_primary_dependents(primary_selection, primary_receipt):
 
 
 @contextmanager
-def hold_primary_dependents(primary_selection, primary_receipt):
+def hold_primary_dependents(primary_selection, primary_receipt, *, pending_replacement_marker=None):
     """Retain roster, each additive receipt/directory/READY native pin through write.
 
     Primary READY and primary receipt read pins are deliberately *not* retained
@@ -282,15 +294,19 @@ def hold_primary_dependents(primary_selection, primary_receipt):
             raise PermissionError("primary dependent site differs from protected roster")
         if (root.volume_id, root.file_id) != (primary_receipt.root_volume_id, primary_receipt.root_file_id):
             raise PermissionError("primary dependent root changed")
-        _read_receipt(primary_selection, primary_receipt)
+        if pending_replacement_marker is None:
+            _read_receipt(primary_selection, primary_receipt)
         with ExitStack() as primary_read:
-            primary_marker, primary_id = _pin_raw_object(
-                root, primary_receipt.root / ".netconsole-v2-persistent", primary_read,
-            )
+            if pending_replacement_marker is None:
+                primary_marker, primary_id = _pin_raw_object(
+                    root, primary_receipt.root / ".netconsole-v2-persistent", primary_read,
+                )
+                primary_bytes = root.api.read_snapshot(primary_marker, root.api.snapshot_length(primary_marker, _MAX_MARKER))
+            else:
+                # The recovery writer has independently pinned both primary approval files.
+                primary_id, primary_bytes = pending_replacement_marker
             primary_enrollment = enrollment_for_receipt(primary_receipt)
-            _ready_marker(primary_enrollment, root.api.read_snapshot(
-                primary_marker, root.api.snapshot_length(primary_marker, _MAX_MARKER),
-            ), root.volume_id, root.file_id)
+            _ready_marker(primary_enrollment, primary_bytes, root.volume_id, root.file_id)
             native_ids = {(root.volume_id, root.file_id), (root.volume_id, primary_id),
                           (authority.volume_id, authority.file_id), (authority.volume_id, roster_id)}
             dependents = []
@@ -309,7 +325,9 @@ def hold_primary_dependents(primary_selection, primary_receipt):
                     roster[site_id], expected_site_id=site_id,
                     expected_site_schema=primary_receipt.site_schema, additive=True,
                 )
-                proof = verify_primary_anchor_successor(primary_selection, primary_receipt, receipt)
+                proof = _verify_primary_anchor_successor(
+                    primary_selection, primary_receipt, receipt, check_live_receipt=pending_replacement_marker is None,
+                )
                 enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=proof)
                 directory = receipt.root / str(site_id)
                 _, directory_id = _pin_raw_object(root, directory, held, directory=True)
@@ -328,7 +346,8 @@ def hold_primary_dependents(primary_selection, primary_receipt):
                                    receipt_control, receipt_path, receipt_id, receipt_bytes, receipt))
             if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
                 raise PermissionError("primary dependent namespace changed during preflight")
-            _read_receipt(primary_selection, primary_receipt)
+            if pending_replacement_marker is None:
+                _read_receipt(primary_selection, primary_receipt)
         # Primary READY snapshot handle has now been released; secondary
         # handles and protected roster stay pinned while writer publishes.
         yield ids

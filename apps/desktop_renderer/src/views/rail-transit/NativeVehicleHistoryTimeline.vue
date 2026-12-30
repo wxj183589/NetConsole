@@ -41,7 +41,8 @@ const catalog = ref<RailBaseData | null>(null)
 const assignmentId = ref('')
 const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS' | 'ALL_SOURCES'>('QUICK_PING')
 const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
-const eventPages = ref<VehicleTimelineEvent[][]>([])
+const eventPages = shallowRef<VehicleTimelineEvent[][]>([])
+const timelineEvents = shallowRef<VehicleTimelineEvent[]>([])
 const markerPageIndex = ref(0)
 const cursor = ref<VehicleTimelineCursor | null>(null)
 const allSourceCursors = ref<Partial<Record<AllSourceKind, NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor | ApConnectionCursor | CopySyslogCursor>>>({})
@@ -69,13 +70,20 @@ const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const roundMode = computed(() => kind.value === 'ONLINE_MR_ROUNDS')
 const allMode = computed(() => kind.value === 'ALL_SOURCES')
 const selectedAssignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
+
+function nativeHistoryCursor(value: VehicleTimelineCursor | undefined): NativeVehicleHistoryCursor | undefined {
+  if (!value || 'all_sources' in value || 'admitted_ns' in value) return undefined
+  if ('collection_id' in value || 'task_id' in value) return value
+  return undefined
+}
+
 function compareTimelineEvents(left: VehicleTimelineEvent, right: VehicleTimelineEvent): number {
   const leftTime = Date.parse(left.timestamp), rightTime = Date.parse(right.timestamp)
   if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime
   if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) return Number.isFinite(leftTime) ? -1 : 1
   return left.event_id.localeCompare(right.event_id)
 }
-const events = computed(() => [...eventPages.value.flat()].sort(compareTimelineEvents))
+const events = computed(() => timelineEvents.value)
 const markerEvents = computed(() => eventPages.value[markerPageIndex.value] ?? [])
 const markerTime = computed(() => markerEvents.value.find(row => row.event_id === selectedEventId.value)?.timestamp)
 const selectedEvent = computed(() => events.value.find(row => row.event_id === selectedEventId.value) ?? null)
@@ -101,6 +109,41 @@ const viewport = computed<HistoryV2Viewport | null>(() => {
   const [start, end] = range.value || []
   return start && end ? { start_time: start.toISOString(), end_time: end.toISOString() } : null
 })
+
+function mergeTimelineEvents(left: readonly VehicleTimelineEvent[], right: readonly VehicleTimelineEvent[]): VehicleTimelineEvent[] {
+  const merged: VehicleTimelineEvent[] = []
+  let leftIndex = 0
+  let rightIndex = 0
+  while (leftIndex < left.length || rightIndex < right.length) {
+    if (leftIndex >= left.length) {
+      merged.push(right[rightIndex++]!)
+      continue
+    }
+    if (rightIndex >= right.length) {
+      merged.push(left[leftIndex++]!)
+      continue
+    }
+    const comparison = compareTimelineEvents(left[leftIndex]!, right[rightIndex]!)
+    if (comparison < 0) {
+      merged.push(left[leftIndex++]!)
+    } else if (comparison > 0) {
+      merged.push(right[rightIndex++]!)
+    } else if (left[leftIndex]!.event_id === right[rightIndex]!.event_id) {
+      merged.push(left[leftIndex++]!)
+      rightIndex++
+    } else {
+      merged.push(left[leftIndex++]!, right[rightIndex++]!)
+    }
+  }
+  return merged
+}
+
+function appendTimelinePage(rows: VehicleTimelineEvent[]): void {
+  if (!rows.length) return
+  eventPages.value = [...eventPages.value, rows]
+  timelineEvents.value = mergeTimelineEvents(timelineEvents.value, rows)
+  markerPageIndex.value = eventPages.value.length - 1
+}
 
 function sourceStateLabel(state: AllSourceState | undefined): string {
   return state === 'ready' ? '已接入' : state === 'loading' ? '读取中' : state === 'not_queried' ? '未查询' : '不可用'
@@ -294,8 +337,7 @@ async function loadAllSources(query: {
   }
   merged.sort(compareTimelineEvents)
   if (merged.length) {
-    eventPages.value.push(merged)
-    markerPageIndex.value = eventPages.value.length - 1
+    appendTimelinePage(merged)
   }
   cursor.value = hasMore ? { all_sources: true } : null
 }
@@ -340,7 +382,7 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
     } else {
       const factsQuery = {
         ...query, kind: selectedKind, receivedFrom: queryViewport.start_time, receivedBefore: queryViewport.end_time,
-        cursor: after && !('admitted_ns' in after) ? after : undefined,
+        cursor: nativeHistoryCursor(after),
       }
       const page = await getNativeVehicleHistory(factsQuery, controller.signal)
       if (controller.signal.aborted) return
@@ -354,8 +396,7 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
       nextCursor = page.next_cursor
     }
     if (rows.length) {
-      eventPages.value.push(rows)
-      markerPageIndex.value = eventPages.value.length - 1
+      appendTimelinePage(rows)
     }
     cursor.value = nextCursor
   } catch (cause) {
@@ -412,6 +453,7 @@ function resetQuery(): void {
   loadingMore.value = false
   pageError.value = ''
   eventPages.value = []
+  timelineEvents.value = []
   markerPageIndex.value = 0
   cursor.value = null
   allSourceCursors.value = {}
@@ -431,16 +473,17 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
   rawRequest = controller
   rawOpen.value = true
   rawLoading.value = true
-  const operation = reference.kind
   const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
-    const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
     let mrDownload: Parameters<typeof downloadBackendResource>[0] | undefined
+    let decodeAsHistoryText = Boolean(event.readRawEvidence)
     if (event.readRawEvidence) {
       payload = await event.readRawEvidence(controller.signal)
     } else if (event.readHeartbeatRaw) {
       payload = await event.readHeartbeatRaw(controller.signal)
+    } else if (!reference) {
+      throw new Error('车辆 Raw 证据缺少身份。')
     } else if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
       const { task_id, collection_id, receipt_sha256 } = reference
       payload = await getV2PersistedTaskRawEvidence(scope, task_id, collection_id, receipt_sha256, controller.signal)
@@ -450,22 +493,24 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
         suggestedName: 'netconsole-v2-mr-mesh-link-' + task_id + '.raw',
         filters: [{ name: 'V2 MR Raw 原始证据', extensions: ['raw'] }],
       }
-    } else if (isMr) {
+      decodeAsHistoryText = true
+    } else if (reference.kind !== 'QUICK_PING' && reference.kind !== 'HEARTBEAT') {
       const { device_id, address_id, role } = event.details ?? {}
       if (typeof device_id !== 'string' || typeof address_id !== 'string' || (role !== 'PRIMARY' && role !== 'BACKUP')) {
         throw new Error('车辆 MR Raw 证据缺少设备、地址或历史角色。')
       }
       const mrTarget: NativeMrArchiveRawTarget = {
-        ...scope, deviceId: device_id, addressId: address_id, role, operation,
+        ...scope, deviceId: device_id, addressId: address_id, role, operation: reference.kind,
         taskId: reference.task_id, sessionId: reference.collection_id, receiptSha256: reference.receipt_sha256,
       }
       payload = await getNativeMrArchiveRawEvidence(mrTarget, controller.signal)
       mrDownload = nativeMrArchiveRawDownloadRequest(mrTarget)
+      decodeAsHistoryText = true
     } else {
       payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     }
     if (controller.signal.aborted) return
-    rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
+    rawText.value = decodeAsHistoryText ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
     verifiedMrDownload.value = mrDownload
   } catch (cause) {
     if (!controller.signal.aborted) rawError.value = cause instanceof Error ? cause.message : String(cause)

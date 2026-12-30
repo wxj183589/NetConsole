@@ -443,6 +443,63 @@ def test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_co
         scheduler.shutdown()
 
 
+def test_catalog_exclusive_capture_keeps_independent_work_waiting_until_proven_exit():
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    import pytest
+
+    from netconsole.backend.v2_persistent_collection_admission import (
+        catalog_collection_job_id,
+        open_catalog_collection_scheduler,
+        run_catalog_collection,
+    )
+
+    started, cancelled = Event(), Event()
+    owner = object()
+    operation = "CONFIG_SAVE_FORCE"
+    job_id = catalog_collection_job_id(operation, 1, 10)
+    device_key = "1:10"
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        def native_capture():
+            started.set()
+            assert cancelled.wait(3)
+            scheduler.park_device(device_key, owner)
+            return {"state": "DRAIN_UNCONFIRMED"}
+
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            try:
+                active = caller.submit(
+                    run_catalog_collection, scheduler, operation=operation, site_id=1, device_id=10,
+                    lease_active=lambda: True, run=native_capture, runtime_shared_owner=True, owner_token=owner,
+                )
+                assert started.wait(2)
+                assert scheduler.cancel_owned(job_id, owner)
+                cancelled.set()
+                assert active.result(timeout=2) == {"state": "DRAIN_UNCONFIRMED"}
+                budget = scheduler.budget_snapshot()
+                assert budget["dispatched_slots"] == 0 and budget["parked_native_slots"] == 1
+                assert budget["reserved_raw_bytes"] > 0
+                assert scheduler.submit("mixed", "1:11", lambda _: None, immediate_slot=True) == (
+                    ScheduleAdmission.WAITING_CAPACITY, None,
+                )
+                assert scheduler.budget_snapshot() == budget
+
+                admission, queued = scheduler.submit("ordinary", "1:12", lambda _: "collected")
+                assert admission == ScheduleAdmission.ACCEPTED and queued is not None
+                assert not scheduler.release_parked_device(device_key, object())
+                with pytest.raises(TimeoutError):
+                    queued.result(timeout=0.05)
+                assert scheduler.job_state("ordinary") == "QUEUED"
+
+                assert scheduler.release_parked_device(device_key, owner)
+                assert queued.result(timeout=2) == "collected"
+                budget = scheduler.budget_snapshot()
+                assert budget["parked_native_slots"] == budget["reserved_raw_bytes"] == 0
+            finally:
+                cancelled.set()
+                scheduler.release_parked_device(device_key, owner)
+
+
 def test_cancel_owned_never_cancels_other_or_reused_scheduler_ticket():
     scheduler=CollectionEngine().create_scheduler(max_queue=3)
     entered,release=Event(),Event()

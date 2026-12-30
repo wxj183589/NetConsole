@@ -1,5 +1,5 @@
 """Actual SQLite metadata edits through the enrolled product runtime; native handles emulated."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -14,6 +14,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_bootstrap 
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
+from netconsole.backend import v2_product_device_replacement_recovery as replacement_recovery
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_local_source as local_source
@@ -110,6 +111,16 @@ def admitted(tmp_path,monkeypatch):
     monkeypatch.setattr(writer,"_parse",parse)
     monkeypatch.setattr(writer,"_write_marker_handle",lambda path,data:path.write_bytes(data))
     monkeypatch.setattr(primary_anchor,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(replacement_recovery,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(replacement_recovery,"_rename_no_replace",Path.rename)
+    monkeypatch.setattr(replacement_recovery,"_move_ticket",Path.rename)
+
+    @contextmanager
+    def rename_replacement_proof(profile, path):
+        with ExitStack() as held:
+            yield replacement_recovery._pin_raw_object(profile, path, held, write=True)
+
+    monkeypatch.setattr(replacement_recovery,"_rename_ticket",rename_replacement_proof)
     def admission():
         receipt=controls.read_approved_catalog_receipt(location,expected_site_id=8,expected_site_schema=foundation._SCHEMA_VERSION)
         return runtime.ProductRuntimeAdmission(selection,receipt,"a"*32)

@@ -47,7 +47,8 @@ export interface CrossSourceVehicleQualityPage {
   received_before: string
   sources: CrossSourceVehicleQualitySource[]
   source_status: Record<string, { state: 'AVAILABLE' | 'UNAVAILABLE'; count: number; reason?: string }>
-  stats: Record<CrossSourceVehicleQualitySource, CrossSourceVehicleQualityStats>
+  stats: Record<CrossSourceVehicleQualitySource, CrossSourceVehicleQualityStats> | null
+  stats_complete: boolean
   time_basis: string
   snapshot: string
   events: CrossSourceVehicleQualityEvent[]
@@ -64,6 +65,7 @@ export interface CrossSourceVehicleQualityQuery {
   receivedBefore: string
   limit?: number
   cursor?: string
+  includeStats?: boolean
   sources?: CrossSourceVehicleQualitySource[]
 }
 
@@ -78,6 +80,7 @@ export async function getCrossSourceVehicleQuality(query: CrossSourceVehicleQual
     limit: String(query.limit ?? 32),
   })
   if (query.cursor) params.set('after', query.cursor)
+  if (query.includeStats !== undefined) params.set('include_stats', query.includeStats ? 'true' : 'false')
   if (query.sources?.length) params.set('sources', query.sources.join(','))
   const page = await apiRequest<CrossSourceVehicleQualityPage>(
     '/api/v2/integer/vehicle-quality/cross-source?' + params, signal ? { signal, coalesce: false } : { coalesce: false },
@@ -88,7 +91,9 @@ export async function getCrossSourceVehicleQuality(query: CrossSourceVehicleQual
     || !isId(page.assignment_id) || String(page.assignment_id) !== query.assignmentId
     || page.received_from !== query.receivedFrom || page.received_before !== query.receivedBefore
     || !Array.isArray(page.events) || page.events.length > (query.limit ?? 32)
-    || typeof page.has_more !== 'boolean' || (page.has_more !== Boolean(page.next_cursor))) {
+    || typeof page.has_more !== 'boolean' || (page.has_more !== Boolean(page.next_cursor))
+    || typeof page.stats_complete !== 'boolean'
+    || (page.stats_complete && !page.stats) || (!page.stats_complete && page.stats !== null)) {
     throw new Error('跨来源车辆通信质量响应身份或分页信息无效')
   }
   for (const event of page.events) {

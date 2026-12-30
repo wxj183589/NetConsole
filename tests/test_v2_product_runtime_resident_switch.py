@@ -23,6 +23,7 @@ from netconsole.backend import v2_product_ac_resources_approval as fixed_ac
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_runtime_heartbeat as runtime_heartbeat
+from netconsole.backend import v2_product_runtime_heartbeat_recovery as heartbeat_recovery
 from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
 from netconsole.backend import v2_product_switch_cycle as switch_cycle
 from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
@@ -30,15 +31,20 @@ from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitc
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
-from netconsole.backend.v2_product_runtime_resident_plan import ResidentPlanIntent, _require_mixed_switch_probes_drained
+from netconsole.backend.v2_product_runtime_resident_plan import (
+    ResidentPlanIntent, _require_mixed_switch_probes_drained, _require_retired_switch_probe_plan,
+)
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
 from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, syslog_listener_revision
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
-from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
+from netconsole.repositories.v2_ground_switch_dispatch_origins import (
+    create_ground_switch_cycle_origin, read_ground_switch_cycle_origin, start_ground_switch_round,
+)
 from netconsole.repositories.v2_integer_foundation import _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import admit_running_native_heartbeat_window
 from netconsole.repositories.v2_persistent_quick_ping_admission import _abandon_preparation_under_held_pins
 from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan, save_unattended_plan
 from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping
@@ -277,7 +283,7 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
             direct = replace(active, plan=switch_plan | {field: [target]})
             supported_without_syslog = field != "mr_mesh_link" and switch_plan is plan
             assert direct.can_recover_in(other_launch) == supported_without_syslog
-            assert not replace(direct, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+            assert replace(direct, action="RECOVERY_CLAIM").can_recover_in(other_launch) == supported_without_syslog
             assert not replace(direct, action="START_PENDING").can_recover_in(other_launch)
             mixed_plan = syslog_plan | {field: [target]}
             supported = field != "mr_mesh_link" and switch_plan is plan
@@ -1250,6 +1256,78 @@ def test_cold_switch_recovers_unactivated_claims(request, cold_switch_launch, mo
     ) == old_evidence
     if ac:
         assert tuple(rows[:len(old_rows)] for rows, old_rows in zip(_switch_ac_origins(f.site), old_ac, strict=True)) == old_ac
+
+
+@pytest.mark.parametrize(("gap", "reason"), [
+    (None, None), ("writer", "exact retired recovery claims"), ("probe", "overlaps a probe admission"),
+    ("switch", "already owns a round"),
+])
+def test_interrupted_switch_probe_claims_require_exact_empty_cycles(saved_switch_runtime, cold_switch_launch, monkeypatch,
+                                                             gap, reason):
+    f, guard, owners, payload, plan = saved_switch_runtime
+    original = _close_observed_switch_launch(f, guard, owners, payload)
+    old_progress = _origin_progress(f.site)
+    old_tasks = switch_cycle.read_ground_switch_round_evidence(
+        f.runtime, launch_id=original.launch_id, cycle_id=original.switch_cycle_id, round_number=1,
+    )
+    cold, _ = cold_switch_launch(retired_close=False, launch_id="e" * 32)
+    launch_ids = ("c" * 32, "d" * 32)
+    proved = {original.launch_id, *launch_ids}
+    if gap == "writer":
+        proved.remove(launch_ids[0])
+    monkeypatch.setattr(cold, "is_recovered_writer", proved.__contains__)
+    confirmed = []
+
+    def verify_heartbeat(runtime, site, root, control, owner, *, admitted_from_ns):
+        confirmed.append((runtime.launch_id, site.site_id, owner["launch_id"], admitted_from_ns))
+
+    monkeypatch.setattr(heartbeat_recovery, "require_retired_resident_heartbeat_terminal", verify_heartbeat)
+    endpoint = plan["switch_targets"][0]
+    selected = {key: endpoint[key] for key in ("device_id", "address_id")}
+    probe_plan = plan | {"heartbeat": [selected]}
+    records = [row | {"plan": probe_plan, "plan_digest": plan_digest(probe_plan)} for row in _events(f.runtime)]
+
+    with cold.hold_site() as (site, root, held):
+        for launch_id, cycle_id in zip(launch_ids, ("3" * 32, "4" * 32), strict=True):
+            origin = create_ground_switch_cycle_origin(
+                site, launch_id=launch_id, cycle_id=cycle_id, targets=plan["switch_targets"],
+                source_id=original.source_id, generation_id=original.generation_id,
+            )
+            records.append(records[-1] | {"action": "RECOVERY_CLAIM", "launch_id": launch_id, "switch_cycle_id": cycle_id,
+                                         "created_at_ns": origin.created_at_ns})
+        if gap == "probe":
+            admit_running_native_heartbeat_window(
+                site, slot_count=1, source_id=original.source_id, generation_id=original.generation_id,
+                role=endpoint["role"], **selected,
+            )
+        elif gap == "switch":
+            start_ground_switch_round(site, origin)
+
+        def verify_claims():
+            _require_retired_switch_probe_plan(cold, site, root, held, None, records, len(records) - 1)
+
+        if reason is not None:
+            with pytest.raises(PermissionError, match=reason):
+                verify_claims()
+        else:
+            verify_claims()
+            closed = _origin_progress(site)
+            verify_claims()
+            assert _origin_progress(site) == closed
+
+    progress = _origin_progress(f.site)
+    assert all(row in progress for row in old_progress)
+    claims = [row for row in progress if row[0] in launch_ids]
+    assert len(claims) == 2
+    if reason is None:
+        assert all(row[2:4] == (0, 0) and row[4] is not None for row in claims)
+        assert confirmed == [(cold.launch_id, f.site.site_id, original.launch_id, records[0]["created_at_ns"])] * 2
+    else:
+        assert all(row[4] is None for row in claims)
+        assert len(confirmed) == int(gap == "switch")
+    assert switch_cycle.read_ground_switch_round_evidence(
+        cold, launch_id=original.launch_id, cycle_id=original.switch_cycle_id, round_number=1,
+    ) == old_tasks
 
 
 @pytest.mark.parametrize("gap", [None, "mr_round", "earlier_close"])

@@ -126,8 +126,9 @@ def test_resident_switch_intent_requires_exact_recovery_cycle(with_syslog):
         retry = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="7" * 32, plan=plan) | {
             "switch_cycle_id": "6" * 32,
         }
-        with pytest.raises(PermissionError, match="recoverable prior owner"):
-            _verify_transitions([pending, active, claim, retry])
+        _verify_transitions([pending, active, claim, retry])
+        with pytest.raises(PermissionError, match="new switch cycle"):
+            _verify_transitions([pending, active, claim, retry | {"switch_cycle_id": claim["switch_cycle_id"]}])
 
 
 def test_resident_plan_transition_requires_drain_gated_revocation():

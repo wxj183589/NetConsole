@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -20,6 +21,7 @@ from typing import Any
 from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
+from netconsole.backend.v2_persistent_vehicle_history import _MAX_PAGE as _VEHICLE_HISTORY_PAGE_LIMIT
 from netconsole.backend.v2_persistent_vehicle_history import (
     _read_assignment,
     _read_vehicle_history_page,
@@ -27,7 +29,9 @@ from netconsole.backend.v2_persistent_vehicle_history import (
     _read_vehicle_online_mr_round_page,
 )
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
-from netconsole.core.v2_history_index_scope import HistoryIndexCursor, history_epoch_millis, history_utc_millis
+from netconsole.core.v2_history_index_scope import (
+    HistoryIndexCursor, history_epoch_millis, history_epoch_nanos, history_utc_millis,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.services.export.export_job import check_export_cancelled
 
@@ -64,9 +68,10 @@ def _ns_from_utc(value: str) -> int:
 
 
 def _cursor_from_probe(value: dict[str, Any]) -> HistoryIndexCursor:
+    sequence = int(value["sequence"])
     return HistoryIndexCursor(
         value["received_utc"], require_id(int(value["collection_id"])),
-        0 if value["sequence"] == 0 else require_id(int(value["sequence"])),
+        0 if sequence == 0 else require_id(sequence),
     )
 
 
@@ -182,6 +187,26 @@ def _probe_events(site, root, held, *, site_id: int, launch_id: str, vehicle_id:
         cursor = _cursor_from_probe(page["next_cursor"])
 
 
+def _mr_event(kind: str, item: dict[str, Any]) -> dict[str, Any]:
+    fact = item["fact"]
+    ref = item["raw_ref"]
+    received_ns = history_epoch_nanos(item["received_utc"])
+    if received_ns is None:
+        raise ValueError("verified MR event time is unavailable")
+    # MR/MESH facts expose typed observations. Keep the raw observation
+    # objects in the response, but calculate no cross-source score.
+    return _event(
+        source="MESH" if kind == "MR_MESH_LINK" else "MR",
+        timestamp_ns=received_ns,
+        event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{received_ns}",
+        event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
+        details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
+                 "role": item["role"], "vehicle_location": item["vehicle_location"],
+                 "observation_semantics": fact.get("observation_semantics")},
+        observations=tuple(fact.get("observations", ())), raw_reference=ref,
+    )
+
+
 def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
                assignment_id: int, kind: str, start: str, before: str, identity) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
@@ -191,23 +216,9 @@ def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
             site, root, source_id=identity.source_id, generation_id=identity.generation_id,
             site_id=site_id, launch_id=launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
             kind=kind, received_from=start, received_before=before, cursor=cursor,
-            limit=min(_MAX_PAGE, _MAX_EVENTS_PER_SOURCE - len(events)),
+            limit=min(_VEHICLE_HISTORY_PAGE_LIMIT, _MAX_EVENTS_PER_SOURCE - len(events)),
         )
-        for item in page["items"]:
-            fact = item["fact"]
-            ref = item["raw_ref"]
-            # MR/MESH facts expose typed observations. Keep the raw observation
-            # objects in the response, but calculate no cross-source score.
-            events.append(_event(
-                source="MESH" if kind == "MR_MESH_LINK" else "MR",
-                timestamp_ns=_ns_from_utc(item["received_utc"]),
-                event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{item['received_utc']}",
-                event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
-                details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
-                         "role": item["role"], "vehicle_location": item["vehicle_location"],
-                         "observation_semantics": fact.get("observation_semantics")},
-                observations=tuple(fact.get("observations", ())), raw_reference=ref,
-            ))
+        events.extend(_mr_event(kind, item) for item in page["items"])
         if not page["has_more"]:
             return events
         if not page["next_cursor"] or len(events) >= _MAX_EVENTS_PER_SOURCE:
@@ -257,8 +268,13 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
             include_collection_evidence=True,
         )
         for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
-            ref = {"kind": "SYSLOG", "task_id": str(bound.task_id), "collection_id": str(row[0]),
-                   "sequence": str(row[2]), "receipt_sha256": row[10], "raw_locator": bound.raw_locator}
+            ref = {
+                "kind": "SYSLOG", "task_id": str(bound.task_id), "task_session_id": str(bound.session_id),
+                "collection_id": str(row[0]), "raw_stream_id": str(row[1]), "sequence": str(row[2]),
+                "run_id": str(row[3]), "segment_id": str(row[4]), "origin": origin,
+                "source_id": str(original[1][0]), "generation_id": str(original[1][1]),
+                "raw_sha256": row[10], "receipt_sha256": row[11], "raw_locator": bound.raw_locator,
+            }
             details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
                        "parse_state": row[12], "mapping_state": row[20], "event_type": getattr(event, "event_type", None),
                        "reported_time_text": row[16]}
@@ -278,9 +294,7 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
                     event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
                     event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
                     state=str(projected.get("evidence_state") or "UNKNOWN"),
-                    details=projected, raw_reference={"kind": "SYSLOG", "task_id": projected["task_id"],
-                        "collection_id": projected["raw_session_id"], "sequence": projected["sequence"],
-                        "receipt_sha256": projected["raw_sha256"]},
+                    details=projected, raw_reference=ref,
                 ))
         if not more:
             return events, ap_events
@@ -292,7 +306,12 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
 
 
 def _sort_key(row: dict[str, Any]) -> tuple[int, int, str]:
-    return int(row["timestamp_ns"]), _SOURCE_ORDER[row["source"]], row["event_id"]
+    stream, position = _event_stream_cursor(row)
+    # At equal times, preserve each native stream's numeric cursor order.
+    ids = (str(position[key] or 0).zfill(19) for key in ("collection_id", "stream_id", "sequence", "task_id")
+           if key in position)
+    native_order = ":".join((stream.lower(), *ids, row["event_id"]))
+    return int(row["timestamp_ns"]), _SOURCE_ORDER[row["source"]], native_order
 
 
 def _stats(events: list[dict[str, Any]], start_ns: int, before_ns: int) -> dict[str, Any]:
@@ -353,28 +372,215 @@ def _scope_digest(*, site_id: int, launch_id: str, vehicle_id: int, assignment_i
     return sha256(value.encode()).hexdigest()[:32]
 
 
-def encode_global_cursor(scope_digest: str, key: tuple[int, int, str]) -> str:
-    payload = json.dumps({"scope": scope_digest, "timestamp_ns": str(key[0]), "source_order": key[1], "event_id": key[2]}, separators=(",", ":"))
+def encode_global_cursor(scope_digest: str, key: tuple[int, int, str],
+                        source_cursors: dict[str, dict[str, Any]] | None = None) -> str:
+    payload_value: dict[str, Any] = {
+        "scope": scope_digest, "timestamp_ns": str(key[0]), "source_order": key[1], "event_id": key[2],
+    }
+    if source_cursors:
+        payload_value["source_cursors"] = source_cursors
+    payload = json.dumps(payload_value, separators=(",", ":"))
     return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
 
 
-def decode_global_cursor(value: str, scope_digest: str) -> tuple[int, int, str]:
-    if type(value) is not str or len(value) > 1024:
+def _decode_global_cursor_state(value: str, scope_digest: str) -> tuple[tuple[int, int, str], dict[str, dict[str, Any]]]:
+    if type(value) is not str or len(value) > 8192:
         raise ValueError("invalid cross-source vehicle quality cursor")
     try:
         payload = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
         key = (int(payload["timestamp_ns"]), int(payload["source_order"]), payload["event_id"])
+        source_cursors = payload.get("source_cursors", {})
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         raise ValueError("invalid cross-source vehicle quality cursor") from None
-    if payload.get("scope") != scope_digest or key[1] not in _SOURCE_ORDER.values() or not _EVENT_ID.fullmatch(key[2]):
+    if (payload.get("scope") != scope_digest or key[1] not in _SOURCE_ORDER.values()
+            or not _EVENT_ID.fullmatch(key[2]) or not isinstance(source_cursors, dict)):
         raise ValueError("cross-source vehicle quality cursor scope differs")
-    return key
+    if len(source_cursors) > len(_SOURCE_ORDER) + 3:
+        raise ValueError("cross-source vehicle quality cursor has too many source positions")
+    for stream, position in source_cursors.items():
+        if (not isinstance(stream, str) or len(stream) > 80 or not isinstance(position, dict)
+                or not isinstance(position.get("kind"), str)):
+            raise ValueError("invalid cross-source vehicle quality source cursor")
+    return key, source_cursors
+
+
+def decode_global_cursor(value: str, scope_digest: str) -> tuple[int, int, str]:
+    return _decode_global_cursor_state(value, scope_digest)[0]
+
+
+def _event_stream_cursor(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return the exact native cursor position represented by one event.
+
+    The cursor is deliberately per native History stream.  MR has two logical
+    event kinds and Syslog also backs the AP projection, so one cursor for the
+    public source name would be insufficient to avoid skipping a same-row
+    event on the next page.
+    """
+    source = event["source"]
+    reference = event.get("raw_reference") or {}
+    if source in {"QUICK_PING", "HEARTBEAT"}:
+        return source, {
+            "kind": "probe", "received_utc": event["timestamp"][:23] + "Z",
+            "collection_id": reference.get("collection_id"), "sequence": reference.get("sequence", 0),
+        }
+    if source in {"MR", "MESH"}:
+        kind = str(reference.get("kind") or "")
+        return f"{source}:{kind}", {
+            "kind": "mr", "received_ns": event["timestamp_ns"], "task_id": reference.get("task_id"),
+        }
+    if source == "ONLINE_MR":
+        task_id = reference.get("task_id")
+        if task_id is None:
+            parts = event["event_id"].split(":")
+            if len(parts) == 3:
+                task_id = parts[1]
+        return source, {
+            "kind": "online", "admitted_ns": event["timestamp_ns"], "task_id": task_id,
+        }
+    if source in {"SYSLOG", "AC_FIT_AP"}:
+        parts = event["event_id"].split(":")
+        if len(parts) != 4 or parts[0] not in {"syslog", "ap"}:
+            raise ValueError("invalid Syslog vehicle quality event identity")
+        return source, {
+            "kind": "syslog", "timestamp_ns": event["timestamp_ns"],
+            "collection_id": parts[1], "stream_id": parts[2], "sequence": parts[3],
+        }
+    raise ValueError("unsupported cross-source vehicle quality stream")
+
+
+def _with_stream_cursor(event: dict[str, Any]) -> dict[str, Any]:
+    stream, position = _event_stream_cursor(event)
+    event["_stream_key"] = stream
+    event["_source_cursor"] = position
+    return event
+
+
+def _public_event(event: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in event.items() if not key.startswith("_")}
+
+
+def _probe_events_page(site, root, held, *, site_id: int, launch_id: str, vehicle_id: int,
+                       assignment_id: int, kind: str, start: str, before: str,
+                       source_cursor: dict[str, Any] | None, limit: int) -> tuple[list[dict[str, Any]], bool]:
+    cursor = _cursor_from_probe(source_cursor) if source_cursor is not None else None
+    page = _read_vehicle_history_page(
+        site, root, held, site_id=site_id, launch_id=launch_id, vehicle_id=vehicle_id,
+        assignment_id=assignment_id, kind=kind, received_from=start, received_before=before,
+        cursor=cursor, limit=limit,
+    )
+    events: list[dict[str, Any]] = []
+    for item in page["items"]:
+        fact = item["fact"]
+        ref = item["raw_ref"]
+        events.append(_with_stream_cursor(_event(
+            source=kind, timestamp_ns=_ns_from_utc(item["received_utc"]),
+            event_id=f"{kind.lower()}:{ref['task_id']}:{ref.get('collection_id')}:{ref.get('sequence', '')}",
+            event_type=kind.lower(), state="OBSERVED" if fact["outcome"] == "REPLY" else "NO_REPLY",
+            outcome=fact["outcome"], rtt_ms=_number(fact.get("rtt_ms")),
+            details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
+                     "role": item["role"], "vehicle_location": item["vehicle_location"]},
+            raw_reference=ref,
+        )))
+    return events, page["has_more"]
+
+
+def _mr_events_page(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
+                    assignment_id: int, kind: str, start: str, before: str, identity,
+                    source_cursor: dict[str, Any] | None, limit: int) -> tuple[list[dict[str, Any]], bool]:
+    cursor = None if source_cursor is None else (
+        int(source_cursor["received_ns"]), require_id(int(source_cursor["task_id"])),
+    )
+    page = _read_vehicle_mr_history_page(
+        site, root, source_id=identity.source_id, generation_id=identity.generation_id,
+        site_id=site_id, launch_id=launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
+        kind=kind, received_from=start, received_before=before, cursor=cursor, limit=limit,
+    )
+    return [_with_stream_cursor(_mr_event(kind, item)) for item in page["items"]], page["has_more"]
+
+
+def _online_events_page(site, *, launch_id: str, vehicle_id: int, assignment_id: int,
+                        start: str, before: str, identity, source_cursor: dict[str, Any] | None,
+                        limit: int) -> tuple[list[dict[str, Any]], bool]:
+    cursor = None if source_cursor is None else (
+        int(source_cursor["admitted_ns"]), require_id(int(source_cursor["task_id"])),
+    )
+    page = _read_vehicle_online_mr_round_page(
+        site, launch_id=launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
+        source_id=identity.source_id, generation_id=identity.generation_id,
+        start=start, before=before, after=cursor, limit=limit,
+    )
+    events: list[dict[str, Any]] = []
+    for item in page["items"]:
+        events.append(_with_stream_cursor(_event(
+            source="ONLINE_MR", timestamp_ns=int(item["admitted_ns"]),
+            event_id=f"online-mr:{item['task_id']}:{item['admitted_ns']}",
+            event_type="online_mr_round", state=item["outcome"] or "UNKNOWN", outcome=item["outcome"],
+            details={"device_id": page["device_id"], "address_id": page["address_id"],
+                     "role": page["role"], "round_number": item["round_number"],
+                     "session_state": item["session_state"], "vehicle_location": item["vehicle_location"]},
+            raw_reference={"kind": "MR_MESH_LINK", "task_id": item["task_id"],
+                           "collection_id": item["session_id"],
+                           "receipt_sha256": item["raw_receipt_sha256"]} if item["raw_receipt_sha256"] else None,
+        )))
+    return events, bool(page["next_cursor"])
+
+
+def _syslog_events_page(runtime, site, root, *, device_id: int, address_id: int,
+                        start_ns: int, before_ns: int, current_role: str, source: str,
+                        source_cursor: dict[str, Any] | None, limit: int) -> tuple[list[dict[str, Any]], bool]:
+    after = None if source_cursor is None else (
+        int(source_cursor["timestamp_ns"]), require_id(int(source_cursor["collection_id"])),
+        require_id(int(source_cursor["stream_id"])), require_id(int(source_cursor["sequence"])),
+    )
+    events: list[dict[str, Any]] = []
+    while len(events) < limit:
+        rows, more, origins, radio, originals, collections = read_held_enrolled_syslog_page(
+            runtime, site, root, device_id=device_id, address_id=address_id,
+            received_from_ns=start_ns, received_before_ns=before_ns, after=after,
+            limit=min(_MAX_PAGE, limit - len(events)), include_origins=True,
+            include_radio_events=True, include_original_payloads=True, include_collection_evidence=True,
+        )
+        for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
+            ref = {"kind": "SYSLOG", "task_id": str(bound.task_id), "collection_id": str(row[0]),
+                   "sequence": str(row[2]), "receipt_sha256": row[10], "raw_locator": bound.raw_locator}
+            details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
+                       "parse_state": row[12], "mapping_state": row[20],
+                       "event_type": getattr(event, "event_type", None), "reported_time_text": row[16]}
+            if source == "SYSLOG":
+                events.append(_with_stream_cursor(_event(
+                    source="SYSLOG", timestamp_ns=row[8], event_id=f"syslog:{row[0]}:{row[1]}:{row[2]}",
+                    event_type=str(getattr(event, "event_type", None) or row[12]).lower(),
+                    state=str(getattr(event, "state", None) or row[12]), details=details,
+                    raw_reference=ref,
+                )))
+            else:
+                projected = project_verified_syslog_ap_connection(
+                    site_id=site.site_id, row=row, event=event, origin=origin,
+                    original=original, bound=bound, current_role=current_role,
+                )
+                if projected is not None:
+                    events.append(_with_stream_cursor(_event(
+                        source="AC_FIT_AP", timestamp_ns=row[8], event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
+                        event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
+                        state=str(projected.get("evidence_state") or "UNKNOWN"), details=projected,
+                        raw_reference={"kind": "SYSLOG", "task_id": projected["task_id"],
+                                       "collection_id": projected["raw_session_id"],
+                                       "sequence": projected["sequence"], "receipt_sha256": projected["raw_sha256"]},
+                    )))
+        if len(events) >= limit:
+            return events, more or len(rows) >= limit
+        if not more:
+            return events, False
+        if not rows:
+            raise ValueError("Syslog vehicle quality continuation is empty")
+        after = (rows[-1][8], rows[-1][0], rows[-1][1], rows[-1][2])
+    return events, True
 
 
 def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, before: str,
               selected: tuple[str, ...]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     site_id = require_id(runtime.enrollment.site_id)
-    with runtime.hold_site() as (site, root, held):
+    with runtime.hold_site() as (site, root, held), ExitStack() as local_source:
         assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
         if assignment is None:
             raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
@@ -392,55 +598,159 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
             except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
                 statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
 
-        identity = None
         try:
-            identity = runtime.hold_local_source(site)
-            identity.__enter__()
+            identity = local_source.enter_context(runtime.hold_local_source(site))
         except PermissionError:
             identity = None
             for source in ("MR", "MESH", "ONLINE_MR"):
                 if source in selected:
                     statuses[source] = _source_status("UNAVAILABLE", reason="local source unavailable")
-        try:
-            for kind, source in (("MR_MESH_LINK", "MESH"), ("MR_MESH_SWITCH_HISTORY", "MR"), ("MR_CHANNEL_BUSY", "MR")):
-                if source in selected and identity is not None:
-                    add(source, lambda kind=kind: _mr_events(site, root, site_id=site_id, launch_id=runtime.launch_id,
-                        vehicle_id=vehicle_id, assignment_id=assignment_id, kind=kind, start=start, before=before,
-                        identity=identity))
-            add("QUICK_PING", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
-                vehicle_id=vehicle_id, assignment_id=assignment_id, kind="QUICK_PING", start=start, before=before))
-            add("HEARTBEAT", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
-                vehicle_id=vehicle_id, assignment_id=assignment_id, kind="HEARTBEAT", start=start, before=before))
-            if identity is not None and "ONLINE_MR" in selected:
-                add("ONLINE_MR", lambda: _online_events(site, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
-                    assignment_id=assignment_id, start=start, before=before, identity=identity))
-            start_ns, before_ns = _ns_from_utc(start), _ns_from_utc(before)
+        for kind, source in (("MR_MESH_LINK", "MESH"), ("MR_MESH_SWITCH_HISTORY", "MR"), ("MR_CHANNEL_BUSY", "MR")):
+            if source in selected and identity is not None:
+                add(source, lambda kind=kind: _mr_events(site, root, site_id=site_id, launch_id=runtime.launch_id,
+                    vehicle_id=vehicle_id, assignment_id=assignment_id, kind=kind, start=start, before=before,
+                    identity=identity))
+        add("QUICK_PING", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
+            vehicle_id=vehicle_id, assignment_id=assignment_id, kind="QUICK_PING", start=start, before=before))
+        add("HEARTBEAT", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
+            vehicle_id=vehicle_id, assignment_id=assignment_id, kind="HEARTBEAT", start=start, before=before))
+        if identity is not None and "ONLINE_MR" in selected:
+            add("ONLINE_MR", lambda: _online_events(site, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                assignment_id=assignment_id, start=start, before=before, identity=identity))
+        if "SYSLOG" in selected or "AC_FIT_AP" in selected:
+            lower = max(start, assignment["effective_from"])
+            upper = min(before, assignment["effective_until"] or before)
             syslog, ap = ([], [])
-            if "SYSLOG" in selected or "AC_FIT_AP" in selected:
-                try:
+            try:
+                if lower < upper:
                     syslog, ap = _syslog_events(runtime, site, root, device_id=assignment["device_id"],
-                        address_id=assignment["address_id"], start_ns=start_ns, before_ns=before_ns,
+                        address_id=assignment["address_id"], start_ns=_ns_from_utc(lower), before_ns=_ns_from_utc(upper),
                         current_role=assignment["role"])
-                    if "SYSLOG" in selected:
-                        events.extend(syslog); statuses["SYSLOG"] = _source_status("AVAILABLE", count=len(syslog))
-                    if "AC_FIT_AP" in selected:
-                        events.extend(ap); statuses["AC_FIT_AP"] = _source_status("AVAILABLE", count=len(ap))
-                except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
-                    for source in ("SYSLOG", "AC_FIT_AP"):
-                        if source in selected:
-                            statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
-        finally:
-            if identity is not None:
-                identity.__exit__(None, None, None)
+                for source, rows in (("SYSLOG", syslog), ("AC_FIT_AP", ap)):
+                    if source in selected:
+                        events.extend(rows)
+                        statuses[source] = _source_status("AVAILABLE", count=len(rows))
+            except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
+                for source in ("SYSLOG", "AC_FIT_AP"):
+                    if source in selected:
+                        statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
         events.sort(key=_sort_key)
         if len(events) > _MAX_TOTAL_EVENTS:
             raise ValueError("cross-source vehicle quality query exceeds bounded event limit")
+        for event in events:
+            _with_stream_cursor(event)
         return events, statuses
+
+
+def _read_bounded_page(runtime, *, vehicle_id: int, assignment_id: int, start: str, before: str,
+                       selected: tuple[str, ...], source_cursors: dict[str, dict[str, Any]],
+                       limit: int) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
+    """Read only the next bounded slice from each native History stream.
+
+    The first page still performs the complete range read for authoritative
+    statistics.  Continuation pages carry one exact native cursor per stream
+    and use a small k-way merge, so they do not re-read or re-sort the range
+    already returned.  Syslog and its AP projection intentionally have
+    separate positions because one Raw row can yield two ordered events.
+    """
+    site_id = require_id(runtime.enrollment.site_id)
+    page_limit = min(_MAX_PAGE, limit + 1)
+    statuses = {source: _source_status("UNAVAILABLE", reason="source not selected") for source in _SOURCES}
+    stream_rows: list[tuple[str, list[dict[str, Any]], bool]] = []
+    counts: Counter[str] = Counter()
+    failures: dict[str, str] = {}
+
+    with runtime.hold_site() as (site, root, held):
+        assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
+        if assignment is None:
+            raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
+
+        def add(source: str, stream: str, callback) -> None:
+            if source not in selected:
+                return
+            try:
+                rows, more = callback()
+                stream_rows.append((stream, rows, more))
+                counts[source] += len(rows)
+            except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
+                failures[source] = type(error).__name__
+
+        identity = None
+        try:
+            local_source = runtime.hold_local_source(site)
+            identity = local_source.__enter__()
+        except PermissionError:
+            identity = None
+            for source in ("MR", "MESH", "ONLINE_MR"):
+                if source in selected:
+                    failures[source] = "local source unavailable"
+        try:
+            if identity is not None:
+                add("MESH", "MESH:MR_MESH_LINK", lambda: _mr_events_page(
+                    site, root, site_id=site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                    assignment_id=assignment_id, kind="MR_MESH_LINK", start=start, before=before,
+                    identity=identity, source_cursor=source_cursors.get("MESH:MR_MESH_LINK"), limit=page_limit,
+                ))
+                add("MR", "MR:MR_MESH_SWITCH_HISTORY", lambda: _mr_events_page(
+                    site, root, site_id=site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                    assignment_id=assignment_id, kind="MR_MESH_SWITCH_HISTORY", start=start, before=before,
+                    identity=identity, source_cursor=source_cursors.get("MR:MR_MESH_SWITCH_HISTORY"), limit=page_limit,
+                ))
+                add("MR", "MR:MR_CHANNEL_BUSY", lambda: _mr_events_page(
+                    site, root, site_id=site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                    assignment_id=assignment_id, kind="MR_CHANNEL_BUSY", start=start, before=before,
+                    identity=identity, source_cursor=source_cursors.get("MR:MR_CHANNEL_BUSY"), limit=page_limit,
+                ))
+            add("QUICK_PING", "QUICK_PING", lambda: _probe_events_page(
+                site, root, held, site_id=site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                assignment_id=assignment_id, kind="QUICK_PING", start=start, before=before,
+                source_cursor=source_cursors.get("QUICK_PING"), limit=page_limit,
+            ))
+            add("HEARTBEAT", "HEARTBEAT", lambda: _probe_events_page(
+                site, root, held, site_id=site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                assignment_id=assignment_id, kind="HEARTBEAT", start=start, before=before,
+                source_cursor=source_cursors.get("HEARTBEAT"), limit=page_limit,
+            ))
+            if identity is not None:
+                add("ONLINE_MR", "ONLINE_MR", lambda: _online_events_page(
+                    site, launch_id=runtime.launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
+                    start=start, before=before, identity=identity,
+                    source_cursor=source_cursors.get("ONLINE_MR"), limit=page_limit,
+                ))
+            start_ns, before_ns = _ns_from_utc(start), _ns_from_utc(before)
+            add("SYSLOG", "SYSLOG", lambda: _syslog_events_page(
+                runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
+                start_ns=start_ns, before_ns=before_ns, current_role=assignment["role"], source="SYSLOG",
+                source_cursor=source_cursors.get("SYSLOG"), limit=page_limit,
+            ))
+            add("AC_FIT_AP", "AC_FIT_AP", lambda: _syslog_events_page(
+                runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
+                start_ns=start_ns, before_ns=before_ns, current_role=assignment["role"], source="AC_FIT_AP",
+                source_cursor=source_cursors.get("AC_FIT_AP"), limit=page_limit,
+            ))
+        finally:
+            if identity is not None:
+                local_source.__exit__(None, None, None)
+
+    for source in selected:
+        statuses[source] = _source_status(
+            "UNAVAILABLE" if source in failures else "AVAILABLE",
+            count=counts[source], reason=failures.get(source),
+        )
+    merged: list[dict[str, Any]] = []
+    more = False
+    for _stream, rows, stream_more in stream_rows:
+        merged.extend(rows)
+        more = more or stream_more
+    merged.sort(key=_sort_key)
+    has_more = len(merged) > limit or (more and bool(merged))
+    return merged[:limit], statuses, has_more
 
 
 def query_cross_source_vehicle_quality(runtime, *, vehicle_id: int, assignment_id: int,
                                        received_from: str, received_before: str, limit: int = 32,
-                                       after: str | None = None, sources: tuple[str, ...] = _SOURCES) -> dict[str, Any]:
+                                       after: str | None = None, sources: tuple[str, ...] = _SOURCES,
+                                       include_stats: bool = True) -> dict[str, Any]:
     start, before = history_utc_millis(received_from), history_utc_millis(received_before)
     if (start != received_from or before != received_before or start >= before
             or history_epoch_millis(before) - history_epoch_millis(start) > 31 * 86_400_000):
@@ -450,23 +760,44 @@ def query_cross_source_vehicle_quality(runtime, *, vehicle_id: int, assignment_i
     sources = tuple(dict.fromkeys(sources))
     scope = _scope_digest(site_id=runtime.enrollment.site_id, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
                           assignment_id=assignment_id, start=start, before=before, sources=sources)
-    events, statuses = _read_all(runtime, vehicle_id=vehicle_id, assignment_id=assignment_id,
-                                 start=start, before=before, selected=sources)
-    full_stats = _stats(events, _ns_from_utc(start), _ns_from_utc(before))
-    key = decode_global_cursor(after, scope) if after else None
-    if key is not None:
-        events = [row for row in events if _sort_key(row) > key]
-    page = events[:limit]
-    next_cursor = encode_global_cursor(scope, _sort_key(page[-1])) if len(events) > limit and page else None
+    key: tuple[int, int, str] | None = None
+    source_cursors: dict[str, dict[str, Any]] = {}
+    if after:
+        key, source_cursors = _decode_global_cursor_state(after, scope)
+
+    bounded_continuation = bool(after and source_cursors and not include_stats)
+    if bounded_continuation:
+        page, statuses, has_more = _read_bounded_page(
+            runtime, vehicle_id=vehicle_id, assignment_id=assignment_id, start=start, before=before,
+            selected=sources, source_cursors=source_cursors, limit=limit,
+        )
+        full_stats = None
+    else:
+        events, statuses = _read_all(runtime, vehicle_id=vehicle_id, assignment_id=assignment_id,
+                                     start=start, before=before, selected=sources)
+        full_stats = _stats(events, _ns_from_utc(start), _ns_from_utc(before)) if include_stats else None
+        if key is not None:
+            events = [row for row in events if _sort_key(row) > key]
+        page = events[:limit]
+        has_more = len(events) > limit
+
+    next_cursors = dict(source_cursors)
+    for row in page:
+        stream = row.get("_stream_key")
+        position = row.get("_source_cursor")
+        if isinstance(stream, str) and isinstance(position, dict):
+            next_cursors[stream] = position
+    next_cursor = encode_global_cursor(scope, _sort_key(page[-1]), next_cursors) if has_more and page else None
     return {
         "model": "netconsole-v2-cross-source-vehicle-quality",
         "schema_version": 1, "site_id": encode_id(runtime.enrollment.site_id), "launch_id": runtime.launch_id,
         "vehicle_id": encode_id(vehicle_id), "assignment_id": encode_id(assignment_id),
         "received_from": start, "received_before": before,
         "sources": list(sources), "source_status": statuses, "stats": full_stats,
+        "stats_complete": full_stats is not None,
         "time_basis": "ORIGINAL_EVENT_OR_RECEIVE_TIME_BEFORE_EXCLUSIVE",
         "snapshot": "FIXED_QUERY_SCOPE_APPEND_ONLY_HISTORY",
-        "events": page, "has_more": next_cursor is not None, "next_cursor": next_cursor,
+        "events": [_public_event(row) for row in page], "has_more": next_cursor is not None, "next_cursor": next_cursor,
     }
 
 
@@ -513,7 +844,7 @@ def install_cross_source_vehicle_quality(app, runtime, *, lease_active):
     def cross_source(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      vehicle_id: str, assignment_id: str, received_from: str, received_before: str,
                      limit: int = Query(default=32, ge=1, le=_MAX_PAGE), after: str | None = None,
-                     sources: str | None = None):
+                     sources: str | None = None, include_stats: bool = True):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -523,7 +854,8 @@ def install_cross_source_vehicle_quality(app, runtime, *, lease_active):
             selected = _SOURCES if sources is None else tuple(part for part in sources.split(",") if part)
             result = query_cross_source_vehicle_quality(runtime, vehicle_id=require_id(int(vehicle_id)),
                 assignment_id=require_id(int(assignment_id)), received_from=received_from,
-                received_before=received_before, limit=limit, after=after, sources=selected)
+                received_before=received_before, limit=limit, after=after, sources=selected,
+                include_stats=include_stats)
         except HTTPException:
             raise
         except (TypeError, ValueError, OSError, RuntimeError, LookupError) as error:
