@@ -1,4 +1,4 @@
-"""Cold recovery of proven ordinary AC Mesh-Link tasks from retired launches."""
+"""Cold recovery of ordinary AC Mesh-Link tasks after a proven writer exit."""
 
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
@@ -108,16 +108,19 @@ def _hold_retired_launch(runtime, launch_id):
     with _protected_profile(location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("ordinary AC Mesh-Link CONTROL identity changed")
-        require_retired_launch_closed(
-            runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
-            static_file_id=runtime.pins.static_file_id,
-        )
-        yield held
+        # The managed startup admits at most one verified abruptly exited writer.
+        abrupt_writer_exit = getattr(runtime, "recovered_writer_launch_id", None) == launch_id
+        if not abrupt_writer_exit:
+            require_retired_launch_closed(
+                runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
+                static_file_id=runtime.pins.static_file_id,
+            )
+        yield held, abrupt_writer_exit
 
 
 def _recover_origin(runtime, site, root, origin):
     _resolve_origin_target(runtime, site, origin)
-    with _hold_retired_launch(runtime, origin.launch_id) as held:
+    with _hold_retired_launch(runtime, origin.launch_id) as (held, _):
         pair = _pin_raw_slots(site, root, held, origin.admission.session_id, runtime.pins, allow_unprovisioned=True)
         if pair is not None and (root.api.snapshot_length(pair[0], 0) or root.api.snapshot_length(pair[2], 0)):
             raise PermissionError("ordinary AC Mesh-Link task has conflicting Raw evidence")
@@ -127,7 +130,7 @@ def _recover_origin(runtime, site, root, origin):
 def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha256):
     admitted = origin.admission
     pins = runtime.pins
-    with _hold_retired_launch(runtime, origin.launch_id) as held:
+    with _hold_retired_launch(runtime, origin.launch_id) as (held, abrupt_writer_exit):
         raw, raw_id, receipt, receipt_id, directory_id = _pin_raw_slots(site, root, held, admitted.session_id, pins)
         raw_length = root.api.snapshot_length(raw, _MAX_RAW)
         receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
@@ -147,7 +150,9 @@ def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha25
             if received_ns < started_at_ns or body != _receipt(slot, payload, received_ns):
                 raise PermissionError("ordinary AC Mesh-Link receipt differs from the original capture")
             projection = AcMeshProjection(slot, sha256(body).hexdigest(), received_ns)
-        finish_retired_ac_mesh_dispatch(site, origin, slot, started_at_ns, dispatch_sha256, projection)
+        finish_retired_ac_mesh_dispatch(
+            site, origin, slot, started_at_ns, dispatch_sha256, projection, abrupt_writer_exit=abrupt_writer_exit,
+        )
 
 
 def _recover_dispatched(runtime, site, root, identity):

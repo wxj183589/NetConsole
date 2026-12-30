@@ -192,19 +192,21 @@ def require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
         raise PermissionError("ordinary AC Mesh-Link dispatch Raw files differ from the original pair")
 
 
-def finish_retired_ac_mesh_dispatch(site, origin, slot, started_at_ns, dispatch_sha256, projection):
+def finish_retired_ac_mesh_dispatch(site, origin, slot, started_at_ns, dispatch_sha256, projection, *, abrupt_writer_exit=False):
     admission = origin.admission
     require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
     if projection is None:
         finish = _prepare_collection_finish(
-            site, admission, outcome="FAILED", error_code="RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
+            site, admission, outcome="FAILED",
+            error_code="RETIRED_WRITER_EXITED_WITHOUT_RAW" if abrupt_writer_exit else "RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
             observed_at_ns=max(time_ns(), started_at_ns),
         )
     else:
         if projection.slot != slot or projection.received_ns < started_at_ns:
             raise PermissionError("ordinary AC Mesh-Link recovered capture differs from the original dispatch")
         finish = _prepare_collection_finish(
-            site, admission, outcome="RAW_ONLY", error_code="RETIRED_LAUNCH_CLOSED_WITH_RAW",
+            site, admission, outcome="RAW_ONLY",
+            error_code="RETIRED_WRITER_EXITED_WITH_RAW" if abrupt_writer_exit else "RETIRED_LAUNCH_CLOSED_WITH_RAW",
             observed_at_ns=projection.received_ns, raw_receipt_sha256=projection.receipt_sha256,
             raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
             raw_locator=f"ac_mesh_link/session-{admission.session_id}/1.raw",
