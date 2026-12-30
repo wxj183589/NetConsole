@@ -22,7 +22,7 @@ VEHICLE_QUALITY_GROUP_BY = (
     "train_id", "mr_id", "target_ip", "mr_role", "direction", "station_id",
     "section_id", "position_quality", "source",
 )
-_METRICS = ("success", "loss", "timeout", "collector_error", "warmup", "not_run")
+_METRICS = ("success", "loss", "timeout", "collector_error", "warmup", "not_run", "unknown")
 _KEYS = ("minute", *DIMENSIONS)
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS store_identity (
@@ -40,8 +40,9 @@ CREATE TABLE IF NOT EXISTS minute_fact (
     PRIMARY KEY ({', '.join(_KEYS)})
 ) WITHOUT ROWID;
 """
+_INSERT_COLUMNS = (*_KEYS, *_METRICS, "rtt_histogram")
 _UPSERT = f"""
-INSERT INTO minute_fact VALUES ({', '.join('?' for _ in range(len(_KEYS) + len(_METRICS) + 1))})
+INSERT INTO minute_fact ({', '.join(_INSERT_COLUMNS)}) VALUES ({', '.join('?' for _ in _INSERT_COLUMNS)})
 ON CONFLICT ({', '.join(_KEYS)}) DO UPDATE SET
     {', '.join(f'{key} = {key} + excluded.{key}' for key in _METRICS)},
     rtt_histogram = merge_histograms(rtt_histogram, excluded.rtt_histogram)
@@ -58,6 +59,13 @@ def _decode(value: str) -> Counter[int]:
 
 def _merge_histograms(left: str, right: str) -> str:
     return _encode(_decode(left) + _decode(right))
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade the private facts projection without rewriting existing data."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(minute_fact)")}
+    if columns and "unknown" not in columns:
+        conn.execute("ALTER TABLE minute_fact ADD COLUMN unknown INTEGER NOT NULL DEFAULT 0")
 
 
 def _time(value: str) -> datetime:
@@ -142,6 +150,26 @@ def _fact_key(row: dict, source: str, observed: datetime) -> tuple:
 def _classify(row: dict, sample: dict) -> str:
     if row.get("warmup_ignored"):
         return "warmup"
+    # Explicit probe outcomes are stronger evidence than the absence of an
+    # ``ok`` flag.  In particular, an observed UNKNOWN state is not the same
+    # as a target that was never run and must stay outside the loss denominator.
+    for candidate in (sample, row):
+        for key in ("quality_status", "probe_status", "outcome", "result", "status", "state"):
+            value = candidate.get(key)
+            if not isinstance(value, str):
+                continue
+            normalized = value.strip().casefold().replace("-", "_").replace(" ", "_")
+            explicit = {
+                "success": "success", "ok": "success", "reply": "success",
+                "failed": "loss", "failure": "loss", "loss": "loss", "no_reply": "loss",
+                "timeout": "timeout", "timed_out": "timeout",
+                "collector_error": "collector_error", "collection_error": "collector_error",
+                "error": "collector_error",
+                "warmup": "warmup", "not_run": "not_run", "notrun": "not_run",
+                "unknown": "unknown", "unavailable": "unknown", "unresolved": "unknown",
+            }.get(normalized)
+            if explicit is not None:
+                return explicit
     if sample.get("ok") is False and (
         sample.get("raw_type") == "timeout" or sample.get("error") == "timeout"
     ):
@@ -194,6 +222,7 @@ class GroundProbeFactsRepository:
         with closing(sqlite3.connect(self.path, timeout=30)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            _ensure_schema(conn)
             conn.create_function("merge_histograms", 2, _merge_histograms, deterministic=True)
             with conn:
                 conn.execute("INSERT OR IGNORE INTO store_identity VALUES (1, ?)", (self.site_id,))
@@ -274,7 +303,8 @@ class GroundProbeFactsRepository:
                 ):
                     key = (_bucket(row["minute"], grain, zone), *(row[field] for field in group_by))
                     group = groups[key]
-                    counts = {field: row[field] for field in _METRICS}
+                    available = set(row.keys())
+                    counts = {field: row[field] if field in available else 0 for field in _METRICS}
                     histogram = _decode(row["rtt_histogram"])
                     for total in (group, overall):
                         total.counts.update(counts)
