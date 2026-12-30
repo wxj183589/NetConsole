@@ -7,7 +7,7 @@ from sqlite3 import DatabaseError
 from time import time_ns
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
-from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed, require_retired_writer_exited
 from netconsole.backend.v2_product_runtime_switch_recovery import _capture_item
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
     GROUND_SWITCH_RECOVERY_PAGE_SIZE, archive_retired_ground_switch_raw, finish_retired_ground_switch_dispatch,
@@ -47,13 +47,7 @@ def _pin_dispatch_raw_pair(runtime, site, root, held, admission):
     return tuple(pair)
 
 
-def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
-    pair = _pin_dispatch_raw_pair(runtime, site, root, held, admission)
-    if any(root.api.snapshot_length(handle, 0) != 0 for handle, _ in pair):
-        raise PermissionError("Ground switch dispatch has retained Raw evidence")
-
-
-def _recover_sealed_dispatch_raw(runtime, site, root, held, origin):
+def _recover_sealed_dispatch_raw(runtime, site, root, control, held, origin):
     raw, receipt = _pin_dispatch_raw_pair(runtime, site, root, held, origin.admission)
     raw_length = root.api.snapshot_length(raw[0], 4 * 1024 * 1024)
     receipt_length = root.api.snapshot_length(receipt[0], 4096)
@@ -64,6 +58,8 @@ def _recover_sealed_dispatch_raw(runtime, site, root, held, origin):
         raise PermissionError("Ground switch Raw slots changed or the receipt was never sealed")
     captured = _capture_item(root, raw_origin, started_at, (*raw, raw_length), (*receipt, receipt_length),
                              allow_partial_receipt=False)
+    require_retired_writer_exited(runtime._selection, runtime._receipt, site, control, held,
+                                  launch_id=origin.launch_id, static_file_id=runtime.pins.static_file_id)
     archive_retired_ground_switch_raw(site, origin, current_launch_id=runtime.launch_id, raw_origin=raw_origin,
                                       started_at=started_at, captured=captured)
     return True
@@ -117,18 +113,13 @@ def recover_prior_ground_switch_dispatches(runtime):
                     admission = origin.admission
                     if (admission.source_id, admission.generation_id) != (source.source_id, source.generation_id):
                         raise PermissionError("Ground switch dispatch source changed")
-                    if runtime.is_recovered_writer(launch_id):
-                        with ExitStack() as held:
-                            if _recover_sealed_dispatch_raw(runtime, site, root, held, origin):
-                                recovered += 1
-                                continue
                     with v2_catalog_operator_receipt._protected_profile(location.directory) as control, ExitStack() as held:
                         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
                             raise PermissionError("Ground switch recovery CONTROL identity changed")
-                        require_retired_launch_closed(runtime._selection, runtime._receipt, control, held,
-                                                      launch_id=launch_id, static_file_id=runtime.pins.static_file_id)
-                        _hold_empty_dispatch_raw(runtime, site, root, held, admission)
-                        finish_retired_ground_switch_dispatch(site, origin, current_launch_id=runtime.launch_id)
+                        if not _recover_sealed_dispatch_raw(runtime, site, root, control, held, origin):
+                            require_retired_launch_closed(runtime._selection, runtime._receipt, control, held,
+                                                          launch_id=launch_id, static_file_id=runtime.pins.static_file_id)
+                            finish_retired_ground_switch_dispatch(site, origin, current_launch_id=runtime.launch_id)
                     recovered += 1
                 except _RECOVERY_ERRORS as exc:
                     unconfirmed += 1
