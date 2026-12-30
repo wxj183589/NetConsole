@@ -192,7 +192,9 @@ describe('QuickPingPage', () => {
     })
     const one=item(nativeTarget,101,201),two=item(backup,102,202)
     nativeApi.batchStart.mockResolvedValue({...base,status:'completed',batch_sequence:1,items:[one,two]})
-    nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(),task_id:102,session_id:202,
+    const receipts = ['a', 'b', 'c'].map(value => value.repeat(64))
+    const facts = nativeVerifiedFacts.map((fact, index) => ({ ...fact, raw_receipt_sha256: receipts[index] }))
+    nativeApi.batchHistory.mockResolvedValue({...nativeVerifiedHistory(facts),task_id:102,session_id:202,
       target:{device_id:11,address_id:33,role:'BACKUP',approved_address:'127.0.0.2'}})
     const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true},
       global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot /></button>'}}}})
@@ -230,7 +232,24 @@ describe('QuickPingPage', () => {
       ])
       expect(wrapper.find(error).exists()).toBe(false)
       expect(wrapper.get('[data-testid="native-batch-history-result"]').text()).toContain('第 3 次')
+      const save = wrapper.get('[data-testid="native-batch-quick-ping-raw-1"]')
+      const saveNotice = '[data-testid="native-batch-quick-ping-raw-status"]'
+      fileDownload.download.mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+      await save.trigger('click'); await flushPromises()
+      const request = {
+        apiPath: '/api/v2/integer/quick-ping/history/102/raw',
+        query: { site_id: nativeScope.siteId, launch_id: nativeScope.launchId, session_id: '202', probe_sequence: '1', receipt_sha256: receipts[1] },
+        suggestedName: 'NetConsole-V2-Quick-Ping-102-probe-2.raw',
+      }
+      expect(fileDownload.download).toHaveBeenCalledExactlyOnceWith(request)
+      expect(wrapper.get(saveNotice).text()).toBe('已取消保存探测 Raw')
+      await save.trigger('click'); await flushPromises()
+      expect(fileDownload.download).toHaveBeenLastCalledWith(request)
+      expect(wrapper.get(saveNotice).text()).toBe('已校验并保存所选探测 Raw')
 
+      let finishSave!: (result: { status: 'saved' }) => void
+      fileDownload.download.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+      await save.trigger('click')
       let rejectOld!:(error:Error)=>void
       nativeApi.batchHistory.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectOld=reject}))
       await action(1).trigger('click')
@@ -238,8 +257,9 @@ describe('QuickPingPage', () => {
       nativeApi.batchStart.mockResolvedValueOnce({...base,status:'completed',batch_sequence:2,items:[one,two]})
       await vm.startNativeBatch();await flushPromises()
       expect(signal.aborted).toBe(true)
-      rejectOld(new Error('late error'));await flushPromises()
+      rejectOld(new Error('late error')); finishSave({ status: 'saved' }); await flushPromises()
       expect(wrapper.find(error).exists()).toBe(false)
+      expect(wrapper.find(saveNotice).exists()).toBe(false)
       expect(action(1).text()).toBe('查看结果')
       expect(wrapper.find('[data-testid="native-batch-history-result"]').exists()).toBe(false)
       expect(api.start).not.toHaveBeenCalled();expect(nativeApi.start).not.toHaveBeenCalled()

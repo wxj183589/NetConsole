@@ -2502,7 +2502,8 @@ def open_v2_persistent_catalog(
                               "role":target.role,"approved_address":address},
                     "has_more":False,"next_cursor":None,
                     "facts":[{"probe_sequence":p.probe_sequence,"received_at":p.received_at,
-                              "outcome":p.outcome,"rtt_ms":p.rtt_ms} for p in probes]}
+                              "outcome":p.outcome,"rtt_ms":p.rtt_ms,
+                              "raw_receipt_sha256":p.receipt_sha256} for p in probes]}
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(

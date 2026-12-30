@@ -1359,9 +1359,22 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
             path="/api/v2/integer/quick-ping/batch/history"
             facts=client.get(path,params=query(fast),headers=headers)
             assert facts.status_code==200,facts.text
-            assert [row["probe_sequence"] for row in facts.json()["facts"]]==[0,1,2]
+            probes = facts.json()["facts"]
+            assert [row["probe_sequence"] for row in probes]==[0,1,2]
             assert facts.json()["target"]["device_id"]==11 and facts.json()["target"]["address_id"]==22
             assert client.get(path,params=query(slow),headers=headers).status_code==403
+            raw_path = f"/api/v2/integer/quick-ping/history/{fast['task_id']}/raw"
+            digest = probes[1]["raw_receipt_sha256"]
+            raw_query = {**scope, "session_id": str(fast["session_id"]), "probe_sequence": 1, "receipt_sha256": digest}
+            downloaded = client.get(raw_path, params=raw_query, headers=headers)
+            assert downloaded.status_code == 200, downloaded.text
+            assert downloaded.headers["x-netconsole-raw-receipt-sha256"] == digest
+            expected = {"resp": {"host": fast["address"], "seq": 1, "size": 72, "rtt": .1}}
+            assert downloaded.content == (json.dumps(expected) + "\n").encode()
+            assert client.get(raw_path, params={**raw_query, "session_id": slow["session_id"]}, headers=headers).status_code == 403
+            assert client.get(raw_path, params={**raw_query, "probe_sequence": 0}, headers=headers).status_code == 403
+            unfinished = f"/api/v2/integer/quick-ping/history/{slow['task_id']}/raw"
+            assert client.get(unfinished, params={**raw_query, "session_id": slow["session_id"]}, headers=headers).status_code == 403
             assert not future.done() and not slow_exited.is_set()
         finally:
             proof_release.set()
