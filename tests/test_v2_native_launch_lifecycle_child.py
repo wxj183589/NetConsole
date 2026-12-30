@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from textwrap import dedent
 from threading import Event, Thread
 from types import SimpleNamespace
 from time import monotonic, sleep
@@ -507,7 +508,8 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
     "fresh", "missing", "abrupt", "abrupt-writer", "abrupt-writer-corrupt", "abrupt-writer-sidecar",
     "abrupt-writer-edited", "abrupt-writer-edited-unconfirmed",
     "additive-abrupt-writer", "additive-abrupt-writer-edited", "additive-abrupt-writer-edited-unconfirmed",
-    "additive-abrupt-writer-edited-missing",
+    "additive-abrupt-writer-edited-missing", "additive-legacy-clean", "additive-legacy-abrupt",
+    "additive-abrupt-writer-rotation",
     "acl", "junction", "pending", "ready-mismatch",
 ])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
@@ -573,25 +575,84 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                                 capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr
 
-    cold = (
-        "from pathlib import Path; import json, os, sys; "
-        "from netconsole.backend.v2_persistent_catalog_child import serve_from_parent; "
-        "from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner; "
-        "print(json.dumps({'pid': os.getpid()}), flush=True); "
-        "raise SystemExit(serve_from_parent(sys.stdin, sys.stdout, fixed_operator_directory=Path(sys.argv[1]), "
-        "bundled_renderer_root=Path(sys.argv[2]), allow_private_fit_ap_credential=True, "
-        "product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner)))"
-    )
+    cold = dedent("""
+        from pathlib import Path
+        import json
+        import os
+        import sys
+        from threading import Event
+
+        from netconsole.backend import v2_persistent_catalog_child as managed, v2_product_launch_rotation as rotation
+        from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
+
+        mode, marker = sys.argv[3], Path(sys.argv[4])
+        consume = managed.consume_product_native_launch
+        move = rotation._move_ticket
+        claim = rotation.native._consume_held_launch
+
+        def pause():
+            marker.touch()
+            Event().wait()
+
+        def move_then_pause(handle, target):
+            move(handle, target)
+            if ((mode == 'park-staged' and target.name == rotation._ADDITIVE_STAGE)
+                or (mode == 'park-retired' and target.name.endswith('-retired.json'))
+                or (mode == 'park-published' and target.name == rotation.native._FILENAME)):
+                pause()
+
+        def claim_then_pause(*args, **kwargs):
+            result = claim(*args, **kwargs)
+            if mode == 'park-consumed' and kwargs.get('verified_recovery'):
+                pause()
+            return result
+
+        if mode == 'legacy':
+            managed.consume_product_native_launch = lambda selection, receipt, _writer: consume(selection, receipt)
+        if mode == 'quick-ping-origin':
+            from netconsole.backend import v2_product_runtime_quick_ping_recovery as recovery
+            retain = recovery.retain_runtime_quick_ping_origin
+            def retain_then_pause(*args, **kwargs):
+                retain(*args, **kwargs)
+                pause()
+            recovery.retain_runtime_quick_ping_origin = retain_then_pause
+        if mode.startswith('park-'):
+            rotation._move_ticket = move_then_pause
+            rotation.native._consume_held_launch = claim_then_pause
+        print(json.dumps({'pid': os.getpid()}), flush=True)
+        raise SystemExit(managed.serve_from_parent(
+            sys.stdin, sys.stdout, fixed_operator_directory=Path(sys.argv[1]), bundled_renderer_root=Path(sys.argv[2]),
+            allow_private_fit_ap_credential=True,
+            product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner),
+        ))
+    """)
     wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
             "session_token": _TOKEN, "launch_id": "b" * 32}
     site_id = receipt.site_id
     blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
     interrupted = case.startswith("abrupt-writer")
     edited = case.startswith("abrupt-writer-edited")
+    legacy = case in {"legacy-clean", "legacy-abrupt"}
+    rotating_writer = case == "abrupt-writer-rotation"
+
+    def await_marker(marker, child):
+        deadline = monotonic() + 20
+        while not marker.exists() and child.poll() is None and monotonic() < deadline:
+            sleep(0.03)
+        assert marker.is_file()
+
+    def post(announced, operation, scope, payload):
+        with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=20)) as conn:
+            conn.request("POST", f"/api/v2/integer/{operation}?site_id={site_id}&{scope}={announced['launch_id']}",
+                         body=json.dumps(payload), headers={**_HEADERS, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
 
     @contextmanager
-    def start():
-        with subprocess.Popen([sys.executable, "-B", "-c", cold, str(operator), str(renderer)], env=env,
+    def start(mode="current"):
+        marker = control_temp / mode
+        command = [sys.executable, "-B", "-c", cold, str(operator), str(renderer), mode, str(marker)]
+        with subprocess.Popen(command, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
             events = Queue()
 
@@ -605,7 +666,12 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                 child.stdin.write(json.dumps(wire) + "\n")
                 child.stdin.flush()
                 pid = events.get(timeout=20)["pid"]
-                yield child, events, pid, events.get(timeout=20)
+                if mode.startswith("park-"):
+                    await_marker(marker, child)
+                    announced = None
+                else:
+                    announced = events.get(timeout=20)
+                yield child, events, pid, announced
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -682,14 +748,20 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     databases = {path: path.read_bytes() for path in site_directory.glob("*.sqlite3")}
     assert len(databases) == 4
 
+    def quick_ping_rows():
+        with closing(sqlite3.connect(site_directory / "tasks.sqlite3")) as db:
+            return db.execute("""SELECT t.task_id, s.session_id, t.state, s.source_id, s.generation_id
+                               FROM tasks t JOIN sessions s USING (task_id) ORDER BY t.task_id""").fetchall()
+
     try:
-        with start() as (child, events, pid, announced):
+        original_mode = "legacy" if legacy else "quick-ping-origin" if rotating_writer else "current"
+        with start(original_mode) as (child, events, pid, announced):
             if blocked:
                 assert announced == {"event": "startup-blocked"}
                 assert child.wait(timeout=8) == 1
             else:
                 assert_ready(announced, read_only=case == "abrupt")
-                if case != "abrupt":
+                if case != "abrupt" and not legacy:
                     path = control / f"product-native-launch-{announced['launch_id']}-writer.proof"
                     assert path.is_file()
                     creation_stamp = process_identity(pid)
@@ -700,34 +772,53 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                         assert in_use.value.winerror == 32
                 else:
                     assert not list(control.glob("*-writer.proof"))
-                if interrupted:
-                    if edited:
-                        for number in (1, 2):
-                            with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as conn:
-                                conn.request(
-                                    "POST", f"/api/v2/integer/catalog/devices?site_id={site_id}&requested_launch_id={announced['launch_id']}",
-                                    body=json.dumps({
-                                        "name": f"Synthetic device {number}", "kind": "mr", "org_id": "1",
-                                        "primary_address": f"127.0.0.{number}", "backup_address": None,
-                                    }),
-                                    headers={**_HEADERS, "Content-Type": "application/json"},
-                                )
-                                response = conn.getresponse()
-                                payload = response.read()
-                                assert response.status == 200, payload
+                if case == "legacy-abrupt":
+                    child.kill()
+                    assert child.wait(timeout=15) != 0
+                elif interrupted:
+                    if edited or rotating_writer:
+                        for number in ((1, 2) if edited else (1,)):
+                            status, payload = post(announced, "catalog/devices", "requested_launch_id", {
+                                "name": f"Synthetic device {number}", "kind": "mr", "org_id": "1",
+                                "primary_address": f"127.0.0.{number}", "backup_address": None,
+                            })
+                            assert status == 200, payload
                     assert_read_only_start()
                     assert len(list(control.glob("*-writer.proof"))) == 1
                     assert process_identity(pid) == creation_stamp
+                    if rotating_writer:
+                        with closing(sqlite3.connect(site_directory / "static.sqlite3")) as db:
+                            address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id = ?",
+                                                     (int(payload["device_id"]),)).fetchone()
+                        target = {"device_id": str(payload["device_id"]), "address_id": str(address_id)}
+                        status, result = post(announced, "runtime/local-source", "launch_id", target)
+                        assert status == 200, result
+                        outcomes = Queue()
+
+                        def start_original_ping():
+                            try:
+                                outcomes.put(post(announced, "quick-ping/start", "launch_id", target))
+                            except (ConnectionResetError, http.client.RemoteDisconnected) as error:
+                                outcomes.put(error)
+
+                        request = Thread(target=start_original_ping, daemon=True)
+                        request.start()
+                        await_marker(control_temp / original_mode, child)
+                        original_task, = quick_ping_rows()
+                        assert original_task[2] == "ADMITTED"
                     os.kill(pid, signal.SIGTERM)
                     assert child.wait(timeout=15) != 0
-                    if edited:
+                    if rotating_writer:
+                        request.join(timeout=10)
+                        assert isinstance(outcomes.get(timeout=2), (ConnectionResetError, http.client.RemoteDisconnected))
+                    if edited or rotating_writer:
                         assert (site_directory / "static.sqlite3").read_bytes() != databases[site_directory / "static.sqlite3"]
                         databases = {path: path.read_bytes() for path in databases}
                 else:
                     child.stdin.close()
                     assert child.wait(timeout=15) == 0
                     assert events.get(timeout=5) == {"event": "closed"}
-                if case != "abrupt":
+                if case != "abrupt" and not legacy:
                     writer_proof = path.read_bytes()
                     consumed = control / f"product-native-launch-{announced['launch_id']}-consumed.proof"
                     with ExitStack() as held:
@@ -758,7 +849,32 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
         else:
             with pin_operator_private_windows_profile(runtime):
                 pass
-            if interrupted:
+            if legacy:
+                old = announced["launch_id"]
+                assert not (control / f"product-native-launch-{old}-writer.proof").exists()
+                if case == "legacy-abrupt":
+                    assert_read_only_start()
+                    assert not (control / f"product-native-launch-{old}-retired.json").exists()
+                    assert len(list(control.glob("*-consumed.proof"))) == 1
+                else:
+                    assert (control / f"product-native-launch-{old}-closed.proof").is_file()
+                    identities = {old}
+                    for _ in range(2):
+                        with start() as (successor, _, _, next_announcement):
+                            assert assert_ready(next_announcement, read_only=False)["metadata_edit_enabled"]
+                            launch_id = next_announcement["launch_id"]
+                            assert launch_id not in identities
+                            identities.add(launch_id)
+                            assert (control / f"product-native-launch-{launch_id}-writer.proof").is_file()
+                            successor.kill()
+                            assert successor.wait(timeout=15) != 0
+                    with start() as (successor, events, _, next_announcement):
+                        assert assert_ready(next_announcement, read_only=False)["metadata_edit_enabled"]
+                        assert next_announcement["launch_id"] not in identities
+                        successor.stdin.close()
+                        assert successor.wait(timeout=15) == 0
+                        assert events.get(timeout=5) == {"event": "closed"}
+            elif interrupted:
                 old_launch = announced["launch_id"]
                 retired = control / f"product-native-launch-{old_launch}-retired.json"
                 if case == "abrupt-writer-corrupt":
@@ -800,6 +916,38 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     finally:
                         sidecar.unlink()
                 else:
+                    if rotating_writer:
+                        for phase, retired_present, ticket_present, consumed_count in (
+                            ("staged", False, True, 1), ("retired", True, False, 1),
+                            ("published", True, True, 1), ("consumed", True, True, 2),
+                        ):
+                            with start(f"park-{phase}") as (rotating, _, _, _):
+                                assert retired.exists() == retired_present
+                                assert (control / launch._FILENAME).exists() == ticket_present
+                                assert len(list(control.glob("*-consumed.proof"))) == consumed_count
+                                rotating.kill()
+                                assert rotating.wait(timeout=15) != 0
+                            if phase == "published":
+                                fixed = control / launch._FILENAME
+                                proof, = control.glob("*-handoff.proof")
+                                saved = proof.read_bytes()
+                                withheld = proof.with_suffix(".withheld")
+                                for alteration in ("missing", "invalid", "cross-site"):
+                                    if alteration == "missing":
+                                        proof.rename(withheld)
+                                    elif alteration == "invalid":
+                                        proof.write_bytes(b"synthetic malformed handoff")
+                                    else:
+                                        wrong = json.loads(saved)
+                                        wrong["control_file_id"] = "e" * 32
+                                        proof.write_bytes(launch._canonical(wrong))
+                                    assert_read_only_start()
+                                    assert json.loads(fixed.read_bytes())["kind"] == launch._RECOVERY_KIND
+                                    assert len(list(control.glob("*-consumed.proof"))) == 1
+                                    if alteration == "missing":
+                                        withheld.rename(proof)
+                                    else:
+                                        proof.write_bytes(saved)
                     restart_ids = []
                     for _ in range(2):
                         with start() as (successor, events, _, next_announcement):
@@ -807,15 +955,55 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                             assert ready["metadata_edit_enabled"] is True
                             assert next_announcement["launch_id"] not in {old_launch, wire["launch_id"], *restart_ids}
                             restart_ids.append(next_announcement["launch_id"])
+                            if rotating_writer:
+                                ready_proof = control / f"product-native-launch-{restart_ids[-1]}-handoff-ready.proof"
+                                assert json.loads(ready_proof.read_bytes())["origin"]["launch_id"] == (
+                                    old_launch if len(restart_ids) == 1 else restart_ids[-2]
+                                )
+                            if rotating_writer and len(restart_ids) == 1:
+                                origin, = quick_ping_rows()
+                                assert origin[:2] == original_task[:2] and origin[3:] == original_task[3:]
+                                assert origin[2] == "CANCELLED"
+                                proof, = control.glob(f"quick-ping-runtime-*-launch-{old_launch}-*-interrupted.proof")
+                                interrupted_ping = json.loads(proof.read_bytes())
+                                assert interrupted_ping["receipts"] == []
+                                assert (interrupted_ping["task_id"], interrupted_ping["session_id"]) == origin[:2]
+                                status, result = post(next_announcement, "quick-ping/start", "launch_id", target)
+                                assert status == 200 and result["facts"] == 3, result
+                                original_final, new_task = quick_ping_rows()
+                                assert original_final == origin
+                                assert new_task[0] > origin[0] and new_task[1] > origin[1]
+                                assert new_task[2:] == ("COMPLETED", *origin[3:])
+                                with closing(sqlite3.connect(site_directory / "history.sqlite3")) as db:
+                                    facts = db.execute("""SELECT task_id, session_id, site_id, device_id, address_id,
+                                                                launch_id, receipt_sha256
+                                                         FROM quick_ping_facts ORDER BY probe_sequence""").fetchall()
+                                assert [fact[:-1] for fact in facts] == [
+                                    (*new_task[:2], site_id, int(target["device_id"]), int(target["address_id"]), restart_ids[-1]),
+                                ] * 3
+                                raw = site_directory / "raw" / "quick_ping" / f"task-{new_task[0]}-session-{new_task[1]}"
+                                for sequence, fact in enumerate(facts, start=1):
+                                    payload = (raw / f"{sequence}.raw").read_bytes()
+                                    receipt_bytes = (raw / f"{sequence}.receipt").read_bytes()
+                                    assert payload and sha256(payload).hexdigest() == json.loads(receipt_bytes)["raw_sha256"]
+                                    assert sha256(receipt_bytes).hexdigest() == fact[-1]
+                                databases = {path: path.read_bytes() for path in databases}
+                                successor.kill()
+                                assert successor.wait(timeout=15) != 0
+                                continue
+                            if rotating_writer:
+                                assert quick_ping_rows() == [origin, new_task]
                             successor.stdin.close()
                             assert successor.wait(timeout=15) == 0
                             assert events.get(timeout=5) == {"event": "closed"}
                     assert retired.is_file()
                     assert path.read_bytes() == writer_proof
                 assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
-                recovered = case in {"abrupt-writer", "abrupt-writer-edited"}
-                assert len(list(control.glob("*-consumed.proof"))) == (3 if recovered else 1)
-                assert len(list(control.glob("*-closed.proof"))) == (2 if recovered else 0)
+                recovered = case in {"abrupt-writer", "abrupt-writer-edited", "abrupt-writer-rotation"}
+                expected_consumed = 4 if case == "abrupt-writer-rotation" else 3 if recovered else 1
+                assert len(list(control.glob("*-consumed.proof"))) == expected_consumed
+                expected_closed = 1 if rotating_writer else 2 if recovered else 0
+                assert len(list(control.glob("*-closed.proof"))) == expected_closed
             else:
                 assert len(list(control.glob("*-consumed.proof"))) == 1
                 assert len(list(control.glob("*-closed.proof"))) == (0 if case == "abrupt" else 1)

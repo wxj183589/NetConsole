@@ -16,6 +16,7 @@ from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 
 _FILENAME = "product-native-launch-intent.json"
 _KIND = "netconsole-v2-product-native-launch-intent"
+_RECOVERY_KIND = "netconsole-v2-product-additive-writer-recovery-intent"
 _FIELDS = {
     "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
     "static_snapshot_sha256", "launch_id", "issued_at_unix", "expires_at_unix",
@@ -56,7 +57,7 @@ def _hold_launch_record(selection, receipt, *, current_receipt=None):
         raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _LIMIT))
         record = json.loads(raw)
         if (type(record) is not dict or record.keys() != _FIELDS or _canonical(record) != raw
-                or record["kind"] != _KIND or record["schema"] != 1
+                or record["kind"] not in (_KIND, _RECOVERY_KIND) or record["schema"] != 1
                 or record["site_id"] != str(receipt.site_id)
                 or record["root_volume_id"] != receipt.root_volume_id or record["root_file_id"] != receipt.root_file_id
                 or record["ready_marker_sha256"] != receipt.ready_marker_sha256):
@@ -222,9 +223,15 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
         ) != data:
             raise PermissionError("native launch close proof readback unconfirmed")
 
-def _consume_held_launch(control, receipt, record, readers, writer_lifetime):
+def _consume_held_launch(control, receipt, record, readers, writer_lifetime, *, verified_recovery=False):
     """Publish one-use writer authority for a validated, pinned launch record."""
-    _require_current(record)
+    if verified_recovery:
+        if record["kind"] != _RECOVERY_KIND or receipt.primary_site_id is None or writer_lifetime is None:
+            raise PermissionError("renewal requires an additive recovered writer")
+    else:
+        if record["kind"] == _RECOVERY_KIND:
+            raise PermissionError("additive recovery requires its protected handoff")
+        _require_current(record)
     launch = record["launch_id"]
     data = _consumed_bytes(receipt, launch, record)
     if len(data) > _LIMIT:
@@ -239,10 +246,12 @@ def _consume_held_launch(control, receipt, record, readers, writer_lifetime):
         handle, control.api.snapshot_length(handle, _LIMIT),
     ) != data:
         raise ValueError("native launch consumed proof readback changed")
-    _require_current(record)
+    if not verified_recovery:
+        _require_current(record)
     if writer_lifetime is not None:
         _bind_writer_instance(control, receipt, launch, data, reopened, writer_lifetime)
-        _require_current(record)
+        if not verified_recovery:
+            _require_current(record)
     return launch
 
 
@@ -274,6 +283,10 @@ def consume_product_native_launch(
                 or (receipt.root_volume_id, receipt.root_file_id) == (control.volume_id, control.file_id)
             ):
                 raise PermissionError("native launch intent differs from exact enrolled site")
+            if selection.additive:
+                from netconsole.backend.v2_product_launch_rotation import _ADDITIVE_STAGE, _absent
+
+                _absent(control, control.canonical_root / _ADDITIVE_STAGE)
             # Configuration DDL pending/indeterminate proof is not a
             # condition that can be cured by issuing another launch ID.
             from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs

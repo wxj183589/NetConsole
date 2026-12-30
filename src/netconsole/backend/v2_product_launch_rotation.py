@@ -26,6 +26,10 @@ from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 from netconsole.storage.v2_persistent_bootstrap import PERSISTENT_COLLECTOR_GUARD_NAME, pin_persistent_windows_root
 
 
+_ADDITIVE_STAGE = "product-native-launch-additive-staged.json"
+_HANDOFF_KIND = "netconsole-v2-product-additive-writer-handoff"
+
+
 class PriorLaunchCloseProofMissing(PermissionError):
     """A verified consumed intent has no durable close evidence."""
 
@@ -125,7 +129,9 @@ def _ticket(raw, receipt):
     record = json.loads(raw)
     if (
         type(record) is not dict or record.keys() != native._FIELDS or native._canonical(record) != raw
-        or record["kind"] != native._KIND or type(record["schema"]) is not int or record["schema"] != 1
+        or (record["kind"] != native._KIND
+            and (receipt.primary_site_id is None or record["kind"] != native._RECOVERY_KIND))
+        or type(record["schema"]) is not int or record["schema"] != 1
         or record["site_id"] != str(receipt.site_id) or record["root_volume_id"] != receipt.root_volume_id
         or record["root_file_id"] != receipt.root_file_id or record["ready_marker_sha256"] != receipt.ready_marker_sha256
         or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256
@@ -270,6 +276,274 @@ def _spent_grants(selection, receipt, control, held, site, old_launch):
     _require_completed_facts_scope(site, approval.start.scope.approved_request, approval.start.approved_admission)
 
 
+def _launch_scope(record, file_id):
+    return {
+        "launch_id": record["launch_id"], "file_id": file_id,
+        "sha256": sha256(native._canonical(record)).hexdigest(),
+    }
+
+
+def _handoff_path(control, launch_id):
+    return control.canonical_root / f"product-native-launch-{launch_id}-handoff.proof"
+
+
+def _handoff(control, receipt, held, record, ticket_id):
+    launch_id = record["launch_id"]
+    pending = _handoff_path(control, launch_id)
+    ready = _handoff_ready(control, launch_id)
+    try:
+        raw, identity = _read(control, pending, held)
+    except FileNotFoundError:
+        try:
+            raw, identity = _read(control, ready, held)
+        except FileNotFoundError:
+            if record["kind"] == native._RECOVERY_KIND:
+                raise PermissionError("additive recovery has no handoff evidence")
+            return None
+        completed = True
+    else:
+        _absent(control, ready)
+        completed = False
+    proof = json.loads(raw)
+    if type(proof) is not dict:
+        raise PermissionError("additive handoff is malformed")
+    previous, origin = proof.get("previous"), proof.get("origin")
+    for scope in (previous, origin):
+        if (
+            type(scope) is not dict or scope.keys() != {"launch_id", "file_id", "sha256"}
+            or not _hex(scope["launch_id"], 32) or scope["launch_id"] in {"0" * 32, record["launch_id"]}
+            or not _hex(scope["file_id"], 32) or not _hex(scope["sha256"], 64)
+        ):
+            raise PermissionError("additive handoff predecessor is malformed")
+    forbidden = {control.file_id, receipt.root_file_id, ticket_id, previous["file_id"], origin["file_id"]}
+    expected = _handoff_payload(control, record, ticket_id, previous, origin)
+    if record["kind"] != native._RECOVERY_KIND or raw != native._canonical(expected) or identity in forbidden:
+        raise PermissionError("additive handoff differs from protected scope")
+    return proof, identity, completed
+
+
+def _handoff_payload(control, record, ticket_id, previous, origin):
+    return {
+        "kind": _HANDOFF_KIND, "schema": 1, "control_volume_id": control.volume_id,
+        "control_file_id": control.file_id, "successor": _launch_scope(record, ticket_id),
+        "previous": previous, "origin": origin,
+    }
+
+
+def _handoff_ready(control, launch_id):
+    return control.canonical_root / f"product-native-launch-{launch_id}-handoff-ready.proof"
+
+
+def _write_evidence(control, path, payload, forbidden):
+    with ExitStack() as writer:
+        handle, identity = _create_file(control, path, writer, forbidden)
+        _write_marker_handle(handle, payload)
+        control.api.rewind(handle)
+        if control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT)) != payload:
+            raise PermissionError("additive handoff evidence readback differs")
+    return identity
+
+
+def _verified_writer(control, receipt, site, held, raw, ticket_id, expected, forbidden):
+    from netconsole.backend.v2_product_abrupt_writer_recovery import verify_abrupt_writer
+
+    record, previous = _ticket_predecessor(raw, receipt)
+    if _launch_scope(record, ticket_id) != expected or ticket_id in forbidden:
+        raise PermissionError("additive handoff writer ticket differs")
+    forbidden.add(ticket_id)
+    old = record["launch_id"]
+    profile = control.canonical_root
+    _absent(control, profile / f"product-native-launch-{old}-closed.proof")
+    consumed, consumed_id = _read(control, profile / f"product-native-launch-{old}-consumed.proof", held)
+    if consumed != native._consumed_bytes(previous, old, record) or consumed_id in forbidden:
+        raise PermissionError("additive handoff writer consumption differs")
+    forbidden.add(consumed_id)
+    verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
+                         consumed_id=consumed_id, forbidden=forbidden)
+    return previous
+
+
+def _validate_interrupted_site(selection, receipt, control, held, site, previous, old, forbidden):
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    from netconsole.backend.v2_product_abrupt_writer_recovery import verify_interrupted_tasks
+    from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
+    from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
+    current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=True)
+    if forbidden & current_ids:
+        raise PermissionError("interrupted launch receipt aliases prior launch")
+    forbidden.update(current_ids)
+    verify_site_static_ancestor(
+        selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
+    )
+    _verify_pending_config_proofs(control, receipt, held)
+    verify_interrupted_tasks(site, prior_launch_id=old, receipt=receipt)
+    if sha256(_static_snapshot(PersistentIntegerSite(receipt.root, site.site_id))).hexdigest() != receipt.static_snapshot_sha256:
+        raise PermissionError("Catalog successor Static differs from verified final generation")
+
+
+def _rotate_additive_writer(selection, receipt, control, writer_lifetime, *, verified_primary_anchor):
+    from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
+    from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
+
+    profile = selection.location.directory
+    ticket = profile / native._FILENAME
+    stage = profile / _ADDITIVE_STAGE
+    with ExitStack() as held, ExitStack() as stopped:
+        try:
+            candidate, candidate_id = held.enter_context(_rename_ticket(control, stage))
+        except FileNotFoundError:
+            candidate = None
+        staged = candidate is not None
+        published = False
+        # Validate the fixed ticket under the same exclusion as publication.
+        with ExitStack() as current:
+            try:
+                handle, current_id = current.enter_context(_rename_ticket(control, ticket))
+            except FileNotFoundError:
+                handle = None
+            if handle is None and candidate is None:
+                return None
+            raw = None if handle is None else _handle_bytes(control, handle)
+            current_record = None if raw is None else _ticket_predecessor(raw, receipt)[0]
+            if candidate is None and current_record is not None:
+                handoff = _handoff(control, receipt, held, current_record, current_id)
+                if handoff is not None:
+                    try:
+                        _absent(control, profile / f"product-native-launch-{current_record['launch_id']}-consumed.proof")
+                    except FileExistsError:
+                        pass
+                    else:
+                        # Published by the prior process, but still unconsumed.
+                        candidate, candidate_id = handle, current_id
+                        candidate_record = _ticket(raw, receipt)
+                        handle = None
+                        published = True
+            if staged:
+                candidate_record = _ticket(_handle_bytes(control, candidate), receipt)
+                handoff = _handoff(control, receipt, held, candidate_record, candidate_id)
+                if handoff is None:
+                    raise PermissionError("staged additive ticket has no handoff evidence")
+            if candidate is None and current_record is not None:
+                old = current_record["launch_id"]
+                # A clean close takes the existing normal rotation path.
+                try:
+                    _absent(control, profile / f"product-native-launch-{old}-closed.proof")
+                    _read(control, profile / f"product-native-launch-{old}-consumed.proof", held)
+                except (FileExistsError, FileNotFoundError):
+                    return None
+                direct = _launch_scope(current_record, current_id)
+                # Before readiness the interim writer never served requests.
+                # Retain the original Task owner's proven launch identity.
+                origin = direct if handoff is None or handoff[2] else handoff[0]["origin"]
+            else:
+                proof, _, completed = handoff
+                if completed:
+                    raise PermissionError("unconsumed additive ticket already has readiness evidence")
+                direct, origin = proof["previous"], proof["origin"]
+            enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
+            verify_anchor = held.enter_context(hold_additive_writer_anchor(selection, receipt, enrollment))
+            site = stopped.enter_context(_stopped_data(receipt, verified_primary_anchor=verified_primary_anchor))
+            archive = profile / f"product-native-launch-{direct['launch_id']}-retired.json"
+            if handle is None:
+                old_raw, old_id = _read(control, archive, held)
+            else:
+                _absent(control, archive)
+                old_raw, old_id = raw, current_id
+            forbidden = {control.file_id, receipt.root_file_id}
+            if candidate is not None:
+                forbidden.update((candidate_id, handoff[1]))
+                fresh = candidate_record["launch_id"]
+                for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof", "handoff-ready.proof"):
+                    _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
+            previous = _verified_writer(control, receipt, site, held, old_raw, old_id, direct, forbidden)
+            if origin != direct:
+                origin_raw, origin_id = _read(control, profile / f"product-native-launch-{origin['launch_id']}-retired.json", held)
+                previous = _verified_writer(control, receipt, site, held, origin_raw, origin_id, origin, forbidden)
+            _validate_interrupted_site(selection, receipt, control, held, site, previous, origin["launch_id"], forbidden)
+            verify_anchor()
+            if candidate is None:
+                candidate_record = _fresh_record(receipt, current_record, kind=native._RECOVERY_KIND)
+                fresh = candidate_record["launch_id"]
+                for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof", "handoff-ready.proof"):
+                    _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
+                # PREPARE uses an unguessable intermediate name so a partial
+                # write cannot leave a false fixed name behind.
+                prepare = profile / f"product-native-launch-{fresh}-prepare.json"
+                candidate_id = _write_evidence(control, prepare, native._canonical(candidate_record), forbidden)
+                proof = _handoff_payload(control, candidate_record, candidate_id, direct, origin)
+                _write_evidence(control, _handoff_path(control, fresh), native._canonical(proof), forbidden | {candidate_id})
+                candidate, actual = held.enter_context(_rename_ticket(control, prepare))
+                if candidate_id != actual or _handle_bytes(control, candidate) != native._canonical(candidate_record):
+                    raise PermissionError("prepared additive ticket readback differs")
+                _move_ticket(candidate, stage)
+            if handle is not None:
+                _move_ticket(handle, archive)
+                current.close()
+                if _read(control, archive, held) != (old_raw, old_id):
+                    raise PermissionError("retired additive ticket readback differs")
+            if not published:
+                _move_ticket(candidate, ticket)
+            # Each resumed claim has re-established stopped DATA, exact writer
+            # evidence and current enrollment. Intent age is irrelevant here.
+            native._consume_held_launch(control, receipt, candidate_record, held, writer_lifetime,
+                                        verified_recovery=True)
+            return fresh, origin["launch_id"]
+
+
+def claim_additive_writer_handoff(selection, receipt, writer_lifetime, *, verified_primary_anchor=None):
+    """Resume or start a protected additive abrupt-writer handoff."""
+    if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
+            or not selection.additive or selection.site_id != receipt.site_id or receipt.primary_site_id is None
+            or receipt.root.is_relative_to(selection.location.directory)
+            or selection.location.directory.is_relative_to(receipt.root)
+            or not isinstance(writer_lifetime, ExitStack)):
+        raise PermissionError("additive handoff requires managed selected-site writer")
+    with _protected_profile(selection.location.directory) as control:
+        if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
+            raise PermissionError("additive handoff CONTROL identity changed")
+        return _rotate_additive_writer(selection, receipt, control, writer_lifetime,
+                                       verified_primary_anchor=verified_primary_anchor)
+
+
+def persist_additive_handoff_ready(selection, receipt, launch_id):
+    """Commit the handoff after startup recovery and before requests can run."""
+    with native._hold_launch_record(selection, receipt) as (record, control), ExitStack() as held:
+        if record["launch_id"] != launch_id:
+            raise PermissionError("additive handoff readiness launch changed")
+        _, ticket_id = _read(control, control.canonical_root / native._FILENAME, held)
+        result = _handoff(control, receipt, held, record, ticket_id)
+        if result is None:
+            raise PermissionError("additive handoff readiness evidence missing")
+        proof, identity, completed = result
+        if completed:
+            raise PermissionError("additive handoff already marked ready")
+        pending = _handoff_path(control, launch_id)
+        ready = _handoff_ready(control, launch_id)
+        payload = native._canonical(proof)
+        held.close()
+        with _rename_ticket(control, pending) as (handle, actual):
+            if actual != identity or _handle_bytes(control, handle) != payload:
+                raise PermissionError("additive handoff changed before readiness")
+            _move_ticket(handle, ready)
+        if _read(control, ready, held) != (payload, identity):
+            raise PermissionError("additive handoff readiness readback differs")
+
+
+def _handle_bytes(control, handle):
+    return control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
+
+
+def _fresh_record(receipt, record, *, kind=native._KIND):
+    fresh = token_hex(16)
+    if not _hex(fresh, 32) or fresh in ("0" * 32, record["launch_id"]):
+        raise PermissionError("fresh launch identity unconfirmed")
+    issued = int(time())
+    return dict(record, kind=kind, launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued + 900,
+                ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256)
+
+
 def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary_anchor=None):
     """Only from fixed trusted Product startup; generate identity, never collection permission.
 
@@ -284,6 +558,13 @@ def rotate_interrupted_product_native_launch(selection, receipt, writer_lifetime
     """Recover the selected fixed Product writer after normal rotation refused."""
     if not isinstance(writer_lifetime, ExitStack):
         raise TypeError("interrupted launch requires managed writer lifetime")
+    if selection.additive:
+        result = claim_additive_writer_handoff(
+            selection, receipt, writer_lifetime, verified_primary_anchor=verified_primary_anchor,
+        )
+        if result is None:
+            raise PermissionError("additive launch has no interrupted handoff")
+        return result
     return _rotate_product_native_launch(
         selection, receipt, verified_primary_anchor=verified_primary_anchor, writer_lifetime=writer_lifetime,
     )
@@ -303,16 +584,11 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
     with _protected_profile(profile) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
             raise PermissionError("rotation CONTROL identity changed")
-        verify_anchor = None
-        if interrupted and selection.additive:
-            from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
-            from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
-
-            enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
-            verify_anchor = held.enter_context(hold_additive_writer_anchor(selection, receipt, enrollment))
         stopped = held.enter_context(ExitStack())
         with _rename_ticket(control, ticket) as (handle, old_id):
-            raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
+            if selection.additive:
+                _absent(control, profile / _ADDITIVE_STAGE)
+            raw = _handle_bytes(control, handle)
             record, previous = _ticket_predecessor(raw, receipt)
             advanced = previous != receipt
             old = record["launch_id"]
@@ -322,6 +598,8 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
             try:
                 consumed, consumed_id = _read(control, consumed_path, held)
             except FileNotFoundError:
+                if record["kind"] == native._RECOVERY_KIND:
+                    raise PermissionError("additive recovery intent requires exact handoff")
                 if interrupted or advanced or time() < record["expires_at_unix"]:
                     raise PermissionError("old unconsumed launch remains current")
                 _absent(control, closed_path)
@@ -340,24 +618,12 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                     )
             site = stopped.enter_context(_stopped_data(receipt, **({"verified_primary_anchor": verified_primary_anchor} if verified_primary_anchor is not None else {})))
             if interrupted:
-                from netconsole.backend.v2_product_abrupt_writer_recovery import (
-                    verify_abrupt_writer, verify_interrupted_tasks,
-                )
-                from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
-                from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
+                from netconsole.backend.v2_product_abrupt_writer_recovery import verify_abrupt_writer
 
                 verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
                                      consumed_id=consumed_id, forbidden=forbidden)
-                current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=True)
-                if forbidden & current_ids:
-                    raise PermissionError("interrupted launch receipt aliases prior launch")
-                forbidden.update(current_ids)
-                verify_site_static_ancestor(
-                    selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
-                )
-                _verify_pending_config_proofs(control, receipt, held)
-                verify_interrupted_tasks(site, prior_launch_id=old, receipt=receipt)
-            if advanced or interrupted:
+                _validate_interrupted_site(selection, receipt, control, held, site, previous, old, forbidden)
+            elif advanced:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
                 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 
@@ -369,23 +635,15 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                 _spent_grants(selection, receipt, control, held, site, old)
             archive = profile / f"product-native-launch-{old}-retired.json"
             _absent(control, archive)
-            fresh = token_hex(16)
-            if not _hex(fresh, 32) or fresh in ("0"*32, old):
-                raise PermissionError("fresh launch identity unconfirmed")
+            fresh_record = _fresh_record(receipt, record)
+            fresh = fresh_record["launch_id"]
             for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof"):
                 _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
-            if verify_anchor is not None:
-                verify_anchor()
             _move_ticket(handle, archive)
         moved, ident = _read(control, archive, held)
         if moved != raw or ident != old_id:
             raise PermissionError("retired native launch readback unconfirmed")
         _absent(control, ticket)
-        issued = int(time())
-        fresh_record = dict(
-            record, launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued+900,
-            ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256,
-        )
         replacement = native._canonical(fresh_record)
         with ExitStack() as writer:
             handle, new_id = _create_file(control, ticket, writer, forbidden)
@@ -404,6 +662,7 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
         if readback != replacement or new_id != new_readback_id:
             raise PermissionError("new launch ticket identity changed")
         return fresh, old if interrupted else None
+
 
 def stage_first_additive_runtime_launch(selection, receipt, *, verified_primary_anchor=None):
     """Trusted Product child startup after protected roster selection.
