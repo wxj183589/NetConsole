@@ -29,6 +29,7 @@ from netconsole.services.ac.ac_overview_service import (
     build_ac_overview,
     save_ac_overview_history_snapshot,
 )
+from netconsole.services.ac.ac_trackside_business_service import build_ac_trackside_business
 from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.handlers.common import legacy_handler
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
@@ -162,7 +163,7 @@ def ac_overview_history_snapshot(context: JobContext) -> dict[str, object]:
 
 
 def ac_trackside_business_refresh(context: JobContext) -> dict[str, object]:
-    result = legacy_tasks._ac_trackside_business_refresh(
+    result = build_ac_trackside_business(
         context.params,
         context.progress_callback,
         context.should_cancel,

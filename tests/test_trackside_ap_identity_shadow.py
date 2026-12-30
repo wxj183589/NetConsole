@@ -227,8 +227,8 @@ def test_trackside_refresh_terminal_payload_omits_business_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        ac_jobs.legacy_tasks,
-        "_ac_trackside_business_refresh",
+        ac_jobs,
+        "build_ac_trackside_business",
         lambda *_args: {
             "rows": [{"ap_name": f"AP-{index}"} for index in range(3000)],
             "identity_shadow": {
@@ -252,6 +252,25 @@ def test_trackside_refresh_terminal_payload_omits_business_rows(
     assert result.result["identity_shadow"]["items"] == []
     assert result.result["identity_shadow"]["items_omitted"] == 3000
     assert len(json.dumps(result.to_event(), ensure_ascii=False).encode("utf-8")) < 64 * 1024
+
+
+def test_trackside_refresh_job_does_not_delegate_to_legacy_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_legacy(*_args, **_kwargs):
+        raise AssertionError("轨旁 AP 业务刷新不应再调用 legacy_tasks")
+
+    monkeypatch.setattr(ac_jobs.legacy_tasks, "_ac_trackside_business_refresh", fail_legacy)
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_ac_trackside_business",
+        lambda *_args: {"rows": [], "identity_shadow": {"available": True, "items": []}},
+    )
+
+    result = run_job(
+        BackgroundJob(job_id="trackside-native", task_type="ac_trackside_business_refresh")
+    )
+
+    assert result.ok is True
+    assert result.result["row_count"] == 0
 
 
 def test_trackside_shadow_static_boundaries_remain_pure() -> None:
