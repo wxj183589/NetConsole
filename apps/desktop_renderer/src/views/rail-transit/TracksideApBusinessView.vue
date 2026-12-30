@@ -1033,6 +1033,12 @@ async function runNativeWholeGroup() {
         nativeBatchBusy.value = nativeCollectionBusy.value = false
         return
       }
+      if (error instanceof ApiRequestError && error.code === 'AC_OPTICAL_ADDRESS_AMBIGUOUS') {
+        clearNativeGroupPreview()
+        nativeBatchNotice.value = error.message
+        nativeBatchBusy.value = nativeCollectionBusy.value = false
+        return
+      }
       nativeBatchNotice.value = '启动结果未确认；请刷新父任务状态，不要再次提交。'
       nativeBatchBusy.value = nativeCollectionBusy.value = true
     }

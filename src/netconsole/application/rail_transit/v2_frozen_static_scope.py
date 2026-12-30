@@ -7,11 +7,12 @@ evidence is never part of this snapshot.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 
-from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.core.v2_static_snapshot_validation import StaticSnapshotPreflight, preflight_static_snapshot
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
@@ -106,6 +107,14 @@ def _target_payload(target: FrozenStaticOpticalTarget) -> dict[str, object]:
     }
 
 
+def current_snapshot_addresses(snapshot: StaticSnapshotPreflight, *, role: str) -> Iterator[dict[str, object]]:
+    """Select the requested active role without removing historical endpoints from Static."""
+    closed = {row["address_id"] for row in snapshot.records.get("management_address_periods", ())
+              if row["closed_at_ns"] is not None}
+    return (row for row in snapshot.records["management_addresses"]
+            if row["role"] == role and row["address_id"] not in closed)
+
+
 def capture_frozen_static_scope(
     site: IntegerSite | _ReadOnlySite,
     *,
@@ -130,11 +139,10 @@ def capture_frozen_static_scope(
     devices = {row["device_id"]: row for row in preflight.records["devices"]}
 
     addresses_by_device: dict[int, list[FrozenStaticAddress]] = {}
-    for row in preflight.records["management_addresses"]:
-        if row["role"] == address_role:
-            addresses_by_device.setdefault(row["device_id"], []).append(
-                FrozenStaticAddress(_id(row["address_id"]), row["role"], row["address"])
-            )
+    for row in current_snapshot_addresses(preflight, role=address_role):
+        addresses_by_device.setdefault(row["device_id"], []).append(
+            FrozenStaticAddress(_id(row["address_id"]), row["role"], row["address"])
+        )
     for rows in addresses_by_device.values():
         rows.sort(key=lambda item: (item.address_id, item.address))
 
