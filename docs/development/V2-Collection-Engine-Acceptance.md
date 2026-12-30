@@ -1,0 +1,53 @@
+# 统一采集引擎最终验收报告
+
+Gate A 状态为 **PARTIAL**。源码验收基线为 GitHub `nc-v2` `ceba9233feb8185bf49c17c29716c4925f122ec7`，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
+
+## 正式生产 Owner
+
+Electron 正式入口通过 `startSelectedV2Product` 选择 `product`，启动 Catalog Child。一个局点和启动实例打开一个 Catalog 有限调度器。Ground 计划继续调用 Catalog 内既有 Owner，持久计划意图保存启动、认领和停止证据。Task 和 Session 使用原整数身份。各 Owner 以已持久保存的 Raw 和收据核验 Facts，按业务契约更新 Current 或登记 History。[Electron 入口](../../apps/desktop_electron/src/main/entry.ts) · [产品启动](../../apps/desktop_electron/src/main/v2-product-entry.ts) · [Catalog Child](../../src/netconsole/backend/v2_persistent_catalog_child.py) · [Catalog 组装及生命周期](../../src/netconsole/backend/v2_persistent_catalog.py) · [Ground 计划入口](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) · [持久计划意图](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)
+
+| 来源 | 手工和常驻执行点 | 调度、传输与证据 |
+| --- | --- | --- |
+| AC、FIT-AP 资源和接入记录 | 手工 AC 资源单采、批采和 Ground 批次进入同一 AC 资源 Coordinator。资源确认后登记 FIT-AP 的 Static 写入是维护入口 | 单次经公共有限派发，批次按空槽提交。原 SSH 命令输出与收据先于资源 Facts、有效 Current 和地址归属期 History。[路由](../../src/netconsole/backend/v2_persistent_ac_resources.py) · [Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py) · [批次](../../src/netconsole/backend/v2_product_ac_resource_batch.py) |
+| FIT-AP、轨旁 AP 光衰 | 光衰单次、轨旁父子批次和 Ground 目标进入 Optical Coordinator | 单采和子任务共用 Catalog Scheduler、精确 AP/AC 地址及依赖键。子任务以原光衰 Raw 和收据结算，历史按原 AP、管理地址和位置连续性读取。[路由](../../src/netconsole/backend/v2_persistent_fit_ap_optical.py) · [Owner](../../src/netconsole/backend/v2_product_runtime_optical.py) · [批次](../../src/netconsole/backend/v2_product_optical_batch.py) |
+| 交换机端口、端口光衰 | 正式端口面板、轨旁关联的子采集与 Ground 轮次复用 Catalog Switch Collection Service | 同一 Scheduler 调用端口 Owner；验证 SSH 命令事实、光模块历史、原 Task/Session 与 Raw。已准入目标和后续轮次有独立停采边界。[路由](../../src/netconsole/backend/v2_persistent_switch_ports.py) · [Owner](../../src/netconsole/backend/v2_product_runtime_switch_ports.py) · [Ground 轮次](../../src/netconsole/backend/v2_product_switch_cycle.py) |
+| LLDP | 手工邻居采集、轨旁子采集与 Ground 轮次复用同一 Switch Collection Service | 同一 Scheduler 调用 LLDP Owner，经 SSH 持久命令回执及邻居证据，已核验结果可按原局点、设备和端口读回。[路由](../../src/netconsole/backend/v2_persistent_switch_lldp.py) · [Owner](../../src/netconsole/backend/v2_product_runtime_switch_lldp.py) · [共享派发](../../src/netconsole/backend/v2_catalog_switch_collection_service.py) |
+| AC/MR MESH、在线 MR、车载 MR | MR Mesh-Link、AC Mesh-Link、MR 切换历史、Channel Busy、Radio 统计分别按操作选择原生 Owner。其有限请求和已支持在线周期共用 Catalog 调度 | SSH 使用原设备、地址和需要时的 Radio。Mesh-Link 有 Current，切换和 Radio 按原 Task/Session、Raw 与 History 回放。周期组有界，Radio 持久计划冷启与现场车辆仍待验。[有限路由](../../src/netconsole/backend/v2_persistent_mr_mesh_link.py) · [Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py) · [周期](../../src/netconsole/backend/v2_product_mesh_cycle.py) |
+| Quick Ping | 单目标正式路由执行 `run_catalog_collection`，直接批次和 Ground 探测轮次复用 ProductQuickPingBatch | Catalog 有限票约束设备及并发。受管 fping 进程输出按精确原探针、Task/Session、地址及 Raw 回执结算。页面显示本次探测结果。[Catalog 单次入口](../../src/netconsole/backend/v2_persistent_catalog.py) · [批次](../../src/netconsole/backend/v2_product_quick_ping_batch.py) · [进程传输](../../src/netconsole/application/rail_transit/v2_persistent_quick_ping_native.py) |
+| Heartbeat | 产品直接窗口与 Ground 选择使用 Heartbeat Owner，直接多目标窗口与 Ground 多目标复用 ProductHeartbeatBatch | 两种产品路径均由 Catalog Scheduler 管理有限票。持久 fping 槽回执绑定原 Task/Session；失败或未执行槽保留有效 Current 并可核验历史。[单窗口](../../src/netconsole/backend/v2_persistent_heartbeat.py) · [多目标](../../src/netconsole/backend/v2_product_runtime_heartbeat_batch.py) · [进程和原结果](../../src/netconsole/application/rail_transit/v2_persistent_heartbeat_desktop.py) |
+| Syslog / WMESH 上报 | 正式重开监听和 Ground 计划均进入 ProductRuntimeSyslog 与 IntegerSyslogDesktopRuntime。WMESH 事件由这一监听链提供原始消息 | 监听共享局点身份、写入保护、磁盘预留和 Catalog 整体停机。TCP、UDP 有独立的监听及有界接收缓冲，TCP 上限为 32 个客户端；监听持有自己的运行会话，有限 Scheduler 无监听票。原消息、回执、已核验事件、History/回放按原 Run/Session 结算。[Syslog Owner](../../src/netconsole/backend/v2_product_runtime_syslog.py) · [入口运行时](../../src/netconsole/application/rail_transit/v2_integer_syslog_desktop.py) · [接收缓冲及排空](../../src/netconsole/services/ground_unattended/integer_syslog_ingress.py) · [TCP 限额](../../src/netconsole/services/local_network_services/syslog_tcp_transport.py) · [WMESH 事件回放](../../src/netconsole/backend/v2_ap_connection_history.py) |
+| 其他正式设备采集 | 配置快照、设备诊断、保存配置后核证都注册在 Catalog，执行共享有限票 | 这些操作与人工交互终端的产品作用域不同。终端使用自己的会话和相同 SSH 容量。主机、TCP 独立诊断与本地 MESH 文件分析各用专用有界执行；文件分析有自己的历史和停机确认。[配置快照](../../src/netconsole/backend/v2_persistent_config_snapshot.py) · [设备诊断](../../src/netconsole/backend/v2_persistent_device_diagnostic.py) · [保存后核证](../../src/netconsole/backend/v2_persistent_config_save_force.py) · [终端传输](../../src/netconsole/services/terminal_transport_io.py) · [本地文件分析](../../src/netconsole/backend/v2_local_mesh_log.py) |
+
+核实范围内，正式有限采集未发现第二个设备任务 Scheduler。AC、光衰的两个线程池是有界批次提交器，每个子任务仍走 Catalog 票。Ground 和 Mesh 周期线程拥有轮次及停止信号，实际设备派发仍进对应 Owner 的既有准入。`CollectionEngine.execute` 在部分采集、离线解析及隔离链路中使用，正式有限执行共享的是 Catalog Scheduler。普通 Backend 的 Ground 路由、隔离 TEST 样本及离线回放按各自入口核对。[公共 Engine](../../src/netconsole/core/v2_collection_engine.py) · [普通 Backend 路由](../../src/netconsole/backend/api/ground_unattended_router.py) · [隔离 Ground 执行](../../src/netconsole/application/rail_transit/v2_ground_wiring.py) · [MR 切换记录采集](../../src/netconsole/services/online_mr/v2_switch_history.py) · [Ground 周期线程](../../src/netconsole/backend/v2_persistent_unattended.py)
+
+## 预算和结算
+
+原生 Product 的一个局点、一个 Catalog 启动实例最多同时执行 2 个有限任务。共 4 张已准入票计入活跃、等待和未确认排空保留项，Raw 总预留为 16 MiB。设备与依赖键互斥；具体操作还可要求独占屏障。有限入口在提交和实际开始时检查资源。等候任务有 5 秒开始期限，已开始的任务等待原 Owner 结算。取消传给原任务/会话及原 transport，关闭未确认时保留对应设备及预留。[Catalog 准入](../../src/netconsole/backend/v2_persistent_collection_admission.py) · [状态和预算计数](../../src/netconsole/core/v2_collection_scheduler.py) · [SSH 精确派发和停采](../../src/netconsole/backend/v2_product_runtime_ssh_drain.py)
+
+SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product 的默认 16 槽共享范围是同一操作员、同一受保护根目录。原生采集与 SSH 终端走同一预算。一个等待 SSH 槽的 Owner 可先占有限执行票，因此 `dispatched_slots` 和连接量可以不同。Catalog 的磁盘/CPU/RSS 资源快照未提供 SSH 连接量。场景化验证可以从 transport 端观察实际连接和释放。[原生 SSH 预算](../../src/netconsole/services/v2_native_ssh_budget.py) · [拨号与关闭](../../src/netconsole/application/rail_transit/v2_fit_ap_host_session.py) · [受管跨进程测试](../../tests/test_v2_product_operator_ssh_budget.py)
+
+## 定向测试和运行证据
+
+| 源码及环境 | 运行结果与验证范围 |
+| --- | --- |
+| `ceba9233feb8185bf49c17c29716c4925f122ec7`，Windows 隔离 fixture | **46 PASS，0 FAIL/SKIP**。公共 Scheduler/Engine、两对跨来源取消、轨旁读链及局点切换。证据 `J001-collection-engine-acceptance/ceba9233f-linear-junit.xml`。[Scheduler](../../tests/test_v2_collection_scheduler.py) · [Engine](../../tests/test_v2_collection_engine.py) · [跨源 AC/MR](../../tests/test_v2_product_ac_mr_ssh_budget.py) · [跨源端口/LLDP](../../tests/test_v2_product_cross_owner_ssh_budget.py) · [局点切换](../../tests/test_v2d_trackside_site_switch.py) |
+| `ceba9233feb8185bf49c17c29716c4925f122ec7`，Product TestClient、隔离 SQLite、回环 TCP/UDP | **18 PASS，0 FAIL/SKIP，107 deselected**。双协议两轮、半启动回收、单源计划精确停采、UDP 接收故障和 TCP accept 故障组合。证据 `J001-collection-engine-acceptance/ceba9233f-listener-junit.xml`。[Syslog 定向回归](../../tests/test_v2_product_runtime_syslog.py) |
+| H 跨来源 `340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6`，Windows 单进程 Product Catalog、隔离 SQLite、socketpair、合成 SSH | **8 PASS，0 FAIL/SKIP**。AC/FIT-AP 与 MR Mesh-Link，端口与 LLDP 各测取消持有者和等待者。每例 2 个已派发任务，模拟 SSH 峰值 1、等待 1、Raw 预留 8 MiB。取消返回 HTTP 202、`DRAIN_PENDING`，耗时 11.645–12.469 ms；持有者获准退出后归还槽位 1.398–2.039 ms；重复取消读回 `DRAINED` 为发起后 76.986–212.217 ms。结束后 socket、活跃票、等待票、保留票及 Raw 预留均为 0，原 Task/Session、History 和应有 Raw 对应。该组未测 OS 级线程、进程泄漏或现场时延。证据 `H-gate-a-cross-source-ssh/mainline-340d70a3-01/verified-result.json`。 |
+| 历史受管证据，保留原 SHA | D176 `f445abeb` 验证监听停采后精确区分已准入与未准入，Ground 扩展有父提交同现的一项失败。D179 `c3e93cc85` 验证读锁延迟和原 Raw 结算，宽回归有一项父提交同现失败。D184 `33a8eca97` 验证认领后连续强退与原任务恢复。H037 `dab871b25` 验证同一操作员固定根跨进程容量及异常释放。各项测试与适用边界保留在接管账本。[历史记录](V2-Takeover-Gaps.md) |
+
+本轮生产改动为 `ceba9233feb8185bf49c17c29716c4925f122ec7` 的 Scheduler 与配套回归。父基线完成 2,000 个不同设备后，有限资源计数归零，但公平性历史仍保留 2,000 个设备键。现使用已有票号处理同优先级、同提交时刻的 FIFO，保留优先级老化逻辑并回收完成设备键。Regression 在固定时钟下检查设备键释放和相同时间的准入次序。生产文件 Ruff PASS，测试文件的 8 个 E702 在父基线已存在。[Scheduler 源码](../../src/netconsole/core/v2_collection_scheduler.py) · [定向回归](../../tests/test_v2_collection_scheduler.py)
+
+## Gate A 逐项裁定
+
+| 验收项 | 结果 | 剩余验证及退出条件 |
+| --- | --- | --- |
+| 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
+| Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。Syslog/WMESH 有受管监听生命周期和独立入站限额。A、F 与 ROG 按监听和有限任务模型确认共同管理验收，验证监听、探测与 SSH 同时满载时的限额、隔离和排空。 |
+| 准入和并发预算统一 | PARTIAL | A、D 核验默认 16 出站槽占满时，待连接任务、异类有限任务和局点切换的行为。定量记录并发、队列及站点作用域，证实按既有并发合同隔离或明确拒绝。 |
+| 连接及资源生命周期统一 | PARTIAL | D、F、H 核验网络中断和真实传输超时后原连接、子进程和线程按期退出或保留显式未确认状态。收到退出证据后，各项资源归零。 |
+| 取消、超时、重试正确 | PARTIAL | 两对来源的等待/在途取消已验证。A、C、D、E、F 核验默认预算下单设备连接超时、断网和批量部分取消。按原 Task/Session 证明零重复派发和收据，其他来源可继续。 |
+| 排空和异常恢复正确 | PARTIAL | F、A 补 Syslog 端口冲突从未接受业务数据时的正向终止或精确失败证据。F189 的受管回环两次冷启动及重试仍为 `DRAIN_PENDING`；原来已验的 D176 行为继续单列。完成此场景及再次启动后，检查原 Task/Session、Raw、History 和零重复派发。 |
+| 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；监听和专用工具边界见上表。A、F 以共存时总资源上限和同一宿主排空证明入站监听受统一管理。 |
+| 跨来源资源释放通过 | PASS（隔离限额场景） | H 的两对正式路由、八项通过及同 SHA 消费者复验覆盖受控 SSH 的已请求取消、关闭和释放。默认容量、多进程运行和现场条件见上列。 |
+
+长期运行结论为 **NOT VERIFIED**。H 负责同一代表性工作负载持续记录打开连接、工作线程和进程、任务队列、释放耗时和 RSS，验证一轮一轮排空后状态不会持续增长。局点切换有隔离读链和生命周期证据，真实 Electron 多来源切换待独立验收。当前无需增加第二套 Scheduler 或让监听永久占用有限任务槽。
