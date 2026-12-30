@@ -50,6 +50,164 @@ admitted = runtime_fixture
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_native_ac_address_change_keeps_fit_ap_and_historical_address(admitted, monkeypatch, role):
+    from netconsole.backend import v2_product_local_source
+    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+    from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, current_ac_mesh_address
+    from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
+
+    owner = admitted.owner
+    old_ip, unchanged_ip, new_ip = "192.0.2.70", "192.0.2.71", "192.0.2.72"
+    other_role = "BACKUP" if role == "PRIMARY" else "PRIMARY"
+
+    def register(site):
+        ac = site.register_device("Controller", kind="ac")
+        ap = site.register_device("Trackside FIT-AP", kind="fit_ap")
+        old_id = site.register_management_address(ac, role, old_ip)
+        other_id = site.register_management_address(ac, other_role, unchanged_ip)
+        site.enroll_fit_ap(ap, ac)
+        return ac, ap, old_id, other_id
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        ac, ap, old_id, other_id = session.mutate(register)
+    monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, 1)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    base = f"/api/v2/integer/catalog/devices/{ac}"
+    field = role.lower() + "_address"
+    cutover = {f"expected_{field}_id": str(old_id), f"expected_{field}": old_ip, f"replacement_{field}": new_ip}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        path = f"{base}/change-{role.lower()}-address"
+        response = client.post(path, params=scope, headers=headers, json=cutover)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        new_id = result["address_id"]
+        assert (result["device_id"], result["old_address_id"], result[field]) == (ac, old_id, new_ip)
+        assert new_id != old_id
+        assert client.post(path, params=scope, headers=headers, json=cutover).json() == result
+
+    cold = admitted.admission()
+    with cold.hold_site() as (site, _, _), cold.hold_local_source(site) as local:
+        listing = IntegerCatalog(site)
+        detail = listing.get_device(ac, inventory=True)
+        assert {(item.address_id, item.role, item.address) for item in detail.addresses.items} == {
+            (new_id, role, new_ip), (other_id, other_role, unchanged_ip),
+        }
+        assert listing.get_device(ap, inventory=True).controller_id == ac
+        ap_target = SimpleNamespace(device_id=ap, source_id=local.source_id, generation_id=local.generation_id)
+        expected_primary = new_id if role == "PRIMARY" else other_id
+        assert ProductRuntimeOpticalCoordinator._controller_identity(site, ap_target) == (ac, None, expected_primary)
+        with pytest.raises(LookupError, match="target is not enrolled"):
+            read_fit_ap_resource_current(site, ac_id=ac, address_id=old_id)
+
+    with pytest.raises((LookupError, PermissionError)):
+        cold.allocate_target(ac, old_id, "AC_MESH_LINK")
+    target = cold.allocate_target(ac, new_id, "AC_MESH_LINK")
+    source = SourceDeviceKey(target.source_id, target.generation_id, target.local_device_id)
+    with cold.hold_site() as (site, _, _):
+        assert current_ac_mesh_address(site, IntegerAcMeshTarget(8, source, ac, old_id, role)) is None
+        assert current_ac_mesh_address(site, IntegerAcMeshTarget(8, source, ac, new_id, role)) == new_ip
+
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token="a" * 32, launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        history = client.get(f"{base}/management-address-history", params=scope, headers=headers)
+        assert history.status_code == 200, history.text
+        closed, = history.json()["items"]
+        assert (int(closed["address_id"]), closed["role"], closed["address"]) == (old_id, role, old_ip)
+
+
+def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, monkeypatch):
+    from dataclasses import asdict
+
+    from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import C08_MESH_V9, parse_native_ac_mesh_rows
+    from netconsole.backend import v2_product_local_source
+    from netconsole.repositories.v2_integer_foundation import _AC_MESH_LINK_DDL
+    from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, publish_ac_mesh_observations
+
+    owner = admitted.owner
+    old_ip = "192.0.2.70"
+
+    def register(site):
+        ac = site.register_device("Controller", kind="ac")
+        return ac, site.register_management_address(ac, "BACKUP", old_ip)
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        ac, address = session.mutate(register)
+    with closing(admitted.site._open("history", writable=True)) as db, db:
+        db.execute(_AC_MESH_LINK_DDL)
+    monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, 1)
+    allocated = owner.allocate_target(ac, address, "AC_MESH_LINK")
+    key = SourceDeviceKey(allocated.source_id, allocated.generation_id, allocated.local_device_id)
+    target = IntegerAcMeshTarget(8, key, ac, address, "BACKUP")
+    stamp = 1_800_000_000_000_000_000
+    raw = (
+        b"<AC>display wlan mesh-link ap\n09:22:01\nAP name : AP-01\n"
+        b"Peer Name             Peer Mac        Local Mac        Status   RSSI  Rx/Tx\n"
+        b"MR-02                 0011-2233-4455  6677-8899-aabb  Forwarding -52   123/456\n<AC>\n"
+    )
+    with owner.hold_site() as (site, _, _):
+        task = admit_collection_task(site, operation="AC_MESH_LINK", session_id=None, source_id=key.source_id,
+                                     generation_id=key.generation_id, device_id=ac, address_id=address,
+                                     role=target.role, admitted_at_ns=stamp - 1)
+        transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+        locator = f"ac_mesh_link/session-{task.session_id}/1.raw"
+        raw_path = site.directory / "raw" / locator
+        raw_path.parent.mkdir(parents=True)
+        raw_path.write_bytes(raw)
+        receipt_path = raw_path.with_suffix(".receipt")
+        receipt = json.dumps({"kind": "ac-mesh-link-v9", "schema": 1, "target": asdict(target), "address": old_ip,
+                              "task_id": task.task_id, "session_id": task.session_id, "sequence": 1,
+                              "command": C08_MESH_V9, "received_ns": stamp, "size": len(raw),
+                              "raw_sha256": sha256(raw).hexdigest()}, sort_keys=True, separators=(",", ":")).encode("ascii")
+        receipt_path.write_bytes(receipt)
+        digest = sha256(receipt).hexdigest()
+        rows = tuple((task.session_id, 1, index, ac, address, key.source_id, key.generation_id, stamp, *row, digest)
+                     for index, row in enumerate(parse_native_ac_mesh_rows(raw), 1))
+        assert publish_ac_mesh_observations(site, rows) == len(rows) == 1
+        finish_collection_task(site, task, outcome="OBSERVED", fact_count=len(rows), raw_receipt_sha256=digest,
+                               raw_file_id=raw_path.stat().st_ino.to_bytes(16, "little").hex(),
+                               receipt_file_id=receipt_path.stat().st_ino.to_bytes(16, "little").hex(),
+                               raw_locator=locator, observed_at_ns=stamp)
+
+    monkeypatch.setattr(addresses, "time_ns", lambda: stamp + 1)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        changed = client.post(f"/api/v2/integer/catalog/devices/{ac}/change-backup-address", params=scope,
+                              headers=headers, json={"expected_backup_address_id": str(address),
+                              "expected_backup_address": old_ip, "replacement_backup_address": "192.0.2.72"})
+        assert changed.status_code == 200, changed.text
+
+    cold = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token="a" * 32, launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        path = f"/api/v2/integer/history-index/ac-mesh/{task.task_id}/result"
+        params = scope | {"device_id": str(ac), "address_id": str(address), "role": target.role,
+                          "session_id": str(task.session_id), "receipt_sha256": digest}
+        history = client.get(path, params=params, headers=headers)
+        assert history.status_code == 200, history.text
+        assert history.json()["command"]["observed_address"] == old_ip
+        assert len(history.json()["command"]["observations"]) == 1
+        evidence = client.get(path + "/raw", params=params, headers=headers)
+        assert evidence.status_code == 200, evidence.text
+        assert evidence.content == raw
+        replacement = params | {"address_id": str(changed.json()["address_id"])}
+        assert client.get(path, params=replacement, headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
 def test_native_mr_address_change_preserves_vehicle_and_exact_history(admitted, monkeypatch, role):
     from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -533,13 +691,18 @@ def test_native_catalog_cutover_keeps_stopped_plan_and_reconciles_exact_retry(ad
         assert client.post(path, params=scope, headers=headers, json=cutover).status_code == 409
 
 
-def test_competing_backup_cutovers_commit_one_successor(admitted):
+@pytest.mark.parametrize("kind", ["switch", "ac"])
+def test_competing_backup_cutovers_commit_one_successor(admitted, kind):
     owner = admitted.owner
+    def register(site):
+        device = admitted.device if kind == "switch" else site.register_device("Controller", kind="ac")
+        return device, site.register_management_address(device, "BACKUP", "192.0.2.10")
+
     with owner.metadata_writer().open(runtime=owner) as session:
-        backup = session.mutate(lambda site: site.register_management_address(admitted.device, "BACKUP", "192.0.2.10"))
+        device, backup = session.mutate(register)
     headers = {"x-netconsole-session": "a" * 32}
     scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
-    path = f"/api/v2/integer/catalog/devices/{admitted.device}/change-backup-address"
+    path = f"/api/v2/integer/catalog/devices/{device}/change-backup-address"
     original = {"expected_backup_address_id": str(backup), "expected_backup_address": "192.0.2.10"}
     start = Barrier(2, timeout=10)
     with catalog.open_v2_persistent_catalog(

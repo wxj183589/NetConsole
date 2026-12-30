@@ -11,6 +11,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 # Exact schema must be pre-provisioned; neither reading nor publishing creates it.
 
@@ -36,6 +37,10 @@ class IntegerAcMeshTarget:
 
 
 def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -> str | None:
+    return _registered_ac_mesh_address(site, request, allow_closed_address=False)
+
+
+def _registered_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget, *, allow_closed_address: bool) -> str | None:
     if type(site) is not _ReadOnlySite or not site.active() or request.site_id != site.site_id:
         raise PermissionError("AC Mesh-Link site scope is not active")
     key = request.source
@@ -45,7 +50,8 @@ def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -
                WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=? AND a.role=?
                AND ?=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)
                AND EXISTS(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id
-                          AND b.source_id=? AND b.generation_id=? AND b.local_device_id=?)""",
+                          AND b.source_id=? AND b.generation_id=? AND b.local_device_id=?)"""
+            + ("" if allow_closed_address else active_management_address_filter(db)),
             (request.ac_id, request.address_id, request.role, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
@@ -73,11 +79,14 @@ def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, 
     return row[0]
 
 
-def read_exact_ac_mesh_task(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int):
-    address = current_ac_mesh_address(site, request)
+def read_exact_ac_mesh_task(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int, *,
+                            allow_closed_address: bool = False):
+    state = exact_ac_mesh_task_state(site, request, task_id, session_id)
+    address = _registered_ac_mesh_address(
+        site, request, allow_closed_address=allow_closed_address and state in {"COMPLETED", "RAW_ONLY"},
+    )
     if address is None:
         raise PermissionError("AC Mesh-Link source or management address changed")
-    state = exact_ac_mesh_task_state(site, request, task_id, session_id)
     status = read_collection_task(site, task_id)
     if status is None or (status.session_id, status.operation, status.state) != (session_id, "AC_MESH_LINK", state):
         raise PermissionError("AC Mesh-Link exact task readback changed")

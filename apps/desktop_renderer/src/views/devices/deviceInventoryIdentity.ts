@@ -2,6 +2,10 @@ import type { IntegerCatalogOrganization, IntegerWireId } from '../../api/v2Inte
 
 export interface OrganizationTreeItem { id: string; label: string; children: OrganizationTreeItem[] }
 
+export function supportsManagementAddressChange(kind: string): boolean {
+  return kind === 'switch' || kind === 'mr' || kind === 'ac'
+}
+
 export function identity(value: IntegerWireId | null): string {
   if (value === null) return ''
   if (typeof value === 'number' && (!Number.isSafeInteger(value) || value <= 0)) throw new Error('设备身份数据无效')

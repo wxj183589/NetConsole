@@ -133,6 +133,11 @@ function select(row: ClosedManagementAddress) {
             :key="operation" :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
             :address-id="selected.address_id" :address-role="selected.role" :operation="operation" />
         </template>
+        <template v-else-if="deviceKind === 'ac'">
+          <V2CollectionHistoryPanel v-for="operation in (['AC_FIT_AP_RESOURCES', 'AC_MESH_LINK'] as const)"
+            :key="operation" :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
+            :address-id="selected.address_id" :address-role="selected.role" :operation="operation" />
+        </template>
         <el-button link type="primary" :aria-expanded="showDiagnosticHistory"
           @click="showDiagnosticHistory = !showDiagnosticHistory">
           {{ showDiagnosticHistory ? '收起诊断与软件版本历史' : '查看诊断与软件版本历史' }}

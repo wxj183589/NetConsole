@@ -23,7 +23,7 @@ import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInv
 import { activeManagementAddress, canonicalManagementAddress, useDeviceInventoryWrite, type ManagementAddressRole } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
 import { apiErrorDetail } from '../../api/client'
-import { identity } from './deviceInventoryIdentity'
+import { identity, supportsManagementAddressChange } from './deviceInventoryIdentity'
 import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
 import { renameIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
@@ -750,7 +750,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
-                <SwitchManagementAddressHistory v-if="enrolledHistoryRead && ['switch', 'mr'].includes(detail.device.kind) && currentDetailScope() && !detailError"
+                <SwitchManagementAddressHistory v-if="enrolledHistoryRead && supportsManagementAddressChange(detail.device.kind) && currentDetailScope() && !detailError"
                   :key="[selected, selectedPrimary?.address_id, selectedBackup?.address_id].join(':')" :site-id="expectedSiteId"
                   :launch-id="expectedLaunchId" :device-id="selected" :device-kind="detail.device.kind" />
               </section>
