@@ -110,9 +110,9 @@ const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.v
 const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
   && multiTargets.value.length < 16 && !multiTargets.value.some(t=>t.deviceId===deviceId.value&&t.addressId===addressId.value))
 function addMultiTarget(){
-  const d=selectedDevice.value,a=selectedAddress.value
-  if(!canAddMulti.value||!d||!a||(a.role!=='PRIMARY'&&a.role!=='BACKUP'))return
-  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind,
+  const d=selectedDevice.value,a=selectedAddress.value,role=replayRole.value
+  if(!canAddMulti.value||!d||!a||!role)return
+  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role,deviceKind:d.kind,
     ...(locationAt.value && {placement:d})}]
 }
 function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
@@ -256,6 +256,7 @@ let removeListener: (() => void) | undefined
 let visible = false
 let prefilling = false
 const approvedPrefilled = ref(false)
+const approvedReplay = shallowRef<HistorySelection>()
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
 const canUseClosedAddresses = computed(() => enrolledHistory.value && !unassociatedMode.value
   && kind.value === 'SYSLOG' && selectedDevice.value?.kind === 'mr')
@@ -263,6 +264,12 @@ const selectableAddresses = computed(() => [
   ...addresses.value, ...(canUseClosedAddresses.value ? closedAddresses.value ?? [] : []),
 ])
 const selectedAddress = computed(() => selectableAddresses.value.find(item => String(item.address_id) === addressId.value))
+const replayRole = computed(() => {
+  const approved = approvedReplay.value
+  if (approved && approved.deviceId === deviceId.value && approved.addressId === addressId.value && approved.kind === kind.value) return approved.role
+  const role = selectedAddress.value?.role
+  return role === 'PRIMARY' || role === 'BACKUP' ? role : undefined
+})
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 const probeChart = computed(() => {
@@ -295,8 +302,8 @@ function clearObservationFocus() {
 }
 const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
 const selection = computed<HistorySelection | SyslogReplaySelection | undefined>(() => {
-  const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
-  if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
+  const current = scope.value, role = replayRole.value, [start, end] = range.value || []
+  if (!current || !deviceId.value || !selectedAddress.value || !role
     || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
     || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
   if (locationAt.value && (!location.value || !historyPlacementContains(selectedDevice.value, start, end))) return undefined
@@ -313,19 +320,19 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
     }
     return {...base,kind:'SYSLOG',...identity}
   }
-  return { ...base, kind: kind.value, role: address.role, ...(collectionId.value ? { collectionId: collectionId.value } : {}) }
+  return { ...base, kind: kind.value, role, ...(collectionId.value ? { collectionId: collectionId.value } : {}) }
 })
 const combinedTarget = computed(() => {
-  const requested = selection.value, address = selectedAddress.value
-  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || syslogFilterActive.value || syslogIdentityFilterActive.value || (requested.kind !== 'SYSLOG' && requested.collectionId)) return undefined
+  const requested = selection.value, role = replayRole.value
+  if (!requested || !role || syslogFilterActive.value || syslogIdentityFilterActive.value || (requested.kind !== 'SYSLOG' && requested.collectionId)) return undefined
   const {kind: _kind, ...target} = requested
-  return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
+  return {...target, role}
 })
 function openCombined() { if (!combinedTarget.value || !pagedSyslog.value) return; clearHistory(); combined.value = true }
 const singleReplayTargets=computed(()=>{
-  const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value
-  if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value||syslogFilterActive.value||syslogIdentityFilterActive.value)return []
-  const target={...requested,name:device.name,address:address.address,role:address.role as 'PRIMARY'|'BACKUP'}
+  const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value,role=replayRole.value
+  if(!enrolledHistory.value||!requested||!device||!address||!role||unassociatedMode.value||syslogFilterActive.value||syslogIdentityFilterActive.value)return []
+  const target={...requested,name:device.name,address:address.address,role}
   return [target]
 })
 function openSingleReplay(){clearHistory();if(singleReplayTargets.value.length)singleReplayOpen.value=true}
@@ -392,6 +399,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value='';locationTime.value=null
   priorQueriedRange.value = undefined
+  approvedReplay.value = undefined
   clearClosedAddresses()
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; syslogProtocol.value='';syslogKeyword.value='';syslogRunId.value='';syslogSessionId.value=''; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
@@ -432,12 +440,13 @@ async function prefillApproved(binding: Scope, controller: AbortController): Pro
       || (detail.addresses.has_more ? detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) : detail.addresses.next_cursor !== null)
       || catalogRequest !== controller || !current(binding, controller)) return false
     const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
-    if (!valid.some(item => integerQuickPingIdText(item.address_id) === approved.addressId && item.role === approved.role)) return false
+    if (valid.filter(item => integerQuickPingIdText(item.address_id) === approved.addressId).length !== 1) return false
     prefilling = true
     try {
       devices.value = targets.items; deviceId.value = approved.deviceId
       addresses.value = valid; addressNext.value = detail.addresses.next_cursor; addressId.value = approved.addressId
       kind.value = approved.kind; range.value = [new Date(approved.from), new Date(approved.before)]
+      approvedReplay.value = approved
       approvedPrefilled.value = true
     } finally { prefilling = false }
     return true
@@ -1074,7 +1083,10 @@ function toggleUnassociatedMode() {
   if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
   clearHistory(); unassociatedMode.value = !unassociatedMode.value
 }
-watch([kind, deviceId, addressId], () => { collectionId.value = '' }, { flush: 'sync' })
+watch([kind, deviceId, addressId], () => {
+  collectionId.value = ''
+  if (!prefilling) approvedReplay.value = undefined
+}, { flush: 'sync' })
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(canUseClosedAddresses, value => { if (!value) clearClosedAddresses() }, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
@@ -1208,6 +1220,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </p>
     <p v-else-if="locationChoices && !unassociatedMode" class="playback-boundary">工程位置筛选依据当前登记关系。车站筛选组织树内设备，区间筛选明确登记的 FIT-AP。{{ location ? '当前选择：' + location.label + '。' : '' }}选择归属时点可按已记录的设备历史归属筛选。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
+    <p v-if="replayRole && selectedAddress && replayRole !== selectedAddress.role" class="playback-boundary" role="status">
+      已批准的历史角色为{{ addressLabel(replayRole) }}，当前目录角色为{{ addressLabel(selectedAddress.role) }}。
+    </p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p class="playback-boundary" role="status" data-testid="native-history-page-loading">{{ loading && pageRetry ? t('ground.history.page_loading', '正在读取第 {page} 页…').replace('{page}', String(pageRetry.index + 1)) : '' }}</p>
