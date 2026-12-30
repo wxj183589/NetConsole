@@ -935,6 +935,11 @@ def _parse_and_write(
         )
         if any(value for key, value in facts.items() if key != "vendor"):
             emit_writing_progress()
+            facts = _merge_missing_facts(
+                repository,
+                str(device.device_uuid or ""),
+                facts,
+            )
             repository.upsert_device_fact({"device_uuid": device.device_uuid, **facts, **metadata})
             device_repository = DeviceRepository(repository.database)
             if facts.get("sysname"):
@@ -1138,6 +1143,38 @@ def _prompt_sysname(outputs: dict[str, str]) -> str | None:
             if zte_prompt:
                 return zte_prompt.group(1)
     return None
+
+
+_STABLE_FACT_FIELDS = (
+    "sysname",
+    "model",
+    "serial_number",
+    "mac_address",
+    "software_version",
+    "bootrom_version",
+    "vendor",
+    "uptime",
+)
+
+
+def _merge_missing_facts(
+    repository: DeviceFactRepository,
+    device_uuid: str,
+    facts: dict[str, object | None],
+) -> dict[str, object | None]:
+    """Keep previously verified fact fields when a partial response omits them."""
+
+    previous = repository.get_device_fact(device_uuid)
+    if not previous:
+        return facts
+    merged = dict(facts)
+    for field in _STABLE_FACT_FIELDS:
+        if merged.get(field) not in (None, ""):
+            continue
+        previous_value = previous.get(field)
+        if previous_value not in (None, ""):
+            merged[field] = previous_value
+    return merged
 
 
 def _parse_zte_and_write(
