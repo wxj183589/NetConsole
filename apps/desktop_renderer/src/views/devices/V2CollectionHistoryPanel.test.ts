@@ -854,6 +854,106 @@ it.each(['FIT_AP_OPTICAL', 'AC_FIT_AP_RESOURCES'] as const)('keeps the most rece
   } finally { wrapper.unmount() }
 })
 
+const persistedAcProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'BACKUP', persistedAcResources: true, autoLoad: true }
+const persistedAcRow = {
+  session_id: '13', task_id: '12', operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED',
+  source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId, role: 'BACKUP',
+  completed_at_ns: '200', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64),
+}
+const persistedAcPage = { site_id: props.siteId, launch_id: props.launchId, next_cursor: null, unknown_time_count: 0 }
+
+it('continues exact AC history through an empty display page and replays and saves indexed Raw', async () => {
+  persistedTaskHistoryMock.mockResolvedValueOnce({ ...persistedAcPage, next_cursor: '15', items: [
+    { ...persistedAcRow, session_id: '15', task_id: '14', state: 'RUNNING', outcome: null, completed_at_ns: null, raw_receipt_sha256: null },
+  ] }).mockResolvedValueOnce({ ...persistedAcPage, items: [persistedAcRow,
+    { ...persistedAcRow, session_id: '11', task_id: '10', state: 'FAILED', outcome: 'FAILED', fact_count: null, raw_receipt_sha256: null },
+    { ...persistedAcRow, session_id: '10', task_id: '9', state: 'DRAIN_UNCONFIRMED', outcome: 'DRAIN_UNCONFIRMED', fact_count: null, raw_receipt_sha256: null },
+  ] })
+  mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('historical AC Raw'))
+  mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+  const wrapper = mount(Panel, { props: persistedAcProps })
+  try {
+    await flushPromises()
+    const scope = { siteId: props.siteId, launchId: props.launchId }
+    const request = { operation: 'AC_FIT_AP_RESOURCES', target: { deviceId: props.deviceId, addressId: props.addressId, role: 'BACKUP' } }
+    expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(scope, expect.objectContaining({ ...request, cursor: null }))
+    expect(wrapper.get('[role="status"]').text()).toContain('继续下一页')
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+    await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
+    await flushPromises()
+    expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(scope, expect.objectContaining({ ...request, cursor: '15' }))
+    const headers = wrapper.findAll('thead th').map(cell => cell.text())
+    const addressColumn = headers.indexOf('采集时地址 ID / 角色')
+    expect(addressColumn).toBeGreaterThanOrEqual(0)
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(3)
+    for (const row of rows) {
+      const cells = row.findAll('td')
+      expect(cells).toHaveLength(headers.length)
+      expect(cells[addressColumn]?.text()).toBe(props.addressId + ' · 备用')
+    }
+    const [observed, failed, unconfirmed] = rows
+    expect(failed!.text()).toContain('FAILED')
+    expect(unconfirmed!.text()).toContain('DRAIN_UNCONFIRMED')
+    for (const row of [failed!, unconfirmed!]) {
+      expect(row.get('button').attributes('disabled')).toBeDefined()
+      expect(row.findAll('button')).toHaveLength(1)
+    }
+    await observed!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getV2PersistedTaskRawEvidence).toHaveBeenCalledExactlyOnceWith(scope, '12', '13', 'a'.repeat(64), expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('historical AC Raw')
+    await observed!.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/12/raw',
+      query: { site_id: props.siteId, requested_launch_id: props.launchId, session_id: '13', receipt_sha256: 'a'.repeat(64) },
+      suggestedName: 'netconsole-v2-task-12.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    expect(mocks.getV2CollectionTaskStatus).not.toHaveBeenCalled()
+    expect(mocks.getV2CollectionHistory).not.toHaveBeenCalled()
+    expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('rejects a persisted AC row with a mismatched role and withholds actions for a malformed receipt', async () => {
+  persistedTaskHistoryMock.mockResolvedValueOnce({ ...persistedAcPage, items: [{ ...persistedAcRow, role: 'PRIMARY' }] })
+    .mockResolvedValueOnce({ ...persistedAcPage, items: [{ ...persistedAcRow, raw_receipt_sha256: 'invalid' }] })
+  const wrapper = mount(Panel, { props: persistedAcProps })
+  try {
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('所选管理地址不一致')
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    const row = wrapper.get('tbody tr')
+    expect(row.get('button').attributes('disabled')).toBeDefined()
+    expect(row.findAll('button')).toHaveLength(1)
+    expect(mocks.getV2PersistedTaskRawEvidence).not.toHaveBeenCalled()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('discards an old persisted AC history page when the selected role changes', async () => {
+  let resolveOldPage!: (page: unknown) => void
+  persistedTaskHistoryMock.mockImplementationOnce(() => new Promise(resolve => { resolveOldPage = resolve }))
+    .mockResolvedValueOnce({ ...persistedAcPage, items: [{ ...persistedAcRow, role: 'PRIMARY', task_id: '22', session_id: '23' }] })
+  const wrapper = mount(Panel, { props: persistedAcProps })
+  try {
+    await wrapper.setProps({ addressRole: 'PRIMARY' })
+    await wrapper.get('button').trigger('click')
+    resolveOldPage({ ...persistedAcPage, items: [persistedAcRow] })
+    await flushPromises()
+    expect(persistedTaskHistoryMock.mock.calls[0]?.[1].signal.aborted).toBe(true)
+    const headers = wrapper.findAll('thead th').map(cell => cell.text())
+    const cells = wrapper.get('tbody tr').findAll('td')
+    expect(cells).toHaveLength(headers.length)
+    expect(cells[headers.indexOf('Task')]?.text()).toBe('22')
+    expect(cells[headers.indexOf('采集时地址 ID / 角色')]?.text()).toBe(props.addressId + ' · 主用')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
 it('saves native AC FIT-AP resource Raw through exact task, session, and receipt binding', async () => {
   const resourceProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'BACKUP' as const }
   const page = rawReplayPage('AC_FIT_AP_RESOURCES', props.addressId, 'BACKUP')

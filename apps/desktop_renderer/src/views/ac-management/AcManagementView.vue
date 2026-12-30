@@ -45,7 +45,7 @@ import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../..
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
-import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
+import { identity, scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 import NativeApConnectionEvidence from '../rail-transit/NativeApConnectionEvidence.vue'
 import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 import { acResourceBatchEvidenceLabel } from '../../i18n/acResourceBatchEvidence'
@@ -55,7 +55,7 @@ import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
-import { integerQuickPingIdText, validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import { getIntegerRuntimeReady, integerQuickPingIdText, validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDevice, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import { useAcManagementStore } from '../../stores/acManagement'
@@ -213,6 +213,29 @@ const nativeScope = computed(() => {
 const nativeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRevision.value}` : '')
 const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
 const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
+const nativeAcHistoryMode = ref<'persisted' | 'finite' | 'unavailable'>()
+watch(nativeKey, async (key, _previous, onCleanup) => {
+  nativeAcHistoryMode.value = undefined
+  const binding = nativeScope.value
+  if (!key || !binding) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  const stillCurrent = () => !request.signal.aborted && key === nativeKey.value
+  try {
+    const ready = await getIntegerRuntimeReady(request.signal)
+    if (!stillCurrent()) return
+    if (ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1 || ready.status !== 'ready'
+      || ready.profile !== 'persistent-readonly' || identity(ready.site_id) !== binding.siteId
+      || ready.launch_id !== binding.launchId) {
+      nativeAcHistoryMode.value = 'unavailable'
+      return
+    }
+    nativeAcHistoryMode.value = ready.enrolled_history_read === true ? 'persisted' : 'finite'
+  } catch {
+    if (stillCurrent()) nativeAcHistoryMode.value = 'unavailable'
+  }
+}, { immediate: true, flush: 'sync' })
+const nativeAcHistoryReady = computed(() => nativeAcHistoryMode.value === 'persisted' || nativeAcHistoryMode.value === 'finite')
 const nativeControllers = ref<InventoryPage>()
 const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
@@ -2330,11 +2353,13 @@ function formatBytes(value: number): string {
           :item="nativeAcBatchEvidenceTarget" :state-label="nativeAcBatchStateLabel(nativeAcBatchEvidenceTarget.state)"
           @close="nativeAcBatchEvidenceSelection = undefined" />
         <V2CollectionHistoryPanel
-          v-if="nativeAcBatchHistoryTarget && nativeHistorySiteId"
+          v-if="nativeAcBatchHistoryTarget && nativeHistorySiteId && nativeAcHistoryReady"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
           :device-id="nativeAcBatchHistoryTarget.ac_id" :address-id="nativeAcBatchHistoryTarget.address_id"
           :address-role="nativeAcBatchHistoryTarget.role" :key="`ac-batch-history-${nativeAcBatchHistoryTarget.ac_id}-${nativeAcBatchHistoryTarget.address_id}-${nativeAcBatchHistoryRevision}`"
+          :persisted-ac-resources="nativeAcHistoryMode === 'persisted'"
           :auto-load="nativeAcBatchHistoryRevision > 0" />
+        <p v-if="nativeAcBatchHistoryTarget && nativeAcHistoryMode === 'unavailable'" role="alert">当前局点的 AC 资源历史读取能力无法核实。</p>
       </section>
       <el-alert v-if="!nativeScope" title="当前局点尚未就绪" type="warning" :closable="false" />
       <el-alert v-else-if="nativeAcError" :title="nativeAcError" type="error" :closable="false" />
@@ -2366,11 +2391,13 @@ function formatBytes(value: number): string {
             <p v-if="nativeControllerDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
             <el-alert v-if="nativeAcResourceCollectionError" :title="nativeAcResourceCollectionError" type="warning" :closable="false" />
             <V2CollectionHistoryPanel
-              v-if="nativeHistorySiteId && nativeAcResourceAddress"
+              v-if="nativeHistorySiteId && nativeAcResourceAddress && nativeAcHistoryReady"
               :key="`ac-resource-${nativeAcResourceAddressId}-${nativeAcResourceHistoryRevision}`"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
               :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id"
+              :address-role="nativeAcResourceAddress.role" :persisted-ac-resources="nativeAcHistoryMode === 'persisted'"
               :auto-load="nativeAcResourceHistoryRevision > 0" />
+            <p v-if="nativeAcResourceAddress && nativeAcHistoryMode === 'unavailable'" role="alert">当前局点的 AC 资源历史读取能力无法核实。</p>
             <V2CollectionHistoryPanel
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_MESH_LINK"

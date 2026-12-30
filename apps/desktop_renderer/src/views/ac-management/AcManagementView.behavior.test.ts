@@ -33,6 +33,8 @@ const mocks = vi.hoisted(() => ({
   getNativeUnauthenticated:vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
+  getIntegerRuntimeReady: vi.fn(),
+  readPersistedTaskHistory: vi.fn(),
   getCollectionHistory: vi.fn(),
   getCollectionTaskStatus: vi.fn(),
   readPersistedCollectionTaskStatus: vi.fn(),
@@ -68,7 +70,12 @@ vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
   ...await importOriginal<typeof import('../../platform/v2NativeCollection')>(),
   requestV2NativeCollection: mocks.requestNativeCollection,
 }))
-vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
+  getIntegerRuntimeReady: mocks.getIntegerRuntimeReady, listIntegerCatalogOrganizations: mocks.listNativeOrgs,
+}))
+vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>(), readPersistedTaskHistory: mocks.readPersistedTaskHistory,
+}))
 vi.mock('../../api/v2FitApOptical', () => ({
   getFitApOpticalPage: mocks.getNativeOptical, getLocalOpticalHistory: mocks.getLocalOpticalHistory,
 }))
@@ -456,6 +463,16 @@ function mountView(selectedOptical = optical(), activeAction = '', component: Co
     },
   })
 }
+
+function readyForAcHistory(scope: NonNullable<typeof mocks.nativeBinding>, enrolled = false) {
+  return { model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
+    site_id: scope.siteId, launch_id: scope.launchId, enrolled_history_read: enrolled }
+}
+
+beforeEach(() => {
+  mocks.getIntegerRuntimeReady.mockReset().mockImplementation(async () => readyForAcHistory(mocks.nativeBinding!))
+  mocks.readPersistedTaskHistory.mockReset().mockResolvedValue({ items: [], next_cursor: null, unknown_time_count: 0 })
+})
 
 describe('AC Management optical detail behavior', () => {
   it('binds FIT-AP detail to collected WLAN, MESH, and task evidence', () => {
@@ -1239,13 +1256,16 @@ it('submits multiple AC resource targets once and stops the owned batch through 
   }
 })
 
-it('automatically reads Current and formal History for successful AC batch targets', async () => {
+it.each(['finite', 'persisted'] as const)('reads Current and %s History in AC batch and controller detail', async history => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
-  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
-  const ac2 = { device_id: '9007199254740995', name: 'AC-2', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.2', backup_address: null }
+  const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: '192.0.2.9' }
+  const ac2 = { ...ac1, device_id: '9007199254740995', name: 'AC-2', primary_address: '192.0.2.2' }
   const detail = (ac: typeof ac1, addressId: string) => ({ ...wired, device: ac,
-    addresses: { items: [{ address_id: addressId, role: 'PRIMARY' as const, address: ac.primary_address }], has_more: false, next_cursor: null },
+    addresses: { items: [
+      { address_id: addressId, role: 'PRIMARY' as const, address: ac.primary_address },
+      { address_id: '99', role: 'BACKUP' as const, address: ac.backup_address },
+    ], has_more: false, next_cursor: null },
     ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null },
     fit_ap_summary: { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } })
   const idle = { ...wired, batch_id: null, status: 'idle' as const, items: [] }
@@ -1261,6 +1281,10 @@ it('automatically reads Current and formal History for successful AC batch targe
   mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string) => id === ac1.device_id ? detail(ac1, '11') : detail(ac2, '12'))
   mocks.getAcResourceBatch.mockReset().mockResolvedValueOnce(idle).mockResolvedValueOnce(terminal)
   mocks.startAcResourceBatch.mockReset().mockResolvedValue({ status: 'accepted', batchId: 'b'.repeat(32) })
+  const persisted = history === 'persisted'
+  let resolveReady!: (ready: ReturnType<typeof readyForAcHistory>) => void
+  if (persisted) mocks.getIntegerRuntimeReady.mockImplementationOnce(() => new Promise(resolve => { resolveReady = resolve }))
+  mocks.getCollectionHistory.mockClear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '批量局点' })
   const wrapper = mountView()
@@ -1275,13 +1299,43 @@ it('automatically reads Current and formal History for successful AC batch targe
     await wrapper.get('[data-testid="native-ac-resource-batch-start"]').trigger('click')
     await flushPromises()
     expect(mocks.getNativeAcResourceCurrent.mock.calls.length).toBeGreaterThan(before)
-    const history = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
+    if (persisted) {
+      expect(mocks.getCollectionHistory).not.toHaveBeenCalled()
+      expect(mocks.readPersistedTaskHistory).not.toHaveBeenCalled()
+      resolveReady(readyForAcHistory(scope, true))
+      await flushPromises()
+      expect(mocks.readPersistedTaskHistory).toHaveBeenCalledWith(scope, expect.objectContaining({
+        operation: 'AC_FIT_AP_RESOURCES', target: { deviceId: ac1.device_id, addressId: '11', role: 'PRIMARY' }, cursor: null,
+      }))
+    } else {
+      expect(mocks.getCollectionHistory).toHaveBeenCalledWith({
+        ...scope, operation: 'AC_FIT_AP_RESOURCES', deviceId: ac1.device_id, addressId: '11', role: 'PRIMARY',
+      }, expect.objectContaining({ limit: 20 }))
+    }
+    const batchPanel = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
       String(panel.props('deviceId')) === ac1.device_id && panel.props('operation') === 'AC_FIT_AP_RESOURCES',
     )
-    expect(history?.props()).toMatchObject({ deviceId: ac1.device_id, addressId: '11', autoLoad: true })
-    expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
-      siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES', deviceId: ac1.device_id, addressId: '11',
-    }), expect.objectContaining({ limit: 20 }))
+    expect(batchPanel?.props()).toMatchObject({ deviceId: ac1.device_id, addressId: '11', autoLoad: true, persistedAcResources: persisted })
+    await wrapper.findAll('button').find(button => button.text() === 'AC 详情')!.trigger('click')
+    await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('99')
+    await flushPromises()
+    const detailPanel = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
+      panel.props('operation') === 'AC_FIT_AP_RESOURCES' && panel.props('addressId') === '99',
+    )
+    expect(detailPanel?.props()).toMatchObject({ deviceId: ac1.device_id, addressRole: 'BACKUP', persistedAcResources: persisted })
+    await detailPanel!.get('button').trigger('click')
+    await flushPromises()
+    if (persisted) {
+      expect(mocks.readPersistedTaskHistory).toHaveBeenLastCalledWith(scope, expect.objectContaining({
+        operation: 'AC_FIT_AP_RESOURCES', target: { deviceId: ac1.device_id, addressId: '99', role: 'BACKUP' }, cursor: null,
+      }))
+      expect(mocks.getCollectionHistory).not.toHaveBeenCalled()
+    } else {
+      expect(mocks.getCollectionHistory).toHaveBeenLastCalledWith({
+        ...scope, operation: 'AC_FIT_AP_RESOURCES', deviceId: ac1.device_id, addressId: '99', role: 'BACKUP',
+      }, expect.objectContaining({ limit: 20 }))
+      expect(mocks.readPersistedTaskHistory).not.toHaveBeenCalled()
+    }
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')
