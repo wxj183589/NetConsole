@@ -260,7 +260,8 @@ async function loadPersistedHistory(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVE
         || String(row.address_id) !== String(target.addressId) || row.role !== target.role)) {
         throw new Error('AC/FIT-AP 资源历史与所选管理地址不一致。')
       }
-      rows = rows.filter(row => row.state === acResourceTerminalState(row.outcome) && row.completed_at_ns !== null)
+      rows = rows.filter(row => row.completed_at_ns !== null && (row.state === acResourceRawState(row.outcome)
+        || (row.state === 'DRAIN_UNCONFIRMED' && row.outcome === 'DRAIN_UNCONFIRMED')))
     }
     if (exactTask?.receipt && rows.some(row => row.raw_receipt_sha256 !== exactTask.receipt)) {
       throw new Error('原批次任务的 Raw 收据未核对，无法回放。')
@@ -576,7 +577,7 @@ function nativeOpticalRawBinding(item: HistoryItem) {
   return { key: { siteId: key.siteId, launchId: key.launchId }, taskId, sessionId, expectedState, receipt }
 }
 
-function acResourceTerminalState(outcome: string | null) {
+function acResourceRawState(outcome: string | null) {
   if (outcome === 'OBSERVED') return 'COMPLETED'
   if (outcome === 'RAW_ONLY' || outcome === 'FAILED' || outcome === 'CANCELLED') return outcome
 }
@@ -588,7 +589,7 @@ function nativeAcResourceRawBinding(item: HistoryItem) {
     || (item.role !== 'PRIMARY' && item.role !== 'BACKUP') || (props.addressRole && item.role !== props.addressRole)
     || !validIntegerId(item.task_id) || !validIntegerId(item.session_id)
     || !item.raw_receipt_sha256 || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)) return undefined
-  const expectedState = acResourceTerminalState(item.outcome)
+  const expectedState = acResourceRawState(item.outcome)
   if (!expectedState || (item.outcome === 'OBSERVED'
     ? typeof item.fact_count !== 'number' || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
     : item.fact_count !== null)) return undefined

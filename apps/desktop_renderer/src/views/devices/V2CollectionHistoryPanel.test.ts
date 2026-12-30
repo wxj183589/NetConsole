@@ -867,6 +867,7 @@ it('continues exact AC history through an empty display page and replays and sav
     { ...persistedAcRow, session_id: '15', task_id: '14', state: 'RUNNING', outcome: null, completed_at_ns: null, raw_receipt_sha256: null },
   ] }).mockResolvedValueOnce({ ...persistedAcPage, items: [persistedAcRow,
     { ...persistedAcRow, session_id: '11', task_id: '10', state: 'FAILED', outcome: 'FAILED', fact_count: null, raw_receipt_sha256: null },
+    { ...persistedAcRow, session_id: '10', task_id: '9', state: 'DRAIN_UNCONFIRMED', outcome: 'DRAIN_UNCONFIRMED', fact_count: null, raw_receipt_sha256: null },
   ] })
   mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('historical AC Raw'))
   mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
@@ -884,15 +885,20 @@ it('continues exact AC history through an empty display page and replays and sav
     const headers = wrapper.findAll('thead th').map(cell => cell.text())
     const addressColumn = headers.indexOf('采集时地址 ID / 角色')
     expect(addressColumn).toBeGreaterThanOrEqual(0)
-    const [observed, failed] = wrapper.findAll('tbody tr')
-    for (const row of [observed!, failed!]) {
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(3)
+    for (const row of rows) {
       const cells = row.findAll('td')
       expect(cells).toHaveLength(headers.length)
       expect(cells[addressColumn]?.text()).toBe(props.addressId + ' · 备用')
     }
+    const [observed, failed, unconfirmed] = rows
     expect(failed!.text()).toContain('FAILED')
-    expect(failed!.get('button').attributes('disabled')).toBeDefined()
-    expect(failed!.findAll('button')).toHaveLength(1)
+    expect(unconfirmed!.text()).toContain('DRAIN_UNCONFIRMED')
+    for (const row of [failed!, unconfirmed!]) {
+      expect(row.get('button').attributes('disabled')).toBeDefined()
+      expect(row.findAll('button')).toHaveLength(1)
+    }
     await observed!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
     await flushPromises()
     expect(mocks.getV2PersistedTaskRawEvidence).toHaveBeenCalledExactlyOnceWith(scope, '12', '13', 'a'.repeat(64), expect.any(AbortSignal))
