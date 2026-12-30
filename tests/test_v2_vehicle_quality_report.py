@@ -83,7 +83,7 @@ def _seed_probe_rows(runtime, rows):
         db.executemany("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
 
-def _read_mock(site, _root, _held, item, *, kind):
+def _read_mock(site, _root, _held, item, *, kind, quick_ping_cache=None):
     # Reading Raw may involve slow I/O. The whole-workbook reader must not
     # own the Catalog gate when entering the evidence reader.
     assert not site._transaction_gate._is_owned()
@@ -114,10 +114,13 @@ def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_
                                _item(32, at_overlap), _item(33, EFFECTIVE_UNTIL), _item(34, START)])
     pins_closed = []
     calls = []
+    caches = []
 
-    def verify(site, root, held, item, *, kind):
+    def verify(site, root, held, item, *, kind, quick_ping_cache=None):
         assert len(pins_closed) == len(calls)
+        assert quick_ping_cache is not None
         calls.append(item)
+        caches.append(quick_ping_cache)
         held.callback(pins_closed.append, item.collection_id)
         if len(calls) == 1:
             _seed_probe_rows(runtime, [_item(35, EFFECTIVE_FROM)])
@@ -128,6 +131,7 @@ def test_report_freezes_scope_before_raw_reads_and_covers_more_than_one_history_
     receipt = _build(staging, runtime)
 
     assert pins_closed == [(1 << 53) + index for index in range(33)]
+    assert caches and all(cache is caches[0] for cache in caches)
     assert receipt.row_count == 33
     assert receipt.size_bytes == staging.stat().st_size
     assert receipt.sha256 == sha256(staging.read_bytes()).hexdigest()

@@ -66,10 +66,16 @@ def _freeze_history(site, *, vehicle_id, assignment_id, kind, received_from, rec
 
 
 def _history_rows(site, root, snapshot, *, vehicle_id, should_cancel):
+    quick_ping_cache = {} if snapshot.scope.kind == "QUICK_PING" else None
     for item in snapshot.observations:
         check_export_cancelled(should_cancel)
         with ExitStack() as held:
-            fact = _read_fact(site, root, held, item, kind=snapshot.scope.kind)
+            if quick_ping_cache is None:
+                fact = _read_fact(site, root, held, item, kind=snapshot.scope.kind)
+            else:
+                fact = _read_fact(
+                    site, root, held, item, kind=snapshot.scope.kind, quick_ping_cache=quick_ping_cache,
+                )
         location = _assignment_status(
             snapshot.assignments, vehicle_id=vehicle_id, device_id=item.device_id,
             address_id=item.address_id, role=item.role, received_at=item.received_utc,
