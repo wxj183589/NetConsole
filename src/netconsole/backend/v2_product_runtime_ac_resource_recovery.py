@@ -3,14 +3,21 @@
 from contextlib import ExitStack
 from hashlib import sha256
 from itertools import islice
+from json import loads
 from logging import getLogger
 from sqlite3 import DatabaseError
 
+from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+    IntegerAcResourceCapture, _RAW_LIMIT, _RECEIPT_LIMIT, _receipt,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend import v2_product_runtime_resident_plan as resident
 from netconsole.backend.v2_product_trackside_optical_recovery import trackside_ac_parent_members
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
-from netconsole.repositories.v2_ac_resource_batch_origins import ordinary_ac_resource_batch_task_ids
+from netconsole.repositories.v2_ac_resource_batch_origins import (
+    finish_retired_ac_resource_batch_target, ordinary_ac_resource_batch_task_ids, read_ac_resource_batch_recovery,
+)
 from netconsole.repositories.v2_ac_resource_resident_origins import (
     cancel_prior_resident_ac_origin, matches_resident_ac_origin, read_resident_ac_origins,
 )
@@ -87,6 +94,70 @@ def _recover_resident_ac_origin(runtime, site, root, admission, origin, activati
         cancel_prior_resident_ac_origin(site, admission, origin)
 
 
+def _read_ordinary_batch_raw(site, root, held, admission, recovery, pins):
+    base = site.directory / "raw" / "ac_fit_ap_resources"
+    directory = base / f"session-{admission.session_id}"
+    identities = {root.file_id, pins.reservation.guard_file_id, pins.raw_layer_id, pins.static_file_id,
+                  pins.tasks_file_id, pins.dynamic_file_id, pins.history_file_id}
+    for path in (base, directory):
+        try:
+            _, file_id = _pin_raw_object(root, path, held, directory=True)
+        except FileNotFoundError:
+            return None
+        if file_id in identities:
+            raise PermissionError("ordinary AC resource Raw directory aliases protected evidence")
+        identities.add(file_id)
+
+    expected = {"1.raw": _RAW_LIMIT, "1.receipt": _RECEIPT_LIMIT}
+    names = {path.name for path in islice(directory.iterdir(), len(expected) + 1)}
+    if names - expected.keys():
+        raise PermissionError("ordinary AC resource Raw directory has unexpected contents")
+    files = {}
+    for name in names:
+        handle, file_id = _pin_raw_object(root, directory / name, held)
+        if file_id in identities:
+            raise PermissionError("ordinary AC resource Raw file aliases protected evidence")
+        identities.add(file_id)
+        length = root.api.snapshot_length(handle, expected[name])
+        if length:
+            files[name] = (handle, file_id, length)
+    if files and recovery.state != "RUNNING":
+        raise PermissionError("ordinary AC resource batch has Raw before its recorded capture")
+    if "1.receipt" in files and "1.raw" not in files:
+        raise PermissionError("ordinary AC resource receipt exists without its original Raw")
+    if files.keys() != expected.keys():
+        # Provisioning and unsealed writes can stop at any byte. Retain the original slots.
+        return None
+
+    raw_handle, raw_id, raw_length = files["1.raw"]
+    receipt_handle, receipt_id, receipt_length = files["1.receipt"]
+    receipt = root.api.read_snapshot(receipt_handle, receipt_length)
+    try:
+        metadata = loads(receipt)
+    except (UnicodeError, ValueError):
+        return None
+    stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
+    capture = IntegerAcResourceCapture(site.site_id, admission.source_id, admission.generation_id,
+                                       admission.device_id, admission.address_id, admission.role, recovery.address)
+    payload = root.api.read_snapshot(raw_handle, raw_length)
+    if receipt != _receipt(capture, admission.session_id, payload, stamp):
+        raise PermissionError("ordinary AC resource Raw receipt differs from the original batch admission")
+    return stamp, sha256(receipt).hexdigest(), raw_id, receipt_id
+
+
+def _recover_ordinary_batch_target(runtime, site, root, identity, admission):
+    previous_launch = getattr(runtime, "recovered_writer_launch_id", None)
+    if (not previous_launch or previous_launch == runtime.launch_id
+            or (admission.source_id, admission.generation_id) != (identity.source_id, identity.generation_id)):
+        raise PermissionError("ordinary AC resource batch writer exit is unconfirmed")
+    recovery = read_ac_resource_batch_recovery(site, admission)
+    if recovery.launch_id != previous_launch:
+        raise PermissionError("ordinary AC resource batch belongs to a different writer launch")
+    with ExitStack() as held:
+        raw = _read_ordinary_batch_raw(site, root, held, admission, recovery, runtime.pins)
+        finish_retired_ac_resource_batch_target(site, admission, recovery, sealed_raw=raw)
+
+
 def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
     """Settle stale AC tasks under the exclusive owner fence.
 
@@ -116,8 +187,10 @@ def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
                             if admission.task_id in trackside_parent_tasks:
                                 continue
                             if admission.task_id in ordinary_batch_tasks:
-                                # The batch origin proves membership. It provides no native exit witness.
-                                unconfirmed += 1
+                                if admission.task_id in origins:
+                                    raise PermissionError("AC resource task has conflicting ordinary and resident origins")
+                                _recover_ordinary_batch_target(runtime, site, root, identity, admission)
+                                recovered += 1
                                 continue
                             origin = origins.get(admission.task_id)
                             if origin is not None:

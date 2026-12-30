@@ -2347,6 +2347,142 @@ def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch
     return coordinator._prepared[request_id].owner, request_id
 
 
+@pytest.mark.parametrize(("prior_state", "evidence", "expected"), [
+    ("ADMITTED", "empty", "CANCELLED"),
+    ("DISPATCH_CLAIMED", "empty", "FAILED"),
+    ("DISPATCH_CLAIMED", "partial_raw", None),
+    ("RUNNING", "partial_raw", "FAILED"),
+    ("RUNNING", "partial_receipt", "FAILED"),
+    ("RUNNING", "sealed", "RAW_ONLY"),
+    ("RUNNING", "wrong_receipt", None),
+    ("ADMITTED", "wrong_launch", None),
+    ("ADMITTED", "history_conflict", None),
+])
+def test_ordinary_ac_batch_cold_recovery_preserves_exact_evidence(
+    ordinary, enrolled_fit_ap, monkeypatch, prior_state, evidence, expected,
+):
+    from dataclasses import replace
+    from hashlib import sha256
+    from time import time_ns
+
+    from netconsole.repositories.v2_ac_resource_batch_origins import AcResourceBatchOrigin
+
+    runtime = ordinary.runtime
+    if evidence == "sealed":
+        previous, dispatch_id = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
+
+        @contextmanager
+        def observed_session(*_args, **_kwargs):
+            yield SimpleNamespace(host="192.0.2.45", send_command_timing=lambda command, **_: _OUTPUTS[command])
+
+        publish = raw._publish_approved_empty_pair
+        with monkeypatch.context() as patch:
+            patch.setattr(fixed, "open_native_ac_resource_ssh_session", observed_session)
+            patch.setattr(raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+                *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+            ))
+            previous.run(dispatch_id=dispatch_id)
+    origin = AcResourceBatchOrigin("d" * 32, 1, 1)
+    owner, _ = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch, ordinary_origin=origin)
+    binding = owner._runtime_binding
+    admission = binding.admission
+    scope = {"ac_id": admission.device_id, "address_id": admission.address_id}
+    folder = ordinary.site.directory / "raw" / "ac_fit_ap_resources" / f"session-{admission.session_id}"
+    raw_path, receipt_path = folder / "1.raw", folder / "1.receipt"
+    payload = json.dumps(_OUTPUTS, sort_keys=True, separators=(",", ":")).encode("ascii")
+    with runtime.hold_site() as (site, _, __):
+        if prior_state != "ADMITTED":
+            collection_tasks.transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        if prior_state == "RUNNING":
+            collection_tasks.transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        before = collection_tasks.read_collection_task(site, admission.task_id)
+        current = read_fit_ap_resource_current(site, **scope)
+        if evidence == "sealed":
+            assert current["status"] == "observed" and current["items"]
+        if evidence == "history_conflict":
+            collection_tasks.finish_collection_task(site, admission, outcome="FAILED", advance_task_state=False)
+        prior_history = collection_tasks.read_collection_history_task(site, admission.task_id)
+    if evidence in {"partial_raw", "partial_receipt", "sealed", "wrong_receipt"}:
+        raw_path.write_bytes(payload[:12] if evidence == "partial_raw" else payload)
+    if evidence in {"partial_receipt", "sealed", "wrong_receipt"}:
+        exact = binding.slot.capture
+        claimed = replace(exact, address_id=exact.address_id + 1) if evidence == "wrong_receipt" else exact
+        receipt = raw._receipt(claimed, admission.session_id, payload, time_ns())
+        receipt_path.write_bytes(receipt[:12] if evidence == "partial_receipt" else receipt)
+    original_raw = raw_path.read_bytes(), receipt_path.read_bytes()
+    witness = "7" * 32 if evidence == "wrong_launch" else runtime.launch_id
+    # F163 establishes this predecessor in the production launcher. The fixture
+    # supplies the result to exercise the real admission startup and recovery.
+    fresh_launch = "8" * 32
+    monkeypatch.setattr(admission_module.ProductRuntimeAdmission, "recovered_writer_launch_id", property(
+        lambda self: witness if self.launch_id == fresh_launch else None,
+    ), raising=False)
+    fresh = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, fresh_launch)
+    with fresh.hold_site() as (site, _, __):
+        history = collection_tasks.read_collection_history_task(site, admission.task_id)
+        assert read_fit_ap_resource_current(site, **scope) == current
+        with closing(site._open("history")) as db:
+            assert not db.execute("SELECT 1 FROM fit_ap_resource_facts WHERE task_id=? OR session_id=?",
+                                  (admission.task_id, admission.session_id)).fetchone()
+        if expected is None:
+            with closing(site._open("tasks")) as db:
+                assert db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() == (before.state,)
+            assert history == prior_history
+        else:
+            terminal = collection_tasks.read_collection_task(site, admission.task_id)
+            assert (terminal.task_id, terminal.session_id, terminal.state, terminal.outcome, terminal.fact_count) == (
+                admission.task_id, admission.session_id, expected, expected, None,
+            )
+            assert (history.task_id, history.session_id, history.outcome, history.raw_receipt_sha256) == (
+                terminal.task_id, terminal.session_id, terminal.outcome, terminal.raw_receipt_sha256,
+            )
+            assert terminal.raw_receipt_sha256 == (sha256(original_raw[1]).hexdigest() if expected == "RAW_ONLY" else None)
+            with closing(site._open("tasks")) as db:
+                error = db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (admission.task_id,)).fetchone()
+            assert error == (("OWNER_EXITED_BEFORE_DISPATCH" if expected == "CANCELLED"
+                              else "OWNER_EXITED_BEFORE_TERMINAL"),)
+    assert recover_prior_ac_resource_tasks(fresh) == ((0, 1) if expected is None else (0, 0))
+    with fresh.hold_site() as (site, _, __):
+        assert collection_tasks.read_collection_history_task(site, admission.task_id) == history
+    assert (raw_path.read_bytes(), receipt_path.read_bytes()) == original_raw
+
+    if expected != "RAW_ONLY":
+        return
+
+    @contextmanager
+    def live_scope(_enrollment, **_kwargs):
+        view = _ReadOnlySite(ordinary.site.directory, admission.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    fresh_owner = ProductRuntimeAcResourceCoordinator(
+        fresh, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(), sample=lambda: ResourceSample(1 << 40),
+    )
+    params = {"site_id": str(admission.site_id), "requested_launch_id": fresh.launch_id}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    with product.open_v2_persistent_catalog(
+        fresh.enrollment, session_token="b" * 32, launch_id=fresh.launch_id,
+        live_static_enrollment=fresh.live_static_enrollment, runtime_admission=fresh,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES": fresh_owner},
+    ) as app, TestClient(app) as client:
+        batch = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/batch/status", params=params | {
+            "batch_launch_id": runtime.launch_id, "batch_id": origin.batch_id,
+        }, headers=headers)
+        assert batch.status_code == 200, batch.text
+        item, = batch.json()["items"]
+        assert (item["task_id"], item["session_id"], item["state"], item["fact_count"]) == (
+            str(admission.task_id), str(admission.session_id), "raw_only", None,
+        )
+        replay = client.get(f"/api/v2/integer/tasks/history/{admission.task_id}/raw", params=params | {
+            "session_id": str(admission.session_id), "receipt_sha256": item["raw_receipt_sha256"],
+        }, headers=headers)
+        assert replay.status_code == 200, replay.text
+        assert replay.content == payload
+
+
 def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
     """Child-only helper that exits at a committed state before native capture."""
     from netconsole.repositories.v2_ac_resource_batch_origins import AcResourceBatchOrigin
