@@ -31,28 +31,24 @@ _OPEN_STATES = {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING"}
 _BOUNDS = {"1.raw": 4 * 1024 * 1024, "1.receipt": 4096}
 
 
-def trackside_ac_parent_members(site, admissions):
-    """Hand only exact, current Trackside parent-owned AC admissions to its Owner."""
-    if not admissions:
+def trackside_ac_parent_task_ids(site, task_ids):
+    """Defer AC tasks claimed by a Trackside parent to its exact recovery path."""
+    if not task_ids:
         return set()
-    expected = {item.task_id: item for item in admissions}
-    placeholders = ",".join("?" for _ in expected)
+    placeholders = ",".join("?" for _ in task_ids)
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         if not _journal_schema(db):
             return set()
+        # The attempt's Task reference reserves ownership even when its
+        # Session or child journal disagrees. Only Trackside validates and
+        # finalizes the original admission.
         return {
-            task_id for task_id, session_id, source_id, generation_id, device_id, address_id, role in db.execute(
-                f"""SELECT a.owner_task_id,a.owner_session_id,a.source_id,a.generation_id,
-                           c.target_id,c.address_id,c.address_role
+            task_id for (task_id,) in db.execute(
+                f"""SELECT a.owner_task_id
                     FROM parent_child_attempts a JOIN parent_task_journals p USING(parent_task_id)
-                    JOIN parent_child_journals c USING(parent_task_id,child_ref)
-                    WHERE a.owner_task_id IN ({placeholders}) AND p.site_id=? AND p.operation=?
-                      AND c.latest_attempt=a.attempt_number AND c.child_kind='AC_RESOURCES'""",
-                (*expected, site.site_id, TRACKSIDE_PARENT_OPERATION),
-            ) if expected[task_id] == CollectionAdmission(
-                site.site_id, task_id, session_id, "AC_FIT_AP_RESOURCES", source_id, generation_id,
-                device_id, address_id, role,
+                    WHERE a.owner_task_id IN ({placeholders}) AND p.site_id=? AND p.operation=?""",
+                (*task_ids, site.site_id, TRACKSIDE_PARENT_OPERATION),
             )
         }
 

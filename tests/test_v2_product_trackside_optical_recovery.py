@@ -1,8 +1,8 @@
 """Validate retired Trackside native Tasks through regular parent routes."""
 
-from contextlib import contextmanager
-from dataclasses import replace
+from contextlib import closing, contextmanager
 from hashlib import sha256
+from sqlite3 import connect
 from threading import Event
 from time import time_ns
 from types import SimpleNamespace
@@ -15,8 +15,8 @@ from netconsole.application.rail_transit.v2_persistent_switch_ports import (
     IntegerSwitchPortCapture, _capture_commands, _raw_envelope,
 )
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
+from netconsole.backend.v2_product_runtime_ac_resource_recovery import recover_prior_ac_resource_tasks
 from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
-from netconsole.backend.v2_product_trackside_optical_recovery import trackside_ac_parent_members
 from netconsole.repositories.v2_parent_child_journal import (
     ParentChildIdentity, admit_parent_child_attempt, create_parent_journal, read_parent_children, read_parent_journal,
 )
@@ -26,7 +26,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task, transition_collection_task,
 )
 from test_v2_product_fit_ap_optical_managed_restart import _FixtureHandles
-from test_v2_product_trackside_optical_parent_route import _client, route_runtime
+from test_v2_product_trackside_optical_parent_route import _client
+from test_v2_product_trackside_optical_parent_route import route_runtime as route_runtime
 
 
 @pytest.mark.parametrize(
@@ -147,7 +148,8 @@ def test_parent_startup_settles_only_exact_retired_tasks(route_runtime, monkeypa
             assert (history.observed_at_ns, history.raw_receipt_sha256) == (captured, sha256(encoded).hexdigest())
 
 
-def test_ac_recovery_defers_only_exact_trackside_parent_members(route_runtime):  # noqa: F811
+@pytest.mark.parametrize("session_matches", [True, False])
+def test_generic_ac_recovery_defers_trackside_task_even_with_session_conflict(route_runtime, session_matches):  # noqa: F811
     site, _ = route_runtime
     ac = site.register_device("AC fixture", kind="ac")
     address = site.register_management_address(ac, "PRIMARY", "192.0.2.44")
@@ -171,6 +173,33 @@ def test_ac_recovery_defers_only_exact_trackside_parent_members(route_runtime): 
         view, operation=first.operation, session_id=None, source_id=1, generation_id=1,
         device_id=ac, address_id=address, role="PRIMARY",
     )
-    assert trackside_ac_parent_members(view, (first, second, independent)) == {first.task_id}
-    assert trackside_ac_parent_members(view, (replace(first, source_id=2),)) == set()
-    assert trackside_ac_parent_members(view, (replace(first, generation_id=2),)) == set()
+    task_before = read_collection_task(view, first.task_id)
+    parent_before = read_parent_journal(view, exact.parent_task_id)
+    if not session_matches:
+        with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+            assert db.execute(
+                "UPDATE parent_child_attempts SET owner_session_id=? WHERE owner_task_id=?",
+                (first.session_id + 1000, first.task_id),
+            ).rowcount == 1
+        with pytest.raises(ValueError, match="differs from its exact Tasks owner"):
+            read_parent_children(view, exact.parent_task_id)
+
+    @contextmanager
+    def held_site(*, exclusive=False):
+        assert exclusive
+        yield view, None, None
+
+    @contextmanager
+    def held_source(held):
+        assert held is view
+        yield SimpleNamespace(source_id=1, generation_id=1)
+
+    runtime = SimpleNamespace(hold_site=held_site, hold_local_source=held_source)
+    assert recover_prior_ac_resource_tasks(runtime) == (2, 0)
+    assert recover_prior_ac_resource_tasks(runtime) == (0, 0)
+    assert read_collection_task(view, first.task_id) == task_before
+    assert read_parent_journal(view, exact.parent_task_id) == parent_before
+    assert read_collection_history_task(view, first.task_id) is None
+    for other_admission in (second, independent):
+        history = read_collection_history_task(view, other_admission.task_id)
+        assert (history.session_id, history.outcome) == (other_admission.session_id, "FAILED")
