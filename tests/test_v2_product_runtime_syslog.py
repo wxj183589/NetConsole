@@ -78,6 +78,7 @@ def _use_synthetic_resident_plan_files(monkeypatch):
     pytest.param(True, "missing-binding", id="pending-missing-listener-binding"),
     pytest.param(True, "missing-launch-close", id="pending-missing-launch-close"),
     pytest.param(True, "explicit-stop", id="pending-explicit-stop"),
+    pytest.param(True, "managed-pause", id="managed-pause-resume-delete-recreate"),
 ])
 def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled,
                                                                       exact_stop, initial_activation):
@@ -100,7 +101,11 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     headers = {"x-netconsole-session": "a" * 32}
     base = "/api/v2/integer/"
+    plan_path = base + "unattended/plan"
     start_plan = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": True, "period_seconds": None}
+
+    def expectation(view):
+        return {"expected_revision": view["revision"], "action_token": view["management"]["action_token"]}
 
     def open_product(owner):
         return catalog.open_v2_persistent_catalog(
@@ -140,14 +145,14 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         saved_only = client.get(base + "unattended/status", params=scope, headers=headers).json()
         assert "ground_syslog_run" not in saved_only and owned.read_resident_plan_intent() is None
         with monkeypatch.context() as activation:
-            if initial_activation != "active":
+            if initial_activation not in {"active", "managed-pause"}:
                 interrupt_activation(owned, activation)
             started = client.post(base + "unattended/start", params=scope, headers=headers,
                                   json=start_plan | {"syslog_revision": revision})
         assert started.status_code == 202, started.text
         prior_run = started.json()["ground_syslog_run"]
         prior = owned.read_resident_plan_intent()
-        if initial_activation == "active":
+        if initial_activation in {"active", "managed-pause"}:
             assert started.json()["cycle"]["state"] == "IDLE", started.text
             assert prior.action == "ACTIVE"
         else:
@@ -160,6 +165,22 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
                                   params=scope | {"session_id": str(prior_run["session_id"])}, headers=headers)
             assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
             assert owned.read_resident_plan_intent() is None
+        elif initial_activation == "managed-pause":
+            active_plan = client.get(plan_path, params=scope, headers=headers).json()
+            active_action = expectation(active_plan)
+            assert active_plan["management"]["state"] == "ACTIVE"
+            assert client.request("DELETE", plan_path, params=scope, headers=headers, json=active_action).status_code == 409
+            with monkeypatch.context() as held:
+                held.setattr(ProductRuntimeSyslog, "stop", lambda _: False)
+                pending = client.post(plan_path + "/pause", params=scope, headers=headers, json=active_action)
+                assert pending.status_code == 202, pending.text
+                assert pending.json()["management"]["state"] == "PAUSE_PENDING"
+                assert owned.read_resident_plan_intent().stop_reason == "PAUSE"
+                assert client.request("DELETE", plan_path, params=scope, headers=headers,
+                                      json=expectation(pending.json())).status_code == 409
+                assert client.post(plan_path + "/pause", params=scope, headers=headers, json=active_action).status_code == 409
+            paused = client.post(plan_path + "/pause", params=scope, headers=headers, json=expectation(pending.json()))
+            assert paused.status_code == 200 and paused.json()["management"]["state"] == "PAUSED", paused.text
 
     if initial_activation != "active":
         launch_close = _write_closed_launch_fixture(owned, owned.launch_id)
@@ -196,6 +217,47 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
     with open_product(restarted) as app, TestClient(app) as client:
         status = client.get(base + "unattended/status", params=restarted_scope, headers=headers)
         assert status.status_code == 200, status.text
+        if initial_activation == "managed-pause":
+            loaded = client.get(plan_path, params=restarted_scope, headers=headers).json()
+            assert loaded["management"]["state"] == "PAUSED"
+            assert loaded["management"]["plan_generation"] == "1"
+            assert status.json()["owners"]["syslog"]["state"] == "NOT_STARTED"
+            assert restarted.read_resident_plan_intent() is None and synthetic_syslog_task_rows(leaf) == original_tasks
+            assert client.post(base + "unattended/start", params=restarted_scope, headers=headers,
+                               json=start_plan | {"syslog_revision": revision}).status_code == 409
+            resume = expectation(loaded) | {"syslog_revision": revision}
+            assert client.post(plan_path + "/resume", params=restarted_scope, headers=headers,
+                               json=resume | {"syslog_revision": "d" * 64}).status_code == 409
+            resumed = client.post(plan_path + "/resume", params=restarted_scope, headers=headers, json=resume)
+            assert resumed.status_code == 202 and resumed.json()["management"]["state"] == "ACTIVE", resumed.text
+            assert client.post(plan_path + "/resume", params=restarted_scope, headers=headers, json=resume).status_code == 409
+            current = client.get(base + "unattended/status", params=restarted_scope, headers=headers).json()["ground_syslog_run"]
+            assert current["run_id"] != prior_run["run_id"] and current["session_id"] != prior_run["session_id"]
+            stop_scope = restarted_scope | {"session_id": str(current["session_id"])}
+            stop_endpoint = base + f"unattended/syslog-runs/{current['run_id']}/stop"
+            _wait(lambda: client.post(stop_endpoint, params=stop_scope, headers=headers).status_code == 200)
+            stopped = client.get(plan_path, params=restarted_scope, headers=headers).json()
+            assert stopped["management"]["state"] == "STOPPED"
+            delete = expectation(stopped)
+            deleted = client.request("DELETE", plan_path, params=restarted_scope, headers=headers, json=delete)
+            assert deleted.status_code == 200 and deleted.json()["management"]["state"] == "ABSENT", deleted.text
+            assert deleted.json()["schema_ready"] and deleted.json()["plan"] is None
+            for task_id, locator in original_tasks:
+                task, raw_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(restarted, task_id)
+                assert (task.outcome, task.raw_locator) == ("OBSERVED", locator)
+                assert raw_bytes == (leaf / "raw" / locator).read_bytes()
+            recreated = client.put(plan_path, params=restarted_scope, headers=headers, json={
+                "plan": start_plan, "expected_revision": None, "syslog_revision": revision,
+            })
+            assert recreated.status_code == 200 and recreated.json()["revision"] == stopped["revision"], recreated.text
+            assert recreated.json()["management"]["plan_generation"] == "2"
+            assert recreated.json()["management"]["state"] == "READY"
+            assert client.request("DELETE", plan_path, params=restarted_scope, headers=headers, json=delete).status_code == 409
+            current = client.post(plan_path + "/resume", params=restarted_scope, headers=headers,
+                                  json=expectation(recreated.json()) | {"syslog_revision": revision})
+            assert current.status_code == 202 and current.json()["management"]["state"] == "ACTIVE", current.text
+            assert restarted.read_resident_plan_intent().plan_generation == 2
+            return
         if initial_activation == "explicit-stop":
             assert status.json()["owners"]["syslog"]["state"] == "NOT_STARTED"
             assert restarted.read_resident_plan_intent() is None

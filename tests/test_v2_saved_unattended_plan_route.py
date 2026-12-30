@@ -11,6 +11,16 @@ from test_v2_runtime_metadata_write import admitted  # noqa: F401
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 
 
+def assert_cold_saved_plan(current, previous, launch_id):
+    current_management = current["management"]
+    previous_management = previous["management"]
+    assert current_management["action_token"] != previous_management["action_token"]
+    assert current == previous | {
+        "launch_id": launch_id,
+        "management": previous_management | {"action_token": current_management["action_token"]},
+    }
+
+
 def test_saved_plan_route_empty_first_write_cas_cold_read_and_retired_target(admitted):
     owner=admitted.owner
     path="/api/v2/integer/unattended/plan"
@@ -69,7 +79,7 @@ def test_saved_plan_route_empty_first_write_cas_cold_read_and_retired_target(adm
         new_scope=scope|{"launch_id":restarted.launch_id}
         loaded=client.get(path,params=new_scope,headers=headers)
         assert loaded.status_code==200,loaded.text
-        assert loaded.json()==latest|{"launch_id":restarted.launch_id}
+        assert_cold_saved_plan(loaded.json(), latest, restarted.launch_id)
         retired=client.delete(f"/api/v2/integer/catalog/devices/{admitted.device}",params={"site_id":"8"},headers=headers)
         assert retired.status_code==200,retired.text
         changed=client.get(path,params=new_scope,headers=headers).json()
@@ -150,7 +160,7 @@ def test_saved_switch_plan_route_adds_backed_up_extension_and_cold_reads_reviewe
         runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
     ) as app, TestClient(app) as client:
         new_scope = scope | {"launch_id": restarted.launch_id}
-        assert client.get(path, params=new_scope, headers=headers).json() == saved | {"launch_id": restarted.launch_id}
+        assert_cold_saved_plan(client.get(path, params=new_scope, headers=headers).json(), saved, restarted.launch_id)
         retired = client.delete(f"/api/v2/integer/catalog/devices/{admitted.device}", params={"site_id": str(site.site_id)}, headers=headers)
         assert retired.status_code == 200, retired.text
         changed = client.get(path, params=new_scope, headers=headers).json()
@@ -237,7 +247,7 @@ def test_formal_plan_saves_fresh_syslog_revision_and_cold_launch_explicitly_runs
         runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
         loaded=client.get(path,params=new_scope,headers=headers)
         assert loaded.status_code==200,loaded.text
-        assert loaded.json()==latest.json()|{"launch_id":restarted.launch_id}
+        assert_cold_saved_plan(loaded.json(), latest.json(), restarted.launch_id)
         assert not actual_runs and (leaf/"tasks.sqlite3").read_bytes()==tasks
         assert client.post("/api/v2/integer/runtime/local-source",params=new_scope,headers=headers,json=chosen).status_code==200
         # This is an explicit new start, using the exact current reviewed
@@ -340,7 +350,7 @@ def test_saved_ac_plan_first_extension_backup_roundtrip_and_frozen_address(admit
     scope["launch_id"] = cold.launch_id
     with catalog.open_v2_persistent_catalog(cold.enrollment, session_token="a" * 32, launch_id=cold.launch_id,
             runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment) as app, TestClient(app) as client:
-        assert client.get(path, params=scope, headers=headers).json() == saved_plan | {"launch_id": cold.launch_id}
+        assert_cold_saved_plan(client.get(path, params=scope, headers=headers).json(), saved_plan, cold.launch_id)
         addressed = client.put(f"/api/v2/integer/catalog/devices/{ac_id}", params={"site_id": "8"}, headers=headers,
                                json=device | {"backup_address": "192.0.2.82"})
         assert addressed.status_code == 400, addressed.text

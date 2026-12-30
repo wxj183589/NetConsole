@@ -423,6 +423,13 @@ class ProductRuntimeSyslog:
                     self._held.close()
                     self._held = None
 
+    def close_run_ingress(self, scope):
+        """Fence the current listener while keeping future explicit starts available."""
+        with self._lock:
+            if self._run is None or self._run.scope != scope or self._owner is None:
+                raise PermissionError("Syslog run no longer owns the listener")
+            self._owner.request_shutdown()
+
     def request_shutdown(self):
         self._stopping.set()
         if self._owner is not None:
