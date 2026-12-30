@@ -844,6 +844,8 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 expected.add("dispatch_id")
             if mode == "prepare" and operation == "mr-channel-busy":
                 expected.add("radio")
+            if mode == "prepare" and operation == "fit-ap":
+                expected.add("optical_selection")
             if message.keys() != expected or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id):
                 raise PermissionError("runtime Mesh-Link private selection scope differs")
             if mode in {"prepare", "recover_preparation"}:
@@ -856,6 +858,20 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 target_ids = tuple(require_id(int(value)) for value in ids)
                 if mode == "recover_preparation":
                     result["status"] = "cancelled" if coordinator.recover_prepared_target(message["dispatch_id"], *target_ids) else "unconfirmed"
+                elif operation == "fit-ap":
+                    selection = message["optical_selection"]
+                    if type(selection) is not dict or selection.keys() != {"ac_id", "role", "address", "assignment_period"}:
+                        raise PermissionError("runtime FIT-AP requires the selected optical scope")
+                    ac_id, period = selection["ac_id"], selection["assignment_period"]
+                    if (type(ac_id) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", ac_id) is None
+                        or type(period) is not str or re.fullmatch(r"0|[1-9][0-9]{0,18}", period) is None
+                        or selection["role"] not in ("PRIMARY", "BACKUP") or type(selection["address"]) is not str
+                        or not 0 < len(selection["address"]) <= 45):
+                        raise PermissionError("runtime FIT-AP optical selection is invalid")
+                    exact = (require_id(int(ac_id)), selection["role"], selection["address"],
+                             require_id(int(period)) if period != "0" else 0)
+                    result["scope"] = coordinator.prepare(*target_ids, request_id, expected_target=exact)
+                    result["status"] = "prepared"
                 else:
                     result["scope"] = (
                         coordinator.prepare(*target_ids, request_id, radio=radio)

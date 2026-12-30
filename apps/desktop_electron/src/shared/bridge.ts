@@ -66,6 +66,14 @@ export interface V2NativeCollectionRequest {
   readonly deviceId: string
   readonly addressId: string
   readonly radio?: 1 | 2 | 3
+  readonly opticalSelection?: V2FitApOpticalSelection
+}
+
+export interface V2FitApOpticalSelection {
+  readonly ac_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly assignment_period: string
 }
 
 export interface V2NativeCollectionResult {

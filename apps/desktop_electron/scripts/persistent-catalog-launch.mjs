@@ -128,6 +128,14 @@ const credentialScopeIds = operation => operation === 'fit-ap' ? opticalScopeIds
     : operation === 'ac-fit-ap-resources' ? acResourceScopeIds
       : (() => { throw new Error('Invalid collector operation') })()
 
+export function isFitApOpticalSelection(value) {
+  return !!value && typeof value === 'object'
+    && Object.keys(value).sort().join(',') === 'ac_id,address,assignment_period,role'
+    && canonicalSite(value.ac_id) && ['PRIMARY', 'BACKUP'].includes(value.role)
+    && typeof value.address === 'string' && value.address.length <= 45 && isIP(value.address) !== 0
+    && (value.assignment_period === '0' || canonicalSite(value.assignment_period))
+}
+
 export function validateFitApCredentialScope(scope, siteId, launchId, operation = 'fit-ap') {
   const ids = credentialScopeIds(operation)
   const keys = [...ids, 'launch_id', 'role', 'address']
@@ -1192,9 +1200,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       })
     return typeof scope==='string'?scope:Object.freeze({requestId,scope})
   }
-  async function prepareRuntimeCollection(operation, deviceId, addressId, radio, bindOpticalRecovery) {
+  async function prepareRuntimeCollection(operation, deviceId, addressId, radio, bindOpticalRecovery, opticalSelection) {
     if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     if (operation === 'mr-channel-busy' ? ![1, 2, 3].includes(radio) : radio !== undefined) return 'failed'
+    if (operation === 'fit-ap' ? !isFitApOpticalSelection(opticalSelection) : opticalSelection !== undefined) return 'failed'
     const requestId = randomBytes(16).toString('hex')
     const context = { operation, request_id: requestId, site_id: siteId, launch_id: launchId }
     const opticalAction = operation === 'fit-ap' ? { dispatchId: requestId } : undefined
@@ -1217,11 +1226,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     const prepared = await runtimePrivateAction(JSON.stringify({
       command: 'prepare-runtime-collection', ...context, device_id: deviceId, address_id: addressId,
       ...(operation === 'mr-channel-busy' ? { radio } : {}),
+      ...(opticalSelection ? { optical_selection: opticalSelection } : {}),
     }) + '\n', 'runtime-collection-prepare', requestId, 15000, msg => {
       if (msg.status !== 'prepared') return msg.status
       const scope = validateFitApCredentialScope(msg.scope, siteId, launchId, operation)
       const selected = 'fit_ap_id' in scope ? scope.fit_ap_id : 'device_id' in scope ? scope.device_id : scope.ac_id
-      if (selected !== deviceId || scope.address_id !== addressId) throw new Error('Runtime finite scope differs from selected target')
+      if (selected !== deviceId || scope.address_id !== addressId || (opticalSelection
+        && (scope.ac_id !== opticalSelection.ac_id || scope.role !== opticalSelection.role || scope.address !== opticalSelection.address))) {
+        throw new Error('Runtime finite scope differs from selected target')
+      }
       return scope
     }, 'unconfirmed', opticalAction)
     if (typeof prepared === 'string') return prepared

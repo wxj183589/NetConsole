@@ -62,7 +62,6 @@ export function listIntegerInventory(siteId: string, filters: InventoryFilters, 
 import type { IntegerCatalogDeviceDetail } from './v2IntegerCatalog'
 export interface InventoryDetail extends IntegerCatalogDeviceDetail {
   controller_name: string | null
-  controller_assignment_period?: string
   fit_aps: { items: InventoryDevice[]; next_cursor: IntegerWireId | null; has_more: boolean }
   fit_ap_summary?: { total: number; retired: number; unassigned: number; segment_unrecorded: number }
   replacements?: { predecessor_id: IntegerWireId | null; successor_id: IntegerWireId | null }

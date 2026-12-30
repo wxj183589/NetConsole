@@ -27,7 +27,7 @@ import { createPersistentShellScope, createPersistentNativeCollectionScope, fini
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, normalize, resolve } from 'node:path'
-import { launchApprovedCatalog, type ApprovedCatalogActivation, type NativeTerminalOpenResult, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
+import { isFitApOpticalSelection, launchApprovedCatalog, type ApprovedCatalogActivation, type NativeTerminalOpenResult, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { promptFirstSiteName } from './first-site-name-dialog'
 import { resolveDesktopStorageContext } from './development-data-root'
 import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
@@ -102,8 +102,10 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
   const channelBusy = request.operation === 'mr-channel-busy'
+  const opticalSelection = request.operation === 'fit-ap' && isFitApOpticalSelection(request.opticalSelection)
+    ? request.opticalSelection : undefined
   if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(request.operation as string)
-    || Object.keys(request).length !== (channelBusy ? 4 : 3)
+    || Object.keys(request).length !== (channelBusy || opticalSelection ? 4 : 3)
     || (channelBusy ? ![1, 2, 3].includes(request.radio as number) : request.radio !== undefined)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
@@ -115,6 +117,7 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
     deviceId: request.deviceId,
     addressId: request.addressId,
     ...(channelBusy ? { radio: request.radio as 1 | 2 | 3 } : {}),
+    ...(opticalSelection ? { opticalSelection } : {}),
   }
 }
 
@@ -1139,12 +1142,13 @@ async function presentPersistentCatalog(
       return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
+      if (request.operation === 'fit-ap' && !request.opticalSelection) return { status: 'failed' }
       let opticalRecovery: (() => Promise<boolean>) | undefined
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId, request.radio,
         request.operation === 'fit-ap' && bindPreparedRecovery ? recover => {
           bindPreparedRecovery(recover)
           opticalRecovery = recover
-        } : undefined)
+        } : undefined, request.opticalSelection)
       if (typeof prepared === 'string') return { status: prepared }
       const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
       const recover=opticalRecovery ?? (prepared.recover?()=>prepared.recover!(mesh):undefined)

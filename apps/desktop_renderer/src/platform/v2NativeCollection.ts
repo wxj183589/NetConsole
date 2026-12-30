@@ -3,10 +3,21 @@ import type {
   V2NativeCollectionRequest,
   V2NativeCollectionResult,
   V2NativeCollectionScope,
+  V2FitApOpticalSelection,
   V2DeviceDiagnosticBatchTarget,
   V2DeviceDiagnosticBatchResult,
 } from '../../../desktop_electron/src/shared/bridge'
 import { getPlatformAdapter, getRuntimeConfig } from './runtime'
+
+const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9_223_372_036_854_775_807n
+
+export function fitApOpticalSelection(controllerId: string | number | null, assignmentPeriod: string | undefined,
+  address: { role: string; address: string }): V2FitApOpticalSelection | undefined {
+  if ((typeof controllerId === 'number' && !Number.isSafeInteger(controllerId)) || !validId(String(controllerId))
+    || typeof assignmentPeriod !== 'string' || (assignmentPeriod !== '0' && !validId(assignmentPeriod))
+    || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || !address.address) return undefined
+  return { ac_id: String(controllerId), assignment_period: assignmentPeriod, role: address.role, address: address.address }
+}
 
 export function hasV2NativeCollectionScope(
   scopes: readonly V2NativeCollectionScope[] | undefined,
@@ -20,8 +31,7 @@ export function canRequestV2NativeCollection(
   operation: V2NativeCollectionOperation, deviceId: string, addressId: string,
 ): boolean {
   const runtime = getRuntimeConfig()
-  const valid = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9_223_372_036_854_775_807n
-  return (runtime.v2RuntimeCollectionOperations?.includes(operation) === true && valid(deviceId) && valid(addressId))
+  return (runtime.v2RuntimeCollectionOperations?.includes(operation) === true && validId(deviceId) && validId(addressId))
     || hasV2NativeCollectionScope(runtime.v2NativeCollectionScopes, { operation, deviceId, addressId })
 }
 

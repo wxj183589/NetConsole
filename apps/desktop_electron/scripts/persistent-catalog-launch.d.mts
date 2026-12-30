@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2NativeTerminalDrain, V2OpticalBatchTarget, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
+import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2NativeTerminalDrain, V2OpticalBatchTarget, V2FitApOpticalSelection, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -27,6 +27,7 @@ export type ApprovedCatalogActivation =
   | FixedPackagedCatalogActivation
 
 export function validateCatalogApproval(approval: unknown): ApprovedCatalogActivation
+export function isFitApOpticalSelection(value: unknown): value is V2FitApOpticalSelection
 
 export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
 export type MachineTransferExportResult = StaticExportResult | 'unchanged' | 'recovered' | 'unsupported_static_extension'
@@ -240,7 +241,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareRuntimeSftpUpload?: (handle:string,directory:string,name:string,length:number,digest:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]
-  readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string, radio?: 1 | 2 | 3, bindOpticalRecovery?: (recover: () => Promise<boolean>) => void) => Promise<'failed' | 'unconfirmed' | {
+  readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string, radio?: 1 | 2 | 3, bindOpticalRecovery?: (recover: () => Promise<boolean>) => void, opticalSelection?: V2FitApOpticalSelection) => Promise<'failed' | 'unconfirmed' | {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope
     localSshStatus?(): Promise<LocalSshCredentialScope | 'failed' | 'unconfirmed'>
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>

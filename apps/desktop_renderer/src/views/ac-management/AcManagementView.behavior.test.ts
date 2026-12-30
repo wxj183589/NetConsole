@@ -2101,6 +2101,7 @@ it.each(opticalLifecycleCases)('keeps FIT-AP optical collection and recovery sco
       fit_aps: device.kind === 'ac' ? page([device === acA ? apA : apB]) : empty,
       fit_ap_summary: { total: 1, retired: 0, unassigned: 1, segment_unrecorded: 1 },
       controller_id: device.kind === 'fit_ap' ? ac.device_id : null,
+      controller_assignment_period: device.kind === 'fit_ap' ? '2' : undefined,
       controller_name: device.kind === 'fit_ap' ? ac.name : null }
   })
   mocks.getNativeOptical.mockReset().mockImplementation(async (target: { fitApId: number; addressId: number }) => ({
@@ -2150,7 +2151,8 @@ it.each(opticalLifecycleCases)('keeps FIT-AP optical collection and recovery sco
       deviceId: '31', addressId: '131', operation: 'FIT_AP_OPTICAL',
     }), expect.anything())
     await button('采集当前光衰').trigger('click'); await flushPromises()
-    expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: '31', addressId: '131' })
+    expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: '31', addressId: '131',
+      opticalSelection: { ac_id: String(acA.device_id), assignment_period: '2', role: 'PRIMARY', address: apA.primary_address } })
     if (switchAddress) {
       await button('查看已保存光衰', 1).trigger('click'); await flushPromises()
       expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })

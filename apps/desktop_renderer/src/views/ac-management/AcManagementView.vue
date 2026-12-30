@@ -32,7 +32,7 @@ import {
 import type { AcFitApResourceExportScope } from '../../api/acWebParity'
 import { isFeatureEnabled } from '../../features'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import { canRequestV2NativeCollection, fitApOpticalSelection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
@@ -645,8 +645,8 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
     || detail.controller_id === null || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
-  if (!detail.addresses.items.some(address => nativeId(address.address_id) === targetAddressId)
-    || !canRequestV2NativeCollection('fit-ap', deviceId, targetAddressId)) {
+  const address = detail.addresses.items.find(address => nativeId(address.address_id) === targetAddressId)
+  if (!address || !canRequestV2NativeCollection('fit-ap', deviceId, targetAddressId)) {
     nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
     return
   }
@@ -655,10 +655,16 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   const isCurrent = () => owner === nativeCollectionOwner.value && controller === nativeController.value
     && detailGeneration === nativeApDetailGeneration && opticalGeneration === nativeOpticalReadGeneration
   const ordinary = getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap') === true
+  const selection = ordinary ? fitApOpticalSelection(detail.controller_id, detail.controller_assignment_period, address) : undefined
+  if (ordinary && !selection) {
+    nativeCollectionError.value = '无法核实已选 AP 的 AC 归属或地址，请重新打开详情。'
+    return
+  }
   pendingFitApOptical.set(owner, { deviceId, addressId: targetAddressId, state: 'collecting' })
   nativeCollectionError.value = ''
   try {
-    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
+    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId,
+      ...(selection ? { opticalSelection: selection } : {}) })
     if (ordinary && result.status === 'unconfirmed') {
       pendingFitApOptical.set(owner, { deviceId, addressId: targetAddressId, state: 'unconfirmed' })
       return

@@ -76,6 +76,7 @@ class RuntimeOpticalBinding:
     slot: ApprovedFitApOpticalSlot
     launch: str
     admission: CollectionAdmission
+    assignment_period: int | None = None
 
     @property
     def data_ids(self):
@@ -176,7 +177,14 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             grant.admission.session_id, "FIT_AP_OPTICAL", "ADMITTED",
         ):
             raise PermissionError("runtime optical task is not the exact prepared admission")
-        if _read_current_fit_ap_address(site, grant.slot.capture.target) != grant.slot.target.approved_address:
+        request = grant.slot.capture.target
+        period = None
+        with site.transaction_guard():
+            address = _read_current_fit_ap_address(site, request)
+            if grant.assignment_period is not None:
+                with closing(site._open("static")) as static:
+                    period = read_fit_ap_assignment_periods(static, (request.fit_ap_id,)).get(request.fit_ap_id, 0)
+        if address != grant.slot.target.approved_address or period != grant.assignment_period:
             self._reject_unstarted("target_changed_before_dispatch", site)
             raise PermissionError("runtime optical target differs from current Static relation")
         return grant.admission
@@ -533,7 +541,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("optical batch unavailable or prior owner not drained")
             self.batch.start(request_id,targets)
 
-    def prepare(self, device_id, address_id, request_id, *, radio=None):
+    def prepare(self, device_id, address_id, request_id, *, radio=None, expected_target=None):
         if radio is not None:
             raise ValueError("FIT-AP optical does not accept a radio selector")
         with self._lock:
@@ -543,7 +551,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise RuntimeError("optical batch owns finite dispatch")
             if self._blocked_previous():
                 raise RuntimeError("optical owner not drained")
-            return super().prepare(device_id,address_id,request_id)
+            return super().prepare(device_id, address_id, request_id, expected_target=expected_target)
 
     @contextmanager
     def hold_fit_ap_reassignment(self):
@@ -737,12 +745,17 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             return controller_id, None, addresses[0][0]
 
     def _make_owner(self, device_id: int, address_id: int, *, radio=None, expected_scope: tuple[int, str, str] | None = None,
-                    parent_child=None, ordinary_origin: FiniteBatchOrigin | None = None):
+                    parent_child=None, ordinary_origin: FiniteBatchOrigin | None = None,
+                    expected_target: tuple[int, str, str, int] | None = None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         if ordinary_origin is not None and (expected_scope is None or parent_child is not None):
             raise PermissionError("ordinary optical batch membership requires its own exact target scope")
         if radio is not None:
             raise ValueError("FIT-AP optical does not accept a radio selector")
+        assignment_period = None
+        if expected_target is not None:
+            expected_ac, expected_role, expected_address, assignment_period = expected_target
+            expected_scope = (expected_ac, expected_role, expected_address)
 
         runtime = self._admission
         p = runtime.pins
@@ -753,6 +766,12 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             raise PermissionError("runtime optical target is not FIT-AP")
         if expected_scope is not None and (preview.role,preview.address)!=expected_scope[1:]:
             raise OpticalBatchScopeChanged("selected optical management address changed before admission")
+        if expected_target is not None:
+            with runtime.hold_site() as (site, _, __), site.transaction_guard(), closing(site._open("static")) as static:
+                controller = static.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (device_id,)).fetchone()
+                period = read_fit_ap_assignment_periods(static, (device_id,)).get(device_id, 0)
+                if controller != (expected_ac,) or period != assignment_period:
+                    raise OpticalBatchScopeChanged("selected optical AC or assignment period changed before admission")
         ap = runtime.allocate_target(device_id, address_id, "FIT_AP_OPTICAL")
         if ap.kind != preview.kind or (ap.address, ap.role) != (preview.address, preview.role):
             if expected_scope is not None:
@@ -785,6 +804,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     raise PermissionError("runtime optical Static relation changed")
                 if expected_scope is not None and (target.ac_id,target.role,ap.address)!=expected_scope:
                     raise OpticalBatchScopeChanged("selected optical scope changed before admission")
+                if assignment_period is not None:
+                    with closing(site._open("static")) as static:
+                        if read_fit_ap_assignment_periods(static, (device_id,)).get(device_id, 0) != assignment_period:
+                            raise OpticalBatchScopeChanged("selected optical assignment period changed before admission")
                 approved = TrustedFitApTargetApproval(p.reservation, target, ap.address)
                 if ordinary_origin is not None:
                     admitted = admit_optical_batch_target(
@@ -814,9 +837,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     approved, FitApOpticalCapture(target, admitted.session_id, 1),
                     p.dynamic_file_id, directory_id, raw_id, receipt_id, p.static_file_id,
                 )
-                binding = RuntimeOpticalBinding(slot, runtime.launch_id, admitted)
+                binding = RuntimeOpticalBinding(slot, runtime.launch_id, admitted, assignment_period)
             except BaseException as exc:
-                if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+                if ordinary_origin is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
                     error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
                     try:
                         finish_collection_task(site,admitted,outcome="FAILED",error_code=error.error_code)
@@ -828,10 +851,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         try:
             return RuntimeFitApOpticalOwner(
                 runtime, binding, budget=self._budget, sample=self._sample,
-                ordinary_preparation=expected_scope is None and parent_child is None,
+                ordinary_preparation=ordinary_origin is None and parent_child is None,
             )
         except BaseException as exc:
-            if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
+            if ordinary_origin is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
                 error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)
                 try:
                     with runtime.hold_site() as (site,_,__):

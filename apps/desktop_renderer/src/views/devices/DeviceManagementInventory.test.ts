@@ -482,11 +482,12 @@ describe('mature persistent inventory', () => {
   ])('invalidates displayed and pending $kind facts when the same address ID becomes $role $address', async ({ kind, role, address }) => {
     const original = { address_id: 3, role: 'PRIMARY', address: '192.0.2.1' }
     m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device: { ...device, kind },
-      controller_id: null, controller_name: null, addresses: { items: [original], has_more: false, next_cursor: null },
+      controller_id: kind === 'fit_ap' ? 7 : null, controller_name: null,
+      addresses: { items: [original], has_more: false, next_cursor: null },
       ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
     const response = { site_id: 8, launch_id: launch, device_id: highId, fit_ap_id: highId, address_id: 3,
       status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null,
-      items: [{ local_interface: 'Previous-Evidence', interface: 'Previous-Evidence', rx_dbm: -3, tx_dbm: null,
+      items: [{ local_interface: 'Previous-Evidence', interface: 'Previous-Evidence', ac_id: 7, rx_dbm: -3, tx_dbm: null,
         observed_at_ns: '1797916500000000000' }] }
     const read = kind === 'switch' ? m.lldp : m.optical
     read.mockReset().mockResolvedValueOnce(response)
@@ -853,7 +854,7 @@ describe('mature persistent inventory', () => {
 
   it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
     m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
-      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
+      items: [{ interface: 'GE1', ac_id: 7, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
         rx_dbm: null, tx_dbm: 0 }] })
     const fixture = await m.detail('8', highId, {})
     m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
@@ -872,21 +873,23 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
-  it('offers the approved FIT-AP optical collection from the mature device detail', async () => {
+  it('passes the displayed AC, assignment period and endpoint to ordinary FIT-AP collection', async () => {
     m.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch },
-      v2NativeCollectionScopes: [{ operation: 'fit-ap', deviceId: highId, addressId: '3' }] })
+      v2RuntimeCollectionOperations: ['fit-ap'] })
     const observed = { site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
-      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000', rx_dbm: -3, tx_dbm: -2 }] }
+      items: [{ interface: 'GE1', ac_id: 7, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000', rx_dbm: -3, tx_dbm: -2 }] }
     m.optical.mockResolvedValue(observed)
     m.nativeCollect.mockResolvedValue({ status: 'observed' })
     const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' },
+      controller_id: 7, controller_assignment_period: '4', controller_name: 'Verified AC' })
     m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
     await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
     await clickText(wrapper, '采集一次光衰'); await flushPromises()
-    expect(m.nativeCollect).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: highId, addressId: '3' })
+    expect(m.nativeCollect).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: highId, addressId: '3',
+      opticalSelection: { ac_id: '7', assignment_period: '4', role: 'PRIMARY', address: '192.0.2.1' } })
     expect(wrapper.text()).toContain('本次光衰已发布')
     wrapper.unmount()
   })

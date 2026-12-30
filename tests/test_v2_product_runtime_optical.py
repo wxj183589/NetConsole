@@ -68,7 +68,7 @@ def test_optical_parent_identity_uses_frozen_fit_ap_and_its_associated_ac():
 
 @pytest.fixture
 def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
-    site, old, _, keys, _, backup, other_address = enrolled_fit_ap
+    site, old, _, keys, other_ac, backup, other_address = enrolled_fit_ap
     enrollment = old.reservation.enrollment
     from netconsole.storage import v2_catalog_operator_receipt as controls
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
@@ -212,7 +212,20 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
         runtime, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
     )
     output = StringIO()
-    def private(message):
+    def optical_selection(address):
+        from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
+
+        with closing(site._open("static")) as db:
+            ap_id, role, endpoint = db.execute(
+                "SELECT device_id, role, address FROM management_addresses WHERE address_id=?", (address,),
+            ).fetchone()
+            ac_id, = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap_id,)).fetchone()
+            period = read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0)
+        return {"ac_id": str(ac_id), "role": role, "address": endpoint, "assignment_period": str(period)}
+
+    def private(message, *, selected=True):
+        if selected and message["command"] == "prepare-runtime-collection" and "optical_selection" not in message:
+            message["optical_selection"] = optical_selection(message["address_id"])
         assert runtime_finite_private_command(
             message, coordinators={"FIT_AP_OPTICAL": coordinator},
             site_id=site.site_id, launch_id=launch, running=lambda: True, output=output,
@@ -222,7 +235,7 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     yield SimpleNamespace(site=site, runtime=runtime, coordinator=coordinator, calls=calls,
         payload=payload, host=host, private=private, launch=launch, ap=old.request.fit_ap_id,
         backup=backup, other_address=other_address, output=output, profile_path=profile_path,
-        relay_routes=relay_routes)
+        relay_routes=relay_routes, optical_selection=optical_selection, ac=old.request.ac_id, other_ac=other_ac)
 
 
 @pytest.fixture
@@ -572,7 +585,50 @@ def test_dispatched_optical_recovery_serializes_with_late_collect(ordinary, monk
             assert client.post(path + "/collect", params=restarted, headers=headers).status_code == 403
 
 
-@pytest.mark.parametrize("mutation", ["address", "role"])
+def _reassign_optical_fixture(f, *, return_to_original):
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    current = f.optical_selection(f.backup)
+    replace_fit_ap_controller(f.site, f.ap, "same name AP", None, f.other_ac, "same name AC", None, None, None,
+                              expected_ac_id=f.ac, expected_assignment_period=int(current["assignment_period"]))
+    if return_to_original:
+        replace_fit_ap_controller(f.site, f.ap, "same name AP", None, f.ac, "same name AC", None, "192.0.2.44", None,
+                                  expected_ac_id=f.other_ac, expected_assignment_period=int(current["assignment_period"]) + 1)
+
+
+def test_ordinary_optical_rejects_stale_selection_before_allocating_task_or_raw(ordinary):
+    f = ordinary
+    exact = f.optical_selection(f.backup)
+    raw = f.site.directory / "raw"
+    databases = tuple(f.site.directory / name for name in ("tasks.sqlite3", "history.sqlite3", "dynamic.sqlite3"))
+
+    def rejects(token, selection=None):
+        before = tuple(path.read_bytes() for path in databases)
+        entries = set(raw.rglob("*"))
+        message = {"command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": token * 32,
+                   "site_id": str(f.site.site_id), "launch_id": f.launch,
+                   "device_id": str(f.ap), "address_id": str(f.backup)}
+        if selection is not None:
+            message["optical_selection"] = selection
+        assert f.private(message, selected=False)["status"] == "failed"
+        assert tuple(path.read_bytes() for path in databases) == before
+        assert set(raw.rglob("*")) == entries and not f.calls
+
+    rejects("1")
+    rejects("2", exact | {"role": "PRIMARY"})  # The IP is the same for both roles in this fixture.
+    rejects("3", exact | {"address": "192.0.2.99"})
+    _reassign_optical_fixture(f, return_to_original=False)
+    rejects("4", exact | {"assignment_period": "1"})  # Even the current period cannot authorize the old AC.
+    f.site.register_management_address(f.other_ac, "PRIMARY", "192.0.2.46")
+    fresh = f.optical_selection(f.backup)
+    reply = f.private({"command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "5" * 32,
+                       "site_id": str(f.site.site_id), "launch_id": f.launch,
+                       "device_id": str(f.ap), "address_id": str(f.backup), "optical_selection": fresh})
+    assert reply["status"] == "prepared" and reply["scope"]["ac_id"] == str(f.other_ac)
+    assert f.coordinator.cancel("5" * 32)
+
+
+@pytest.mark.parametrize("mutation", ["address", "role", "assignment_roundtrip"])
 @pytest.mark.parametrize("terminal_write", ["normal", "locked", "lost_ack"])
 def test_single_optical_target_change_before_dispatch_finishes_admission_without_capture(
     ordinary, monkeypatch, mutation, terminal_write,
@@ -593,13 +649,16 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
         "command": "provide-fit-ap-credential", "request_id": dispatch,
         "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "test-only-secret",
     })["status"] == "accepted"
-    with closing(f.site._open("static", writable=True)) as db, db:
-        if mutation == "address":
-            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (f.backup,))
-        else:
-            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
-                       (f.ap,))
-            db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
+    if mutation == "assignment_roundtrip":
+        _reassign_optical_fixture(f, return_to_original=True)
+    else:
+        with closing(f.site._open("static", writable=True)) as db, db:
+            if mutation == "address":
+                db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (f.backup,))
+            else:
+                db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
+                           (f.ap,))
+                db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
 
     with open_catalog_collection_scheduler() as scheduler:
         app = FastAPI()
@@ -642,6 +701,8 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
             assert scheduler.budget_snapshot()["parked_native_slots"] == 0
             assert client.post(path + "/collect", params=params, headers=headers).status_code == 403
             assert not f.calls
+            raw_slots = f.site.directory / "raw" / "fit_ap_optical" / f"session-{admission.session_id}"
+            assert all(path.stat().st_size == 0 for path in raw_slots.iterdir())
             with f.runtime.hold_site() as (site, _, __):
                 task = runtime_optical.read_collection_task(site, admission.task_id)
                 history = runtime_optical.read_collection_history_task(site, admission.task_id)
