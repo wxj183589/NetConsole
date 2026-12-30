@@ -523,8 +523,11 @@ def _require_resident_terminal(runtime, site, root, control, held, owner):
     # Managed rotation verifies the exact interrupted writer and holds its
     # successor guard for this process. Dedicated owners still prove their own
     # exact cycle and terminal Tasks below before permitting this transition.
-    recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
-                        and any(owner["plan"].get(source) for source, _ in _DEDICATED_CYCLES))
+    if owner["plan"].get(AC_MESH_PLAN_FIELD):
+        recovered_writer = runtime.is_recovered_writer(owner["launch_id"])
+    else:
+        recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
+                            and any(owner["plan"].get(source) for source, _ in _DEDICATED_CYCLES))
     if retired and not recovered_writer:
         _require_retired_close(runtime, control, held, owner["launch_id"])
     if owner["plan"].get(OPTICAL_PLAN_FIELD):
