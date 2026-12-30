@@ -68,6 +68,47 @@ def test_base_data_queries_relations_and_quality_are_read_only(tmp_path: Path) -
     assert _fingerprint(db_path) == before
 
 
+def test_base_data_relations_page_through_all_current_mesh_links(tmp_path: Path) -> None:
+    paths, _db_path = build_rail_transit_base_data_fixture(tmp_path)
+    links = [
+        SimpleNamespace(
+            mr_device_id=f"mr-{index}",
+            mr_id=f"legacy-mr-{index}",
+            mr_name=f"MR-{index:03d}",
+            train_no="T-01",
+            peer_ap_id=f"ap-{index}",
+            peer_ap_name=f"AP-{index:03d}",
+            station="车站A",
+            section="A-B 区间",
+            mr_online_status="online",
+            last_seen_at=f"2026-12-30T00:{index // 60:02d}:{index % 60:02d}",
+        )
+        for index in range(201)
+    ]
+
+    class PagedMeshQuery:
+        calls: list[int] = []
+
+        def list_current_links(self, _site_id: str, *, page: int, page_size: int):
+            self.calls.append(page)
+            start = (page - 1) * page_size
+            return SimpleNamespace(
+                items=links[start : start + page_size],
+                total=len(links),
+                page=page,
+                page_size=page_size,
+            )
+
+    mesh_query = PagedMeshQuery()
+    service = RailTransitBaseDataQueryService(paths, mesh_query=mesh_query)  # type: ignore[arg-type]
+
+    page = service.list_relations("demo", page=5, page_size=50)
+
+    assert page.total == 201
+    assert [item.ap_id for item in page.items] == ["ap-200"]
+    assert mesh_query.calls == [1, 2]
+
+
 def test_edit_snapshot_uses_rail_device_scope_and_station_binding_authority(
     tmp_path: Path,
 ) -> None:
