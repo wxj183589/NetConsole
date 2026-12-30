@@ -1,8 +1,11 @@
 """Formal Catalog retirement must preserve exact targets until the plan drains."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from functools import partial
 import json
 import sqlite3
+from threading import Event
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -77,16 +80,18 @@ def test_retirement_preserves_active_plan_recovery_and_original_evidence(monkeyp
         return saved.json()["revision"]
 
     def wait_for_round(client, scope, expected_target):
-        def cycle():
+        current = None
+
+        def completed_round():
+            nonlocal current
             result = client.get(prefix + "unattended/status", params=scope)
             assert result.status_code == 200, result.text
-            return result.json()["cycle"]
+            current = result.json()["cycle"]
+            return ((current["state"], current["rounds_started"], current["rounds_completed"]) == ("WAITING", 1, 1)
+                    and runs[-1:] == [expected_target])
 
-        _wait(lambda: cycle()["state"] == "WAITING")
-        current = cycle()
+        _wait(completed_round)
         assert current["fault"] is None, current
-        assert current["rounds_started"] == current["rounds_completed"] == 1, current
-        assert runs[-1] == expected_target
         return current["generation"]
 
     def tasks(client, scope, target):
@@ -169,3 +174,165 @@ def test_retirement_preserves_active_plan_recovery_and_original_evidence(monkeyp
         assert new_task["outcome"] == "OBSERVED" and new_task["task_id"] != first_task["task_id"]
         assert raw(client, catalog_scope, new_task) != first_raw
         stop_and_drain(client, start_scope, generation)
+
+
+def test_mr_radio_intent_blocks_retirement_before_cold_recovery(monkeypatch, tmp_path, enrolled):
+    import test_v2_product_runtime_heartbeat as fixtures
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+    from netconsole.backend import v2_product_mr_mesh_approval as approval
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
+    from netconsole.backend import v2_product_ssh_credentials as ssh
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.storage import v2_host_operator_approval as grants
+    from test_v2_product_mr_radio_cycle_managed_restart import _COMMAND, _RAW
+    from test_v2_product_runtime_resident_plan import _preserve_fixture_journal_file_identity
+
+    monkeypatch.setattr(fixtures, "_build_integer_site", partial(
+        fixtures._build_integer_site, include_formal_mr_radio_statistics=True,
+    ))
+    runtime, leaf, _, pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, writable_receipt=True, channel_busy=True,
+    )
+    _preserve_fixture_journal_file_identity(monkeypatch)
+    for module in (mesh, approval, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (ssh, grants, syslog_history):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: mesh.RuntimeMode.DESKTOP)
+    for module in (ssh, admission):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(ssh, "protect_windows_data", lambda data, entropy: data)
+    monkeypatch.setattr(ssh, "unprotect_windows_data", lambda data, entropy: data)
+    publish = dispatch._publish_approved_empty_pair
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+
+    @contextmanager
+    def transport(slot, *, credential_provider, **_options):
+        assert (slot.operation, slot.radio, slot.address) == ("MR_RADIO_STATISTICS", 2, "192.0.2.55")
+        assert credential_provider(slot).slot == slot
+
+        def send(command, **_kwargs):
+            assert command == _COMMAND
+            return _RAW.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=send)
+
+    monkeypatch.setattr(approval, "open_native_mr_mesh_ssh_session", transport)
+    runtime.register_local_source(11, 22)
+    ssh.ProductSshCredentialStore(runtime).save(55, 25, ssh.SshConfiguration(22, "fixture", "synthetic"))
+
+    base = "/api/v2/integer"
+    ground, devices = base + "/unattended", base + "/catalog/devices"
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    site = {"site_id": str(runtime.enrollment.site_id)}
+    endpoint = {"device_id": "55", "address_id": "25", "role": "BACKUP", "address": "192.0.2.55", "radio": 2}
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": False, "period_seconds": 3600,
+            "mr_radio_targets": [endpoint]}
+    batch = {"targets": [{"device_id": "55", "name": "synthetic MR", "kind": "mr", "org_id": None,
+                          "primary_address": None, "backup_address": endpoint["address"]}]}
+    budget = ResourceBudget()
+
+    @contextmanager
+    def catalog_for(owner, *, radio_owner=False):
+        @contextmanager
+        def live_scope(candidate, *, hold_files=True):
+            assert candidate == owner.live_static_enrollment and not hold_files
+            closed = Event()
+            try:
+                yield _ReadOnlySite(leaf, owner.enrollment.site_id, closed, ("static",))
+            finally:
+                closed.set()
+
+        owners = {"MR_RADIO_STATISTICS": ProductRuntimeMeshCoordinator(
+            owner, "MR_RADIO_STATISTICS", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )} if radio_owner else {}
+        with monkeypatch.context() as patch:
+            patch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+            with catalog.open_v2_persistent_catalog(
+                owner.enrollment, session_token=token, launch_id=owner.launch_id,
+                runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+                runtime_finite_owners=owners,
+            ) as app:
+                yield app
+
+    def history(client, owner):
+        result = client.get(base + "/tasks/history", params={
+            **site, "requested_launch_id": owner.launch_id, "operation": "MR_RADIO_STATISTICS",
+            "device_id": "55", "address_id": "25", "role": "BACKUP", "state": "COMPLETED",
+        })
+        assert result.status_code == 200, result.text
+        return result.json()["items"]
+
+    def raw(client, owner, task):
+        result = client.get(base + f"/tasks/history/{task['task_id']}/raw", params={
+            **site, "requested_launch_id": owner.launch_id, "session_id": task["session_id"],
+            "receipt_sha256": task["raw_receipt_sha256"],
+        })
+        assert result.status_code == 200, result.text
+        return result.content
+
+    def deny_retirement(client, owner):
+        single = client.delete(devices + "/55", params=site)
+        many = client.post(devices + "/batch-retire", params=site | {"requested_launch_id": owner.launch_id}, json=batch)
+        for response in (single, many):
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "stop and drain the unattended plan before retiring its devices"
+
+    scope = site | {"launch_id": runtime.launch_id}
+    with catalog_for(runtime, radio_owner=True) as app, TestClient(app, headers=headers) as client:
+        saved = client.put(ground + "/plan", params=scope, json={
+            "plan": plan, "expected_revision": None, "syslog_revision": None,
+        })
+        assert saved.status_code == 200, saved.text
+        started = client.post(ground + "/start", params=scope, json=plan | {"syslog_revision": None})
+        assert started.status_code == 202, started.text
+        _wait(lambda: bool(history(client, runtime)))
+        first, = history(client, runtime)
+        original = raw(client, runtime, first)
+        assert b"RxFrameAllBytes: 901" in original
+        intent = runtime.read_resident_plan_intent()
+        assert intent.action == "ACTIVE" and intent.launch_id == runtime.launch_id
+        deny_retirement(client, runtime)
+        _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+
+    reopened = ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, "c" * 32,
+                                       recovered_writer_launch_id=runtime.launch_id)
+    static = leaf / "static.sqlite3"
+    with catalog_for(reopened) as app, TestClient(app, headers=headers) as client:
+        ready = client.get(base + "/ready").json()
+        assert ready["metadata_edit_enabled"]
+        assert reopened.read_resident_plan_intent() == intent
+        scope = site | {"launch_id": reopened.launch_id}
+        status = client.get(ground + "/status", params=scope).json()
+        assert not status["cycle"]["active"] and status["cycle"]["rounds_started"] == 0
+        receipt = reopened.static_receipt
+        before = static.read_bytes()
+        deny_retirement(client, reopened)
+        assert static.read_bytes() == before and reopened.static_receipt == receipt
+        assert reopened.read_resident_plan_intent() == intent
+        assert history(client, reopened) == [first]
+        assert raw(client, reopened, first) == original
+
+        def stopped():
+            response = client.post(ground + "/stop", params=scope)
+            assert response.status_code in (200, 202), response.text
+            return response.status_code == 200 and reopened.read_resident_plan_intent() is None
+
+        _wait(stopped)
+        retired = client.post(devices + "/batch-retire", params=site | {"requested_launch_id": reopened.launch_id},
+                              json=batch)
+        assert retired.status_code == 200 and retired.json()["retired"], retired.text
+        assert history(client, reopened) == [first] and raw(client, reopened, first) == original
+
+    cold = ProductRuntimeAdmission(runtime._selection, reopened.static_receipt, "d" * 32)
+    with catalog_for(cold) as app, TestClient(app, headers=headers) as client:
+        detail = client.get(devices + "/55", params=site)
+        assert detail.status_code == 200 and detail.json()["device"]["retired"], detail.text
+        assert history(client, cold) == [first] and raw(client, cold, first) == original

@@ -2835,7 +2835,7 @@ def open_v2_persistent_catalog(
                 if resident is not None and any(
                     target["device_id"] in device_ids or target.get("ac_id") in device_ids
                     for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
-                                   OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
+                                   OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD, MR_RADIO_PLAN_FIELD)
                     for target in resident.plan.get(source, ())
                 ):
                     raise DeviceEditConflict(message)
