@@ -194,6 +194,98 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('opens a cold-start offline MESH task and saves its exact persisted report and Raw', async () => {
+    const prefix = '/api/v2/integer/local-mesh-log/inspect'
+    const item = {
+      task_id: '9007199254740995', session_id: '9007199254740996', origin_launch_id: 'b'.repeat(32),
+      source_name: 'captured-mesh.gz', input_format: 'gzip', state: 'COMPLETED', raw_size: 341,
+      raw_sha256: 'a'.repeat(64), report_id: 'c'.repeat(32),
+    }
+    const pending = { ...item, task_id: '9007199254740997', session_id: '9007199254740998', source_name: 'pending.gz',
+      state: 'UNCONFIRMED', failure_code: 'RAW_UNCONFIRMED', report_id: null }
+    const history = { site_id: scope.siteId, launch_id: scope.launchId, available: true }
+    const report = { ...history, task_id: item.task_id, session_id: item.session_id, origin_launch_id: item.origin_launch_id,
+      report_id: item.report_id, report_format: 'json', report_size: 512, report_sha256: 'd'.repeat(64),
+      record_count: 5, event_count: 1, issue_count: 0, summary: { record_count: 5 },
+      source: { name: item.source_name, raw_size: item.raw_size, expanded_size: 600,
+        raw_sha256: item.raw_sha256, content_sha256: 'e'.repeat(64) } }
+    const { siteId, launchId } = scope
+    const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+    mocks.apiRequest.mockResolvedValueOnce({ ...history, items: [pending], next_before_task: pending.task_id })
+      .mockResolvedValueOnce({ ...history, items: [item], next_before_task: null })
+      .mockResolvedValueOnce({ ...report, session_id: pending.session_id })
+      .mockResolvedValueOnce(report)
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true, RouterLink: true } } })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="v2-local-mesh-tasks"]').trigger('click')
+      await vi.dynamicImportSettled()
+      await flushPromises()
+      const section = wrapper.get('section[aria-label="离线 MESH 分析任务"]')
+      expect(section.find('input[type="file"]').exists()).toBe(false)
+      expect(section.get('tbody tr').text()).toContain('结果待确认')
+      expect(section.get('tbody tr').find('button').exists()).toBe(false)
+      expect(mocks.apiRequest).toHaveBeenNthCalledWith(1, prefix + '/history?' + params, expect.anything())
+
+      await section.findAll('button').find(button => button.text() === '更早记录')!.trigger('click')
+      await flushPromises()
+      const row = section.get('tbody tr')
+      expect(row.text()).toContain(item.task_id)
+      expect(row.text()).toContain(item.session_id)
+      expect(mocks.apiRequest).toHaveBeenNthCalledWith(2, prefix + '/history?' + params + '&before_task=' + pending.task_id,
+        expect.anything())
+      const open = row.findAll('button').find(button => button.text() === '回放分析')!
+      await open.trigger('click')
+      await flushPromises()
+      expect(section.find('[data-testid="mesh-full-analysis"]').exists()).toBe(false)
+      expect(section.get('[role="alert"]').text()).toContain('摘要无效')
+      await open.trigger('click')
+      await flushPromises()
+      expect(mocks.apiRequest).toHaveBeenNthCalledWith(4, prefix + '/history/' + item.task_id + '?' + params, expect.anything())
+      const details = section.get('[data-testid="mesh-full-analysis"]')
+      expect(details.text()).toContain('任务 ' + item.task_id + ' · 会话 ' + item.session_id)
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+      await details.get('button').trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        apiPath: prefix + '/reports/' + report.report_id, query: { site_id: siteId, requested_launch_id: launchId },
+        expectedSizeBytes: report.report_size, expectedSha256: report.report_sha256,
+      }))
+      await row.findAll('button').find(button => button.text() === '保存原始日志')!.trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        apiPath: prefix + '/history/' + item.task_id + '/raw',
+        query: { site_id: siteId, requested_launch_id: launchId, session_id: item.session_id,
+          origin_launch_id: item.origin_launch_id, raw_sha256: item.raw_sha256 },
+        expectedSizeBytes: item.raw_size, expectedSha256: item.raw_sha256,
+      }))
+    } finally { wrapper.unmount() }
+  })
+
+  it('aborts in-flight offline MESH task reads when the active site changes', async () => {
+    let deliver!: (value: unknown) => void
+    mocks.apiRequest.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve }))
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true, RouterLink: true } } })
+    const selector = '[data-testid="v2-local-mesh-tasks"]'
+    try {
+      await flushPromises()
+      await wrapper.get(selector).trigger('click')
+      await vi.dynamicImportSettled()
+      await flushPromises()
+      const signal = mocks.apiRequest.mock.calls[0][1].signal as AbortSignal
+      expect(signal.aborted).toBe(false)
+      setActiveSiteContext({ site_id: '42', display_name: '其他局点', revision: 'b'.repeat(32) })
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      deliver({ site_id: scope.siteId, launch_id: scope.launchId, available: true, items: [], next_before_task: null })
+      await flushPromises()
+      expect(wrapper.find(selector).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="mesh-full-analysis"]').exists()).toBe(false)
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally { deliver?.({}); wrapper.unmount() }
+  })
+
   const priorLaunchFallback = {
     model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
     site_id: scope.siteId, launch_id: scope.launchId, launch_fallback_reason: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING',
@@ -225,6 +317,7 @@ describe('JobCenterView V2 product integration', () => {
       expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
       expect(mocks.getIntegerUnattendedStatus).not.toHaveBeenCalled()
       expect(wrapper.find('[data-testid="v2-task-stop"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="v2-local-mesh-tasks"]').exists()).toBe(false)
       const history = wrapper.get('[data-testid="v2-task-history"]')
       await history.get('[data-testid="v2-task-history-query"]').trigger('click')
       await flushPromises()
