@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
@@ -279,6 +280,14 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         assert client.get(replay_path, params=scope, headers=headers).status_code == 503
 
     interrupted_raw = raw_root / f"session-{interrupted_task['session_id']}" / "input.raw"
+    # Exercise pre-retry databases through startup, settlement and the first new upload.
+    if not native_raw:
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("ALTER TABLE local_mesh_analyses RENAME TO fixture_current_analyses")
+            db.execute(durable_mesh._PRE_RETRY_DDL)
+            columns = ",".join(row[1] for row in db.execute("PRAGMA table_info(local_mesh_analyses)"))
+            db.execute(f"INSERT INTO local_mesh_analyses SELECT {columns} FROM fixture_current_analyses")
+            db.execute("DROP TABLE fixture_current_analyses")
     with runtime.hold_site(exclusive=True) as (current, root, _):
         @contextmanager
         def pinned_root(path):
@@ -315,17 +324,94 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
             assert interrupted_raw.read_bytes() == interrupted[:8]
         else:
             assert not interrupted_raw.exists()
-        return
 
     later = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "f" * 32)
     with open_client(later) as (client, scope):
-        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry | scope,
+        def submit_same_file():
+            return client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry | scope,
                                headers=headers, content=interrupted)
+
+        if interruption == "PARTIAL_RAW":
+            interrupted_raw.write_bytes(interrupted)
+            assert submit_same_file().status_code == 422
+            interrupted_raw.write_bytes(b"x" + interrupted[1:8])
+            assert submit_same_file().status_code == 503
+            interrupted_raw.write_bytes(interrupted[:8])
+            if not native_raw:
+                original_transaction = durable_mesh._tasks_history_transaction
+
+                @contextmanager
+                def fail_admission(current):
+                    with original_transaction(current) as db:
+                        yield db
+                        raise RuntimeError("simulated failure after replacing the digest binding")
+
+                with closing(site._open("tasks")) as db:
+                    task_count = db.execute("SELECT count(*) FROM tasks").fetchone()
+                    session_count = db.execute("SELECT count(*) FROM sessions").fetchone()
+                with monkeypatch.context() as failed_commit:
+                    failed_commit.setattr(durable_mesh, "_tasks_history_transaction", fail_admission)
+                    assert submit_same_file().status_code == 503
+                with closing(site._open("history")) as db:
+                    assert db.execute("SELECT sql FROM sqlite_schema WHERE name='local_mesh_analyses'").fetchone() == (
+                        durable_mesh._PRE_RETRY_DDL,
+                    )
+                with closing(site._open("tasks")) as db:
+                    assert db.execute("SELECT count(*) FROM tasks").fetchone() == task_count
+                    assert db.execute("SELECT count(*) FROM sessions").fetchone() == session_count
+
+        if interruption == "NO_RAW" and not native_raw:
+            capturing, release = Event(), Event()
+            capture_raw = durable_mesh.LocalMeshLogHistory._capture_raw
+
+            def hold_capture(*args, **kwargs):
+                capturing.set()
+                assert release.wait(10)
+                return capture_raw(*args, **kwargs)
+
+            with monkeypatch.context() as parallel, ThreadPoolExecutor(max_workers=1) as executor:
+                parallel.setattr(durable_mesh.LocalMeshLogHistory, "_capture_raw", hold_capture)
+                pending = executor.submit(submit_same_file)
+                try:
+                    assert capturing.wait(10)
+                    assert submit_same_file().status_code == 409
+                finally:
+                    release.set()
+                response = pending.result(timeout=10)
+        else:
+            response = submit_same_file()
         assert response.status_code == 200, response.text
-        assert response.json()["task_id"] == interrupted_task["task_id"]
-        assert response.json()["session_id"] == interrupted_task["session_id"]
-        assert response.json()["origin_launch_id"] == runtime.launch_id
-        assert response.json()["source"]["name"] == "mr.log.gz"
+        replacement = response.json()
+        assert submit_same_file().json() == replacement
+        if complete:
+            assert replacement["task_id"] == interrupted_task["task_id"]
+            assert replacement["session_id"] == interrupted_task["session_id"]
+            assert replacement["origin_launch_id"] == runtime.launch_id
+            assert replacement["source"]["name"] == "mr.log.gz"
+        else:
+            assert int(replacement["task_id"]) > int(interrupted_task["task_id"])
+            assert int(replacement["session_id"]) > int(interrupted_task["session_id"])
+            assert replacement["origin_launch_id"] == later.launch_id
+            assert replacement["source"]["name"] == retry["source_name"]
+            assert (raw_root / f"session-{replacement['session_id']}" / "input.raw").read_bytes() == interrupted
+            first = client.get(history, params=scope | {"limit": 1}, headers=headers).json()
+            assert first["items"][0]["task_id"] == replacement["task_id"]
+            previous = client.get(history, params=scope | {"before_task": first["next_before_task"]},
+                                  headers=headers).json()["items"][0]
+            assert previous == settled
+            direct = client.get(history + f"/{interrupted_task['task_id']}", params=scope, headers=headers)
+            assert direct.json() == settled | {"site_id": scope["site_id"], "launch_id": later.launch_id}
+            if interruption == "PARTIAL_RAW":
+                assert interrupted_raw.read_bytes() == interrupted[:8]
+            else:
+                assert not interrupted_raw.exists()
+
+    restarted = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "1" * 32)
+    with open_client(restarted) as (client, scope):
+        readback = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry | scope,
+                               headers=headers, content=interrupted)
+        assert readback.status_code == 200, readback.text
+        assert readback.json() == replacement | {"launch_id": restarted.launch_id}
 
 
 @pytest.mark.parametrize("encoding", ("utf-8-sig", "gb18030"))

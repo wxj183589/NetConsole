@@ -24,7 +24,7 @@ from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _TABLE = "local_mesh_analyses"
-_DDL = """CREATE TABLE local_mesh_analyses (
+_PRE_RETRY_DDL = """CREATE TABLE local_mesh_analyses (
     task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
     session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
     origin_launch_id TEXT NOT NULL CHECK(length(origin_launch_id)=32 AND origin_launch_id NOT GLOB '*[^0-9a-f]*'),
@@ -47,6 +47,15 @@ _DDL = """CREATE TABLE local_mesh_analyses (
     CHECK((state='COMPLETED' AND report_id IS NOT NULL AND report_file_id IS NOT NULL AND report_json IS NOT NULL)
        OR (state<>'COMPLETED' AND report_id IS NULL AND report_file_id IS NULL AND report_json IS NULL))
 ) STRICT"""
+_DDL = _PRE_RETRY_DDL.replace(
+    "    UNIQUE(raw_sha256,input_format),",
+    """    replacement_task_id INTEGER UNIQUE,
+    CHECK(replacement_task_id IS NULL OR (replacement_task_id > task_id
+       AND state='CANCELLED' AND failure_code IS 'INTERRUPTED')),""",
+)
+_DIGEST_INDEX = "local_mesh_active_source"
+_DIGEST_INDEX_DDL = f"""CREATE UNIQUE INDEX {_DIGEST_INDEX} ON {_TABLE}(raw_sha256,input_format)
+    WHERE replacement_task_id IS NULL"""
 _TASK_STATES = {"STAGING_RAW": "RUNNING", "RAW_READY": "RUNNING", "RAW_ONLY": "FAILED",
                 "COMPLETED": "COMPLETED", "CANCELLED": "CANCELLED", "UNCONFIRMED": "DRAIN_UNCONFIRMED"}
 _BLOCK = 64 * 1024
@@ -54,13 +63,41 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def _verify_schema(db, *, schema="main", create=False):
-    exists = db.execute(f"SELECT 1 FROM {schema}.sqlite_schema WHERE name=?", (_TABLE,)).fetchone()
-    if not exists and not create:
-        return False
-    if not exists:
-        db.execute(_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+    objects = [tuple(row) for row in db.execute(
+        f"SELECT type,name,tbl_name,sql FROM {schema}.sqlite_schema "
+        "WHERE name IN (?,?) OR (tbl_name=? AND sql IS NOT NULL) ORDER BY type DESC,name",
+        (_TABLE, _DIGEST_INDEX, _TABLE),
+    )]
+    if not objects:
+        if not create:
+            return None
+        _create_retry_schema(db, schema)
+        return _DDL
+    if objects == [("table", _TABLE, _TABLE, _PRE_RETRY_DDL)]:
+        return _PRE_RETRY_DDL
     _verify_exact_table(db, _TABLE, _DDL, "Local MESH History", schema=schema)
-    return True
+    if (len(objects) != 2 or objects[1][:3] != ("index", _DIGEST_INDEX, _TABLE)
+            or " ".join((objects[1][3] or "").split()) != " ".join(_DIGEST_INDEX_DDL.split())):
+        raise ValueError("Local MESH History source index differs from the V2 contract")
+    return _DDL
+
+
+def _create_retry_schema(db, schema):
+    db.execute(_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+    db.execute(_DIGEST_INDEX_DDL.replace("CREATE UNIQUE INDEX ", f"CREATE UNIQUE INDEX {schema}.", 1))
+
+
+def _upgrade_retry_schema(db, schema):
+    old = _TABLE + "__before_retry"
+    if db.execute(f"SELECT 1 FROM {schema}.sqlite_schema WHERE name=? OR type IN ('trigger','view')", (old,)).fetchone():
+        raise ValueError("Local MESH History migration has unreviewed schema objects")
+    if db.execute(f"SELECT 1 FROM {schema}.sqlite_schema s, pragma_foreign_key_list(s.name, ?) fk "
+                  "WHERE s.type='table' AND lower(fk.[table])=?", (schema, _TABLE)).fetchone():
+        raise ValueError("Local MESH History migration has a dependent foreign key")
+    db.execute(f"ALTER TABLE {schema}.{_TABLE} RENAME TO {old}")
+    _create_retry_schema(db, schema)
+    db.execute(f"INSERT INTO {schema}.{_TABLE} SELECT *,NULL FROM {schema}.{old}")
+    db.execute(f"DROP TABLE {schema}.{old}")
 
 
 def _chunks(stream: BinaryIO, check_active: Callable[[], None]) -> Iterator[bytes]:
@@ -259,20 +296,47 @@ class LocalMeshLogHistory:
                 raise ValueError("Local MESH Task transition lost its binding")
         row.update(state=state, **updates)
 
-    def _admit(self, site, *, digest, size, format, name):
+    def _cancelled_raw_is_incomplete(self, site, root, row, raw, check_active):
+        if row["raw_file_id"] is None:
+            return True
+        with ExitStack() as held:
+            directory, _ = self._directory(site, root, row, held)
+            handle, identity = _pin_raw_object(root, directory / "input.raw", held)
+            if identity != row["raw_file_id"]:
+                raise PermissionError("Local MESH cancelled Raw identity differs")
+            size = root.api.snapshot_length(handle, row["raw_size"])
+            if size == row["raw_size"]:
+                return False
+            raw.seek(0)
+            for chunk in root.api.snapshot_chunks(handle, size):
+                check_active()
+                if chunk != raw.read(len(chunk)):
+                    raise PermissionError("Local MESH cancelled Raw differs from the submitted prefix")
+        return True
+
+    def _admit(self, site, root, raw, *, digest, size, format, name, check_active):
         with _tasks_history_transaction(site) as db:
-            _verify_schema(db, schema="history_db", create=True)
+            legacy = _verify_schema(db, schema="history_db", create=True) == _PRE_RETRY_DDL
             db.row_factory = sqlite3.Row
-            found = db.execute(f"SELECT * FROM history_db.{_TABLE} WHERE raw_sha256=? AND input_format=?",
+            found = db.execute(f"SELECT * FROM history_db.{_TABLE} WHERE raw_sha256=? AND input_format=?"
+                               + ("" if legacy else " AND replacement_task_id IS NULL"),
                                (digest, format)).fetchone()
             db.row_factory = None
             if found is not None:
                 self._check_binding(db, found)
                 if found["raw_size"] != size:
                     raise ValueError("Local MESH source identity differs")
-                return dict(found), False
+                if (found["state"] != "CANCELLED" or found["failure_code"] != "INTERRUPTED"
+                        or not self._cancelled_raw_is_incomplete(site, root, found, raw, check_active)):
+                    return dict(found), False
+            check_active()
+            if legacy and found is not None:
+                _upgrade_retry_schema(db, "history_db")
             task = db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')").lastrowid
             session = db.execute("INSERT INTO sessions(task_id) VALUES (?)", (task,)).lastrowid
+            if found is not None:
+                db.execute(f"UPDATE history_db.{_TABLE} SET replacement_task_id=? WHERE task_id=?",
+                           (task, found["task_id"]))
             row = {"task_id": task, "session_id": session, "origin_launch_id": self._runtime.launch_id,
                    "writer_launch_id": self._runtime.launch_id,
                    "source_name": _safe_source_name(name), "input_format": format, "raw_sha256": digest,
@@ -311,9 +375,11 @@ class LocalMeshLogHistory:
                     row = db.execute(f"SELECT * FROM {_TABLE} WHERE task_id=?", (task_id,)).fetchone()
                 else:
                     row = db.execute(f"SELECT * FROM {_TABLE} WHERE report_id=?", (report_id,)).fetchone()
-                if row is None or row["state"] != "COMPLETED":
+                if row is None:
                     return None
                 self._check_binding(tasks, row)
+                if row["state"] != "COMPLETED":
+                    return self._summary(row) if task_id is not None else None
             return self._replay(site, root, held, row, check_active, copy_to)
 
     @contextmanager
@@ -378,7 +444,8 @@ class LocalMeshLogHistory:
 
     def capture(self, raw, *, digest, size, format, name, check_active):
         with self._runtime.hold_site() as (site, root, held):
-            row, created = self._admit(site, digest=digest, size=size, format=format, name=name)
+            row, created = self._admit(site, root, raw, digest=digest, size=size, format=format, name=name,
+                                       check_active=check_active)
             if row["state"] == "COMPLETED":
                 return self._replay(site, root, held, row, check_active)
             directory = (self._capture_raw(site, root, held, row, raw, check_active) if created
