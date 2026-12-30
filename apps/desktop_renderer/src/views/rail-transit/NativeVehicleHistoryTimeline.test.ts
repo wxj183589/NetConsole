@@ -6,6 +6,7 @@ import type {
   NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery, VehicleOnlineMrRoundQuery,
 } from '../../api/v2NativeVehicleHistory'
 import type { RailBaseData } from '../../api/v2RailBaseData'
+import { syslogHistoryDateNs } from '../../api/v2CopySyslogHistory'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
 const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), apEvents: vi.fn(), apRaw: vi.fn(), syslog: vi.fn(), syslogRaw: vi.fn(), raw: vi.fn(), heartbeatRaw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
@@ -296,6 +297,100 @@ it('preserves nanosecond order and the native cursor across timeline pages', asy
     expect(requests.history).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'MR_MESH_LINK', cursor: next }), expect.any(AbortSignal))
     const rows = wrapper.getComponent(table).props('data') as { raw_reference: { task_id: string } }[]
     expect(rows.map(row => row.raw_reference.task_id)).toEqual(['9', '10', '2'])
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each([
+  { assignmentId: '81', vehicleId: '71', from: '2026-12-22T02:00:00.000Z', before: '2026-12-22T12:00:00.000Z', sequences: ['2', '3'] },
+  { assignmentId: '82', vehicleId: '72', from: '2026-12-22T12:00:00.000Z', before: '2026-12-23T00:00:00.000Z', sequences: ['4'] },
+])('keeps AP and Syslog History and Raw within vehicle assignment $assignmentId on a reused address', async ({ assignmentId, vehicleId, from, before, sequences }) => {
+  const [assignment] = assignmentCatalog.vehicle_assignments
+  const previousFrom = '2026-12-22T02:00:00.000Z'
+  const cutover = '2026-12-22T12:00:00.000Z'
+  const previous = { ...assignment, effective_from: previousFrom, effective_until: cutover }
+  const current = { ...assignment, assignment_id: '82', vehicle_id: '72', fleet_code: 'T-072', effective_from: cutover }
+  const wrapper = mountTimeline(true, { ...assignmentCatalog, vehicle_assignments: [previous, current] })
+  const observations = [1797904799999999999n, 1797904800000000000n, 1797940799999999999n, 1797940800000000000n]
+    .map((ns, index) => ({ received_ns: String(ns), sequence: String(index + 1), device_id: '21', address_id: '23' }))
+  const bounded = (target: { from: string; before: string }) => {
+    const lower = syslogHistoryDateNs(target.from)
+    const upper = syslogHistoryDateNs(target.before)
+    return observations.filter(row => lower <= BigInt(row.received_ns) && BigInt(row.received_ns) < upper)
+  }
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '5'))
+  requests.rounds.mockResolvedValue({ items: [], next_cursor: null })
+  requests.apEvents.mockImplementation(async target => ({ items: bounded(target).map(row => ({ ...row,
+    raw_session_id: '301', raw_stream_id: '302', event_kind: 'AP_ONLINE', evidence_state: 'PARSED',
+    current_catalog_role: 'PRIMARY', raw_sha256: 'a'.repeat(64),
+  })), next_cursor: null }))
+  requests.syslog.mockImplementation(async target => ({ items: bounded(target).map(row => ({ ...row,
+    session_id: '401', raw_stream_id: '402', run_id: '403', segment_id: '404',
+    parse_state: 'PARSED', mapping_state: 'MAPPED', transport: 'UDP', raw_evidence: { sha256: 'b'.repeat(64) },
+  })), next_cursor: null }))
+  requests.apRaw.mockResolvedValue(new TextEncoder().encode('AP Raw'))
+  requests.syslogRaw.mockResolvedValue(new TextEncoder().encode('Syslog Raw'))
+
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="车辆与 MR 地址"]').setValue(assignmentId)
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const rows = wrapper.getComponent(table).props('data') as { event_id: string }[]
+    const target = { ...binding, deviceId: '21', addressId: '23', from, before }
+    const signal = expect.objectContaining({ signal: expect.any(AbortSignal) })
+    expect(requests.apEvents).toHaveBeenCalledExactlyOnceWith({ ...target, role: 'PRIMARY' }, signal)
+    expect(requests.syslog).toHaveBeenCalledExactlyOnceWith({ ...target, kind: 'SYSLOG' }, signal)
+    expect(requests.history).toHaveBeenCalledWith(expect.objectContaining({ vehicleId, assignmentId,
+      receivedFrom: '2026-12-22T00:00:00.000Z', receivedBefore: '2026-12-23T00:00:00.000Z',
+    }), expect.any(AbortSignal))
+
+    const expectedRow = observations.find(row => row.sequence === sequences[0])!
+    const renderedRows = wrapper.findAll('[data-testid="vehicle-history-row"]')
+    for (const [prefix, raw, scope, text] of [
+      ['ap-connection:', requests.apRaw, { ...target, role: 'PRIMARY' }, 'AP Raw'],
+      ['syslog:', requests.syslogRaw, { ...target, kind: 'SYSLOG' }, 'Syslog Raw'],
+    ] as const) {
+      const sourceIds = rows.map(row => row.event_id).filter(id => id.startsWith(prefix))
+      expect(sourceIds.map(id => id.split(':').at(-1))).toEqual(sequences)
+      const rowIndex = rows.findIndex(row => row.event_id === sourceIds[0])
+      await renderedRows[rowIndex]!.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+      await flushPromises()
+      expect(raw).toHaveBeenCalledExactlyOnceWith(scope, expect.objectContaining(expectedRow), signal)
+      expect(wrapper.get('.raw-payload').text()).toBe(text)
+    }
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each([
+  { effectiveFrom: '2026-12-23T00:00:00.000Z', effectiveUntil: null, label: '已接入' },
+  { effectiveFrom: '', effectiveUntil: null, label: '不可用' },
+  { effectiveFrom: '2026-12-22T00:00:00.000Z', effectiveUntil: undefined, label: '不可用' },
+])('keeps existing sources queryable when the AP and Syslog assignment window is $label', async ({ effectiveFrom, effectiveUntil, label }) => {
+  const [assignment] = assignmentCatalog.vehicle_assignments
+  const assignmentWithWindow = { ...assignment, effective_from: effectiveFrom, effective_until: effectiveUntil } as typeof assignment
+  const wrapper = mountTimeline(true, { ...assignmentCatalog, vehicle_assignments: [assignmentWithWindow] })
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '1'))
+  requests.rounds.mockResolvedValue({ items: [], next_cursor: null })
+
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(requests.apEvents).not.toHaveBeenCalled()
+    expect(requests.syslog).not.toHaveBeenCalled()
+    expect(requests.history).toHaveBeenCalledTimes(5)
+    const status = wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()
+    expect(status).toContain('AC/FIT-AP 接入事件：' + label)
+    expect(status).toContain('Syslog：' + label)
   } finally {
     wrapper.unmount()
   }
