@@ -1037,6 +1037,10 @@ def test_owned_syslog_stop_orders_switch_task_admission(
     after_stop = read_evidence()
     assert [origin for origin, _ in after_stop] == [origin for origin, _ in before_stop]
     assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for _, item in after_stop)
+    assert guard.connections == [(origin.admission.operation, origin.admission.session_id) for origin, _ in before_stop]
+    assert [(item.task_id, item.session_id) for _, item in after_stop] == [
+        (origin.admission.task_id, origin.admission.session_id) for origin, _ in before_stop
+    ]
     with closing(f.site._open("tasks")) as db:
         assert db.execute("SELECT COUNT(*) FROM collection_admissions WHERE operation=?", (second_operation,)).fetchone() == (
             int(second_admitted),

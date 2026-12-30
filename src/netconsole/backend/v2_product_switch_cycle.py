@@ -73,6 +73,7 @@ class SwitchCollectionCycle:
         self._round_number = 0
         self._lock = Lock()
         self._admission_lock = Lock()
+        self._admission_closed = Event()
         self._stop_requested = Event()
         self._running = False
         self._released = False
@@ -99,7 +100,7 @@ class SwitchCollectionCycle:
     def persist_origin(self, runtime, expected_source):
         """Record the reviewed selection before publishing the Ground cycle to its caller."""
         with self._lock, runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
-            if self._origin is not None or self._running or self._stop_requested.is_set():
+            if self._origin is not None or self._running or self._admission_closed.is_set():
                 raise PermissionError("Ground switch cycle origin cannot be rebound")
             if (source.source_id, source.generation_id) != expected_source:
                 raise PermissionError("Ground switch cycle source changed during admission")
@@ -127,7 +128,7 @@ class SwitchCollectionCycle:
 
     def _require_available_round(self):
         self._service._require_cycle(self)
-        if self._running or self._stop_requested.is_set() or self._attempt is not None:
+        if self._running or self._admission_closed.is_set() or self._attempt is not None:
             raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
 
     def _start_origin_round(self, *, ac_batch_id=None, activation_sha256=None):
@@ -157,7 +158,7 @@ class SwitchCollectionCycle:
                 self._start_origin_round()
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
-                    if self._stop_requested.is_set() or (confirm_listener is not None and not confirm_listener()):
+                    if self._admission_closed.is_set() or (confirm_listener is not None and not confirm_listener()):
                         break
                     dispatch = GroundSwitchDispatch(self._cycle_id, self._round_number, position, token_hex(16))
                     attempt = self._prepare(operation, device_id, address_id, expected_target, dispatch)
@@ -202,7 +203,7 @@ class SwitchCollectionCycle:
         def admit_ground(site, target):
             # Only the Tasks transaction shares the stop lock. Owner and Raw setup follow it.
             with self._admission_lock:
-                if self._stop_requested.is_set():
+                if self._admission_closed.is_set():
                     raise PermissionError("Ground switch cycle admission is closed")
                 attempt.admission = admit_ground_switch_dispatch(
                     site, launch_id=coordinator._admission.launch_id, dispatch=dispatch,
@@ -226,7 +227,7 @@ class SwitchCollectionCycle:
     def close_admission(self):
         """Fence new dispatches and leave any committed Task to drain."""
         with self._admission_lock:
-            self._stop_requested.set()
+            self._admission_closed.set()
 
     def _dispatch(self, attempt):
         prepared, coordinator = attempt.prepared, attempt.coordinator
@@ -273,6 +274,7 @@ class SwitchCollectionCycle:
         with self._lock:
             if self._released:
                 return True
+            self._stop_requested.set()
             self.close_admission()
             attempt = self._attempt
             if attempt is not None:
