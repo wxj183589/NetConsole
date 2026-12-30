@@ -290,6 +290,150 @@ def test_native_ssh_preserves_host_key_rejection_and_clears_credentials(monkeypa
     assert transport.target.username == transport.target.password == ""
 
 
+def test_native_terminal_and_scheduled_collection_share_ssh_slots_until_proven_close(ordinary, monkeypatch):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    import socket
+    from threading import BoundedSemaphore, Event
+
+    import paramiko
+
+    from netconsole.application.rail_transit import v2_fit_ap_host_session as host
+    from netconsole.backend import v2_persistent_collection_admission as catalog
+    from netconsole.services import terminal_transport_io, v2_native_ssh_budget
+
+    waiting = Event()
+    opened = []
+    terminal_witnesses = []
+
+    class Slots(BoundedSemaphore):
+        def acquire(self, *args, timeout=None):
+            if timeout:
+                waiting.set()
+            return super().acquire(*args, timeout=timeout)
+
+    class Witness:
+        closed = False
+
+        def __init__(self):
+            self.exited = Event()
+
+        def is_active(self):
+            return not self.exited.is_set()
+
+        is_alive = is_active
+
+        def join(self, timeout):
+            assert timeout > 0
+
+        def close(self):
+            self.closed = True
+
+        def settimeout(self, timeout):
+            pass
+
+    class TerminalClient:
+        def __init__(self):
+            self.witness = Witness()
+            terminal_witnesses.append(self.witness)
+
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, **params):
+            assert params["sock"].fileno() != -1
+
+        def invoke_shell(self, **params):
+            return self.witness
+
+        def get_transport(self):
+            return self.witness
+
+        def close(self):
+            pass
+
+    class FiniteSession:
+        RETURN = "\n"
+        protocol = "ssh"
+
+        def __init__(self, *, host, sock, **params):
+            self.host = host
+            self.remote_conn = Witness()
+            self.remote_conn.transport = self.remote_conn
+            self.establish_connection = lambda: None
+            self.write_channel = lambda _text: None
+            self.session_preparation = lambda: None
+            self.disconnect = lambda: None
+
+    budget = ResourceBudget(max_connections=1)
+    slots = Slots(budget.max_connections)
+    monkeypatch.setattr(v2_native_ssh_budget, "_slots", slots)
+    monkeypatch.setattr(paramiko, "SSHClient", TerminalClient)
+    monkeypatch.setattr(terminal_transport_io, "_enable_tcp_keepalive", lambda _socket: None)
+    terminal = ProductRuntimeTerminal(ordinary.runtime, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    selection = terminal.selection(ordinary.ap, ordinary.backup, "SSH")
+    credential = NativeTerminalCredential(22, "fixture", "synthetic")
+
+    with ExitStack() as sockets, ThreadPoolExecutor(max_workers=1) as executor:
+        def connect(endpoint, *, timeout):
+            owned, peer = socket.socketpair()
+            sockets.enter_context(owned)
+            sockets.enter_context(peer)
+            opened.append(owned)
+            return owned
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        handle = terminal.open(selection, credential)["session_handle"]
+        assert not terminal.close(handle)
+        assert terminal.list_sessions()[0]["state"] == "DRAIN_UNCONFIRMED"
+        stop = Event()
+        with catalog.open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+            def run():
+                session, owned = host._open_direct("192.0.2.50", credential, stop, connector=FiniteSession)
+                session.remote_conn.exited.set()
+                host._close_owned(session, owned)
+                return {"outcome": "closed"}
+
+            def scheduled():
+                return catalog.run_catalog_collection(scheduler, operation="SWITCH_PORT_INVENTORY",
+                    site_id=ordinary.runtime.enrollment.site_id, device_id=ordinary.ap + 1,
+                    lease_active=lambda: True, run=run, runtime_shared_owner=True)
+
+            try:
+                cancelled = executor.submit(scheduled)
+                assert waiting.wait(3) and len(opened) == 1
+                stop.set()
+                with pytest.raises(InterruptedError):
+                    cancelled.result(timeout=3)
+                assert len(opened) == 1
+                stop.clear()
+                waiting.clear()
+                continued = executor.submit(scheduled)
+                assert waiting.wait(3) and len(opened) == 1
+                terminal_witnesses[0].exited.set()
+                assert terminal.close(handle)
+                assert continued.result(timeout=3) == {"outcome": "closed"}
+                assert len(opened) == 2 and scheduler.budget_snapshot()["dispatched_slots"] == 0
+            finally:
+                stop.set()
+
+        session, owned = host._open_direct("192.0.2.50", credential, Event(), connector=FiniteSession)
+        with pytest.raises(host.HostFitApSshCloseUnconfirmed) as unconfirmed:
+            host._close_owned(session, owned)
+        retry = unconfirmed.value.take_exit_probe()
+        assert retry is not None and not retry()
+        with pytest.raises(RuntimeError, match="native terminal connection unavailable"):
+            terminal.open(selection, credential)
+        assert len(opened) == 3 and len(terminal_witnesses) == 1
+        session.remote_conn.exited.set()
+        assert retry() and retry()
+        handle = terminal.open(selection, credential)["session_handle"]
+        terminal_witnesses[-1].exited.set()
+        assert terminal.close(handle)
+        assert len(opened) == 4 and all(sock.fileno() == -1 for sock in opened)
+        assert not terminal.list_sessions()
+
+
 def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary,monkeypatch):
     from io import StringIO
     import json

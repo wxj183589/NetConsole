@@ -18,6 +18,7 @@ from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fi
 from netconsole.services.netmiko_params import (
     H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, build_netmiko_params, encoding_for_vendor,
 )
+from netconsole.services.v2_native_ssh_budget import reserve_native_ssh_slot
 from netconsole.services.v2_site_ssh_relay import (
     SiteSshRelayConfiguration, SiteSshRelayRoute, SiteSshRelayTransport, SiteSshRelayUnavailable, SiteSshTargetKey,
 )
@@ -143,7 +144,23 @@ def _verify_closed_handles(owned, channel, transport) -> bool:
         return False
 
 
-def _close_owned(session, owned: socket.socket | SiteSshRelayTransport) -> None:
+@dataclass(frozen=True, slots=True)
+class _OwnedSsh:
+    native: socket.socket | SiteSshRelayTransport
+    release: Callable[[], None]
+
+
+def _release_after_close(confirm, release) -> bool:
+    if not confirm():
+        return False
+    release()
+    return True
+
+
+def _close_owned(session, owned: _OwnedSsh | socket.socket | SiteSshRelayTransport) -> None:
+    release = None
+    if isinstance(owned, _OwnedSsh):
+        release, owned = owned.release, owned.native
     # Netmiko's disconnect clears its references even when internal cleanup
     # fails. Preserve only the actual native handles in the retry proof.
     try:
@@ -164,7 +181,11 @@ def _close_owned(session, owned: socket.socket | SiteSshRelayTransport) -> None:
         raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource identity unavailable") from None
 
     def confirm():
-        return _verify_closed_handles(owned, channel, transport)
+        if not _verify_closed_handles(owned, channel, transport):
+            return False
+        if release is not None:
+            release()
+        return True
 
     try:
         _close_socket(owned)
@@ -203,11 +224,28 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
         encoding=encoding_for_vendor("ZTE" if device_type==ZTE_NETMIKO_DEVICE_TYPE else "H3C"),
     ))
     params.pop("_netconsole_protocol")
+    try:
+        release = reserve_native_ssh_slot(stop, wait=True)
+        try:
+            session, owned = _establish_target_ssh(address, credential.port, stop, params, connector, relay)
+        except HostFitApSshCloseUnconfirmed as error:
+            confirm = error.take_exit_probe()
+            raise HostFitApSshCloseUnconfirmed(str(error),
+                None if confirm is None else lambda: _release_after_close(confirm, release)) from None
+        except BaseException:
+            release()
+            raise
+    finally:
+        params.clear()
+    return session, _OwnedSsh(owned, release)
+
+
+def _establish_target_ssh(address, port, stop, params, connector, relay):
     owned = session = None
     done, interrupted = Event(), Event()
     watcher = None
     try:
-        endpoint = (address, credential.port) if relay is None else (relay.jump.host, relay.jump.port)
+        endpoint = (address, port) if relay is None else (relay.jump.host, relay.jump.port)
         owned = socket.create_connection(endpoint, timeout=params["conn_timeout"])
         if relay is not None:
             owned = SiteSshRelayTransport(owned)
@@ -224,12 +262,13 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
                         pass
                     return
 
-        watcher = Thread(target=watch_setup, name="v2-fit-ap-ssh-setup", daemon=True)
-        watcher.start()
+        setup_watcher = Thread(target=watch_setup, name="v2-fit-ap-ssh-setup", daemon=True)
+        setup_watcher.start()
+        watcher = setup_watcher
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled")
         channel = owned if relay is None else owned.open_target(
-            relay.jump, address, credential.port, deadline=deadline, stop=stop,
+            relay.jump, address, port, deadline=deadline, stop=stop,
         )
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled")
@@ -255,7 +294,7 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
             if interrupted.is_set() or monotonic() >= deadline:
                 raise TimeoutError("FIT-AP SSH setup exceeded its bounded window")
             raise PermissionError("FIT-AP SSH session differs from approved endpoint")
-    except Exception:
+    except BaseException as error:
         done.set()
         if watcher is not None:
             watcher.join(_CLOSE_SECONDS)
@@ -271,6 +310,8 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
         if watcher is not None and watcher.is_alive():
             raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed",
                 lambda: _verify_setup_monitor(watcher))
+        if not isinstance(error, Exception):
+            raise
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled") from None
         if interrupted.is_set():
@@ -280,7 +321,6 @@ def _open_target_ssh(address, credential, stop, *, connector, device_type=H3C_NE
             raise SiteSshRelayUnavailable("V2 SSH relay session unavailable") from None
         raise ConnectionError("FIT-AP SSH setup unavailable") from None
     finally:
-        params.clear()
         done.set()
         if watcher is not None:
             watcher.join(_CLOSE_SECONDS)
