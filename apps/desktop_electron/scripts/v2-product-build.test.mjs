@@ -8,14 +8,28 @@ import { build } from 'esbuild'
 import { Arch, build as buildWindowsArtifact, Platform } from 'electron-builder'
 import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
 
+function assertMainSourceMapIsolation(sourceMapText) {
+  const { sourcesContent } = JSON.parse(sourceMapText)
+  assert.ok(sourcesContent.some((source) => source?.includes('resolveDesktopBackgroundColor')))
+  for (const retiredSelector of ['netconsole.backend.electron_runtime', 'loadDesktopConfig', '--electron-backend']) {
+    assert.equal(
+      sourcesContent.some((source) => source?.includes(retiredSelector)),
+      false,
+      'Main source map embeds retired startup code: ' + retiredSelector,
+    )
+  }
+}
+
 test('the common main entry bundles the V2 hosts without the legacy desktop', async () => {
-  const { metafile } = await build({
+  const { metafile, outputFiles } = await build({
     absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
     entryPoints: ['src/main/entry.ts'],
     bundle: true,
     platform: 'node',
     format: 'cjs',
     external: ['electron'],
+    outfile: 'dist/main/index.cjs',
+    sourcemap: true,
     metafile: true,
     write: false,
   })
@@ -24,6 +38,9 @@ test('the common main entry bundles the V2 hosts without the legacy desktop', as
   assert.ok(inputs.includes('src/main/persistent-catalog-entry.ts'))
   assert.ok(!inputs.includes('src/main/index.ts'))
   assert.ok(!inputs.includes('src/main/integer-runtime-test-window.ts'))
+  const sourceMap = outputFiles.find((file) => file.path.endsWith('.cjs.map'))
+  assert.ok(sourceMap)
+  assertMainSourceMapIsolation(sourceMap.text)
 })
 
 test('builds the isolated V2 product bundle with its startup identity', async () => {
@@ -48,6 +65,7 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
     assert.match(packageJson.build?.extraResources?.[0]?.from ?? '', /package-resources[\\/]backend/u)
     assert.match(mainBundle, /v2_product=1/u)
     assert.match(mainBundle, /startSelectedV2Product\(\);/u)
+    assertMainSourceMapIsolation(await readFile(resolve(productApp, 'dist/main/index.cjs.map'), 'utf8'))
     await stat(resolve(productApp, 'dist/preload/persistent-catalog.cjs'))
   } finally {
     await rm(root, { recursive: true, force: true })
