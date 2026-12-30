@@ -6,7 +6,7 @@
 
 ## P0 十源业务接管矩阵
 
-2026-12-30 本轮正式 `nc-v2` 已回读至 `5f20e451a179bfb1c028a4a39dc25b6641a33eb1`。各维度按该格明确的正式入口和业务范围独立判断。定向证据对应各自提交与执行环境。
+2026-12-30 本轮正式 `nc-v2` 已回读至 `2ce5d5929c7889f5614718328072b6dac23b075f`。各维度按该格明确的正式入口和业务范围独立判断。定向证据对应各自提交与执行环境。
 
 状态说明。「已确认」指该格列出的正式生产代码、功能或数据链已接通。「已验证」指列出的范围有集成证据。「已接入」指列出的生产准入、调度和生命周期已使用共享机制，适用的专用协议执行及父子任务可沿用。全局无人值守列按已验证场景确认，跨源共用退出条件独立列出。「未验收」用于尚无现场证据的范围。每个业务主功能按适用的 Owner、数据和正式消费者判定。共用缺口及责任统一列在详细证据后。
 
@@ -47,9 +47,9 @@
 | 跨源车辆时点位置、质量、报告与时间线 | `v2_ap_connection_history` 需要事件时点的 Radio/BSSID 别名、整数 AP 有效期和站区归属；当前 AC 资源采集只保留当次 BSSID 与 collected_at/Raw，AC connection history 有 AP ID/时间但无 Radio，WMESH 有 peer radio/事件时点却无精确整数 AP 绑定，`v2_ap_connection_evidence.py` 会返回 `EVENT_TIME_ASSOCIATIONS_UNAVAILABLE`。不能用车辆运营范围或采样时刻推定实际位置。`NativeVehicleHistoryTimeline`、`NativeVehicleQualityHistory` 与 MR 归档消费者还需贯通完整车辆指标及报告 Artifact | MESH、MR、WMESH 与各探测源的核证数据及统一时间窗 | CW 负责车辆质量、报告和时间线；E/C 提供原任务、AP 身份及有效期证据 | 正式回放按可核验证据的事件时点别名关联车辆、AP 与站区，缺证返回 `UNKNOWN`；同一时间窗查询和导出，按原任务和授权 Artifact 保存，取消不发布半成品 |
 | 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A；C/D/E/F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
 | 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | B 核验四库；E/B 核验回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
-| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活前后双强退恢复及证据不全拒绝。A161（`57e90802d`）在 Windows 受管 Backend 验证不启用 Syslog 的端口或 LLDP＋Quick Ping＋Heartbeat 两组续采与统一停采，以及三组损坏 Raw 或认领证据拒绝。端口 History 再冷启逐行相同。另一次压力复现中 LLDP 续采首轮返回 `SWITCH_ROUND_UNCONFIRMED`，三源已持久化且 LLDP History 为 `OBSERVED`，自然反例未捕捉异常。证据 `A161-switch-probe-recovery/57e90802d-G-lldp-history-dedupe01/observation-state-c70dec92b1c13e1274bcc7a17ca36698.json` | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，A 更新旧拒绝断言后由 G 核证 | 其他组合仍须验证部分准入、连续强退、缺谱系拒绝和连接释放 |
+| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活前后双强退恢复及证据不全拒绝。A161（`57e90802d`）在 Windows 受管 Backend 验证不启用 Syslog 的端口或 LLDP＋Quick Ping＋Heartbeat 两组续采与统一停采，以及三组损坏 Raw 或认领证据拒绝。端口 History 再冷启逐行相同。另一次压力复现中 LLDP 续采首轮返回 `SWITCH_ROUND_UNCONFIRMED`，三源已持久化且 LLDP History 为 `OBSERVED`，自然反例未捕捉异常。证据 `A161-switch-probe-recovery/57e90802d-G-lldp-history-dedupe01/observation-state-c70dec92b1c13e1274bcc7a17ca36698.json` | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 独立核证 | 其他组合仍须验证部分准入、连续强退、缺谱系拒绝和连接释放 |
 
-- LLDP 公共轮次封账缺陷由 A163 修复、G 独立核证。G 在 A161 父提交 `2236bdd03` 的 Windows 隔离 Backend 通过持有 Tasks 只读事务，复现实际观测为 `OBSERVED`、轮次封账提交返回 `SQLITE_BUSY` 的同症状机制。显式停止可释放 Owner。自然反例的触发条件仍待定位。证据 `A161-switch-probe-recovery/G-lldp-round-close-investigation/2236bdd03-baseline-reader01`。[轮次封账实现](../../src/netconsole/repositories/v2_ground_switch_dispatch_origins.py)
+- A163（`2ce5d5929`）修复交换机公共轮次封账遇到短时 Tasks 只读事务的问题。G 在 A161 父提交 `2236bdd03` 以可控只读事务复现 LLDP 已 `OBSERVED`、封账提交返回 `SQLITE_BUSY` 的机制。修复后隔离 Windows 受管 Backend 验证 120 ms 读锁释放后原轮次成功封账。900 ms 读锁在约 501 ms 到达等待上限，保留原 Raw、Facts 和 History，停采释放 Owner，再冷启证据一致。同一正式 SHA 在无注入读锁的隔离强退续采复跑中，再冷启后 History 逐行一致。早期偶发自然反例未捕捉异常，触发条件仍未知。基线证据 `A161-switch-probe-recovery/G-lldp-round-close-investigation/2236bdd03-baseline-reader01`，G 复验证据 `A161-switch-probe-recovery/G-A163-switch-round-reader/2ce5d5929-short-reader01` 与 `A161-switch-probe-recovery/G-A163-switch-round-reader/2ce5d5929-long-reader01`，无注入复跑见 `A161-switch-probe-recovery/G-lldp-round-close-investigation/2ce5d5929-a163-natural-lldp01/history-verification.json`。[轮次封账实现](../../src/netconsole/repositories/v2_ground_switch_dispatch_origins.py) [轮次回归](../../tests/test_v2_ground_switch_cycle.py)
 
 AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有相应隔离证据。当前记录的共用生命周期、历史消费者和集成缺口按公共项推进。普通缺陷按实际影响跟踪。两次早期 AC 首轮 `UNCONFIRMED` 仍缺异常栈。CW 车辆时间线的全量类型检查已有 10 个诊断，E186 基线及候选输出逐字节一致，见 `g-review/type-baseline.log` 和 `type-candidate.log`。大规模吞吐、低配性能和长稳单列验收。真实设备与现场数据、Electron 实机和 Windows 安装环境沿用对应阶段证据。
 
