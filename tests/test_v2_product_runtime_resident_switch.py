@@ -274,7 +274,11 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert replace(with_listener, action="RECOVERY_CLAIM").can_recover_in(other_launch)
         assert not replace(with_listener, action="RECOVERY_CLAIM", switch_syslog_run_id=None).can_recover_in(other_launch)
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
-            assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
+            direct = replace(active, plan=switch_plan | {field: [target]})
+            supported_without_syslog = field != "mr_mesh_link" and switch_plan is plan
+            assert direct.can_recover_in(other_launch) == supported_without_syslog
+            assert not replace(direct, action="RECOVERY_CLAIM").can_recover_in(other_launch)
+            assert not replace(direct, action="START_PENDING").can_recover_in(other_launch)
             mixed_plan = syslog_plan | {field: [target]}
             supported = field != "mr_mesh_link" and switch_plan is plan
             assert replace(with_listener, plan=mixed_plan).can_recover_in(other_launch) == supported

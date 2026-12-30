@@ -17,9 +17,11 @@ from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_collection_schema, _verify_formal_quick_ping_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _quick_ping_runtime_origin_schema_ready, _verify_collection_schema, _verify_formal_quick_ping_schema,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, finish_collection_task, read_collection_history_task,
+    CollectionAdmission, finish_collection_task, read_collection_history_task, validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
     AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins,
@@ -288,6 +290,71 @@ def _read_interrupted_quick_ping(runtime, site, control, held, identity, launch,
             )):
         raise PermissionError("Quick Ping interruption differs from original Tasks and History")
     return record, admitted, target, receipts
+
+
+def require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, *, admitted_from_ns):
+    """Reconcile the retired plan's Quick Ping Tasks with their original Raw."""
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
+
+    launch = owner["launch_id"]
+    if launch == runtime.launch_id or not runtime.is_recovered_writer(launch):
+        raise PermissionError("resident Quick Ping requires the exact retired writer")
+    targets = {(row["device_id"], row["address_id"]) for row in owner["plan"]["quick_ping"]}
+    seen = set()
+    with site.transaction_guard(), runtime.hold_local_source(site) as identity, closing(site._open("tasks")) as db:
+        if (identity.source_id, identity.generation_id) != (owner["source_id"], owner["generation_id"]):
+            raise PermissionError("retired Quick Ping source generation changed")
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        if not _quick_ping_runtime_origin_schema_ready(db):
+            raise PermissionError("retired Quick Ping lacks its original Tasks bindings")
+        rows = db.execute(
+            """SELECT c.task_id,c.session_id,c.device_id,c.address_id,c.role,t.state,o.launch_id,
+                      c.completed_at_ns,c.outcome,c.error_code
+               FROM collection_admissions c LEFT JOIN tasks t USING(task_id)
+               LEFT JOIN quick_ping_runtime_origins o ON o.task_id=c.task_id AND o.session_id=c.session_id
+               WHERE c.operation='QUICK_PING' AND c.source_id=? AND c.generation_id=? AND c.admitted_at_ns>=?""",
+            (identity.source_id, identity.generation_id, require_id(admitted_from_ns)),
+        )
+        for task, session, device, address, role, state, writer, completed_at, outcome, error_code in rows:
+            if (device, address) not in targets:
+                continue
+            if writer != launch:
+                raise PermissionError("retired Quick Ping task differs from the original writer")
+            item = read_collection_history_task(site, task)
+            if item is None or (item.session_id, item.operation) != (session, "QUICK_PING"):
+                raise PermissionError("retired Quick Ping lacks its terminal History record")
+            with ExitStack() as held:
+                if state == "COMPLETED":
+                    validate_collection_history_tasks_binding(site, (item,))
+                    observation, origin = read_enrolled_quick_ping_completion(
+                        site, root, held, task_id=task, session_id=session, capture_launch_id=launch, include_origin=True,
+                    )
+                    target, probes, _ = observation
+                    if origin != "NATIVE_CAPTURE" or (item.outcome, item.fact_count) != ("OBSERVED", len(probes)):
+                        raise PermissionError("retired Quick Ping completion requires its native capture")
+                elif state == "CANCELLED":
+                    if (completed_at, outcome, error_code) != (
+                        item.observed_at_ns, "CANCELLED", "QUICK_PING_WRITER_INTERRUPTED",
+                    ):
+                        raise PermissionError("retired Quick Ping interruption differs from its terminal admission")
+                    evidence = _read_interrupted_quick_ping(runtime, site, control, held, identity, launch, task, session)
+                    if evidence is None:
+                        raise PermissionError("retired Quick Ping lacks its original interruption proof")
+                    record, admitted, target, receipts = evidence
+                    verified, _ = _verified_probe_receipts(site, root, held, record, admitted, target)
+                    if verified != receipts:
+                        raise PermissionError("retired Quick Ping interruption differs from its verified Raw")
+                else:
+                    raise PermissionError("retired Quick Ping lacks a verified terminal Task")
+                if (target.source_id, target.generation_id, target.device_id, target.address_id, target.role) != (
+                    identity.source_id, identity.generation_id, device, address, role,
+                ):
+                    raise PermissionError("retired Quick Ping terminal evidence differs from the selected target")
+            seen.add((device, address))
+    if seen != targets:
+        raise PermissionError("retired Quick Ping lacks terminal evidence for the complete target selection")
 
 
 def add_interrupted_quick_ping_receipts(runtime, site, rows):
