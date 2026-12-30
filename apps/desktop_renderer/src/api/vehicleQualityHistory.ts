@@ -6,7 +6,7 @@ export type VehicleQualityHistoryFilters = Partial<Record<'source' | 'line_id' |
 
 export interface VehicleQualityMetrics {
   success: number; loss: number; timeout: number; collector_error: number; warmup: number; not_run: number
-  probe_total: number; loss_rate: number | null; rtt_count: number; rtt_avg_ms: number | null
+  unknown: number; probe_total: number; loss_rate: number | null; rtt_count: number; rtt_avg_ms: number | null
   rtt_p95_ms: number | null; rtt_min_ms: number | null; rtt_max_ms: number | null
 }
 

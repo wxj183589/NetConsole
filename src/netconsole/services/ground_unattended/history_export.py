@@ -251,7 +251,7 @@ def export_vehicle_quality_history_csv(
     report = repository.report(**query, group_by=VEHICLE_QUALITY_GROUP_BY)
     fields = (
         "bucket", *VEHICLE_QUALITY_GROUP_BY, "success", "loss", "timeout",
-        "collector_error", "warmup", "not_run", "probe_total", "loss_rate",
+        "collector_error", "warmup", "not_run", "unknown", "probe_total", "loss_rate",
         "rtt_count", "rtt_avg_ms", "rtt_p95_ms", "rtt_min_ms", "rtt_max_ms",
     )
     path.parent.mkdir(parents=True, exist_ok=True)
