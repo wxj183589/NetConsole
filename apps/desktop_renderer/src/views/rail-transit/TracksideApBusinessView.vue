@@ -37,7 +37,7 @@ import { currentNativeConsoleScope, openNativeDeviceConsole, type NativeDeviceCo
 import { downloadBackendResource,getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
-import { getIntegerCatalogDevice, listIntegerCatalogOrganizations, validIntegerId } from '../../api/v2IntegerCatalog'
+import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogOrganizations, validIntegerId } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLldpScope'
@@ -737,6 +737,59 @@ const nativeOpticalParentAvailable = computed(() => {
     && (['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory'] as const).every(operation =>
       getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)))
 })
+const priorOpticalReadonly = ref(false)
+const priorOpticalParent = ref<OpticalParentStatus>()
+const priorOpticalReadPending = ref(false)
+const priorOpticalReadFailed = ref(false)
+const priorOpticalOffset = ref(0)
+const priorOpticalPageSize = 30
+const priorOpticalChildren = computed(() => priorOpticalParent.value?.items.slice(
+  priorOpticalOffset.value, priorOpticalOffset.value + priorOpticalPageSize,
+) ?? [])
+const priorOpticalParentLabels: Partial<Record<OpticalParentStatus['status'], string>> = {
+  idle: '当前局点没有待核对的轨旁光衰父任务。', drain_unconfirmed: '上次任务排空未确认',
+  completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已停止',
+}
+const priorOpticalChildLabels: Record<OpticalParentItem['state'], string> = {
+  queued: '待处理', preparing: '准备中', running: '执行中', observed: '事实已发布', raw_only: '仅保存原始证据',
+  failed: '失败', cancelled: '已停止', drain_unconfirmed: '排空未确认',
+}
+const opticalChildKindLabels = {
+  FIT_AP_OPTICAL: 'AP 光衰', AC_RESOURCES: 'AC 资源采集', SWITCH_PORT_INVENTORY: '交换机端口采集', SWITCH_LLDP: '交换机 LLDP 采集',
+} as const
+let priorOpticalRead: AbortController | undefined
+async function refreshPriorOpticalParent(scope: NonNullable<typeof nativeScope.value>): Promise<void> {
+  if (priorOpticalRead) return
+  const request = priorOpticalRead = new AbortController()
+  const { signal } = request
+  const key = nativeScopeKey.value
+  const current = () => priorOpticalRead === request && !signal.aborted && pageActive.value && key === nativeScopeKey.value
+  priorOpticalReadPending.value = true
+  priorOpticalReadFailed.value = false
+  try {
+    if (!priorOpticalReadonly.value) {
+      const ready = await getIntegerRuntimeReady(signal)
+      if (!current() || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
+        || ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
+        || ready.launch_fallback_reason !== 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
+        || tracksideApId(ready.site_id) !== scope.siteId || ready.launch_id !== scope.launchId) return
+      priorOpticalReadonly.value = true
+    }
+    const parentId = priorOpticalParent.value?.parent_task_id
+    const result = parentId == null ? await getOpticalParentCurrent(scope, signal) : await getOpticalParentStatus(scope, parentId, signal)
+    if (!current()) return
+    if (!Object.hasOwn(priorOpticalParentLabels, result.status)) throw new Error('只读父任务状态无效')
+    priorOpticalOffset.value = 0
+    priorOpticalParent.value = result
+  } catch {
+    if (current()) priorOpticalReadFailed.value = true
+  } finally {
+    if (priorOpticalRead === request) {
+      priorOpticalRead = undefined
+      priorOpticalReadPending.value = false
+    }
+  }
+}
 const currentNativeBatchId = ref<string>()
 let batchAttempt: { batchId?:string; targets:NativeApSelectionTarget[] } | undefined
 let batchPollController: AbortController | undefined
@@ -831,7 +884,6 @@ function applyOpticalParentStatus(result: OpticalParentStatus) {
       task_id: item.task_id === null ? null : tracksideApId(item.task_id),
       session_id: item.session_id === null ? null : tracksideApId(item.session_id), raw_receipt_sha256: item.raw_receipt_sha256 }
   })
-  const childLabels = { AC_RESOURCES: 'AC 资源采集', SWITCH_PORT_INVENTORY: '交换机端口采集', SWITCH_LLDP: '交换机 LLDP 采集' } as const
   const childItems = result.items.filter((item): item is OpticalParentItem & { kind: NativeParentDependencyResult['kind'] } => item.kind !== 'FIT_AP_OPTICAL')
   nativeParentDependencyResults.value = childItems.map(item => {
     const state: NativeBatchState = item.state === 'observed' ? 'observed' : item.state === 'raw_only' ? 'raw_only'
@@ -844,7 +896,7 @@ function applyOpticalParentStatus(result: OpticalParentStatus) {
             : item.state === 'queued' ? '已排队' : item.state === 'preparing' ? '正在准备原生采集' : '正在采集'
     return {
       key: item.kind + ':' + tracksideApId(item.scope_target_id) + ':' + tracksideApId(item.address_id),
-      kind: item.kind, label: childLabels[item.kind], targetId: tracksideApId(item.target_id),
+      kind: item.kind, label: opticalChildKindLabels[item.kind], targetId: tracksideApId(item.target_id),
       addressId: tracksideApId(item.address_id), address: item.address, role: item.role, state, status,
       taskId: item.task_id === null ? null : tracksideApId(item.task_id),
       sessionId: item.session_id === null ? null : tracksideApId(item.session_id),
@@ -988,7 +1040,11 @@ async function runNativeWholeGroup() {
 }
 function refreshNativeOpticalBatch() {
   const scope = nativeScope.value
-  if (!scope || (!nativeOpticalBatchAvailable.value && !nativeOpticalParentAvailable.value) || !pageActive.value) return
+  if (!scope || !pageActive.value) return
+  if (!nativeOpticalBatchAvailable.value && !nativeOpticalParentAvailable.value) {
+    void refreshPriorOpticalParent(scope)
+    return
+  }
   if (nativeBatchSource === 'parent' || currentNativeParentId.value) {
     void pollNativeOpticalParent(scope, nativeScopeKey.value, ++nativeBatchRevision, currentNativeParentId.value)
     return
@@ -1857,6 +1913,10 @@ async function refreshNativeBusinessAfterCollection(batch?: OpticalBatchStatus):
 function invalidateNative(clearFilters = false): void {
   batchPollController?.abort()
   parentPollController?.abort()
+  priorOpticalRead?.abort()
+  priorOpticalRead = undefined
+  priorOpticalReadonly.value = priorOpticalReadPending.value = priorOpticalReadFailed.value = false
+  priorOpticalParent.value = undefined
   currentNativeBatchId.value = undefined
   currentNativeParentId.value = undefined
   nativeBatchSource = undefined
@@ -3506,6 +3566,25 @@ onBeforeUnmount(() => {
           @busy-changed="nativeSwitchBatchBusy=$event" @finished="refreshNativeBusinessAfterCollection()" />
       </section>
       <TracksideOpticalParentArchive v-if="pageActive && nativeScope && nativeOpticalParentAvailable" :scope="nativeScope" />
+      <section v-if="pageActive && nativeScope && priorOpticalReadonly" class="content-card" aria-label="只读轨旁光衰任务">
+        <el-button :disabled="priorOpticalReadPending" @click="refreshNativeOpticalBatch">刷新上次轨旁光衰任务</el-button>
+        <p v-if="priorOpticalReadPending" role="status">正在核对上次轨旁光衰任务…</p>
+        <p v-if="priorOpticalReadFailed" role="alert">本次未能核对上次轨旁光衰任务，可重新刷新。</p>
+        <template v-if="priorOpticalParent">
+          <p role="status">
+            <template v-if="priorOpticalParent.parent_task_id">父任务 Task {{ priorOpticalParent.parent_task_id }} · </template>
+            {{ priorOpticalParentLabels[priorOpticalParent.status] }}
+          </p>
+          <div v-for="item in priorOpticalChildren" :key="`${item.kind}:${item.scope_target_id}:${item.address_id}`">
+            {{ opticalChildKindLabels[item.kind] }} · 设备 {{ item.target_id }} · 地址 {{ item.address || '待核对' }}（{{ item.role === 'PRIMARY' ? '主用' : '备用' }} · ID {{ item.address_id }}）
+            · {{ priorOpticalChildLabels[item.state] }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }}
+            · Facts {{ item.fact_count ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}
+          </div>
+          <el-button v-if="priorOpticalOffset > 0" @click="priorOpticalOffset -= priorOpticalPageSize">上一页子任务</el-button>
+          <el-button v-if="priorOpticalOffset + priorOpticalPageSize < priorOpticalParent.items.length"
+            @click="priorOpticalOffset += priorOpticalPageSize">下一页子任务</el-button>
+        </template>
+      </section>
       <section v-if="(nativeOpticalBatchAvailable || nativeOpticalParentAvailable) && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
         <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !(currentNativeBatchId || currentNativeParentId)" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
         <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>
