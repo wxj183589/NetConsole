@@ -21,6 +21,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_history_task, read_collection_raw_evidence, read_collection_task,
     read_unfinished_collection_admissions_page,
 )
+from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
 from test_v2_native_launch_lifecycle_child import _HEADERS
 from test_v2_product_fit_ap_optical_managed_restart import _park_until_exit, _request, _serve_fixed_trackside
 from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa: F401
@@ -396,14 +397,19 @@ def test_standalone_switch_recovers_after_managed_writer_exits(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
-@pytest.mark.parametrize(("operation", "window", "reader_lock"), [
-    ("SWITCH_PORT_INVENTORY", "exact", None),
-    ("SWITCH_LLDP", "exact", "release"),
-    ("SWITCH_LLDP", "exact", "hold"),
-    ("SWITCH_PORT_INVENTORY", "replaced-receipt", None),
-    ("SWITCH_LLDP", "missing-binding", None),
+@pytest.mark.parametrize(("operation", "window", "reader_lock", "recovery_exit"), [
+    ("SWITCH_PORT_INVENTORY", "exact", None, None),
+    ("SWITCH_LLDP", "exact", "release", None),
+    ("SWITCH_LLDP", "exact", "hold", "closed"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "abrupt"),
+    ("SWITCH_LLDP", "exact", "hold", "replaced-consumed"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "invalid-writer"),
+    ("SWITCH_PORT_INVENTORY", "replaced-receipt", None, None),
+    ("SWITCH_LLDP", "missing-binding", None, None),
 ])
-def test_ground_switch_recovers_sealed_raw_from_original_dispatch(fixed_switch, operation, window, reader_lock):
+def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
+    fixed_switch, operation, window, reader_lock, recovery_exit,
+):
     running, site, address, marker = fixed_switch
     base, ground = "/api/v2/integer", "/api/v2/integer/unattended"
     target = {"device_id": str(_SWITCH_ID), "address_id": str(address)}
@@ -447,6 +453,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(fixed_switch, 
         old, = read_unfinished_collection_admissions_page(site, operation=operation, limit=4)
         assert read_collection_task(site, old.task_id).state == "RUNNING"
         assert history() == ()
+        old_launch = event["launch_id"]
         child.kill()
         assert child.wait(timeout=10) != 0
 
@@ -467,6 +474,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(fixed_switch, 
     raw_route = history_route + "/raw"
     current_table = "switch_port_current" if operation == "SWITCH_PORT_INVENTORY" else "switch_lldp_current"
     raw_scope = {"session_id": str(old.session_id), "receipt_sha256": sha256(receipt).hexdigest()}
+    control = read_fixed_catalog_selection(marker.parent / "NetConsole-V2-Operator").location.directory
     with running(operation, window, reader_lock=reader_lock, ground=True) as (child, events, event):
         task = read_collection_task(site, old.task_id)
         recovered = read_collection_history_task(site, old.task_id)
@@ -498,7 +506,40 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(fixed_switch, 
             assert db.execute(f"SELECT observed_at_ns FROM {current_table}").fetchall() == current
         assert ((folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()) == (raw, receipt)
         final_history = history()
-        close(child, events)
+        successor_launch = event["launch_id"]
+        if recovery_exit == "abrupt":
+            child.kill()
+            assert child.wait(timeout=10) != 0
+        else:
+            close(child, events)
+
+    if recovery_exit:
+        assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
+        assert (control / f"product-native-launch-{successor_launch}-closed.proof").exists() == (
+            recovery_exit != "abrupt"
+        )
+    if recovery_exit == "replaced-consumed":
+        consumed = control / f"product-native-launch-{old_launch}-consumed.proof"
+        replacement = consumed.with_suffix(".replacement")
+        replacement.write_bytes(consumed.read_bytes())
+        replacement.replace(consumed)
+    if recovery_exit == "invalid-writer":
+        writer = control / f"product-native-launch-{old_launch}-writer.proof"
+        proof = json.loads(writer.read_bytes())
+        proof["launch_id"] = successor_launch
+        writer.write_bytes(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode())
+
+    if recovery_exit in {"closed", "abrupt"}:
+        with running(operation, window, ground=True) as (child, events, event):
+            task = read_collection_task(site, old.task_id)
+            assert (task.state, task.session_id, task.fact_count) == ("RAW_ONLY", old.session_id, None)
+            recovered, original_raw, original_receipt = read_collection_raw_evidence(site, old.task_id)
+            assert (original_raw, original_receipt) == (raw, receipt)
+            assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope) == (200, raw)
+            assert history() == (recovered,)
+            final_history = history()
+            close(child, events)
+        exact = True
 
     with running(operation, window, ground=True) as (child, events, event):
         assert history() == final_history

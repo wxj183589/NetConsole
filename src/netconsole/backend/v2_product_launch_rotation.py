@@ -344,13 +344,9 @@ def _write_evidence(control, path, payload, forbidden):
     return identity
 
 
-def _verified_writer(control, receipt, site, held, raw, ticket_id, expected, forbidden):
+def _verify_writer_witness(control, previous, site, held, record, forbidden):
     from netconsole.backend.v2_product_abrupt_writer_recovery import verify_abrupt_writer
 
-    record, previous = _ticket_predecessor(raw, receipt)
-    if _launch_scope(record, ticket_id) != expected or ticket_id in forbidden:
-        raise PermissionError("additive handoff writer ticket differs")
-    forbidden.add(ticket_id)
     old = record["launch_id"]
     profile = control.canonical_root
     _absent(control, profile / f"product-native-launch-{old}-closed.proof")
@@ -360,7 +356,33 @@ def _verified_writer(control, receipt, site, held, raw, ticket_id, expected, for
     forbidden.add(consumed_id)
     verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
                          consumed_id=consumed_id, forbidden=forbidden)
+
+
+def _verified_writer(control, receipt, site, held, raw, ticket_id, expected, forbidden):
+    record, previous = _ticket_predecessor(raw, receipt)
+    if _launch_scope(record, ticket_id) != expected or ticket_id in forbidden:
+        raise PermissionError("additive handoff writer ticket differs")
+    forbidden.add(ticket_id)
+    _verify_writer_witness(control, previous, site, held, record, forbidden)
     return record, previous
+
+
+def require_retired_writer_exited(selection, receipt, site, control, held, *, launch_id, static_file_id):
+    """Reverify a protected archived writer while the caller holds exclusive DATA."""
+    from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
+
+    location = selection.location
+    if (not _hex(launch_id, 32) or launch_id == "0" * 32 or not site.active()
+            or (site.site_id, site.directory) != (receipt.site_id, receipt.root / str(receipt.site_id))
+            or (control.volume_id, control.file_id) != (location.volume_id, location.file_id)):
+        raise PermissionError("archived writer recovery differs from the selected site")
+    raw, retired_id = _read(control, location.directory / f"product-native-launch-{launch_id}-retired.json", held)
+    record, previous = _ticket_predecessor(raw, receipt)
+    forbidden = {control.file_id, receipt.root_file_id, static_file_id}
+    if record["launch_id"] != launch_id or retired_id in forbidden:
+        raise PermissionError("archived writer ticket differs from its original launch")
+    _verify_writer_witness(control, previous, site, held, record, forbidden | {retired_id})
+    verify_site_static_ancestor(selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256)
 
 
 def _verified_handoff_writers(selection, control, receipt, site, held, raw, ticket_id, direct, origin, forbidden):
