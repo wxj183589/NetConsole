@@ -41,6 +41,24 @@ _CHILD_OWNER_OPERATION_ALIASES = {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}
 MAX_PARENT_CHILDREN = 10_000
 _HASH_DOMAIN = b"netconsole-v2-parent-child-ref-v1:"
 _SCOPE_HASH_DOMAIN = b"netconsole-v2-frozen-static-scope-v1:"
+_RESIDENT_OPTICAL_CYCLES_DDL = """CREATE TABLE resident_optical_cycles (
+    cycle_id TEXT PRIMARY KEY CHECK(length(cycle_id) = 32),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
+    activation_sha256 TEXT NOT NULL CHECK(length(activation_sha256) = 64),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    rounds_started INTEGER NOT NULL CHECK(rounds_started >= 0)
+) STRICT, WITHOUT ROWID"""
+_RESIDENT_OPTICAL_ROUNDS_DDL = """CREATE TABLE resident_optical_rounds (
+    cycle_id TEXT NOT NULL CHECK(length(cycle_id) = 32),
+    round_number INTEGER NOT NULL CHECK(round_number > 0),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
+    activation_sha256 TEXT NOT NULL CHECK(length(activation_sha256) = 64),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    parent_task_id INTEGER NOT NULL UNIQUE REFERENCES parent_task_journals(parent_task_id),
+    PRIMARY KEY(cycle_id, round_number)
+) STRICT, WITHOUT ROWID"""
 _JOURNAL_TABLES = (
     ("parent_task_journals", _PARENT_TASK_JOURNAL_DDL),
     ("parent_child_journals", _PARENT_CHILD_JOURNAL_DDL),
@@ -50,6 +68,30 @@ _JOURNAL_TABLES = (
 
 class ParentJournalConflict(RuntimeError):
     """The persisted parent or ownerless child changed before the write."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResidentOpticalRound:
+    cycle_id: str
+    round_number: int
+    launch_id: str
+    activation_sha256: str
+    source_id: int
+    generation_id: int
+
+    def __post_init__(self):
+        if (type(self.cycle_id) is not str or not _HEX32.fullmatch(self.cycle_id)
+                or type(self.launch_id) is not str or not _HEX32.fullmatch(self.launch_id)
+                or type(self.activation_sha256) is not str or not _HEX64.fullmatch(self.activation_sha256)):
+            raise ValueError("resident optical round requires exact cycle, launch and activation identities")
+        require_id(self.round_number)
+        require_id(self.source_id)
+        require_id(self.generation_id)
+
+    @property
+    def idempotency_key(self) -> str:
+        body = f"{self.cycle_id}:{self.round_number}:{self.launch_id}:{self.activation_sha256}"
+        return sha256(f"resident-optical-round:{body}".encode("ascii")).hexdigest()[:32]
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +316,81 @@ def _read_transaction(site: _ReadOnlySite):
             raise ValueError("Tasks lease ended during journal query")
 
 
+def _resident_optical_round_schema(db, *, create=False) -> bool:
+    expected = {"resident_optical_cycles": _RESIDENT_OPTICAL_CYCLES_DDL,
+                "resident_optical_rounds": _RESIDENT_OPTICAL_ROUNDS_DDL}
+    current = dict(db.execute(
+        "SELECT name, sql FROM sqlite_schema WHERE type='table' AND name IN (?, ?)", tuple(expected),
+    ))
+    if not current and create:
+        for ddl in expected.values():
+            db.execute(ddl)
+        return _resident_optical_round_schema(db)
+    if not current:
+        return False
+    if current != expected or db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN (?, ?) LIMIT 1", tuple(expected),
+    ).fetchone() is not None:
+        raise ValueError("resident optical round schema differs")
+    return True
+
+
+def open_resident_optical_cycle(site: _ReadOnlySite, activation: ResidentOpticalRound):
+    if activation.round_number != 1:
+        raise ValueError("resident optical activation must precede its first round")
+    with _transaction(site, create=True) as db:
+        _resident_optical_round_schema(db, create=True)
+        result = db.execute("""INSERT INTO resident_optical_cycles VALUES (?,?,?,?,?,0)
+            ON CONFLICT(cycle_id) DO UPDATE SET activation_sha256=excluded.activation_sha256
+            WHERE rounds_started=0 AND launch_id=excluded.launch_id AND source_id=excluded.source_id
+                AND generation_id=excluded.generation_id""", (
+            activation.cycle_id, activation.launch_id, activation.activation_sha256,
+            activation.source_id, activation.generation_id,
+        ))
+        if result.rowcount != 1:
+            raise PermissionError("resident optical activation differs from its original cycle")
+
+
+def _resident_optical_cycle(db, cycle_id):
+    return db.execute(
+        "SELECT launch_id, activation_sha256, source_id, generation_id, rounds_started "
+        "FROM resident_optical_cycles WHERE cycle_id=?", (cycle_id,),
+    ).fetchone()
+
+
+def _latest_resident_optical_round(db, cycle_id):
+    row = db.execute(
+        "SELECT cycle_id,round_number,launch_id,activation_sha256,source_id,generation_id,parent_task_id "
+        "FROM resident_optical_rounds WHERE cycle_id=? ORDER BY round_number DESC LIMIT 1", (cycle_id,),
+    ).fetchone()
+    return None if row is None else (ResidentOpticalRound(*row[:-1]), row[-1])
+
+
+def read_resident_optical_cycle(site: _ReadOnlySite, cycle_id: str):
+    if type(cycle_id) is not str or not _HEX32.fullmatch(cycle_id):
+        raise ValueError("invalid resident optical cycle identity")
+    with _read_transaction(site) as db:
+        if not _resident_optical_round_schema(db):
+            return None, None
+        if not _journal_schema(db):
+            raise ValueError("resident optical rounds require their parent journal")
+        origin = _resident_optical_cycle(db, cycle_id)
+        latest = _latest_resident_optical_round(db, cycle_id)
+        if (0 if origin is None else origin[-1]) != (0 if latest is None else latest[0].round_number):
+            raise PermissionError("resident optical round high-water mark differs from its original parent")
+        return origin, latest
+
+
+def resident_optical_round_launch(site: _ReadOnlySite, parent_task_id: int) -> str | None:
+    parent_task_id = require_id(parent_task_id)
+    with _read_transaction(site) as db:
+        if not _resident_optical_round_schema(db):
+            return None
+        row = db.execute("SELECT launch_id FROM resident_optical_rounds WHERE parent_task_id=?",
+                         (parent_task_id,)).fetchone()
+        return None if row is None else row[0]
+
+
 def create_parent_journal(
     site: _ReadOnlySite,
     *,
@@ -282,13 +399,17 @@ def create_parent_journal(
     scope: object,
     children: Sequence[ParentChildIdentity],
     created_at_ns: int | None = None,
+    resident_round: ResidentOpticalRound | None = None,
 ) -> ParentJournal:
-    """Atomically persist the parent and its complete expected-child set."""
+    """Atomically persist the parent, expected children and any resident round binding."""
     scope_json, scope_id, static_revision, role, scope_site = _scope_values(scope)
     if scope_site != site.site_id or type(operation) is not str or not operation.strip():
         raise ValueError("parent operation or frozen scope site differs")
     if type(idempotency_key) is not str or not _HEX32.fullmatch(idempotency_key):
         raise ValueError("parent idempotency key must be lowercase hex32")
+    if resident_round is not None and (type(resident_round) is not ResidentOpticalRound
+            or idempotency_key != resident_round.idempotency_key or operation != "FIT_AP_OPTICAL_PARENT"):
+        raise ValueError("resident optical round differs from its parent request")
     if type(children) not in (tuple, list) or not children or len(children) > MAX_PARENT_CHILDREN:
         raise ValueError("complete bounded expected-child set required")
     identities = tuple(_identity(item) for item in children)
@@ -322,12 +443,42 @@ def create_parent_journal(
             result = _row(prior)
             if result.request_sha256 != request_sha:
                 raise ValueError("idempotency key is already bound to a different parent request")
+            if resident_round is not None and (not _resident_optical_round_schema(db)
+                    or _latest_resident_optical_round(db, resident_round.cycle_id) != (resident_round, result.parent_task_id)):
+                raise PermissionError("resident optical parent binding changed")
             return result
+        if resident_round is not None:
+            if not _resident_optical_round_schema(db) or _resident_optical_cycle(db, resident_round.cycle_id) != (
+                resident_round.launch_id, resident_round.activation_sha256, resident_round.source_id,
+                resident_round.generation_id, resident_round.round_number - 1,
+            ):
+                raise PermissionError("resident optical parent differs from its active cycle")
+            latest = _latest_resident_optical_round(db, resident_round.cycle_id)
+            if latest is None:
+                if resident_round.round_number != 1:
+                    raise PermissionError("resident optical cycle lacks its first round")
+            else:
+                previous, previous_parent_id = latest
+                expected = ResidentOpticalRound(resident_round.cycle_id, previous.round_number + 1,
+                                                previous.launch_id, previous.activation_sha256,
+                                                previous.source_id, previous.generation_id)
+                parent_state = db.execute("SELECT aggregate_state FROM parent_task_journals WHERE parent_task_id=?",
+                                          (previous_parent_id,)).fetchone()
+                if resident_round != expected or parent_state is None or parent_state[0] not in _PARENT_TERMINAL:
+                    raise PermissionError("preceding resident optical round has not drained")
         parent_id = require_id(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid)
         db.execute(
             "INSERT INTO parent_task_journals VALUES (?,?,?,?,?,?,?,?,?,0,0,'PENDING',?)",
             (parent_id, scope_site, operation, idempotency_key, request_sha, scope_json, scope_id, static_revision, role, stamp),
         )
+        if resident_round is not None:
+            db.execute("INSERT INTO resident_optical_rounds VALUES (?,?,?,?,?,?,?)", (
+                resident_round.cycle_id, resident_round.round_number, resident_round.launch_id,
+                resident_round.activation_sha256, resident_round.source_id, resident_round.generation_id, parent_id,
+            ))
+            db.execute("UPDATE resident_optical_cycles SET rounds_started=? WHERE cycle_id=?", (
+                resident_round.round_number, resident_round.cycle_id,
+            ))
         for child_ref, item in pairs:
             db.execute(
                 "INSERT INTO parent_child_journals(parent_task_id,child_ref,scope_snapshot_id,child_kind,scope_target_id,target_id,resource_id,address_id,address_role,state) "
