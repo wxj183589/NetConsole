@@ -14,14 +14,14 @@ vi.mock('../../features', () => ({ isFeatureEnabled: () => true, isFeatureVisibl
 const getReport = vi.mocked(getVehicleQualityHistoryReport)
 const startExport = vi.mocked(startVehicleQualityHistoryExport)
 const result = { schema: 'ground_vehicle_quality_v2' as const, site_id: '41', start: '2026-12-25T00:00:00Z', end: '2026-12-26T00:00:00Z',
-  grain: 'hour' as const, time_zone: 'UTC', filters: {}, totals: { success: 8, loss: 2, timeout: 0, collector_error: 0, warmup: 0,
+  grain: 'hour' as const, time_zone: 'UTC', filters: {}, totals: { success: 8, loss: 2, timeout: 0, collector_error: 0, warmup: 0, unknown: 0,
     not_run: 0, probe_total: 10, loss_rate: 0.2, rtt_count: 8, rtt_avg_ms: 19, rtt_p95_ms: 31, rtt_min_ms: 8, rtt_max_ms: 31 },
   unlocated_probes: 1, unlocated_ratio: 0.1, mean_train_loss_rate: 0.2, max_train_loss_rate: 0.2, trains_with_loss: 1,
   location_evidence: { located_probes: 9, unlocated_probes: 1, has_unlocated: true }, page: 1, page_size: 100, total_rows: 1,
   has_more: false, rows: [{ bucket: '2026-12-25T10:00+00:00',
     train_id: 'train-1', mr_id: 'mr-1', target_ip: '192.0.2.1', mr_role: 'CT', direction: 'up', station_id: 'station-1',
     section_id: 'section-1', position_quality: 'EXACT', source: 'fast_ping', success: 8, loss: 2, timeout: 0,
-    collector_error: 0, warmup: 0, not_run: 0, probe_total: 10, loss_rate: 0.2, rtt_count: 8, rtt_avg_ms: 19,
+    collector_error: 0, warmup: 0, not_run: 0, unknown: 0, probe_total: 10, loss_rate: 0.2, rtt_count: 8, rtt_avg_ms: 19,
     rtt_p95_ms: 31, rtt_min_ms: 8, rtt_max_ms: 31 }] }
 const datePicker = { name: 'ReportDatePicker', props: ['modelValue', 'format'], emits: ['update:modelValue'], template: '<div />' }
 const stubs = { 'el-date-picker': datePicker, 'el-select': true, 'el-option': true, 'el-input': true,

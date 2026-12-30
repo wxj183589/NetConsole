@@ -126,6 +126,10 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
         <div><dt>丢失占比</dt><dd>{{ rate(report.totals.loss_rate) }}</dd></div>
         <div><dt>平均 RTT</dt><dd>{{ milliseconds(report.totals.rtt_avg_ms) }}</dd></div>
         <div><dt>未定位探测</dt><dd>{{ report.location_evidence.unlocated_probes }}</dd></div>
+        <div><dt>采集错误</dt><dd>{{ report.totals.collector_error }}</dd></div>
+        <div><dt>预热忽略</dt><dd>{{ report.totals.warmup }}</dd></div>
+        <div><dt>未执行</dt><dd>{{ report.totals.not_run }}</dd></div>
+        <div><dt>未知状态</dt><dd>{{ report.totals.unknown }}</dd></div>
       </dl>
       <el-table :data="report.rows" size="small" max-height="560" empty-text="所选范围没有车辆探测事实">
         <el-table-column prop="bucket" label="时间" min-width="155" /><el-table-column prop="train_id" label="列车" min-width="130" />

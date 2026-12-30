@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import io
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
-from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
+from netconsole.repositories.ground_probe_facts import DIMENSIONS, GroundProbeFactsRepository
 from netconsole.services.ground_unattended.timeline import GroundUnattendedTimelineCorrelator
 
 
@@ -90,11 +91,12 @@ def test_outcomes_future_location_source_and_segment_guard(tmp_path):
         _sample(0, START, ok=False, error="collector disconnected"),
         _sample(0, START, ok=False, error="timeout", warmup_ignored=True),
         _sample(0, START, ok=None),
+        _sample(0, START, status="unknown"),
     ])
     with pytest.raises(ValueError, match="checksum or record count"):
         store.ingest(io.BytesIO(raw), source="heartbeat", segment_id="segment", sha256="wrong")
     assert not store.path.exists()
-    assert _ingest(store, raw) == 5
+    assert _ingest(store, raw) == 6
     with pytest.raises(ValueError, match="reused"):
         _ingest(store, _payload([_sample(0, START, rtt_ms=15)]))
     fast = _sample(0, START, received_at=START.isoformat(),
@@ -106,13 +108,35 @@ def test_outcomes_future_location_source_and_segment_guard(tmp_path):
     assert [row["loss"] for row in report["rows"]] == [1, 1]
     assert report["totals"] == {
         "probe_total": 3, "success": 1, "loss": 2, "timeout": 2,
-        "collector_error": 1, "warmup": 1, "not_run": 1,
+        "collector_error": 1, "warmup": 1, "not_run": 1, "unknown": 1,
         "rtt_count": 1, "rtt_avg_ms": 5, "rtt_p95_ms": 5,
         "rtt_min_ms": 5, "rtt_max_ms": 5, "loss_rate": 2 / 3,
     }
     other_site = GroundProbeFactsRepository(store.path, site_id="other")
     with pytest.raises(ValueError, match="different or uninitialized site"):
         other_site.report(**RANGE)
+
+
+def test_unknown_state_is_added_to_an_existing_facts_projection_without_rewriting_rows(tmp_path):
+    path = tmp_path / "facts.sqlite"
+    metric_columns = ("success", "loss", "timeout", "collector_error", "warmup", "not_run")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            "CREATE TABLE store_identity (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), site_id TEXT NOT NULL);"
+            "CREATE TABLE minute_fact ("
+            "minute INTEGER NOT NULL, "
+            + ", ".join(f"{key} TEXT NOT NULL" for key in DIMENSIONS)
+            + ", "
+            + ", ".join(f"{key} INTEGER NOT NULL" for key in metric_columns)
+            + ", rtt_histogram TEXT NOT NULL, PRIMARY KEY ("
+            + ", ".join(("minute", *DIMENSIONS))
+            + ")) WITHOUT ROWID;"
+        )
+        conn.execute("INSERT INTO store_identity VALUES (1, 'test')")
+    store = GroundProbeFactsRepository(path, site_id="test")
+    raw = _payload([_sample(0, START, status="unknown")])
+    assert _ingest(store, raw) == 1
+    assert store.report(**RANGE)["totals"]["unknown"] == 1
 
 
 def test_report_api_reads_the_site_facts_and_checks_range(tmp_path):
