@@ -501,9 +501,52 @@ def _seed_wmesh_position(writer, monkeypatch, reported_at, position_case):
              "from_station_id": left, "to_station_id": right}, ac_id, devices, opened_ns, event_ns)
 
 
+def _use_synthetic_static_publication_files(monkeypatch):
+    from contextlib import ExitStack, contextmanager
+    from pathlib import Path
+
+    from netconsole.backend import v2_product_primary_anchor as primary_anchor
+    from netconsole.backend import v2_product_static_publication as publication
+
+    # The isolated Catalog driver uses Path objects and assigns IDs by path.
+    # A proof must retain its original ID when its staged name is published.
+    identities = {}
+    create_file = publication._create_file
+    pin_file = publication._pin_raw_object
+
+    def create_proof(profile, path, held, forbidden):
+        handle, file_id = create_file(profile, path, held, forbidden)
+        identities[path] = file_id
+        return handle, file_id
+
+    def pin_proof(profile, path, held, **options):
+        handle, file_id = pin_file(profile, path, held, **options)
+        return handle, identities.get(path, file_id)
+
+    def move_proof(source, target):
+        if target.exists():
+            raise FileExistsError(target)
+        source.rename(target)
+        identities[target] = identities.pop(source)
+
+    @contextmanager
+    def rename_proof(profile, path):
+        with ExitStack() as held:
+            yield pin_proof(profile, path, held, write=True)
+
+    monkeypatch.setattr(publication, "_create_file", create_proof)
+    monkeypatch.setattr(publication, "_pin_raw_object", pin_proof)
+    monkeypatch.setattr(primary_anchor, "_pin_raw_object", pin_proof)
+    monkeypatch.setattr(publication, "_write_marker_handle", Path.write_bytes)
+    monkeypatch.setattr(publication, "_rename_no_replace", move_proof)
+    monkeypatch.setattr(publication, "_move_ticket", move_proof)
+    monkeypatch.setattr(publication, "_rename_ticket", rename_proof)
+
+
 def _register_wmesh_mac_through_catalog(client, headers, scope, monkeypatch, position_case, seed):
     from netconsole.repositories import v2_persistent_fit_ap_mac_periods as mac_periods
 
+    _use_synthetic_static_publication_files(monkeypatch)
     expected_position, ac_id, devices, opened_ns, event_ns = seed
     query = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
              "ac_id": str(ac_id), "assignment_period": "0"}
