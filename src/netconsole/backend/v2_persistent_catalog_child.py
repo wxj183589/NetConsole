@@ -1115,6 +1115,7 @@ def serve_from_parent(
     vehicle_quality_export_schema_upgrade_available = False
     copy_reader_scope = None
     product_runtime_directory = ExitStack()
+    native_writer = ExitStack()
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -1254,7 +1255,10 @@ def serve_from_parent(
             renewed_identity = False
             # Do not spend one-use launch authority on a malformed parent
             # session. The ordinary owner still enforces its session contract.
-            approved_launch = consume_product_native_launch(selection, receipt) if valid_native_session else None
+            approved_launch = (
+                consume_product_native_launch(selection, receipt, native_writer)
+                if valid_native_session else None
+            )
             if approved_launch is None and is_fixed and valid_native_session:
                 # Explicit normal Product startup of the already protected
                 # fixed site can renew only session identity. It does not
@@ -1262,7 +1266,7 @@ def serve_from_parent(
                 # proof leaves the existing read-only fallback unchanged.
                 try:
                     renewed = rotate_stopped_product_native_launch(selection, receipt)
-                    approved_launch = consume_product_native_launch(selection, receipt)
+                    approved_launch = consume_product_native_launch(selection, receipt, native_writer)
                     if approved_launch != renewed:
                         approved_launch = None
                     else:
@@ -1432,13 +1436,13 @@ def serve_from_parent(
                               if verified_primary_anchor is not None else {})
             if valid_native_session:
                 try:
-                    launch = consume_product_native_launch(additive_runtime_selection, receipt)
+                    launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
                     if launch is None:
                         try:
                             fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
                         except FileNotFoundError:
                             fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
-                        launch = consume_product_native_launch(additive_runtime_selection, receipt)
+                        launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
                         if launch != fresh:
                             raise PermissionError("additive native launch publication differs")
                     if launch is None:
@@ -2260,6 +2264,7 @@ def serve_from_parent(
         for owner in runtime_finite_owners.values():
             owner.request_shutdown()
         product_runtime_directory.close()
+        native_writer.close()
 
 
 def main() -> int:

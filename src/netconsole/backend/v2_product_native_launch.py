@@ -4,11 +4,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
+from os import getpid
 from time import time
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.services.ground_unattended.quick_ping_ownership import process_identity
 from netconsole.storage.v2_catalog_operator_receipt import (ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, _protected_profile, read_approved_catalog_receipt)
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 
@@ -79,6 +81,40 @@ def _consumed_bytes(receipt, launch, record):
         "intent_sha256": sha256(_canonical(record)).hexdigest(),
         "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
     })
+
+
+def _bind_writer_instance(control, receipt, launch, consumed, consumed_id, writer_lifetime):
+    from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+    pid = getpid()
+    creation_stamp = process_identity(pid)
+    if not creation_stamp.isascii() or not creation_stamp.isdecimal() or not 0 < int(creation_stamp) < 2**64:
+        raise PermissionError("native launch writer process identity is unconfirmed")
+    with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
+        if (root.volume_id, root.file_id) != (receipt.root_volume_id, receipt.root_file_id):
+            raise PermissionError("native launch writer DATA identity changed")
+        _, site_file_id = _pin_raw_object(root, receipt.root / str(receipt.site_id), held, directory=True)
+        if site_file_id == root.file_id or (root.volume_id == control.volume_id and site_file_id == control.file_id):
+            raise PermissionError("native launch writer site identity aliases enrollment")
+        data = _canonical({
+            "kind": "netconsole-v2-product-native-launch-writer", "schema": 1,
+            "site_id": str(receipt.site_id), "launch_id": launch,
+            "control_volume_id": control.volume_id, "control_file_id": control.file_id,
+            "root_volume_id": root.volume_id, "root_file_id": root.file_id, "site_file_id": site_file_id,
+            "consumed_file_id": consumed_id, "consumed_sha256": sha256(consumed).hexdigest(),
+            "pid": pid, "process_creation_stamp": creation_stamp,
+        })
+        path = control.canonical_root / f"product-native-launch-{launch}-writer.proof"
+        forbidden = {control.file_id, consumed_id}
+        if root.volume_id == control.volume_id:
+            forbidden.update((root.file_id, site_file_id))
+        with ExitStack() as writer:
+            handle, _ = _create_file(control, path, writer, forbidden)
+            _write_marker_handle(handle, data)
+            control.api.rewind(handle)
+            if control.api.read_snapshot(handle, control.api.snapshot_length(handle, _LIMIT)) != data:
+                raise PermissionError("native launch writer proof readback unconfirmed")
+            writer_lifetime.enter_context(writer.pop_all())
 
 
 def _closed_bytes(receipt, launch, record, consumed):
@@ -188,13 +224,15 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
 
 def consume_product_native_launch(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt,
+    writer_lifetime: ExitStack | None = None,
 ) -> str | None:
     """Select only an immutable, independently authorized launch identity.
 
     A missing, expired, malformed, already consumed or uncertain intent never
     enables launch-bound collectors. An occupied proof is never overwritten,
     even when a prior publication was interrupted. This record neither issues
-    a collector grant nor gives authority to start any collector.
+    a collector grant nor gives authority to start any collector. The managed
+    backend additionally records and holds its process instance before admission.
     """
     try:
         with (
@@ -236,6 +274,9 @@ def consume_product_native_launch(
             ):
                 raise ValueError("native launch consumed proof readback changed")
             _require_current(record)
+            if writer_lifetime is not None:
+                _bind_writer_instance(control, receipt, launch, data, reopened, writer_lifetime)
+                _require_current(record)
             return launch
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
