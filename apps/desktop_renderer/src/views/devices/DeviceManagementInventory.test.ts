@@ -1651,6 +1651,60 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each(['create', 'rename', 'backup'] as const)('keeps the %s draft after confirmed capacity rollback and permits retry', async operation => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true,
+      device_create_enabled: true, device_backup_add_enabled: true })
+    const fixture = await m.detail('8', highId, {})
+    const original = { ...fixture, device: { ...fixture.device, backup_address: null } }
+    m.detail.mockClear().mockResolvedValue(original)
+    const wrapper = open(); await flushPromises()
+    try {
+      const creating = operation === 'create'
+      const newPrimary = '192.0.2.55'
+      if (creating) {
+        await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+        await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+        await wrapper.get('[data-testid="inventory-primary-address"]').setValue(newPrimary)
+      } else {
+        await clickText(wrapper, '编辑'); await flushPromises()
+      }
+      const editingBackup = operation === 'backup'
+      const draftField = editingBackup ? 'inventory-backup-address' : 'inventory-device-name'
+      const draft = wrapper.get(`[data-testid="${draftField}"]`)
+      const value = editingBackup ? device.backup_address : 'Capacity retry switch'
+      await draft.setValue(value)
+      const write = creating ? m.create : m.update
+      write.mockRejectedValueOnce(new ApiRequestError('snapshot at capacity', 409, 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED'))
+      const listCalls = m.list.mock.calls.length
+      await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('基础资料超过快照容量上限，变更未写入。')
+      expect(wrapper.get(`[data-testid="${draftField}"]`).element).toHaveProperty('value', value)
+      expect(m.list).toHaveBeenCalledTimes(listCalls)
+      expect(m.success).not.toHaveBeenCalled()
+
+      const savedId = creating ? '9007199254741000' : highId
+      write.mockImplementationOnce(async () => {
+        const addresses = creating ? [{ address_id: 101, role: 'PRIMARY', address: newPrimary }]
+          : editingBackup ? [...original.addresses.items, { address_id: 4, role: 'BACKUP', address: value }]
+          : original.addresses.items
+        m.detail.mockResolvedValue({ ...original,
+          device: { ...original.device, device_id: savedId, name: editingBackup ? device.name : value,
+            kind: creating ? 'other' : device.kind, primary_address: creating ? newPrimary : device.primary_address,
+            backup_address: editingBackup ? value : null },
+          addresses: { ...original.addresses, items: addresses },
+        })
+        return { site_id: 8, launch_id: launch, device_id: savedId }
+      })
+      await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(write.mock.calls[1]).toEqual(write.mock.calls[0])
+      expect(m.detail.mock.lastCall?.[1]).toBe(savedId)
+      expect(m.success).toHaveBeenCalledWith(creating ? '设备已创建' : '设备已保存')
+      expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('corrects exactly one existing same-IP role through explicit native capability, preserving both address IDs', async () => {
     m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
     const base = await m.detail('8', highId, {})
