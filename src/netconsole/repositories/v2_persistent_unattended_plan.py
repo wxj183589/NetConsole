@@ -6,8 +6,9 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, DEDICATED_TARGET_LIMIT, OPERATIONS,
-    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, PLAN_GENERATION_TABLE, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
-    validate_unattended_plan,
+    MR_RADIO_PLAN_FIELD, MR_RADIO_PLAN_TABLE, MR_RADIO_TARGET_FIELDS,
+    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, PLAN_GENERATION_TABLE, SWITCH_PLAN_FIELD,
+    dedicated_plan_targets, plan_digest, validate_unattended_plan,
 )
 
 _OPTIONS_DDL = """CREATE TABLE unattended_plan_options (
@@ -66,6 +67,14 @@ _GENERATION_DDL = """CREATE TABLE unattended_plan_generation (
     site_id INTEGER PRIMARY KEY CHECK(site_id > 0),
     generation INTEGER NOT NULL CHECK(generation > 1)
 ) STRICT, WITHOUT ROWID"""
+_RADIO_TARGETS_DDL = """CREATE TABLE unattended_plan_radio_targets (
+    position INTEGER PRIMARY KEY CHECK(position=0),
+    device_id INTEGER NOT NULL UNIQUE REFERENCES devices(device_id),
+    address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45),
+    radio INTEGER NOT NULL CHECK(radio BETWEEN 1 AND 3)
+) STRICT, WITHOUT ROWID"""
 _STATIC_UNATTENDED_PLAN_PROJECTIONS=(
     ("unattended_plan_options",("site_id","syslog_enabled","period_seconds"),(0,)),
     ("unattended_plan_targets",("operation","position","device_id","address_id"),(2,3)),
@@ -79,6 +88,7 @@ _STATIC_UNATTENDED_DEDICATED_PROJECTION = ((
     DEDICATED_PLAN_TABLE, DEDICATED_PLAN_FIELDS, (2, 3, 4, 5),
 ),)
 _STATIC_UNATTENDED_GENERATION_PROJECTION = ((PLAN_GENERATION_TABLE, ("site_id", "generation"), (0, 1)),)
+_STATIC_UNATTENDED_RADIO_PROJECTION = ((MR_RADIO_PLAN_TABLE, ("position", *MR_RADIO_TARGET_FIELDS), (1, 2)),)
 
 
 def _ac_plan_schema_present(db):
@@ -97,13 +107,18 @@ def _plan_generation_schema_present(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (PLAN_GENERATION_TABLE,)).fetchone() is not None
 
 
+def _radio_plan_schema_present(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE name='unattended_plan_radio_targets'").fetchone() is not None
+
+
 def _unattended_schema_present(db):
     from netconsole.repositories.v2_integer_foundation import _verify_exact_table
     names=dict(db.execute(
         "SELECT name,type FROM sqlite_schema WHERE name IN ('unattended_plan_options','unattended_plan_targets')"))
     if not names:
         if any(check(db) for check in (_ac_plan_schema_present, _switch_plan_schema_present,
-                                       _dedicated_plan_schema_present, _plan_generation_schema_present)):
+                                       _dedicated_plan_schema_present, _plan_generation_schema_present,
+                                       _radio_plan_schema_present)):
             raise ValueError("unattended endpoint targets require the base plan extension")
         return False
     if names!={"unattended_plan_options":"table","unattended_plan_targets":"table"}:
@@ -122,16 +137,18 @@ def _unattended_schema_present(db):
         _verify_exact_table(db, DEDICATED_PLAN_TABLE, _DEDICATED_TARGETS_DDL, "Static unattended dedicated plan targets")
     if _plan_generation_schema_present(db):
         _verify_exact_table(db, PLAN_GENERATION_TABLE, _GENERATION_DDL, "Static unattended plan generation")
+    if _radio_plan_schema_present(db):
+        _verify_exact_table(db, "unattended_plan_radio_targets", _RADIO_TARGETS_DDL, "Static unattended MR radio plan targets")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("
                   "'unattended_plan_options','unattended_plan_targets','unattended_plan_mesh_targets',"
-                  "'unattended_plan_ac_targets','unattended_plan_switch_targets',?,?)",
-                  (DEDICATED_PLAN_TABLE, PLAN_GENERATION_TABLE)).fetchone():
+                  "'unattended_plan_ac_targets','unattended_plan_switch_targets',?,?,?)",
+                  (DEDICATED_PLAN_TABLE, PLAN_GENERATION_TABLE, "unattended_plan_radio_targets")).fetchone():
         raise ValueError("unexpected unattended plan Static trigger")
     return True
 
 
 def _create_unattended_plan_schema(db, *, include_mesh=True, include_ac=False, include_switch=False,
-                                   include_dedicated=False, include_generation=False):
+                                   include_dedicated=False, include_generation=False, include_radio=False):
     if _unattended_schema_present(db):
         raise ValueError("unattended plan extension already exists")
     db.execute(_OPTIONS_DDL)
@@ -142,6 +159,8 @@ def _create_unattended_plan_schema(db, *, include_mesh=True, include_ac=False, i
     if include_dedicated:db.execute(_DEDICATED_TARGETS_DDL)
     if include_generation:
         db.execute(_GENERATION_DDL)
+    if include_radio:
+        db.execute(_RADIO_TARGETS_DDL)
     _unattended_schema_present(db)
 
 
@@ -191,13 +210,14 @@ def _validate_target_pairs(db,plan,*,active):
     for key, kind, targets in ((AC_PLAN_FIELD, "ac", plan.get(AC_PLAN_FIELD, ())),
                                (SWITCH_PLAN_FIELD, "switch", plan.get(SWITCH_PLAN_FIELD, ())),
                                (AC_MESH_PLAN_FIELD, "ac", plan.get(AC_MESH_PLAN_FIELD, ())),
+                               (MR_RADIO_PLAN_FIELD, "mr", plan.get(MR_RADIO_PLAN_FIELD, ())),
                                (OPTICAL_PLAN_FIELD, "ac", optical_acs), (OPTICAL_PLAN_FIELD, "fit_ap", optical_targets)):
         for target in targets:
             row = db.execute(
                 "SELECT d.retired,d.kind,a.role,a.address FROM devices d JOIN management_addresses a USING(device_id) "
                 "WHERE d.device_id=? AND a.address_id=?", (target["device_id"], target["address_id"]),
             ).fetchone()
-            if row is None or (not active and key == AC_PLAN_FIELD and row[1] != kind) or (
+            if row is None or (not active and key in {AC_PLAN_FIELD, MR_RADIO_PLAN_FIELD} and row[1] != kind) or (
                 active and (row != (0, kind, target["role"], target["address"])
                             or management_address_is_closed(db, target["address_id"]))
             ):
@@ -230,6 +250,9 @@ def _read_plan(db,site_id,*,present):
         f"SELECT operation,position,{','.join(OPTICAL_TARGET_FIELDS)} FROM {DEDICATED_PLAN_TABLE} "
         "ORDER BY operation,position LIMIT ?", (DEDICATED_TARGET_LIMIT + 1,),
     ).fetchall() if _dedicated_plan_schema_present(db) else ()
+    radio_rows = db.execute(
+        "SELECT position,device_id,address_id,role,address,radio FROM unattended_plan_radio_targets ORDER BY position LIMIT 2"
+    ).fetchall() if _radio_plan_schema_present(db) else ()
     mesh_present = db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'",
     ).fetchone() is not None
@@ -237,7 +260,7 @@ def _read_plan(db,site_id,*,present):
     if len(dedicated_rows) > DEDICATED_TARGET_LIMIT:
         raise ValueError("saved unattended dedicated targets exceed the target limit")
     if not options:
-        if rows or mesh_rows or ac_rows or switch_rows or dedicated_rows:
+        if rows or mesh_rows or ac_rows or switch_rows or dedicated_rows or radio_rows:
             raise ValueError("unattended plan targets have no stored options")
         return None
     if len(options)!=1 or options[0][0]!=site_id or options[0][1] not in (0,1) or len(rows)>128:
@@ -271,6 +294,13 @@ def _read_plan(db,site_id,*,present):
             selected.append({"operation": operation, "device_id": device_id, "address_id": address_id, "role": role, "address": address})
         result[SWITCH_PLAN_FIELD] = selected
     result.update(dedicated_plan_targets(dict(zip(DEDICATED_PLAN_FIELDS, row, strict=True)) for row in dedicated_rows))
+    if len(radio_rows) > 1:
+        raise ValueError("saved unattended MR radio target limit exceeded")
+    if radio_rows:
+        position, *target = radio_rows[0]
+        if position != 0:
+            raise ValueError("unattended MR radio target position is not zero")
+        result[MR_RADIO_PLAN_FIELD] = [dict(zip(MR_RADIO_TARGET_FIELDS, target, strict=True))]
     result=validate_unattended_plan(result)
     # A later retirement must not erase or reassign the saved target.
     # It is preserved and reported unavailable by the ordinary product.
@@ -325,6 +355,14 @@ def _replace_plan(db,plan):
         ))
     elif OPTICAL_PLAN_FIELD in plan or AC_MESH_PLAN_FIELD in plan:
         raise ValueError("unattended dedicated plan requires its Static extension")
+    if _radio_plan_schema_present(db):
+        db.execute("DELETE FROM unattended_plan_radio_targets")
+        db.executemany("INSERT INTO unattended_plan_radio_targets VALUES (?,?,?,?,?,?)", (
+            (position, *(target[field] for field in MR_RADIO_TARGET_FIELDS))
+            for position, target in enumerate(plan.get(MR_RADIO_PLAN_FIELD, ()))
+        ))
+    elif plan.get(MR_RADIO_PLAN_FIELD):
+        raise ValueError("unattended MR radio plan requires its Static extension")
 
 
 def save_unattended_plan(site,plan,expected_digest):
@@ -345,7 +383,9 @@ def save_unattended_plan(site,plan,expected_digest):
             raise ValueError("saved unattended plan changed; refresh before saving")
         _validate_target_pairs(db,plan,active=True)
         if not present:
-            _create_unattended_plan_schema(db, include_ac=AC_PLAN_FIELD in plan, include_switch=SWITCH_PLAN_FIELD in plan)
+            _create_unattended_plan_schema(db, include_ac=AC_PLAN_FIELD in plan, include_switch=SWITCH_PLAN_FIELD in plan,
+                                           include_dedicated=OPTICAL_PLAN_FIELD in plan or AC_MESH_PLAN_FIELD in plan,
+                                           include_radio=MR_RADIO_PLAN_FIELD in plan)
         elif db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is None:
             db.execute(_MESH_TARGETS_DDL)
         if AC_PLAN_FIELD in plan and not _ac_plan_schema_present(db):
@@ -354,6 +394,8 @@ def save_unattended_plan(site,plan,expected_digest):
             db.execute(_SWITCH_TARGETS_DDL)
         if (OPTICAL_PLAN_FIELD in plan or AC_MESH_PLAN_FIELD in plan) and not _dedicated_plan_schema_present(db):
             db.execute(_DEDICATED_TARGETS_DDL)
+        if MR_RADIO_PLAN_FIELD in plan and not _radio_plan_schema_present(db):
+            db.execute(_RADIO_TARGETS_DDL)
         if prior!=plan:
             _replace_plan(db,plan)
         if _read_plan(db,site.site_id,present=True)!=plan:
@@ -380,7 +422,7 @@ def delete_unattended_plan(site, expected_digest, expected_generation) -> int:
         following = require_id(current + 1)
         projections = (_STATIC_UNATTENDED_PLAN_PROJECTIONS + _STATIC_UNATTENDED_MESH_PROJECTION
                        + _STATIC_UNATTENDED_AC_PROJECTION + _STATIC_UNATTENDED_SWITCH_PROJECTION
-                       + _STATIC_UNATTENDED_DEDICATED_PROJECTION)
+                       + _STATIC_UNATTENDED_DEDICATED_PROJECTION + _STATIC_UNATTENDED_RADIO_PROJECTION)
         tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         for table, _, _ in reversed(projections):
             if table in tables:
