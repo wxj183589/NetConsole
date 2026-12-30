@@ -118,11 +118,16 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
 
 
 @pytest.mark.parametrize("native_raw", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="native NTFS Raw"))])
-def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw):  # noqa: F811
+@pytest.mark.parametrize("interruption", ["STAGING_RAW", "RAW_READY", "PARTIAL_RAW", "NO_RAW"])
+def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw, interruption):  # noqa: F811
     from netconsole.backend import v2_product_local_source
+    from netconsole.backend.v2_product_abrupt_writer_recovery import verify_interrupted_tasks
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories.v2_integer_foundation import _FORMAL_QUICK_PING_SCHEMA
 
     site, runtime = ordinary.site, ordinary.runtime
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute(_FORMAL_QUICK_PING_SCHEMA["tasks"][1])
 
     @contextmanager
     def live_scope(*args, **kwargs):
@@ -187,6 +192,7 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
     history = LOCAL_MESH_INSPECT_PATH + "/history"
     invalid = b"incomplete gzip fixture"
     interrupted = gzip.compress(text + b"\r\n", mtime=1)
+    raw_root = site.directory / "raw" / "local_mesh_log"
 
     with open_client(runtime) as (client, scope):
         assert client.get(history, params=scope, headers=headers).json()["items"] == []
@@ -212,19 +218,28 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
 
         def interrupted_before_raw_ready(site, row, state, **updates):
             if state == "RAW_READY":
+                if interruption == "RAW_READY":
+                    transition(site, row, state, **updates)
+                elif interruption == "PARTIAL_RAW":
+                    (raw_root / f"session-{row['session_id']}" / "input.raw").write_bytes(interrupted[:8])
                 raise RuntimeError("simulated loss before recording the sealed Raw result")
             return transition(site, row, state, **updates)
 
+        def interrupted_before_raw_created(*args, **kwargs):
+            raise RuntimeError("simulated loss before creating the Raw evidence")
+
         with monkeypatch.context() as stopping:
-            stopping.setattr(durable_mesh.LocalMeshLogHistory, "_transition", staticmethod(interrupted_before_raw_ready))
+            if interruption == "NO_RAW":
+                stopping.setattr(durable_mesh.LocalMeshLogHistory, "_capture_raw", interrupted_before_raw_created)
+            else:
+                stopping.setattr(durable_mesh.LocalMeshLogHistory, "_transition", staticmethod(interrupted_before_raw_ready))
             response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query | {
                 "expected_sha256": sha256(interrupted).hexdigest(),
             }, headers=headers, content=interrupted)
             assert response.status_code == 503
         interrupted_task = client.get(history, params=scope, headers=headers).json()["items"][0]
-        assert interrupted_task["state"] == "STAGING_RAW"
+        assert interrupted_task["state"] == ("RAW_READY" if interruption == "RAW_READY" else "STAGING_RAW")
 
-    raw_root = site.directory / "raw" / "local_mesh_log"
     assert (raw_root / f"session-{failed_session}" / "input.raw").read_bytes() == invalid
     raw_path = raw_root / f"session-{saved['session_id']}" / "input.raw"
     assert raw_path.read_bytes() == raw
@@ -243,7 +258,7 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         retry = scope | dict(format="gzip", source_name="another-name.log.gz",
                              expected_sha256=sha256(interrupted).hexdigest())
         blocked = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry, headers=headers, content=interrupted)
-        assert blocked.status_code == 503, blocked.text
+        assert blocked.status_code == (422 if interruption == "NO_RAW" else 503), blocked.text
         replay_path = history + f"/{saved['task_id']}"
         assert client.get(replay_path, params=scope, headers=headers).json() == saved | {
             "site_id": scope["site_id"], "launch_id": cold.launch_id,
@@ -263,9 +278,47 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         raw_path.write_bytes(raw[:-1] + bytes((raw[-1] ^ 1,)))
         assert client.get(replay_path, params=scope, headers=headers).status_code == 503
 
+    interrupted_raw = raw_root / f"session-{interrupted_task['session_id']}" / "input.raw"
+    with runtime.hold_site(exclusive=True) as (current, root, _):
+        @contextmanager
+        def pinned_root(path):
+            assert path == site.root
+            yield root
+
+        monkeypatch.setattr(durable_mesh, "pin_persistent_windows_root", pinned_root)
+        exact_receipt = SimpleNamespace(root=site.root, root_volume_id=root.volume_id, root_file_id=root.file_id)
+        verify_interrupted_tasks(current, prior_launch_id=runtime.launch_id, receipt=exact_receipt)
+        with pytest.raises(PermissionError, match="pending writer evidence"):
+            verify_interrupted_tasks(current, prior_launch_id="f" * 32, receipt=exact_receipt)
+        if interruption == "RAW_READY":
+            interrupted_raw.write_bytes(interrupted[:-1] + bytes((interrupted[-1] ^ 1,)))
+            with pytest.raises(ValueError, match="digest differs"):
+                verify_interrupted_tasks(current, prior_launch_id=runtime.launch_id, receipt=exact_receipt)
+            interrupted_raw.write_bytes(interrupted)
+            with closing(site._open("tasks", writable=True)) as db, db:
+                unknown_task = db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')").lastrowid
+            with pytest.raises(PermissionError, match="Task states or owner bindings"):
+                verify_interrupted_tasks(current, prior_launch_id=runtime.launch_id, receipt=exact_receipt)
+            with closing(site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE tasks SET state='CANCELLED' WHERE task_id=?", (unknown_task,))
+
     recovered = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "e" * 32,
                                         recovered_writer_launch_id=runtime.launch_id)
+    complete = interruption in {"STAGING_RAW", "RAW_READY"}
     with open_client(recovered) as (client, scope):
+        settled = client.get(history, params=scope, headers=headers).json()["items"][0]
+        assert (settled["task_id"], settled["state"], settled["failure_code"]) == (
+            interrupted_task["task_id"], "RAW_ONLY" if complete else "CANCELLED", "INTERRUPTED",
+        )
+    if not complete:
+        if interruption == "PARTIAL_RAW":
+            assert interrupted_raw.read_bytes() == interrupted[:8]
+        else:
+            assert not interrupted_raw.exists()
+        return
+
+    later = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "f" * 32)
+    with open_client(later) as (client, scope):
         response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry | scope,
                                headers=headers, content=interrupted)
         assert response.status_code == 200, response.text

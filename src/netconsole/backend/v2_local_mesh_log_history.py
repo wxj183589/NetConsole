@@ -21,6 +21,7 @@ from netconsole.backend.v2_product_launch_rotation import require_retired_launch
 from netconsole.repositories.v2_integer_foundation import _verify_exact_table
 from netconsole.repositories.v2_persistent_collection_tasks import _tasks_history_transaction
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _TABLE = "local_mesh_analyses"
 _DDL = """CREATE TABLE local_mesh_analyses (
@@ -98,6 +99,74 @@ def _read_file(root, target, identity, size, digest, check_active, copy_to=None)
         _verify_file(root, handle, size, digest, check_active, copy_to)
 
 
+def _read_interrupted_analysis(site, tasks, prior_launch_id):
+    with closing(site._open("history")) as history:
+        history.execute("PRAGMA trusted_schema=OFF")
+        if not _verify_schema(history):
+            return None
+        history.row_factory = sqlite3.Row
+        pending = history.execute(f"SELECT * FROM {_TABLE} WHERE state IN ('STAGING_RAW','RAW_READY') LIMIT 2").fetchall()
+        if not pending:
+            return None
+        if len(pending) != 1 or pending[0]["writer_launch_id"] != prior_launch_id or pending[0]["failure_code"] is not None:
+            raise PermissionError("Local MESH pending writer evidence differs")
+        row = dict(pending[0])
+        if history.execute("SELECT 1 FROM collection_history_index WHERE task_id=?", (row["task_id"],)).fetchone():
+            raise PermissionError("Local MESH Task has another History binding")
+    LocalMeshLogHistory._check_binding(tasks, row)
+    has_exports = tasks.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='product_export_tasks'",
+    ).fetchone() is not None
+    if tasks.execute("""SELECT
+        (SELECT count(*) FROM sessions WHERE task_id=:task) = 1
+        AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_task_id=:task)
+        AND NOT EXISTS (SELECT 1 FROM collection_admissions WHERE task_id=:task)
+        AND NOT EXISTS (SELECT 1 FROM quick_ping_admissions WHERE session_id=:session)
+        AND NOT EXISTS (SELECT 1 FROM parent_task_journals WHERE parent_task_id=:task)
+        AND NOT EXISTS (SELECT 1 FROM parent_child_attempts WHERE owner_task_id=:task)
+        """ + (" AND NOT EXISTS (SELECT 1 FROM product_export_tasks WHERE task_id=:task)" if has_exports else ""),
+        {"task": row["task_id"], "session": row["session_id"]},
+    ).fetchone() != (1,):
+        raise PermissionError("Local MESH Task has another owner binding")
+    return row
+
+
+def _verify_interrupted_raw(site, root, row, *, flush=False):
+    if row["raw_file_id"] is None:
+        return False  # Writer stopped before binding the Raw object.
+    with ExitStack() as held:
+        directory, _ = LocalMeshLogHistory._directory(site, root, row, held)
+        raw = directory / "input.raw"
+        with ExitStack() as reader:
+            handle, identity = _pin_raw_object(root, raw, reader)
+            if identity != row["raw_file_id"]:
+                raise PermissionError("Local MESH interrupted Raw identity differs")
+            size = root.api.snapshot_length(handle, row["raw_size"])
+            if row["state"] == "STAGING_RAW" and size < row["raw_size"]:
+                return False
+            _verify_file(root, handle, row["raw_size"], row["raw_sha256"], lambda: None)
+        if flush and row["state"] == "STAGING_RAW":
+            with ExitStack() as writer:
+                handle, identity = _pin_raw_object(root, raw, writer, write=True)
+                if identity != row["raw_file_id"]:
+                    raise PermissionError("Local MESH interrupted Raw identity differs before flush")
+                _write_and_flush_new_file(handle, ())
+            _read_file(root, raw, row["raw_file_id"], row["raw_size"], row["raw_sha256"], lambda: None)
+    return True
+
+
+def verify_interrupted_local_mesh_task(site, tasks, *, prior_launch_id, receipt):
+    """Prove an exact pending task while old writer rotation holds DATA exclusion."""
+    row = _read_interrupted_analysis(site, tasks, prior_launch_id)
+    if row is None:
+        return None
+    with pin_persistent_windows_root(receipt.root) as root:
+        if (root.volume_id, root.file_id) != (receipt.root_volume_id, receipt.root_file_id):
+            raise PermissionError("Local MESH recovery DATA root changed")
+        _verify_interrupted_raw(site, root, row)
+    return row["task_id"]
+
+
 class LocalMeshLogHistory:
     def __init__(self, runtime):
         self._runtime = runtime
@@ -129,6 +198,20 @@ class LocalMeshLogHistory:
         return {key: row[key] for key in ("origin_launch_id", "source_name", "raw_size", "raw_sha256", "report_id", "failure_code")} | {
             "state": self._state(row), "task_id": str(row["task_id"]), "session_id": str(row["session_id"]),
         }
+
+    def settle_interrupted(self):
+        prior = getattr(self._runtime, "recovered_writer_launch_id", None)
+        if prior is None:
+            return
+        with self._runtime.hold_site(exclusive=True) as (site, root, _), site.transaction_guard():
+            with closing(site._open("tasks")) as tasks:
+                row = _read_interrupted_analysis(site, tasks, prior)
+            if row is None:
+                return
+            raw_confirmed = _verify_interrupted_raw(site, root, row, flush=True)
+            # Keep incomplete original bytes. Only the original complete Raw is
+            # eligible to resume analysis after this new writer closes cleanly.
+            self._transition(site, row, "RAW_ONLY" if raw_confirmed else "CANCELLED", failure_code="INTERRUPTED")
 
     def page(self, *, before_task: int | None, limit: int) -> dict:
         with self._runtime.hold_site() as (site, _, __), self._read(site) as (db, tasks):
