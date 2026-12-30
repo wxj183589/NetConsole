@@ -164,7 +164,8 @@ def read_current_primary_successor(
 
 def _require_drained_management_address_tasks(tasks, device_id: int, site_id: int) -> None:
     from netconsole.repositories.v2_integer_foundation import (
-        DeviceEditConflict, _SCHEMA_VERSION, _verify_collection_schema, _verify_formal_quick_ping_schema,
+        DeviceEditConflict, _SCHEMA_VERSION, _quick_ping_runtime_origin_schema_ready,
+        _verify_collection_schema, _verify_formal_quick_ping_schema,
     )
 
     if tasks.execute("PRAGMA main.journal_mode").fetchone() != ("delete",):
@@ -214,12 +215,26 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
         raise DeviceEditConflict("management address change requires confirmed collection drain for this device")
     if not quick_ping:
         return
+    # The shared drain above already verified this device's Tasks and History.
+    # A native deadline may use that proof only through its original admission.
+    drained_deadline = """ AND NOT (
+        t.state IS 'FAILED' AND t.parent_task_id IS NULL AND EXISTS (
+            SELECT 1 FROM collection_admissions AS ca
+            JOIN quick_ping_runtime_origins AS o USING(task_id, session_id)
+            WHERE ca.task_id=t.task_id AND ca.session_id=a.session_id
+              AND ca.device_id=a.device_id AND ca.address_id=a.address_id AND ca.role=a.role
+              AND ca.source_id=s.source_id AND ca.generation_id=s.generation_id
+              AND ca.operation='QUICK_PING' AND ca.outcome='FAILED' AND ca.error_code='QUICK_PING_NATIVE_DEADLINE'
+              AND COALESCE(ca.fact_count,ca.raw_locator,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id) IS NULL
+              AND NOT EXISTS (SELECT 1 FROM sessions AS other WHERE other.task_id=t.task_id AND other.session_id<>s.session_id)
+        )
+    )""" if _quick_ping_runtime_origin_schema_ready(tasks) else ""
     pending = tasks.execute(
         """SELECT 1 FROM quick_ping_admissions AS a
            LEFT JOIN sessions AS s USING(session_id) LEFT JOIN tasks AS t ON t.task_id=s.task_id
            WHERE a.device_id=? AND (
                 t.state IS NULL OR t.state NOT IN ('COMPLETED','CANCELLED','PREPARATION_ABANDONED')
-           ) LIMIT 1""",
+           )""" + drained_deadline + " LIMIT 1",
         (device_id,),
     ).fetchone()
     if pending is not None:
