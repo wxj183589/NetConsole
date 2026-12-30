@@ -2,7 +2,7 @@
 
 2026-12-30 · I018 · Gate B **PARTIAL，保持开放**。
 
-初始源码与 GitHub `nc-v2` 均为 `22141e3920f015685997c1872255341f0b91ac8f`。GitHub 快进至 `340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 后，在后者补验 Quick Ping 改址、主备地址、组织移动及 Raw 故障。历史证据保留来源 SHA。本次只交付验收报告，生产代码修改清单为空。
+初始源码与 GitHub `nc-v2` 均为 `22141e3920f015685997c1872255341f0b91ac8f`。在 `340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 补验 Quick Ping 改址、主备地址、组织移动及 Raw 故障。A179 合入 `101066fc026e1a1884d83fed92e0eb91e910ac41` 后，S02 在该精确 SHA 的隔离工作树独立复验通过。历史证据保留来源 SHA。本报告提交只修改 Markdown，S02 生产修复由 A179 交付。
 
 验证使用 Windows 上的隔离 SQLite、正式 Catalog API、模拟设备、回环 SSH，以及专属 NTFS CONTROL 夹具。当前源码的 Electron GUI、现场设备和现场数据为 NOT VERIFIED。
 
@@ -21,7 +21,7 @@ PASS 限于表内代表场景。PARTIAL 表示存在已核验子场景和未覆�
 | 场景及结果 | Static | Dynamic | Tasks | History | Raw | Facts | Current | 证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | S01 新增 · PASS | 正式 POST 分配新设备及地址 ID，核对角色、组织、拒绝客户端指定 ID | 同址新增 AC 初始化无可读观测，后续建立该新身份的 Current 行 | 新任务和会话独立 | 首次采集后仅原、后继各一条有效索引 | 新收据及回显独立 | 旧、新各自的 AC、地址和会话 | 新 AC 由 absent 转为自有有效结果 | [设备新增冷读](../../tests/test_v2_runtime_metadata_write.py)、[AC 原身份与同址新设备](../../tests/test_v2_retired_ac_ip_identity_history.py) |
-| S02 改址 · FAIL | 成功变更保留设备 ID 和关闭地址，超时后合法切换误返 409 | 超时前后原有效数据保护通过，切换失败路径未进入后继观察 | 超时已持久化为 FAILED，Task/Session 关联精确 | 原地址 History 可读，超时索引与原 Task 一致 | 原探针证据可跨启动读取 | 原来已封存的事实保留 | 成功改址拒绝旧地址再采，超时误 409 后实际新目标未验证 | [换址与历史](../../tests/test_v2_persistent_management_address.py)、[探针终态](../../tests/test_v2_product_quick_ping_batch.py)、本报告 S02 复现记录 |
+| S02 改址 · PASS | 直采与批量在已核证超时后均成功改址，保留设备 ID 并分配后继地址 ID | 超时、冷启、改址和后继准入未覆盖原有效 Dynamic | 原 FAILED Task/Session 及来源代次保留，后继目标通过正式入口重新准入。缺证或冲突维持 409 | 原超时索引与原 Task 一致，可跨启动查询原地址 History | 改址后原 Raw 与收据仍可跨启动回放，字节一致 | 原有效事实保留，超时不生成新观测事实 | 旧地址拒绝，后继地址按当前 Static 解析和派发 | [换址与历史](../../tests/test_v2_persistent_management_address.py)、[探针终态和改址续派](../../tests/test_v2_product_quick_ping_batch.py)、本报告 S02 复验记录 |
 | S03 主备地址变更 · PARTIAL | 逐角色换址保持另一角色 ID，旧有效期关闭。同一对地址互换角色的请求被正式入口拒绝，四库和 Static 回执未变化 | 新受理范围拒绝旧地址 Current | 诊断核对实际 PRIMARY/BACKUP 地址和 Task/Session | 旧角色按观察时标签保留 | 原诊断和采集字节可回读，其他地址诊断不能冒用 | 原 AC 角色与观测证据精确匹配 | 角色互换后的首轮采集未验证 | [主/备用换址](../../tests/test_v2_persistent_management_address.py)、[主备诊断历史](../../tests/test_v2_product_runtime_ac_resources.py)、下文 S03 正式 API 探针 |
 | S04 替换 · PASS | 双向后继关系和退役，原地址受保护，同 IP 新身份独立 | 后继初始没有继承的观测 | 旧任务按原身份结算，后继新 Task/Session | 原、后继分开查 | 字节和摘要按原目标下载 | 按各自设备及地址 ID 写入 | 同址新设备只显示自己的有效观测 | [同址 AC](../../tests/test_v2_retired_ac_ip_identity_history.py)、[在途交换机替换](../../tests/test_v2_product_switch_replacement_inflight.py)、[仅备用替换](../../tests/test_v2_runtime_metadata_write.py) |
 | S05 改派 · PASS | 批量移动、编辑、祖先移动生成可冷读的半开归属期 | 当前位置 scope 按现归属查询 | 轨旁冻结后复核，未接纳拒绝，已接纳需先完成 | 原时间点归属保留，跨站点及旧启动拒绝 | 原有端口及 LLDP Raw/收据保持相同 | 已核证旧采集及本次有效子任务保留 | 新采集允许目标在当前组织范围内执行，旧组不再签发 | [任意时点归属](../../tests/test_v2_device_organization_periods.py)、[跨组织派发](../../tests/test_v2_trackside_organization_dispatch.py)、[FIT-AP 改派 B196](V2-Takeover-Gaps.md) |
@@ -33,14 +33,14 @@ PASS 限于表内代表场景。PARTIAL 表示存在已核验子场景和未覆�
 
 | 验收项 | 状态 | 证据范围 |
 | --- | --- | --- |
-| 八类场景全部通过 | PARTIAL | S02 FAIL，S03/S07 PARTIAL |
-| 设备身份一致 | PASS | S01/S04/S05/S06；S02 的 409 拒绝改址，未发现身份复用 |
+| 八类场景全部通过 | PARTIAL | S03/S07 PARTIAL，S02 已通过 |
+| 设备身份一致 | PASS | S01/S02/S04/S05/S06；S02 仅在原终态证据完整时发布后继地址 |
 | 任务身份一致 | PASS | 任务/会话关联、源代次、父子与精确读回 |
 | Raw 可靠持久化 | PASS | 封存、重启回读、坏证拒绝及 Raw 写失败保持未确认 |
 | Facts 幂等生成 | PASS | 合法事实关联原任务，回滚保护、缺证拒绝及重试缺索引修复 |
 | Current 更新正确 | PASS | 同址新设备隔离，已验证的失败和未确认投影保留有效值 |
 | History 可追溯 | PASS | 原设备、地址、角色、任务、会话和收据精确分页及 Raw 回放 |
-| 异常恢复正确 | PARTIAL | 连续强退和 SQLite 锁释放已验证，S02 超时终态无法解锁后续改址 |
+| 异常恢复正确 | PARTIAL | 连续强退、SQLite 锁释放、S02 原超时终态及后继续派已验证。S07 命令中断原任务失败原因待补 |
 | 重启后数据一致 | PASS | S08 原任务、Raw、Facts 及 Current 定向验证，含历史实际受管 Backend |
 
 ## 本轮测试与历史证据
@@ -57,8 +57,9 @@ PASS 限于表内代表场景。PARTIAL 表示存在已核验子场景和未覆�
 | `340d70a30-control-raw-faults` | 9 | 0 | 3 | 真 NTFS CONTROL 两例、Raw 收据和 Syslog 停采；AC Mesh 三例要求 POSIX 私有收据目录 |
 | `340d70a30-organization-transport` | 5 | 0 | 0 | 组织改派前后准入及真实回环 SSH 认证拒绝/连接看门狗 |
 | `340d70a30-role-history` | 24 | 0 | 0 | 双角色各自换址、AC 主备诊断及同地址退役历史 |
-| `340d70a30-deadline-cutover` | 0 | 2 | 0 | 最新审计基线仍复现 S02 |
+| `340d70a30-deadline-cutover` | 0 | 2 | 0 | A179 修复前复现 S02 |
 | `340d70a30-s03-s07-verified` | 3 | 0 | 0 | Catalog 拒绝同对地址角色互换，FIT-AP 光衰认证拒绝和命令中断的正式持久链 |
+| `101066fc0-s02-cutover` | 2 | 0 | 0 | A179 合入后独立跑 `verified-prefix-cutover-direct` 与 `verified-prefix-cutover-batch`，含拒绝缺证、原 Raw 回放与后继派发 |
 
 S03/S07 补验使用上述隔离证据目录中的 `probes/test_i018_gate_b.py`，增加 `-p conftest -s`，最终退出码 0。首次试跑对 `RAW_ONLY` 的 HTTP 状态预期错误。第二次三个断言成立，但 Windows 捕获文件占用导致清理未正常退出。仅最终批次计入通过数。
 
@@ -66,7 +67,7 @@ S03/S07 补验使用上述隔离证据目录中的 `probes/test_i018_gate_b.py`�
 
 ## 关闭条件与责任
 
-- **S02，A179，ROG 协调。** 两个 SHA 均复现原 `Task/Session=(1,1)`、`device/address=(33,23)`、PRIMARY、`source/generation=(1,1)`，Tasks 和 History 对应原 `FAILED / QUICK_PING_NATIVE_DEADLINE`，原 Raw 冷启可读，Catalog 返回 `409 management address change requires confirmed Quick Ping drain for this device`。共享终态复核后，专用 Quick Ping 排空查询仍拒绝所有 FAILED。退出要求为原 Task、专用准入和 History 精确证据齐全时允许改址，Raw 原样回放，新轮只使用后继，保持原有效 Current。仍未排空、证据缺失或冲突、只有专用 FAILED 行时继续 409。A179 交付后按集成 SHA 复验。入口见 [管理地址排空](../../src/netconsole/repositories/v2_persistent_management_address.py)。
+- **S02，A179，已通过。** 修复前两个 SHA 的原 `Task/Session=(1,1)`、`device/address=(33,23)`、PRIMARY、`source/generation=(1,1)` 均已结算为 `FAILED / QUICK_PING_NATIVE_DEADLINE`，Tasks、History 一致且原 Raw 冷启可读，Catalog 仍误返 409。A179 合入后用主线精确 SHA 独立复验。直采和批量均在原 Task、专用准入、启动回执和 History 精确一致后成功改址。原 Raw 字节和 Dynamic 内容保持一致，旧地址预检 403，新地址预检和实际启动 200。共享错误码错误、History 观察时间不一致、专用准入地址不一致、启动回执缺失或仅存专用 FAILED 行均保持 409。验证使用隔离 SQLite 和测试探针执行器。入口见 [管理地址排空](../../src/netconsole/repositories/v2_persistent_management_address.py)。
 - **S03，C/CW 无线身份。** 正式 Catalog 的两个单角色换址 POST 将对方地址判为已存在并返回 409，同时交换两角色的设备 PUT 返回 400。探针核对四库文件、Static 回执和地址清单均未变化。Catalog 当前缺少同一对现有管理地址的正式角色互换 API。退出要求为明确角色时态，保留两原地址身份、采集时角色和原 Tasks/Raw/Facts/History，并按新角色解析首轮采集目标。见 [Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。
 - **S07，C/D 采集 Owner，ROG 复核。** FIT-AP 光衰正式入口通过真实回环 SSH 验证了认证拒绝和命令中断。认证拒绝返回 503，原新 Task/Session 结算为 `FAILED`，任务准入错误码为 `ConnectionError`。命令收到部分回显后断开，返回 200 `raw_only`，原新 Task/Session 结算为 `RAW_ONLY`，部分 Raw、收据与原任务关联可核证。两条路径均释放连接、保留原有效 Current 和原 Raw，未发布新增 Facts。命令中断的 `collection_admissions.error_code` 为 SQL `NULL`，任务结果仍缺少命令断连可追溯原因。退出要求为在原任务结果持久化可消费的故障原因，保持 `RAW_ONLY`、收据关联、Current 和连接释放语义。Windows 跳过的三例 POSIX AC Mesh 脚本仍待在受支持环境补证。见 [FIT-AP 光衰结算](../../src/netconsole/backend/v2_product_fit_ap_optical_approval.py)、[光衰响应](../../src/netconsole/backend/v2_persistent_fit_ap_optical.py)、[AC Mesh 故障用例](../../tests/test_v2_ac_mesh_link_product.py)。
 
