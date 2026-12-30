@@ -278,6 +278,10 @@ const heartbeatBatchLabel = (state:string)=>({NOT_STARTED:'未启动',QUEUED:'�
 const cycleStateLabel = computed(() => ({
   IDLE:'未启动',RUNNING:'本轮处理中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
 }[unattendedStatus.value?.cycle?.state || 'IDLE']))
+function cycleTime(value: unknown) {
+  if (typeof value !== 'string' || !/^[1-9]\d{18}$/.test(value)) return '未知'
+  return new Date(Number(value.slice(0, 13))).toISOString().replace('T', ' ').replace('Z', ' UTC')
+}
 const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'批次未完整结束，请核对结果',CANCELLED:'已取消',UNCONFIRMED:'未确认',QUEUED:'等待首轮采集结果'} as Record<string,string>)[state] || '未确认'
 const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
@@ -457,6 +461,8 @@ async function changeTab(tab: string | number) {
 
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮</span>
       <span v-if="unattendedStatus.cycle.period_seconds !== null">计划轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
+      <span>上次执行记录 {{ cycleTime(unattendedStatus.cycle.last_execution_time_ns) }}</span>
+      <span v-if="unattendedStatus.cycle.active && unattendedStatus.cycle.state === 'WAITING' && !unattendedStatus.cycle.local_stop_pending">最早可执行 {{ cycleTime(unattendedStatus.cycle.next_eligible_time_ns) }}</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner" :data-cycle-owner="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
     </div>

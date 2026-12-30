@@ -77,7 +77,7 @@ function open(copyMenu = false, organizationRenameEnabled = false, organizationC
       'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
       'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
       'el-tree-select': true,
-      'el-empty': true, 'el-alert': { props: ['title'], template: '<p>{{title}}</p>' }, 'el-skeleton': true,
+      'el-empty': { props: ['description'], template: '<p>{{description}}</p>' }, 'el-alert': { props: ['title'], template: '<p>{{title}}</p>' }, 'el-skeleton': true,
     },
   } })
 }
@@ -1281,6 +1281,8 @@ describe('mature persistent inventory', () => {
     if (state === 'empty') m.list.mockResolvedValue(page([], null))
     else m.list.mockRejectedValue(new Error('inventory unavailable'))
     const wrapper = open(); await flushPromises()
+    expect(wrapper.text()).toContain(state === 'empty' ? '当前局点暂无设备' : '设备数量未知')
+    if (state === 'failed') expect(wrapper.text()).not.toContain('当前 0 台')
     const button = wrapper.findAll('button').find(item => item.text() === '导出 CSV')!
     expect(button.attributes('disabled')).toBeDefined()
     await button.trigger('click'); await flushPromises()

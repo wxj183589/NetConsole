@@ -94,16 +94,24 @@ function currentBuildMetadata(appVersion: string): BuildMetadata {
 }
 
 function desktopRendererBuildMetaPlugin(appVersion: string): Plugin {
+  let snapshot: BuildMetadata | undefined
+  const current = () => snapshot ??= currentBuildMetadata(appVersion)
   return {
     name: 'netconsole-desktop-renderer-build-meta',
     apply: 'build',
     transformIndexHtml(html) {
-      return appVersion === v2ProductVersion
-        ? html.replace(/<title>[^<]*<\/title>/, `<title>NetConsole V2 ${appVersion}</title>`)
-        : html
+      if (appVersion === v2ProductVersion) {
+        const meta = current()
+        if (!/^[a-f0-9]{40}$/.test(meta.git_commit_full) || typeof meta.build_dirty !== 'boolean'
+          || !/^\d{4}-\d\d-\d\dT[\d:.+Z-]+$/.test(meta.build_time_utc)) throw new Error('无效的 Product 构建身份')
+        const id = appVersion + '+' + meta.git_commit_full + (meta.build_dirty ? '-dirty' : '')
+        return { html: html.replace(/<title>[^<]*<\/title>/, `<title>NetConsole V2 ${appVersion}</title>`),
+          tags: [{ tag: 'meta', attrs: { name: 'nc-renderer-build', content: id, 'data-time': meta.build_time_utc } }] }
+      }
+      return html
     },
     generateBundle() {
-      const buildMetadata = currentBuildMetadata(appVersion)
+      const buildMetadata = current()
       const buildIdentity = buildMetadata.build_dirty
         ? `${buildMetadata.git_commit_full}-dirty`
         : buildMetadata.git_commit_full

@@ -626,7 +626,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
         @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
       <div class="device-main">
         <div class="content-card device-list-heading">
-          <div class="device-heading-title"><h1>设备管理</h1><small>{{ canWrite ? '基础资料 · 可编辑' : '基础资料 · 只读' }}</small></div>
+          <div class="device-heading-title"><h1>设备管理</h1><small>{{ canWrite ? '基础资料 · 可编辑' : '基础资料 · 只读' }} · 局点 {{ expectedSiteId }}<template v-if="!canWrite"> · 当前会话未确认设备写权限</template></small></div>
           <div class="action-bar">
             <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
@@ -685,7 +685,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
         <div v-loading="loading && loaded" class="content-card table-card" :aria-busy="loading">
           <div class="device-table-host" tabindex="-1">
             <el-skeleton v-if="loading && !loaded" :rows="6" />
-            <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
+            <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : !loaded ? '尚未读取' : search || group || kind ? '没有符合当前筛选条件的设备' : page > 1 ? '本页没有设备' : '当前局点暂无设备'" />
             <NcDataTable v-else ref="inventoryTable" :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
               :data="rows" :columns="columns" :context-menu-items="consoleMenu" row-key="device_id" height="100%" @selection-change="updateSelection" @row-dblclick="openDetail($event)">
               <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>

@@ -54,7 +54,15 @@ it('native route renders actual API metadata, filters errors and shows running v
     await view.get('select').setValue('error');await flushPromises()
     expect(view.text()).not.toContain('sessions/{handle}/input 200')
     expect(view.text()).toContain('devices/{device_id} 404')
+    const tag=document.createElement('meta')
+    tag.name='nc-renderer-build'
+    tag.content='1.6.0-dev.8+'+'a'.repeat(40)+'-dirty'
+    tag.dataset.time='2026-12-30T00:00:00Z'
+    document.head.append(tag)
     await router.replace({name:'logs',query:{tab:'about'}});await flushPromises()
+    tag.remove()
+    expect(view.text()).toContain('应用与 Renderer 版本不一致')
+    expect(view.text()).toContain('a'.repeat(40))
     expect(view.text()).toContain('当前实际应用版本：1.6.0-dev.7')
     expect(view.text()).toContain('正式随包运行')
     expect(m.api.mock.calls.map(([path])=>path)).toEqual([`/api/v2/integer/diagnostics/requests?site_id=3&requested_launch_id=${m.launch}`])

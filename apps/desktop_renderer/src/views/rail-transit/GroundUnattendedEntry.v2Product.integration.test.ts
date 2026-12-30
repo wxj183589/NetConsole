@@ -492,6 +492,16 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally {wrapper.unmount()}
   })
 
+  it('distinguishes observed execution and eligibility from the configured period', async () => {
+    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[],fault:null,
+      last_execution_time_ns:'1700000000000000000',next_eligible_time_ns:'1700000010000000000'}
+    const wrapper=await openPage('heartbeat')
+    try {
+      await waitPage(wrapper,'.native-heartbeat-page')
+      expect(wrapper.text()).toContain('上次执行记录 2023-11-14 22:13:20.000 UTC')
+      expect(wrapper.text()).toContain('最早可执行 2023-11-14 22:13:30.000 UTC')
+    } finally { wrapper.unmount() }
+  })
   it.each([['quick_ping',true],['heartbeat',false],[undefined,false]])('permits only independent real Heartbeat start with a verified %s aggregate reservation',async(owner,allowed)=>{
     runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:owner==='heartbeat'?'heartbeat':'quick_ping',status:'COMPLETED'}],fault:null}
     runtime.reservedOwners=owner?[owner]:undefined

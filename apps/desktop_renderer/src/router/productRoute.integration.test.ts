@@ -14,6 +14,7 @@ vi.mock('../platform/runtime', () => ({ getRuntimeConfig: mocks.getRuntimeConfig
 
 import { enforceApplicationRoute } from './index'
 import { appRoutes } from './routes'
+import { flattenNavigation, visibleV2ProductNavigation } from '../navigation/registry'
 
 const Page = defineComponent({ render: () => null })
 
@@ -37,6 +38,26 @@ describe('V2 product route integration', () => {
       integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) },
     })
   })
+
+  it('loads actual registered Product pages through guards', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: appRoutes })
+    router.beforeEach(enforceApplicationRoute)
+    const paths = new Set<string>()
+    for (const entry of flattenNavigation(visibleV2ProductNavigation()).filter(item => !item.children.length)) {
+      expect(entry.implemented, entry.navigation_id).toBe(true)
+      expect(entry.route_path).toBeTruthy()
+      expect(paths.has(entry.route_path!)).toBe(false)
+      paths.add(entry.route_path!)
+      await router.push(entry.route_path!)
+      const route = router.currentRoute.value
+      expect(route.name, entry.navigation_id).toBe(entry.route_name)
+      expect(route.meta.navigationId, entry.navigation_id).toBe(entry.navigation_id)
+      const component = route.matched.at(-1)?.components?.default as {__name?:string;name?:string}
+      expect(component?.__name || component?.name, entry.navigation_id).toBeTruthy()
+    }
+    expect(paths.size).toBeGreaterThan(0)
+    expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()
+  }, 90000)
 
   it('routes root and supported URL changes without invoking legacy feature APIs', async () => {
     const router = guardedRouter()

@@ -16,6 +16,15 @@ const runtimeReady=ref(getPlatformRuntimeStatus().state==='ready')
 let confirmedScope: {siteId:string;launchId:string}|undefined
 let generation=0
 const appInfo=ref<{version:string;platform:string;isPackaged:boolean}>()
+const build = computed(() => {
+  if (tab.value !== 'about' || !appInfo.value?.isPackaged) return
+  const tag = document.querySelector<HTMLMetaElement>('meta[name="nc-renderer-build"]')
+  const match = tag?.content.match(/^([\w.-]+)\+([a-f0-9]{40})(-dirty)?$/)
+  const time = tag?.dataset.time
+  if (!match || !time || !/^\d{4}-\d\d-\d\dT[\d:.+Z-]+$/.test(time) || !Number.isFinite(Date.parse(time))) return
+  return { id: match[0], sha: match[2], dirty: !!match[3], time,
+    mismatch: match[1].replace(/^v/i,'') !== appInfo.value.version.replace(/^v/i,'') }
+})
 const scope=()=>getRuntimeConfig().integerPersistentReadOnly
 const visibleRows=computed(()=>rows.value.filter(item=>{
   const failed=!item.completed||item.http_status===null||item.http_status>=400
@@ -119,6 +128,13 @@ onBeforeUnmount(()=>{disposed=true;invalidate();remove?.()})
         <div class="about"><h2>NetConsole V2</h2><p v-if="appInfo">当前实际应用版本：{{appInfo.version}}</p><p v-else>当前版本信息未取得</p>
           <p v-if="appInfo">运行平台：{{appInfo.platform}} · {{appInfo.isPackaged?'正式随包运行':'开发运行'}}</p>
           <p>当前局点：{{activeSiteContext?.displayName||'未取得'}}</p>
+          <template v-if="build">
+            <p v-if="build.mismatch" role="alert">应用与 Renderer 版本不一致</p>
+            <p>源码 SHA {{ build.sha }}</p><p>Renderer Build ID {{ build.id }}</p>
+            <p>构建时间 {{ build.time }} · 工作树 {{ build.dirty ? '有修改' : '干净' }}</p>
+          </template>
+          <p v-else>未核验随包 Renderer 构建身份</p>
+          <p>Backend Build ID 未提供，前后端一致性未核验</p>
           <router-link :to="{name:'runtime-self-check'}">正式包环境自检</router-link>
           <p class="hint">此处仅显示实际运行信息，不表示 RC1 已验收，不提供旧版日志清理、旧版任务日志或远程诊断。</p>
         </div>
