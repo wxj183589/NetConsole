@@ -273,10 +273,36 @@ def test_backup_only_replacement_preserves_original_history_and_resolves_new_tar
             invalid = payload | {"expected_backup_address_id": invalid_id}
             assert client.post(path + "/replace", params=scope, headers=headers, json=invalid).status_code == 409
         assert client.post(path + "/replace", params=scope | {"site_id": "9"}, headers=headers, json=payload).status_code == 409
+        baseline = admitted.site._export_complete_static_snapshot()
+        receipt = owner.static_receipt
+        before = {file: file.read_bytes() for file in (
+            *admitted.site.directory.glob("*.sqlite3"), admitted.marker, admitted.receipt_path,
+        )}
+        assert len(before) == 6
+        for setting, limit in (
+            ("_STATIC_EXPORT_BYTES", len(baseline)),
+            ("_STATIC_EXPORT_LIMIT", sum(map(len, json.loads(baseline)["records"].values()))),
+        ):
+            with monkeypatch.context() as limits:
+                limits.setattr(foundation, setting, limit)
+                refused = client.post(path + "/replace", params=scope, headers=headers, json=payload)
+                assert refused.status_code == 409, refused.text
+                assert [file.name for file, data in before.items() if file.read_bytes() != data] == [], refused.text
+                assert refused.json()["detail"] == {
+                    "code": "STATIC_SNAPSHOT_CAPACITY_EXCEEDED",
+                    "message": "基础资料超过快照容量上限，变更未写入",
+                }, refused.text
+                assert refused.headers["cache-control"] == "no-store"
+                assert owner.static_receipt == admitted.admission().static_receipt == receipt
+                assert admitted.site._export_complete_static_snapshot() == baseline
+
         changed = client.post(path + "/replace", params=scope, headers=headers, json=payload)
         assert changed.status_code == 200, changed.text
         successor = int(changed.json()["device_id"])
         assert successor != device
+    assert all(file.read_bytes() == data for file, data in before.items() if file.name in {
+        "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3",
+    })
 
     cold = admitted.admission()
     scope["requested_launch_id"] = cold.launch_id
@@ -297,6 +323,14 @@ def test_backup_only_replacement_preserves_original_history_and_resolves_new_tar
         new_address = int(endpoint["address_id"])
         assert new_address != old_address
         assert (endpoint["role"], endpoint["address"]) == ("BACKUP", address)
+        address_history = client.get(path + "/management-address-history", params=scope, headers=headers)
+        assert address_history.status_code == 200, address_history.text
+        former_endpoint, = address_history.json()["items"]
+        assert (int(former_endpoint["address_id"]), former_endpoint["role"], former_endpoint["address"]) == (
+            closed_address, "BACKUP", previous_ip,
+        )
+        successor_history = client.get(new_path + "/management-address-history", params=scope, headers=headers)
+        assert successor_history.status_code == 200 and successor_history.json()["items"] == [], successor_history.text
         target_path = "/api/v2/integer/quick-ping/target"
         selection = {"site_id": "8", "launch_id": cold.launch_id, "device_id": str(successor), "address_id": str(new_address)}
         assert client.get(target_path, params=selection | {"address_id": str(old_address)}, headers=headers).status_code == 403

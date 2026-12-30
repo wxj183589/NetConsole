@@ -102,5 +102,9 @@ def register_device_replacement(
             db.execute(DEVICE_REPLACEMENTS_DDL)
         new_id = _insert_device_with_addresses(db, name, kind, org_id, primary_address, backup_address)
         db.execute("INSERT INTO device_replacements VALUES (?, ?)", (old_device_id, new_id))
-        record_device_organization_periods(site, db, device_ids=(new_id,), allow_schema=allow_organization_period_schema)
+        periods_changed = record_device_organization_periods(
+            site, db, device_ids=(new_id,), allow_schema=allow_organization_period_schema,
+        )
+        if not periods_changed:
+            site._export_complete_static_snapshot(connection=db)
         return new_id

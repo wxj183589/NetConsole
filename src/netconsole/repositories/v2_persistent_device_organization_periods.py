@@ -91,18 +91,19 @@ def device_organization_period_schema_present(db):
     return True
 
 
-def record_device_organization_periods(site, db, *, device_ids=(), subtree_id=None, allow_schema=None):
+def record_device_organization_periods(site, db, *, device_ids=(), subtree_id=None, allow_schema=None) -> bool:
     """Publish current membership for changed devices inside their Static mutation.
 
     Before the first witnessed placement, older membership remains unknown. The
     current parent chain is materialized at each witnessed change, so later
-    parent moves do not change the meaning of a closed period.
+    parent moves do not change the meaning of a closed period. Return whether
+    periods changed and the complete Static snapshot was checked.
     """
     if not device_ids and subtree_id is None:
-        return
+        return False
     present = device_organization_period_schema_present(db)
     if not present and allow_schema is None:
-        return
+        return False
     if subtree_id is not None:
         select = """subtree(org_id) AS (SELECT ? UNION SELECT o.org_id FROM organizations o
             JOIN subtree t ON o.parent_org_id=t.org_id),
@@ -121,7 +122,7 @@ def record_device_organization_periods(site, db, *, device_ids=(), subtree_id=No
     current = set(db.execute(ancestry, arguments))
     if not present:
         if not current:
-            return
+            return False
         if not allow_schema:
             raise DeviceOrganizationPeriodSchemaRequired()
         create_device_organization_period_schema(db)
@@ -137,7 +138,7 @@ def record_device_organization_periods(site, db, *, device_ids=(), subtree_id=No
     closing = opened.keys() - current
     opening = current - opened.keys()
     if not closing and not opening:
-        return
+        return False
     changed_at = require_id(time_ns())
     if any(changed_at <= opened[key][1] for key in closing):
         raise ValueError("device organization change time must follow the existing placement")
@@ -146,3 +147,4 @@ def record_device_organization_periods(site, db, *, device_ids=(), subtree_id=No
     db.executemany("""INSERT INTO device_organization_periods(device_id,org_id,station_org_id,effective_from_ns)
         VALUES (?,?,?,?)""", ((*key, changed_at) for key in sorted(opening)))
     site._export_complete_static_snapshot(connection=db)
+    return True
