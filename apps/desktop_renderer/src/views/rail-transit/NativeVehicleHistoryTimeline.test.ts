@@ -183,7 +183,7 @@ it('distinguishes a historical MR assignment from an identically named replaceme
   wrapper.unmount()
 })
 
-it('merges the bounded native sources for one vehicle window and keeps source status visible', async () => {
+it('merges the bounded native sources for one vehicle window and replays the selected Syslog Raw', async () => {
   const ids: Record<string, string> = {
     QUICK_PING: '1', HEARTBEAT: '2', MR_MESH_LINK: '3', MR_MESH_SWITCH_HISTORY: '4', MR_CHANNEL_BUSY: '5',
   }
@@ -203,8 +203,9 @@ it('merges the bounded native sources for one vehicle window and keeps source st
     items: [{ session_id: '401', raw_stream_id: '402', sequence: '1', received_ns: '1797897602000000000', run_id: '403',
       segment_id: '404', transport: 'TCP', source_ip: '192.0.2.2', source_port: 514, parse_state: 'PARSED', format: 'rfc5424',
       priority: 134, message: 'link event', reported_time_text: null, device_time_with_offset: null, device_id: '21', address_id: '23',
-      mapping_state: 'MAPPED', radio_event: null }], next_cursor: null,
+      mapping_state: 'MAPPED', radio_event: null, raw_evidence: { sha256: 'b'.repeat(64) } }], next_cursor: null,
   })
+  requests.syslogRaw.mockResolvedValue(new TextEncoder().encode('verified Syslog packet'))
   const wrapper = mountTimeline(false)
   await flushPromises()
   await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
@@ -218,6 +219,15 @@ it('merges the bounded native sources for one vehicle window and keeps source st
   expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Online MR 轮次：已接入')
   expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('AC/FIT-AP 接入事件：已接入')
   expect(wrapper.get('[data-testid="vehicle-history-all-source-status"]').text()).toContain('Syslog：已接入')
+  const rows = wrapper.getComponent(table).props('data') as { event_id: string }[]
+  const rowAt = (prefix: string) => wrapper.findAll('[data-testid="vehicle-history-row"]')[rows.findIndex(row => row.event_id.startsWith(prefix))]!
+  await rowAt('syslog:').get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.raw-payload').text()).toBe('verified Syslog packet')
+  expect(requests.syslogRaw).toHaveBeenCalledWith(expect.objectContaining({ deviceId: '21', addressId: '23', kind: 'SYSLOG' }),
+    expect.objectContaining({ run_id: '403', segment_id: '404', sequence: '1' }), expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  expect(requests.mrRaw).not.toHaveBeenCalled()
+  expect(requests.quickPingRaw).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
@@ -257,6 +267,35 @@ it('reads AP connection Raw without requiring a native History raw reference', a
     expect(requests.apRaw).toHaveBeenCalledTimes(1)
     expect(wrapper.get('pre').text()).toBe('AP raw evidence')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('preserves nanosecond order and the native cursor across timeline pages', async () => {
+  const stamp = '2026-12-22T00:00:00.12345678'
+  const next = { received_ns: '1797897600123456788', task_id: 10 }
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
+    const at = (id: string, fraction: string) => {
+      const timestamp = stamp + fraction + 'Z'
+      return { ...historyPage(query, id).items[0]!, received_at: timestamp, received_utc: timestamp }
+    }
+    const page = historyPage(query, '9', !query.cursor)
+    return query.cursor ? { ...page, items: [at('2', '9')] }
+      : { ...page, items: [at('9', '6'), at('10', '8')], next_cursor: next }
+  })
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('MR_MESH_LINK')
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('.more button').trigger('click')
+    await flushPromises()
+    expect(requests.history).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'MR_MESH_LINK', cursor: next }), expect.any(AbortSignal))
+    const rows = wrapper.getComponent(table).props('data') as { raw_reference: { task_id: string } }[]
+    expect(rows.map(row => row.raw_reference.task_id)).toEqual(['9', '10', '2'])
   } finally {
     wrapper.unmount()
   }

@@ -15,7 +15,7 @@ import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { HistoryV2Viewport } from '../../types/historyV2'
-import { nativeVehicleHistoryTimelineResult, type NativeVehicleHistoryTimelineEvent } from '../../adapters/historyV2NativeVehicle'
+import { nativeVehicleHistoryTimelineResult, nativeVehicleHistoryTimestampNs, type NativeVehicleHistoryTimelineEvent } from '../../adapters/historyV2NativeVehicle'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
 type VehicleTimelineEvent = Omit<NativeVehicleHistoryTimelineEvent, 'raw_reference'> & {
@@ -43,6 +43,7 @@ const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS' | 'ALL_SOURCES'>(
 const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
 const eventPages = shallowRef<VehicleTimelineEvent[][]>([])
 const timelineEvents = shallowRef<VehicleTimelineEvent[]>([])
+const timestampsByEvent = new WeakMap<VehicleTimelineEvent, bigint>()
 const markerPageIndex = ref(0)
 const cursor = ref<VehicleTimelineCursor | null>(null)
 const allSourceCursors = ref<Partial<Record<AllSourceKind, NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor | ApConnectionCursor | CopySyslogCursor>>>({})
@@ -78,9 +79,8 @@ function nativeHistoryCursor(value: VehicleTimelineCursor | undefined): NativeVe
 }
 
 function compareTimelineEvents(left: VehicleTimelineEvent, right: VehicleTimelineEvent): number {
-  const leftTime = Date.parse(left.timestamp), rightTime = Date.parse(right.timestamp)
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime
-  if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) return Number.isFinite(leftTime) ? -1 : 1
+  const leftTime = timestampsByEvent.get(left)!, rightTime = timestampsByEvent.get(right)!
+  if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1
   return left.event_id.localeCompare(right.event_id)
 }
 const events = computed(() => timelineEvents.value)
@@ -140,6 +140,8 @@ function mergeTimelineEvents(left: readonly VehicleTimelineEvent[], right: reado
 
 function appendTimelinePage(rows: VehicleTimelineEvent[]): void {
   if (!rows.length) return
+  for (const row of rows) timestampsByEvent.set(row, nativeVehicleHistoryTimestampNs(row.timestamp))
+  rows.sort(compareTimelineEvents)
   eventPages.value = [...eventPages.value, rows]
   timelineEvents.value = mergeTimelineEvents(timelineEvents.value, rows)
   markerPageIndex.value = eventPages.value.length - 1
@@ -335,7 +337,6 @@ async function loadAllSources(query: {
     }
     merged.push(...result.rows)
   }
-  merged.sort(compareTimelineEvents)
   if (merged.length) {
     appendTimelinePage(merged)
   }

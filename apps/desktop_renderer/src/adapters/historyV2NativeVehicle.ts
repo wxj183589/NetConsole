@@ -29,7 +29,7 @@ function rawReference(item: NativeVehicleHistoryItem): NativeVehicleHistoryRawRe
   }
 }
 
-function timeNanos(value: string): bigint {
+export function nativeVehicleHistoryTimestampNs(value: string): bigint {
   const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
   if (!match) throw new Error('Native vehicle History receive time is invalid')
   const milliseconds = Date.parse(`${match[1]}T${match[2]}Z`)
@@ -41,7 +41,7 @@ function timeNanos(value: string): bigint {
 }
 
 function timeOf(item: NativeVehicleHistoryItem): string {
-  timeNanos(item.received_utc)
+  nativeVehicleHistoryTimestampNs(item.received_utc)
   return item.received_utc
 }
 
@@ -132,10 +132,10 @@ export function nativeVehicleHistoryTimelineResult(
   page: NativeVehicleHistoryPage,
   query: NativeVehicleHistoryQuery,
 ): HistoryV2Result & { events: NativeVehicleHistoryTimelineEvent[] } {
-  const start = timeNanos(query.receivedFrom)
-  const end = timeNanos(query.receivedBefore)
-  const pageStart = timeNanos(page.received_from)
-  const pageEnd = timeNanos(page.received_before)
+  const start = nativeVehicleHistoryTimestampNs(query.receivedFrom)
+  const end = nativeVehicleHistoryTimestampNs(query.receivedBefore)
+  const pageStart = nativeVehicleHistoryTimestampNs(page.received_from)
+  const pageEnd = nativeVehicleHistoryTimestampNs(page.received_before)
   if (start >= end || pageStart < start || pageEnd > end || pageStart >= pageEnd
     || page.site_id.toString() !== query.siteId || page.launch_id !== query.launchId
     || page.vehicle_id.toString() !== query.vehicleId || page.assignment_id.toString() !== query.assignmentId
@@ -144,7 +144,7 @@ export function nativeVehicleHistoryTimelineResult(
   }
   const events = page.items.map(nativeVehicleHistoryTimelineEvent)
   if (events.some(event => {
-    const timestamp = timeNanos(event.timestamp)
+    const timestamp = nativeVehicleHistoryTimestampNs(event.timestamp)
     return timestamp < pageStart || timestamp >= pageEnd
   })) {
     throw new Error('Native vehicle History timeline item is outside the selected receive-time window')
