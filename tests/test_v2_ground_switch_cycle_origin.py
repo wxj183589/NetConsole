@@ -49,8 +49,11 @@ def test_explicit_ground_cycle_preserves_exact_round_boundary(switch_runtime, mo
         try:
             started = request("POST", "/start", json=payload)
             assert started.status_code == 202, started.text
-            live = _wait(lambda: request("GET", "/status").json(),
-                         lambda result: result["cycle"]["state"] in {"WAITING", "FAILED"})
+            # WAITING also describes the period before the first round is admitted.
+            live = _wait(lambda: request("GET", "/status").json(), lambda result: (
+                result["cycle"]["state"] == "FAILED"
+                or (result["cycle"]["state"] == "WAITING" and result["cycle"]["rounds_started"] > 0)
+            ))
             generation = live["cycle"]["generation"]
             assert live["cycle"]["rounds_completed"] == completed
             running = cycle_origin()
