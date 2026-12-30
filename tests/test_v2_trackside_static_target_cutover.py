@@ -1,5 +1,7 @@
 """Closed endpoint history must not change the current Trackside task scope."""
 
+from threading import Event
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -12,12 +14,12 @@ from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwi
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_parent_child_journal import read_parent_children, read_parent_journal
 from test_v2_product_trackside_optical_parent_route import _client, route_runtime  # noqa: F401
-from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
 @pytest.mark.parametrize("ap_only", [False, True])
-def test_trackside_parent_uses_current_static_after_cutover(admitted, monkeypatch, role, ap_only):
+def test_trackside_parent_uses_current_static_after_cutover(admitted, monkeypatch, role, ap_only):  # noqa: F811
     owner = admitted.owner
     other_role = "BACKUP" if role == "PRIMARY" else "PRIMARY"
 
@@ -76,9 +78,11 @@ def test_trackside_parent_uses_current_static_after_cutover(admitted, monkeypatc
     }
     # Exercise the installed parent and durable dispatch scope without reaching real SSH endpoints.
     dispatched = []
+    dispatch_entered = Event()
 
-    def capture_dispatch(self, site, parent, frozen_scope, *, request_id_factory):
+    def capture_dispatch(self, site, parent, frozen_scope, *, request_id_factory, stopping):
         dispatched.append(parent.parent_task_id)
+        dispatch_entered.set()
         return parent, ()
 
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", capture_dispatch)
@@ -112,6 +116,7 @@ def test_trackside_parent_uses_current_static_after_cutover(admitted, monkeypatc
                 switch, successors[switch], "192.0.2.93", role,
             )
         assert children == expected
+        assert dispatch_entered.wait(5), "the formal route did not dispatch the frozen parent"
 
     assert dispatched == [parent_id]
     with restarted.hold_site() as (site, _, __):
@@ -122,7 +127,7 @@ def test_trackside_parent_uses_current_static_after_cutover(admitted, monkeypatc
         }
 
 
-def test_trackside_parent_rejects_two_current_controller_addresses(route_runtime, monkeypatch):
+def test_trackside_parent_rejects_two_current_controller_addresses(route_runtime, monkeypatch):  # noqa: F811
     site, runtime = route_runtime
     ac = site.register_device("Ambiguous AC", kind="ac")
     ap = site.register_device("Trackside AP", kind="fit_ap")
