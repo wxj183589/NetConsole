@@ -135,8 +135,10 @@ def test_ground_start_route_rechecks_reviewed_switch_endpoint_before_dispatch(sw
             assert tasks.read_bytes() == before and guard.connections == []
             started = request("POST", "/start", json=payload | {"switch_targets": reviewed})
             assert started.status_code == 202, started.text
-            result = _wait(lambda: request("GET", "/status").json(),
-                           lambda row: row["cycle"]["state"] in {"WAITING", "FAILED"})
+            result = _wait(
+                lambda: request("GET", "/status").json(),
+                lambda row: row["cycle"]["rounds_completed"] == 1 or row["cycle"]["state"] == "FAILED",
+            )
             assert result["cycle"]["state"] == "WAITING"
             assert [operation for operation, _ in guard.connections] == [target["operation"] for target in reviewed]
             assert f.runtime.read_resident_plan_intent() is None
