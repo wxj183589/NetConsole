@@ -312,7 +312,7 @@ class ProductSwitchPortOwner:
                     else:
                         with open_native_switch_ssh_session(
                             grant.host_slot, credential_provider=self._credential_provider, vendor=target.vendor,
-                            budget=self._budget, sample=self._sample, stop=self._stop,
+                            budget=self._budget, sample=self._sample, stop=self._stop, port_slot=grant.slot,
                         ) as session:
                             try:
                                 projection = capture_approved_switch_ports(grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop)
