@@ -5582,6 +5582,10 @@ def open_v2_persistent_catalog(
                     payload[AC_MESH_WIRE_FIELD] = [endpoint_plan_wire(row) for row in ac_mesh_rows]
                 (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets,
                  switch_targets, switch_endpoints, optical_targets, ac_mesh_targets) = parse_unattended_selection(payload)
+                recover_trackside_parents = getattr(app.state, "recover_trackside_parents", None)
+                if recover_trackside_parents is not None and getattr(runtime_admission, "recovered_writer_launch_id", None):
+                    # Settle retired parents before a new cycle acquires the site's collector lease.
+                    recover_trackside_parents()
                 results = start_unattended_plan(
                     Response(), str(site.site_id), binding["launch_id"], targets, heartbeat, heartbeat_targets,
                     mesh_targets, revision, period, ac_targets=ac_targets, resident_recovery=intent,

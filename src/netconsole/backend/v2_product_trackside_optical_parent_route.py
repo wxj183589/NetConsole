@@ -350,6 +350,8 @@ def install_persistent_trackside_optical_parent_route(
     dispatch_tasks: set[asyncio.Task] = set()
     owned_parents: set[int] = set()
     recovery_task: asyncio.Task | None = None
+    startup_recovery_lock = Lock()
+    startup_recovery_complete = False
 
     @contextmanager
     def held_site():
@@ -420,7 +422,7 @@ def install_persistent_trackside_optical_parent_route(
                 return
             after_parent_task_id = parents[-1].parent_task_id
 
-    def recover_unfinished_parents() -> None:
+    def settle_unfinished_parents() -> None:
         try:
             recover_retired_trackside_owners(runtime, unfinished_parents)
         except (OSError, ValueError, RuntimeError, DatabaseError):
@@ -437,6 +439,13 @@ def install_persistent_trackside_optical_parent_route(
                         )
         except Exception:
             _LOG.exception("Unable to open persistent optical parent journal for recovery")
+
+    def recover_unfinished_parents() -> None:
+        nonlocal startup_recovery_complete
+        with startup_recovery_lock:
+            if not startup_recovery_complete:
+                settle_unfinished_parents()
+                startup_recovery_complete = True
 
     async def schedule_startup_recovery() -> None:
         nonlocal recovery_task
