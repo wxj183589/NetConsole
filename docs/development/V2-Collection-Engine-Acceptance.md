@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `ea3bfd101985fdd5d4e58d02e677a90e4194cb88`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `99039568125bc77f0ab41b76eb468095bcfa0252`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 
@@ -24,7 +24,7 @@ Electron 正式入口通过 `startSelectedV2Product` 选择 `product`，启动 C
 
 原生 Product 的一个局点、一个 Catalog 启动实例最多同时执行 2 个有限任务。共 4 张已准入票计入活跃、等待和未确认排空保留项，Raw 总预留为 16 MiB。设备与依赖键互斥；具体操作还可要求独占屏障。有限入口在提交和实际开始时检查资源。等候任务有 5 秒开始期限，已开始的任务等待原 Owner 结算。取消传给原任务/会话及原 transport，关闭未确认时保留对应设备及预留。[Catalog 准入](../../src/netconsole/backend/v2_persistent_collection_admission.py) · [状态和预算计数](../../src/netconsole/core/v2_collection_scheduler.py) · [SSH 精确派发和停采](../../src/netconsole/backend/v2_product_runtime_ssh_drain.py)
 
-SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product 的默认 16 槽共享范围是同一操作员、同一受保护根目录。原生采集与 SSH 终端走同一预算。一个等待 SSH 槽的 Owner 可先占有限执行票，因此 `dispatched_slots` 和连接量可以不同。Catalog 的磁盘/CPU/RSS 资源快照未提供 SSH 连接量。场景化验证可以从 transport 端观察实际连接和释放。[原生 SSH 预算](../../src/netconsole/services/v2_native_ssh_budget.py) · [拨号与关闭](../../src/netconsole/application/rail_transit/v2_fit_ap_host_session.py) · [受管跨进程测试](../../tests/test_v2_product_operator_ssh_budget.py)
+SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product 的默认 16 槽共享范围是同一操作员、同一受保护根目录。原生采集与 SSH 终端走同一预算。J003 让等待 SSH 租约的任务保留准入票和 Raw 预留，取得原生租约后才占用派发槽。已派发任务数和实际打开连接数仍分别计量。Catalog 的磁盘/CPU/RSS 资源快照未提供 SSH 连接量。场景化验证可以从 transport 端观察实际连接和释放。[原生 SSH 预算](../../src/netconsole/services/v2_native_ssh_budget.py) · [拨号与关闭](../../src/netconsole/application/rail_transit/v2_fit_ap_host_session.py) · [受管跨进程测试](../../tests/test_v2_product_operator_ssh_budget.py)
 
 ## 定向测试和运行证据
 
@@ -39,7 +39,7 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 
 ## 默认 SSH 预算耗尽复验
 
-J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog 和 16 个真实预算租约，复现 2 个等待 SSH 的端口及 LLDP Owner 占住全部有限槽。独立 Quick Ping 和 Heartbeat 入队后，计数为 2 活跃、2 等待、16 MiB Raw 预留。两个探测分别在 5,004 ms 和 5,008 ms 返回 HTTP 503，均未启动 fping。精确取消原端口 Task/Session 用时 44 ms，预算仍满时两项探测均可恢复。释放一个 SSH 槽后，原 LLDP 成功，连接关闭。原 Syslog Run/Session 可独立排空、封账并回读 TCP/UDP 历史。最终票据、Raw 预留及保护占用归零，16 个 SSH 槽均可重新取得。探针 2 PASS 表示成功复现和恢复，默认预算隔离项仍为 PARTIAL。J003 负责调整共享派发与既有连接租约的交界。证据 `J002/d8f33cbd-saturation/junit.xml`、`j002_two_waiting_finite_owners.json` 和 `j002_non_ssh_progress.json`。
+J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog 和 16 个真实预算租约，复现 2 个等待 SSH 的端口及 LLDP Owner 占住全部有限槽。独立 Quick Ping 和 Heartbeat 入队后，计数为 2 活跃、2 等待、16 MiB Raw 预留。两个探测分别在 5,004 ms 和 5,008 ms 返回 HTTP 503，均未启动 fping。精确取消原端口 Task/Session 用时 44 ms，预算仍满时两项探测均可恢复。释放一个 SSH 槽后，原 LLDP 成功，连接关闭。原 Syslog Run/Session 可独立排空、封账并回读 TCP/UDP 历史。最终票据、Raw 预留及保护占用归零，16 个 SSH 槽均可重新取得。探针 2 PASS 表示成功复现和恢复，当时默认预算隔离为 PARTIAL，后续 J003 集成与复验见下节。证据 `J002/d8f33cbd-saturation/junit.xml`、`j002_two_waiting_finite_owners.json` 和 `j002_non_ssh_progress.json`。
 
 ## Gate A 逐项裁定
 
@@ -55,6 +55,7 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | D176 与 A181 原计划冷停、封账和后继启动 | **46 PASS**，另有同站 Syslog 封账期间 Quick Ping 历史并行回读 **1 PASS**。全监听失败且正向证明完备时，冷启动可结清原计划并再次合法启动；证据缺失、篡改或 Raw 不符继续拒绝，旧 Run 无可归档任务时无新增 Raw、Task、Session 或 History。有效受理的旧轮次继续按原任务排空。首次调用的 CONTROL 路径命名不合规，39 个夹具 setup 错误由更正后的批次复验。证据 `ROG-aa820ec14/a181-managed.xml` 和 `a181-archive-control.xml`。 |
 | J004 地面交换机轮次时序 | **49 PASS**，集成 `d06f1b09ee5217a316b5373d454d0d2a61883e63`。测试在轮次真正开始后辨认周期之间的 `WAITING`，保留业务断言、范围和超时。父基线及组合源码延迟首次准入后，三个原用例各 3 PASS。证据 `.local-reports/ROG-J004-postmerge-d06f1b09e.xml`。 |
 | H-GateA 四轮混合资源释放 | **PASS（有限样本）**。在 Windows CONTROL 与隔离 SQLite 中完成四轮端口、LLDP、Quick Ping、Heartbeat、TCP/UDP Syslog 混采。每轮 16 个 SSH 租约满载时保留 2 张等待票，混跑采样为 1 活跃、2 等待、12 MiB Raw 预留，精确取消 26.47–34.25 ms，LLDP 对端 EOF，Syslog 每轮按原 Run/Session 封账 2 条。每轮结束槽、票和 Raw 预留归零，16 个租约均可重取。业务线程从 13 回到 9，Catalog 退出回到 1。两轮预算文件及 ACL 竞争探查为 86/85 次、0 获取、正常退出，最长打开 1.40 ms。四轮不足以判定长稳，证据 `H-GateA-multi-round/31c0fa82-1798658117244`。 |
+| H Windows 24 轮混合资源采样，`18bf7bc35d380036605d7f8f16307e77bcd0f9cf` | **1 PASS（103.997 秒隔离运行）**。受控 SSH、真实回环 fping 及 TCP/UDP Syslog 共存。每轮最多 2 等待、2 派发、16 MiB Raw 预留，排空后三项归零并可重取全部 16 个 SSH 租约。24 条 LLDP 连接对端收到 EOF，48 个 fping 子进程退出并关闭 stdout。96 条 Heartbeat Facts 与 330 条 Syslog Facts 已核对。操作系统线程峰值 46，Catalog 退出后回到初始 27。首轮与末轮排空后 RSS 为 208.10 和 209.64 MiB，运行峰值 209.91 MiB。证据 `H-GateA-soak/18bf7bc3-1798669007954`。T18 的 8、24、72 小时分段仍待验。 |
 | H Windows 原生 fping 回环，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **3 PASS**。本机批准的随包 fping 5.5 和 Cygwin DLL 与来源清单匹配。Quick Ping 通过正式 Catalog 路由运行，子进程退出码为 0，三条回应和原 Task/Session、Raw 回执绑定，独立批准的新启动可回读相同 Facts，进程预算归还。Heartbeat 的两项 Windows 组件探针验证正常回读与停止后仅保留已确认前缀、子进程退出。证据 `H-GateA-native-fping/f8f8b8f4-1798659076898/pytest.xml`。 |
 | H Heartbeat 正式路由，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **2 PASS**。Windows 本机回环和真实随包 fping 子进程，Catalog 授权及 DATA/CONTROL 句柄使用隔离夹具。自然结束 16 条回应，精确停止保留 1 条回应并取消 15 个任务。冷启后原 16 对 Task/Session 与 Facts、Current、History 回执和 Raw 对账一致。子进程及输出流关闭，进程预算和调度槽归零。证据 `H-GateA-heartbeat-catalog/f8f8b8f4-1798659759778/pytest.xml`。 |
 | A 单设备握手超时，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。隔离 Catalog 在真实 TCP 回环故意不发送 SSH banner，端口采集由实际 Netmiko 握手进入生产连接超时处理（测试缩短超时至 3 秒）。端口原 Task/Session 持久为失败，未执行命令，因此无 Raw 回执或 Facts。独立 LLDP 等到连接容量后以原任务完成，回放 214 字节合成 Raw。两个套接字关闭，等待票、活跃槽和 Raw 预留归零，SSH 容量立即可重取。证据 `A-GateA-faults/f083156bc-mixed-ssh-setup-timeout-01/results.xml`。 |
@@ -72,4 +73,4 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；监听和专用工具边界见上表。A、F 以共存时总资源上限和同一宿主排空证明入站监听受统一管理。 |
 | 跨来源资源释放通过 | PASS（隔离限额场景） | J003 六项受管场景和 H 四轮混采覆盖受控 SSH 的保留、取消、关闭和释放。默认容量、多进程运行、真实设备和现场条件见上列。 |
 
-长期运行结论为 **NOT VERIFIED**。H 负责同一代表性工作负载持续记录打开连接、工作线程和进程、任务队列、释放耗时和 RSS，验证一轮一轮排空后状态不会持续增长。局点切换有隔离读链和生命周期证据，真实 Electron 多来源切换待独立验收。当前无需增加第二套 Scheduler 或让监听永久占用有限任务槽。
+长期运行结论为 **NOT VERIFIED**。H 已验证隔离混采可持续采样和排空；T18 需要在 2C4G、4C8G 两档分 8、24、72 小时核对 RSS 斜率、观测丢失、切站耗时和退出连接数。A/F 在已批准的独立 Windows 账户和受保护根核验预算隔离。ROG 在真实 Electron 会话复验混采停机、局点切换和旧局点回读，现场负责人补齐真实设备资源释放与证据对账。[T18 验收矩阵](../architecture/netconsole-v2/implementation-roadmap/06-ACCEPTANCE-MATRIX.md)

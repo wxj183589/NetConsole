@@ -1,6 +1,6 @@
 # Gate C：V2 产品运行隔离与 V1 退役证据
 
-当前主线验收基线为 GitHub `nc-v2@ea3bfd101985fdd5d4e58d02e677a90e4194cb88`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
+当前主线验收基线为 GitHub `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
 
 **Gate C 为 PARTIAL。** 正式入口、受管调用、旧入口拒绝及构建隔离的定向验证通过。待验范围包括同源正式制品、实际运行中的 Backend 构建身份、Windows GUI、V1 实物保全和现场停用。V1 历史批量导入继续暂缓。[接管缺口](V2-Takeover-Gaps.md) · [数据保全](V1-Data-Preservation-Plan.md) · [V1 退役路线](V1-Retirement-Roadmap.md)
 
@@ -50,6 +50,8 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 | 当前主线同源制品与 GUI | **NOT VERIFIED** | 回读提交缺同 SHA 的正式双包与实际 Windows GUI 验收。需要从同一制品证明交互首登、正常关闭、冷重开、安装和卸载的数据保护，以及无 V1 环境中的独立运行。真实设备、生产数据、物理 Windows 和 72 小时长稳继续待验。 |
 | 受管 Backend 构建身份 | **源码及定向验证 PASS，正式制品 NOT VERIFIED** | G034 已合入 `096b811b05c75705481b960a27aef52527dd7c1b`。固定 Product Backend 从冻结包内读取元数据，Electron 经当前子进程的已认证 ready 后通过 `getAppInfo()` 返回构建身份。仍需在同源正式制品启动后核对该字段与包内 Backend 身份。 |
 
+在 `7d49e996b662218cdd9552f4c7cc5417b38019ef` 的验收准备中，VirtualBox Windows 客体可通过 SSH 访问，Windows 版本为 `10.0.19044.7943`，控制台会话为 Active。检查的候选目录没有 NetConsole 源码工作区，SSH 环境未找到源码启动所需的工具，已核对的候选清单也缺同源正式制品。源码 GUI 与同源安装验收保持 **BLOCKED**。本次仅核验环境，桌面解锁及应用运行均待验证。[源码 Product 项目入口](../../apps/desktop_electron/package.json)
+
 独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
 
 在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
@@ -76,3 +78,17 @@ J005 来源 `e9e226415cd9d7a91a2e22bbc11d0b453b34378d`，正式集成 `b579cefce
 | 现场停用、末次采集和持久化 | **NOT VERIFIED** | 既有本机观察记录当时未识别到 V1 进程、服务和计划任务。`retirement-evidence.md` 与 `e1-additional-carriers-readback.md` 均记载未找到覆盖现场部署的停用签收、末次成功采集及末次已提交写入回执。 |
 
 V1 最终实物保全继续标记 **NOT VERIFIED**。现场停用回执及末次采写、归档去向与隔离恢复签收由保全负责人交付。V1 历史批量导入暂缓。[保全完成条件](V1-Data-Preservation-Plan.md#保全完成条件)
+
+## Gate C 逐项裁定
+
+| 验收项 | 结果 | 证据及退出条件 |
+| --- | --- | --- |
+| 旧模块引用关系完整 | PARTIAL | CW 索引与正式调用链已核对。仍需覆盖剩余普通 Backend、测试和维护工具的动态消费者。 |
+| 六类调用来源已区分 | PASS | 上文六类消费者表记录了入口、用途及隔离边界。 |
+| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面和 J005 的归档边界。剩余旧仓储、任务夹具和迁移消费者按实际引用确认。 |
+| Product 无旧 Runtime 依赖 | PARTIAL | Windows 源码 Product Backend 与冷启动通过。当前同源 Electron 的实际运行待验。 |
+| Backend 无旧服务依赖 | PASS（受管源码路径） | 三个来源版本的六次受管运行加载集合一致，退役名单零命中。 |
+| 正式业务无旧数据库依赖 | PASS（受管源码路径） | SQLite 打开审计仅观察到获准的 V2 四库，首启及冷启检查通过。 |
+| 正式采集无旧任务体系依赖 | PASS（受管源码路径） | 正式 Owner 与任务回放复用整数 Tasks 和 Session，证据见[采集引擎验收](V2-Collection-Engine-Acceptance.md)。 |
+| 正式构建无旧运行时依赖 | BLOCKED（当前制品） | 现有构建图、归档检查和历史制品拒绝已核验。仍需实际检查并运行同源 Portable/NSIS。 |
+| V1 原始资产完整保护 | PARTIAL | 冻结引用已核对，仍缺原日志载体、末次采写和最终归档恢复签收。 |

@@ -1,6 +1,6 @@
 # NetConsole V2 CW 集成验收
 
-当前主线为 GitHub `nc-v2@ea3bfd101985fdd5d4e58d02e677a90e4194cb88`。源码验收使用 Windows、Node.js 24.18 和 Python 3.14。CW 来源止于 `0688208c090cf9ad7ddf7b9d9b11cb58793fe63e`。首先以 A178 正式提交 `30463468913bc5cdb00b63e362c532e1002a455b` 为父逐笔应用，再以包含 J001 的 `ceba9233feb8185bf49c17c29716c4925f122ec7` 为父重组最终候选。两次均无 cherry-pick 冲突，最终六笔改动与来源一致，`git range-diff` 仅显示来源尾注差异。[CW 原始验收记录](../investigations/CW-product-acceptance.md)
+当前主线为 GitHub `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252`。源码验收使用 Windows、Node.js 24.18 和 Python 3.14。CW 来源止于 `0688208c090cf9ad7ddf7b9d9b11cb58793fe63e`。首先以 A178 正式提交 `30463468913bc5cdb00b63e362c532e1002a455b` 为父逐笔应用，再以包含 J001 的 `ceba9233feb8185bf49c17c29716c4925f122ec7` 为父重组最终候选。两次均无 cherry-pick 冲突，最终六笔改动与来源一致，`git range-diff` 仅显示来源尾注差异。[CW 原始验收记录](../investigations/CW-product-acceptance.md)
 
 | 来源 | 线性集成 |
 | --- | --- |
