@@ -320,6 +320,38 @@ def require_resident_mr_terminal(site, *, launch_id, cycle_id, targets, period_s
     return members
 
 
+def settle_retired_unstarted_resident_mr_cycle(site, *, launch_id, cycle_id, claimed_at_ns, targets, period_seconds):
+    """Stop an exact zero-round MR cycle after its retired claim is proved by the caller."""
+    _launch(launch_id)
+    _cycle(cycle_id)
+    claimed_at_ns = require_id(claimed_at_ns)
+    if type(targets) is not tuple or not 1 <= len(targets) <= 2:
+        raise ValueError("one or two exact retired MR claim targets required")
+    for target in targets:
+        _validate_target(*target, period_seconds)
+    with _tasks_transaction(site) as db:
+        _require_schema(db)
+        members = (_read_group(db, site, launch_id, cycle_id, member_count=len(targets))
+                   if _group_schema_ready(db) else None)
+        if members is None:
+            raise PermissionError("retired MR claim lacks its exact native Sessions")
+        for member, target in zip(members, targets, strict=True):
+            if ((member.device_id, member.address_id, member.role, member.address) != target
+                    or member.period_seconds != period_seconds or member.created_at_ns < claimed_at_ns
+                    or member.state not in {"RUNNING", "STOPPED"}
+                    or (member.state == "RUNNING") != (member.closed_at_ns is None)
+                    or (member.closed_at_ns is not None and member.closed_at_ns < member.created_at_ns)):
+                raise PermissionError("retired MR Session differs from its original claim")
+            if db.execute("SELECT 1 FROM mr_online_session_rounds WHERE online_session_id=? LIMIT 1",
+                          (member.online_session_id,)).fetchone():
+                raise PermissionError("unactivated resident MR claim has an admitted round")
+        closed_at_ns = max(time_ns(), *(member.created_at_ns for member in members))
+        db.executemany(
+            "UPDATE mr_online_sessions SET state='STOPPED',closed_at_ns=? WHERE online_session_id=? AND state='RUNNING'",
+            ((closed_at_ns, member.online_session_id) for member in members),
+        )
+
+
 def _read_session(db, site, online_session_id):
     row = db.execute(_session_select(db) + " WHERE m.online_session_id=?", (require_id(online_session_id),)).fetchone()
     return None if row is None else OnlineMrSession(site.site_id, *row)
