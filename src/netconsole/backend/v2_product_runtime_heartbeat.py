@@ -5,6 +5,7 @@ registered local collector source authorize selection of an exact live target.
 The existing native finite window still owns durable per-slot Tasks and Facts.
 """
 from contextlib import ExitStack, contextmanager
+from functools import partial
 import json
 from os import scandir
 import re
@@ -80,7 +81,9 @@ class RuntimeHeartbeatFactory:
         name = f"{prefix}-{suffix}.proof" if task_binding else f"{prefix}-run-{self.run_id}-{suffix}.proof"
         _write_proof(control, control.canonical_root / name, record, forbidden)
 
-    def _claim(self):
+    def _claim(self, *, resident_execution=None):
+        if resident_execution is not None:
+            resident_execution.require_current(self.runtime)
         if self._claimed:
             raise PermissionError("Heartbeat runtime window already consumed")
         self._publish("consumed", {**self._record("netconsole-v2-runtime-heartbeat-consumed"),
@@ -129,10 +132,12 @@ class RuntimeHeartbeatFactory:
                       for admission, slot in zip(admissions, self.slots, strict=True)],
         }, task_binding=True)
 
-    def __call__(self):
+    def __call__(self, *, resident_execution=None):
         return IntegerHeartbeatDesktopApplication.from_native_run(TrustedHeartbeatNativeRun(
-            self.slots, _PERIOD_MS, _TIMEOUT_MS, _WINDOW_MS, self._retain, self._hold, self._claim,
+            self.slots, _PERIOD_MS, _TIMEOUT_MS, _WINDOW_MS, self._retain, self._hold,
+            partial(self._claim, resident_execution=resident_execution),
             retain_task_binding=self._retain_task_binding, retain_window_binding=self._retain_window_binding,
+            resident_execution=resident_execution,
         ))
 
 

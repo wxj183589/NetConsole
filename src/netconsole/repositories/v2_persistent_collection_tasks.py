@@ -298,9 +298,10 @@ def admit_running_native_syslog_segment(site: _ReadOnlySite) -> CollectionAdmiss
 
 def admit_running_native_heartbeat_window(
     site: _ReadOnlySite, *, slot_count: int, source_id: int, generation_id: int,
-    device_id: int, address_id: int, role: str,
+    device_id: int, address_id: int, role: str, resident_execution=None, run_id: int | None = None,
 ) -> tuple[CollectionAdmission, ...]:
-    """Commit every slot in one preflighted, single-target Heartbeat window."""
+    """Commit every slot in one preflighted Heartbeat window with its resident origin, if present."""
+    from netconsole.repositories.v2_resident_probe_execution import record_resident_probe_admission
     if type(slot_count) is not int or not 1 <= slot_count <= MAX_NATIVE_HEARTBEAT_SLOTS:
         raise ValueError("Heartbeat admission requires a bounded slot count")
     operation = "HEARTBEAT"
@@ -308,9 +309,11 @@ def admit_running_native_heartbeat_window(
     stamp = _positive(time_ns(), "admitted_at_ns")
     with _tasks_transaction(site) as db:
         admissions = tuple(_insert_collection_admission(db, values, operation, role, stamp) for _ in range(slot_count))
-        for admission in admissions:
+        for sequence, admission in enumerate(admissions, start=1):
             _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
             _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
+            if resident_execution is not None:
+                record_resident_probe_admission(db, resident_execution, admission, run_id=run_id, slot_number=sequence)
         return admissions
 
 

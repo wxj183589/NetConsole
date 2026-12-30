@@ -27,6 +27,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     MAX_NATIVE_HEARTBEAT_SLOTS, CollectionAdmission, _require_committed_admission,
     admit_running_native_heartbeat_window, finish_collection_task, read_collection_task, require_heartbeat_device_drained,
 )
+from netconsole.repositories.v2_resident_probe_execution import ResidentProbeExecution
+
 
 _MAX_SLOTS = MAX_NATIVE_HEARTBEAT_SLOTS
 _MAX_WINDOW_MS = 60_000
@@ -53,6 +55,7 @@ class TrustedHeartbeatNativeRun:
     claim_operator_run: Callable[[], None] | None = None
     retain_task_binding: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal, CollectionAdmission], None] | None = None
     retain_window_binding: Callable[[tuple[CollectionAdmission, ...]], None] | None = None
+    resident_execution: ResidentProbeExecution | None = None
 
     def __post_init__(self):
         if (
@@ -67,6 +70,9 @@ class TrustedHeartbeatNativeRun:
                 (not callable(self.hold_operator_approval) or not callable(self.claim_operator_run)))
             or (self.retain_task_binding is not None and not callable(self.retain_task_binding))
             or (self.retain_window_binding is not None and not callable(self.retain_window_binding))
+            or (self.resident_execution is not None and (
+                not isinstance(self.resident_execution, ResidentProbeExecution) or self.claim_operator_run is None
+            ))
         ):
             raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
         first = self.slots[0]
@@ -134,14 +140,15 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     # exact same-run snapshot; all native Raw preflights have
                     # succeeded and the independently claimed run is still unused.
                     read_native_heartbeat_facts(site, tuple((slot.scope()[:2], None) for slot in self.approval.slots))
-                    # Keep the independent file claim outside the Tasks transaction.
-                    # A later Tasks failure leaves this run consumed and the worker unstarted.
+                    # The resident claim rechecks ACTIVE while the site gate is held through commit.
+                    # A later Tasks failure leaves the file claim consumed and the worker unstarted.
                     if self.approval.claim_operator_run is not None:
                         self.approval.claim_operator_run()
                     admissions = admit_running_native_heartbeat_window(
                         site, slot_count=len(self.approval.slots),
                         source_id=first.source_id, generation_id=first.generation_id,
                         device_id=first.device_id, address_id=first.address_id, role=first.role,
+                        resident_execution=self.approval.resident_execution, run_id=first.run_id,
                     )
                     if self.approval.retain_window_binding is not None:
                         try:
