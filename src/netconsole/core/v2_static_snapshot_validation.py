@@ -43,6 +43,10 @@ FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA = 18
 FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA = 19
 FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA = 20
 VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA = 21
+DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA = 22
+DEVICE_ORGANIZATION_PERIOD_FIELDS = (
+    "period_id", "device_id", "org_id", "station_org_id", "effective_from_ns", "effective_until_ns",
+)
 MAX_VEHICLE_OPERATING_REFERENCES = 5000
 VEHICLE_OPERATING_SCOPE_FIELDS = {
     "vehicle_operating_stations": ("vehicle_id", "station_org_id"),
@@ -94,6 +98,7 @@ _FIT_AP_POINT_METADATA_FIELDS = {
     "fit_ap_point_metadata": ("fit_ap_id", "mileage", "location_note", "updated_at_ns"),
 }
 _TABLE_ID_FIELD = {
+    "device_organization_periods": "period_id",
     "fit_ap_point_metadata": "fit_ap_id",
     "management_address_periods": "address_id",
     "fit_ap_segment_assignment_periods": "period_id",
@@ -388,6 +393,13 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_assignment_periods.fit_ap_id"),
             "assignment_period": _id(row["assignment_period"], "fit_ap_assignment_periods.assignment_period"),
         }
+    if table == "device_organization_periods":
+        result = {field: _id(row[field], field) for field in DEVICE_ORGANIZATION_PERIOD_FIELDS[:-1]}
+        end = row["effective_until_ns"]
+        result["effective_until_ns"] = None if end is None else _id(end, "effective_until_ns")
+        if end is not None and result["effective_until_ns"] <= result["effective_from_ns"]:
+            raise ValueError("device organization period must have positive duration")
+        return result
     if table == "fit_ap_segment_assignment_periods":
         start, end = row["effective_from"], row["effective_until"]
         if history_utc_millis(start) != start or (end is not None and (history_utc_millis(end) != end or end <= start)):
@@ -404,7 +416,10 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _parse_records(records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False) -> dict[str, tuple[dict[str, object], ...]]:
+def _parse_records(
+    records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
+    device_organization_periods: bool = False,
+) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
     mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
@@ -513,6 +528,8 @@ def _parse_records(records: dict[str, object], schema: int, *, vehicle_operating
         if not {"vehicles", "rail_segments"} <= tables.keys():
             raise ValueError("vehicle operating scope requires vehicle and rail references")
         tables.update(VEHICLE_OPERATING_SCOPE_FIELDS)
+    if device_organization_periods:
+        tables["device_organization_periods"] = DEVICE_ORGANIZATION_PERIOD_FIELDS
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -542,6 +559,37 @@ def _parse_records(records: dict[str, object], schema: int, *, vehicle_operating
             items.append(item)
         parsed[table] = tuple(items)
     return parsed
+
+
+def _validate_device_organization_periods(periods, devices, organizations):
+    if not periods:
+        raise ValueError("device organization periods require recorded placement")
+    ends = {}
+    ancestors = {}
+    for row in sorted(periods, key=lambda value: (
+        value["device_id"], value["station_org_id"], value["effective_from_ns"],
+    )):
+        device_id, station_id = key = row["device_id"], row["station_org_id"]
+        org_id, opened, closed = row["org_id"], row["effective_from_ns"], row["effective_until_ns"]
+        if (device_id not in devices or org_id not in organizations or station_id not in organizations
+                or organizations[station_id]["kind"] != "station"):
+            raise ValueError("device organization period requires exact device and station references")
+        if key in ends and (ends[key] is None or ends[key] > opened):
+            raise ValueError("device organization periods overlap")
+        ends[key] = closed
+        if closed is None:
+            device = devices[device_id]
+            if device["org_id"] != org_id or device["kind"] == "fit_ap" or device["retired"]:
+                raise ValueError("device organization period differs from current placement")
+            if org_id not in ancestors:
+                lineage = set()
+                node = org_id
+                while node is not None:
+                    lineage.add(node)
+                    node = organizations[node]["parent_org_id"]
+                ancestors[org_id] = lineage
+            if station_id not in ancestors[org_id]:
+                raise ValueError("device organization period differs from current station placement")
 
 
 def _validate_management_address_periods(periods, address_rows) -> None:
@@ -702,6 +750,8 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         ap_id = row["fit_ap_id"]
         if ap_id not in devices or devices[ap_id]["kind"] != "fit_ap" or row["segment_id"] not in segment_ids:
             raise ValueError("FIT-AP segment relationship requires a FIT-AP and a known segment")
+    if "device_organization_periods" in records:
+        _validate_device_organization_periods(records["device_organization_periods"], devices, organizations)
     if "fit_ap_segment_assignment_periods" in records:
         periods = records["fit_ap_segment_assignment_periods"]
         if not periods:
@@ -852,12 +902,14 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     except (UnicodeDecodeError, UnicodeEncodeError, RecursionError, ValueError) as exc:
         raise ValueError("invalid Static snapshot bytes") from exc
 
-    scope_schema = type(body) is dict and body.get("schema") == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+    schema_value = body.get("schema") if type(body) is dict else None
+    period_schema = schema_value == DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA
+    scope_schema = schema_value == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
     fields = {"kind", "schema", "site_id", "records"}
-    if scope_schema:
+    if scope_schema or period_schema:
         fields.add("base_schema")
     root = _keys(body, fields, "Static snapshot")
-    base_schema = root["base_schema"] if scope_schema else root["schema"]
+    base_schema = root["base_schema"] if scope_schema or period_schema else root["schema"]
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
         or type(base_schema) is not int or base_schema not in (
@@ -876,7 +928,11 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot belongs to a different site")
     if type(root["records"]) is not dict:
         raise ValueError("Static snapshot records must be an object")
-    records = _parse_records(root["records"], base_schema, vehicle_operating_scope=scope_schema)
+    records = _parse_records(
+        root["records"], base_schema,
+        vehicle_operating_scope=scope_schema or period_schema and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys()),
+        device_organization_periods=period_schema,
+    )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)
 

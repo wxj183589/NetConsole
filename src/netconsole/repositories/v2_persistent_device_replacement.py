@@ -44,11 +44,13 @@ def read_device_replacement_ids(db, device_id: int) -> tuple[int | None, int | N
 def register_device_replacement(
     site: "IntegerSite", old_device_id: int, *, expected_primary_address_id: int | None,
     name: str, kind: str, org_id: int | None, primary_address: str | None, backup_address: str | None,
-    expected_backup_address_id: int | None = None,
+    expected_backup_address_id: int | None = None, allow_organization_period_schema: bool | None = None,
 ) -> int:
     from netconsole.repositories.v2_integer_foundation import (
         DeviceEditConflict, _insert_device_with_addresses, _validate_managed_device_addresses,
     )
+
+    from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
 
     old_device_id = require_id(old_device_id)
     if expected_primary_address_id is not None:
@@ -100,4 +102,5 @@ def register_device_replacement(
             db.execute(DEVICE_REPLACEMENTS_DDL)
         new_id = _insert_device_with_addresses(db, name, kind, org_id, primary_address, backup_address)
         db.execute("INSERT INTO device_replacements VALUES (?, ?)", (old_device_id, new_id))
+        record_device_organization_periods(site, db, device_ids=(new_id,), allow_schema=allow_organization_period_schema)
         return new_id

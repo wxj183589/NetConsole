@@ -4,6 +4,7 @@ from contextlib import closing
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _installation_identity_role_filter, _verify_org_retirement_schema
+from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
@@ -84,7 +85,7 @@ def _read_devices(db,targets):
        (SELECT address FROM management_addresses a WHERE device_id=d.device_id AND role='BACKUP'{active} ORDER BY address_id LIMIT 1),retired
        FROM devices d WHERE device_id IN ({ph})""",ids)}
 
-def move_device_organizations(site,targets,destination):
+def move_device_organizations(site, targets, destination, *, allow_organization_period_schema=None):
     with closing(site._open("static",writable=True)) as db,db:
         db.execute("BEGIN IMMEDIATE")
         target=_validate_move_destination(db,destination);current=_read_devices(db,targets)
@@ -111,6 +112,8 @@ def move_device_organizations(site,targets,destination):
             if conflict:
                 raise BatchScopeChanged("batch destination device identity conflict")
         db.executemany("UPDATE devices SET org_id=? WHERE device_id=?",[(target,i) for i in changed])
+        record_device_organization_periods(site, db, device_ids=tuple(changed),
+                                           allow_schema=allow_organization_period_schema)
         after=_read_devices(db,targets)
         if any(after.get(r[0])!=(r[1],r[2],target,r[4],r[5],0) for r in targets):raise BatchScopeChanged("batch organization readback mismatch")
         return changed
@@ -140,6 +143,7 @@ def retire_device_selection(site,targets):
         WHERE r.ac_id IN ({ph}) AND d.retired=0 AND r.fit_ap_id NOT IN ({ph}) LIMIT 1""",ids+ids).fetchone():
             raise BatchScopeChanged("current FIT-AP dependents must be explicitly selected")
         db.execute(f"UPDATE devices SET retired=1 WHERE device_id IN ({ph})",ids)
+        record_device_organization_periods(site, db, device_ids=tuple(ids))
         after=_read_devices(db,targets)
         if any(after.get(r[0])!=(*r[1:],1) for r in targets):raise BatchScopeChanged("batch retirement readback mismatch")
         return ids

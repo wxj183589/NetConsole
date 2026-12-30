@@ -20,8 +20,12 @@ from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
-    VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
+    DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
+)
+from netconsole.repositories.v2_persistent_device_organization_periods import (
+    DEVICE_ORGANIZATION_PERIOD_PROJECTIONS, create_device_organization_period_schema,
+    device_organization_period_schema_present, record_device_organization_periods,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
@@ -1975,12 +1979,18 @@ class IntegerSite:
             if point_schema:
                 schema = point_schema
                 projections += fit_ap_point_metadata_projections(point_schema)
-            if vehicle_operating_scope_schema_present(db):
+            has_device_org_periods = device_organization_period_schema_present(db)
+            if has_device_org_periods:
+                projections += DEVICE_ORGANIZATION_PERIOD_PROJECTIONS
+            has_vehicle_scope = vehicle_operating_scope_schema_present(db)
+            if has_vehicle_scope:
                 if not include_site_profile:
                     raise ValueError("vehicle operating scope requires the complete site profile")
                 projections += VEHICLE_OPERATING_SCOPE_PROJECTIONS
+            if has_vehicle_scope or has_device_org_periods:
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+                schema = (DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
+                          else VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA)
             else:
                 append(b'{')
             append(b'"kind":"netconsole-v2-static-snapshot","records":{')
@@ -2193,7 +2203,8 @@ class IntegerSite:
 
     def update_organization(self, org_id: int, name: str, parent_id: int | None = None, *,
                             expected_name: str | None = None, expected_kind: str | None = None,
-                            expected_parent_id: int | None = None) -> int:
+                            expected_parent_id: int | None = None,
+                            allow_organization_period_schema: bool | None = None) -> int:
         """Rename or move one organization without changing its stable identity."""
         org_id = require_id(org_id)
         name = _name(name)
@@ -2237,6 +2248,9 @@ class IntegerSite:
                 "UPDATE organizations SET name = ?, parent_org_id = ? WHERE org_id = ?",
                 (name, parent_id, org_id),
             )
+            if parent_id != row[2]:
+                record_device_organization_periods(self, connection, subtree_id=org_id,
+                                                   allow_schema=allow_organization_period_schema)
         return org_id
 
     def rename_organization(
@@ -2339,6 +2353,7 @@ class IntegerSite:
     def create_managed_device(
         self, name: str, *, kind: str, org_id: int | None,
         primary_address: str, backup_address: str | None = None,
+        allow_organization_period_schema: bool | None = None,
     ) -> int:
         """Ordinary product enrollment; allocate IDs, never infer or reuse one.
 
@@ -2351,6 +2366,7 @@ class IntegerSite:
         return self.save_device(
             name, kind=kind, org_id=org_id, primary_address=primary_address,
             backup_address=backup_address, _ordinary_create=True,
+            allow_organization_period_schema=allow_organization_period_schema,
         )
 
     def save_device(
@@ -2365,6 +2381,7 @@ class IntegerSite:
         expected_metadata: tuple[str, str, int | None] | None = None,
         expected_addresses: tuple[str | None, str | None] | None = None,
         _ordinary_create: bool = False,
+        allow_organization_period_schema: bool | None = None,
     ) -> int:
         """Create a device or safely edit metadata without changing address identity."""
         name = _name(name)
@@ -2387,7 +2404,10 @@ class IntegerSite:
                 backup_address = _management_address(None if backup_address is _UNCHANGED_ADDRESS else backup_address)
                 if _ordinary_create:
                     _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address)
-                return _insert_device_with_addresses(connection, name, kind, org_id, primary_address, backup_address)
+                new_id = _insert_device_with_addresses(connection, name, kind, org_id, primary_address, backup_address)
+                record_device_organization_periods(self, connection, device_ids=(new_id,),
+                                                   allow_schema=allow_organization_period_schema)
+                return new_id
             else:
                 row = connection.execute(
                     "SELECT retired, kind, name, org_id FROM devices WHERE device_id = ?", (device_id,),
@@ -2473,6 +2493,9 @@ class IntegerSite:
                     "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
                     (name, kind, org_id, device_id),
                 )
+                if (kind, org_id) != (row[1], row[3]):
+                    record_device_organization_periods(self, connection, device_ids=(device_id,),
+                                                       allow_schema=allow_organization_period_schema)
                 return device_id
 
     def register_port(self, device_id: int, name: str) -> int:
@@ -2556,20 +2579,23 @@ class IntegerSite:
     def add_managed_device_address(self, device_id: int, name: str, *, kind: str,
                                    org_id: int | None, primary_address: str | None,
                                    backup_address: str | None, expected_role: str | None = None,
-                                   expected_metadata: tuple[str, str, int | None] | None = None) -> int:
+                                   expected_metadata: tuple[str, str, int | None] | None = None,
+                                   allow_organization_period_schema: bool | None = None) -> int:
         """Add one missing role; preserve every existing address ID and literal."""
         expected_roles = None if expected_role is None else frozenset({expected_role})
         return self.add_managed_device_addresses(
             device_id, name, kind=kind, org_id=org_id,
             primary_address=primary_address, backup_address=backup_address,
             expected_roles=expected_roles, expected_metadata=expected_metadata,
+            allow_organization_period_schema=allow_organization_period_schema,
         )
 
     def add_managed_device_addresses(self, device_id: int, name: str, *, kind: str,
                                      org_id: int | None, primary_address: str | None,
                                      backup_address: str | None,
                                      expected_roles: frozenset[str] | None = None,
-                                     expected_metadata: tuple[str, str, int | None] | None = None) -> int:
+                                     expected_metadata: tuple[str, str, int | None] | None = None,
+                                     allow_organization_period_schema: bool | None = None) -> int:
         """Add the exact missing management roles in one native transaction."""
 
         device_id = require_id(device_id)
@@ -2624,6 +2650,9 @@ class IntegerSite:
                     (device_id,role,address),
                 )
             connection.execute("UPDATE devices SET name=?,org_id=? WHERE device_id=?", (name,org_id,device_id))
+            if org_id != current_metadata[2]:
+                record_device_organization_periods(self, connection, device_ids=(device_id,),
+                                                   allow_schema=allow_organization_period_schema)
             return device_id
 
     def retire_managed_device(self, device_id: int) -> bool:
@@ -2640,15 +2669,21 @@ class IntegerSite:
                    WHERE r.ac_id=? AND d.retired=0 LIMIT 1""", (device_id,),
             ).fetchone() is not None:
                 raise ValueError("current FIT-AP association must be reconciled before retiring AC")
-            return bool(connection.execute(
+            changed = bool(connection.execute(
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (device_id,),
             ).rowcount)
+            if changed:
+                record_device_organization_periods(self, connection, device_ids=(device_id,))
+            return changed
 
     def retire_device(self, device_id: int) -> bool:
         with closing(self._open("static", writable=True)) as connection, connection:
-            return bool(connection.execute(
+            changed = bool(connection.execute(
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (require_id(device_id),),
             ).rowcount)
+            if changed:
+                record_device_organization_periods(self, connection, device_ids=(device_id,))
+            return changed
 
     def device(self, device_id: int) -> tuple[int, str, bool] | None:
         with closing(self._open("static")) as connection:
@@ -2759,6 +2794,7 @@ class IntegerSite:
                     raise ValueError("device pack cannot change a shared device")
                 if change.name is None:
                     db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (device_id,))
+                    record_device_organization_periods(self, db, device_ids=(device_id,))
                 else:
                     db.execute("UPDATE devices SET name=? WHERE device_id=?", (change.name, device_id))
                 db.execute(
@@ -2918,8 +2954,10 @@ def _build_integer_site(
                     connection.execute(_DEVICE_ENGINEERING_REASON_DDL)
                 if "vehicle_device_address_assignments" in snapshot.records:
                     _create_vehicle_assignment_schema(connection)
-                if snapshot.schema == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA:
+                if "vehicle_operating_stations" in snapshot.records:
                     create_vehicle_operating_scope_schema(connection)
+                if "device_organization_periods" in snapshot.records:
+                    create_device_organization_period_schema(connection)
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 if "unattended_plan_options" in snapshot.records:
@@ -2942,6 +2980,7 @@ def _build_integer_site(
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
                     + fit_ap_point_metadata_projections(snapshot.base_schema)
                     + VEHICLE_OPERATING_SCOPE_PROJECTIONS
+                    + DEVICE_ORGANIZATION_PERIOD_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
