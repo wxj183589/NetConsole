@@ -2602,12 +2602,17 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             assert any(row["state"]=="NOT_STARTED" and row["run_id"] is None for row in rows)
             assert sorted(heartbeat_runs)==["192.0.2.1","192.0.2.3"]
             return
-        def waiting_for(rounds):
+        def waiting_for(rounds, *, wait_for_syslog_snapshot=False):
             deadline=monotonic()+10
             while monotonic()<deadline:
                 observed=client.get(url+"unattended/status",params=scope,headers=headers).json()
-                if observed["cycle"]["state"]=="WAITING" and observed["cycle"]["rounds_completed"]==rounds:return observed
-                if observed["cycle"]["state"]=="FAILED":pytest.fail(str(observed["cycle"]))
+                cycle = observed["cycle"]
+                if cycle["state"] == "WAITING" and cycle["rounds_completed"] == rounds:
+                    # The continuation's listener check can briefly hold the Syslog status lock.
+                    if not wait_for_syslog_snapshot or observed["owners"]["syslog"]["state"] != "BUSY":
+                        return observed
+                if cycle["state"] == "FAILED":
+                    pytest.fail(str(cycle))
                 sleep(.02)
             pytest.fail("expected real completed continuous round")
 
@@ -2810,7 +2815,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 assert resumed.status_code==202,resumed.text
                 assert {row["owner"]:row["status"] for row in resumed.json()["start_results"]}=={
                     "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"RETAINED_PARTIAL" if partial_resume else "RETAINED"}
-                observed=waiting_for(1)
+                observed=waiting_for(1, wait_for_syslog_snapshot=True)
                 assert observed["cycle"]["rounds_completed"]==1 and observed["owners"]["syslog"]["state"]==expected_syslog
                 assert list(control.glob("syslog-runtime-*-allocated.proof"))==[before] and before.read_bytes()==marker_bytes
                 after_status=client.get(url+"syslog/status",params=scope,headers=headers).json()
