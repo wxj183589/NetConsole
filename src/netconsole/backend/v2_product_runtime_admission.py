@@ -59,12 +59,12 @@ class ProductRuntimeAdmission:
         if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
                 or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
                 or not _hex(launch_id, 32)):
-            raise PermissionError("ordinary runtime admission requires enrolled primary site and trusted parent")
+            raise PermissionError("ordinary runtime admission requires an enrolled site and trusted parent")
         if recovered_writer_launch_id is not None and (
-            selection.additive or not _hex(recovered_writer_launch_id, 32)
+            not _hex(recovered_writer_launch_id, 32)
             or recovered_writer_launch_id in {"0" * 32, launch_id}
         ):
-            raise PermissionError("abrupt writer differs from exact primary predecessor")
+            raise PermissionError("abrupt writer differs from exact selected-site predecessor")
         self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
         self._recovered_writer_launch_id = recovered_writer_launch_id
         from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
@@ -576,6 +576,7 @@ class ProductRuntimeAdmission:
                           approved_snapshot_sha256=successor.static_snapshot_sha256)
         from contextlib import nullcontext
         from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
+        from netconsole.backend.v2_product_primary_anchor import publish_site_static_successor
         from netconsole.repositories.v2_persistent_catalog import _ADDITIVE_MARKER
         anchor_context = hold_additive_writer_anchor(self._selection,successor,renewed) if self._selection.additive else nullcontext()
         with anchor_context, pin_persistent_windows_root(successor.root) as root, ExitStack() as held:
@@ -588,9 +589,7 @@ class ProductRuntimeAdmission:
                 raise PermissionError("ordinary metadata successor native Static identity differs")
             if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
                 raise PermissionError("ordinary metadata successor Static digest differs")
-        if not self._selection.additive:
-            from netconsole.backend.v2_product_primary_anchor import publish_primary_static_successor
-            publish_primary_static_successor(self._selection, previous, successor)
+            publish_site_static_successor(self._selection, previous, successor)
         self._receipt = successor
         self.enrollment = renewed
         guard_id = self.pins.reservation.guard_file_id

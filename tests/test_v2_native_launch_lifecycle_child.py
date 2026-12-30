@@ -506,6 +506,8 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
 @pytest.mark.parametrize("case", [
     "fresh", "missing", "abrupt", "abrupt-writer", "abrupt-writer-corrupt", "abrupt-writer-sidecar",
     "abrupt-writer-edited", "abrupt-writer-edited-unconfirmed",
+    "additive-abrupt-writer", "additive-abrupt-writer-edited", "additive-abrupt-writer-edited-unconfirmed",
+    "additive-abrupt-writer-edited-missing",
     "acl", "junction", "pending", "ready-mismatch",
 ])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
@@ -516,6 +518,8 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     from netconsole.storage.v2_windows_capture_probe import _Win32
     from test_v2_product_quick_ping_native_control import _acl
 
+    additive = case.startswith("additive-")
+    case = case.removeprefix("additive-")
     operator = control_temp / "NetConsole-V2-Operator"
     business, renderer = control_temp / "business", control_temp / "renderer"
     _acl(control_temp)
@@ -548,7 +552,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     runtime = operator / "catalog-runtime"
     with pin_operator_private_windows_profile(runtime):
         assert not list(runtime.iterdir())
-    if case != "fresh":
+    if case != "fresh" and not additive:
         runtime.rmdir()  # Reproduce a completed registration from the prior product.
     if case == "abrupt":
         assert launch.consume_product_native_launch(selection, receipt) is not None
@@ -569,9 +573,6 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                                 capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr
 
-    control = selection.location.directory
-    databases = {path: path.read_bytes() for path in (receipt.root / "1").glob("*.sqlite3")}
-    assert len(databases) == 4
     cold = (
         "from pathlib import Path; import json, os, sys; "
         "from netconsole.backend.v2_persistent_catalog_child import serve_from_parent; "
@@ -583,6 +584,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     )
     wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
             "session_token": _TOKEN, "launch_id": "b" * 32}
+    site_id = receipt.site_id
     blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
     interrupted = case.startswith("abrupt-writer")
     edited = case.startswith("abrupt-writer-edited")
@@ -618,6 +620,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
             assert response.status == 200
             ready = json.loads(response.read())
         assert (ready["status"], ready["launch_id"]) == ("ready", announced["launch_id"])
+        assert ready["site_id"] == site_id
         assert ready.get("launch_fallback_reason") == ("PRIOR_LAUNCH_CLOSE_PROOF_MISSING" if read_only else None)
         if read_only:
             assert ready["write_enabled"] is False
@@ -631,6 +634,36 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
             child.stdin.close()
             assert child.wait(timeout=15) == 0
             assert events.get(timeout=5) == {"event": "closed"}
+
+    primary_before = {}
+    if additive:
+        with start() as (child, events, _, announced):
+            assert assert_ready(announced, read_only=False)["metadata_edit_enabled"]
+            with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as connection:
+                connection.request(
+                    "POST", f"/api/v2/integer/catalog/sites?site_id={site_id}&requested_launch_id={announced['launch_id']}",
+                    body=json.dumps({"display_name": "Synthetic secondary", "confirmed": True}),
+                    headers={**_HEADERS, "Content-Type": "application/json"},
+                )
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                assert response.status == 200, payload
+            child.stdin.close()
+            assert child.wait(timeout=15) == 0
+            assert events.get(timeout=5) == {"event": "closed"}
+        primary_paths = [receipt.root / storage._V2_MARKER, *(receipt.root / "1").glob("*.sqlite3")]
+        primary_before = {path: path.read_bytes() for path in primary_paths}
+        site_id = payload["created_site_id"]
+        selection_location = controls.read_fixed_catalog_roster(operator, receipt.site_id)[site_id]
+        selection = controls.ApprovedCatalogSelection(selection_location, site_id, True)
+        receipt = controls.read_approved_catalog_receipt(
+            selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION, additive=True,
+        )
+        wire["requested_site_id"] = site_id
+    control = selection.location.directory
+    site_directory = receipt.root / str(site_id)
+    databases = {path: path.read_bytes() for path in site_directory.glob("*.sqlite3")}
+    assert len(databases) == 4
 
     try:
         with start() as (child, events, pid, announced):
@@ -655,7 +688,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                         for number in (1, 2):
                             with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as conn:
                                 conn.request(
-                                    "POST", f"/api/v2/integer/catalog/devices?site_id=1&requested_launch_id={announced['launch_id']}",
+                                    "POST", f"/api/v2/integer/catalog/devices?site_id={site_id}&requested_launch_id={announced['launch_id']}",
                                     body=json.dumps({
                                         "name": f"Synthetic device {number}", "kind": "mr", "org_id": "1",
                                         "primary_address": f"127.0.0.{number}", "backup_address": None,
@@ -671,7 +704,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     os.kill(pid, signal.SIGTERM)
                     assert child.wait(timeout=15) != 0
                     if edited:
-                        assert (receipt.root / "1" / "static.sqlite3").read_bytes() != databases[receipt.root / "1" / "static.sqlite3"]
+                        assert (site_directory / "static.sqlite3").read_bytes() != databases[site_directory / "static.sqlite3"]
                         databases = {path: path.read_bytes() for path in databases}
                 else:
                     child.stdin.close()
@@ -681,12 +714,12 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     writer_proof = path.read_bytes()
                     consumed = control / f"product-native-launch-{announced['launch_id']}-consumed.proof"
                     with ExitStack() as held:
-                        _, site = _Win32().open_checked(receipt.root / "1", held, directory=True)
+                        _, site = _Win32().open_checked(site_directory, held, directory=True)
                     with pin_operator_private_windows_profile(control) as pin, ExitStack() as held:
                         _, consumed_id = launch._pin_raw_object(pin, consumed, held)
                     assert json.loads(writer_proof) == {
                         "kind": "netconsole-v2-product-native-launch-writer", "schema": 1,
-                        "site_id": "1", "launch_id": announced["launch_id"],
+                        "site_id": str(site_id), "launch_id": announced["launch_id"],
                         "control_volume_id": selection.location.volume_id, "control_file_id": selection.location.file_id,
                         "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
                         "site_file_id": bytes(site.file_id).hex(),
@@ -719,17 +752,25 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert_read_only_start()
                     assert path.read_bytes() == compromised
                     assert not retired.exists()
-                elif case == "abrupt-writer-edited-unconfirmed":
-                    first_edge = control / f"primary-static-successor-{receipt.ready_marker_sha256}.json"
+                elif case in {"abrupt-writer-edited-unconfirmed", "abrupt-writer-edited-missing"}:
+                    prefix = "additive" if additive else "primary"
+                    first_edge = control / f"{prefix}-static-successor-{receipt.ready_marker_sha256}.json"
                     edge = json.loads(first_edge.read_bytes())
-                    edge["next_static_sha256"] = "e" * 64
-                    compromised = launch._canonical(edge)
-                    first_edge.write_bytes(compromised)
-                    assert_read_only_start()
-                    assert first_edge.read_bytes() == compromised
+                    if case == "abrupt-writer-edited-missing":
+                        withheld = first_edge.with_suffix(".withheld")
+                        first_edge.rename(withheld)
+                        assert_read_only_start()
+                        assert not first_edge.exists() and json.loads(withheld.read_bytes()) == edge
+                    else:
+                        field = "primary_site_id" if additive else "next_static_sha256"
+                        edge[field] = "19" if additive else "e" * 64
+                        compromised = launch._canonical(edge)
+                        first_edge.write_bytes(compromised)
+                        assert_read_only_start()
+                        assert first_edge.read_bytes() == compromised
                     assert not retired.exists()
                 elif case == "abrupt-writer-sidecar":
-                    sidecar = receipt.root / "1" / "tasks.sqlite3-journal"
+                    sidecar = site_directory / "tasks.sqlite3-journal"
                     sidecar.write_bytes(b"synthetic unverified sidecar")
                     try:
                         with start() as (successor, _, _, next_announcement):
@@ -765,6 +806,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
         if case == "junction" and runtime.is_junction():
             runtime.rmdir()
     assert all(path.read_bytes() == snapshot for path, snapshot in databases.items())
+    assert all(path.read_bytes() == snapshot for path, snapshot in primary_before.items())
 
 
 def test_pending_quick_ping_grant_cannot_be_rebound_even_if_launch_closed(facts_trial, tmp_path, monkeypatch):
