@@ -198,7 +198,11 @@ def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch
         def read_cycle():
             return client.get(base + "unattended/status", params=scope, headers=headers).json()["cycle"]
 
-        _wait(lambda: read_cycle()["state"] in {"WAITING", "FAILED"})
+        def first_round_finished():
+            cycle = read_cycle()
+            return cycle["state"] == "FAILED" or (cycle["state"] == "WAITING" and cycle["rounds_completed"] > 0)
+
+        _wait(first_round_finished)
         cycle = read_cycle()
         assert cycle["state"] == "WAITING" and cycle["fault"] is None, cycle
         assert cycle["rounds_started"] == cycle["rounds_completed"] == 1
