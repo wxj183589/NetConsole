@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getGroundQuickPing, getGroundQuickPingSamples, listGroundQuickPing, startGroundQuickPing, stopGroundQuickPing, stopGroundQuickPingTarget } from '../../api/groundUnattended'
@@ -40,7 +40,7 @@ const nativeDevice = ref<IntegerCatalogDeviceDetail>()
 const nativeDeviceId = ref('')
 const nativeAddressId = ref('')
 const nativeFacts = ref<IntegerQuickPingFact[]>([])
-const nativeRawSaving = ref<number | null>(null)
+const nativeRawSaving = shallowRef<{ fact: IntegerQuickPingFact } | null>(null)
 const nativeRawNotice = ref('')
 const nativeState = ref('未开始')
 const nativeError = ref('')
@@ -76,6 +76,7 @@ const batchUnknown = ref(false)
 const batchHistory = ref<{ item:IntegerQuickPingBatchItem; facts:IntegerQuickPingFact[]; address:string; role:'PRIMARY'|'BACKUP' }>()
 const batchHistoryLoading = ref(false)
 const batchHistoryFailure = ref('')
+const batchRawNotice = ref('')
 const batchMinimumSequence = ref(0)
 let batchController:AbortController|undefined
 let batchPollController:AbortController|undefined
@@ -121,6 +122,7 @@ function resetBatchHistory(): void {
   batchHistoryController?.abort()
   batchHistoryController=undefined
   batchHistory.value=undefined;batchHistoryLoading.value=false;batchHistoryFailure.value=''
+  batchRawNotice.value = ''
 }
 function invalidateBatchPoll():void {
   batchPollGeneration+=1
@@ -487,28 +489,31 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
   }
 }
 
-async function saveNativeRaw(fact: IntegerQuickPingFact): Promise<void> {
+function hasProbeRaw(digest: unknown): digest is string {
+  return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
+}
+
+async function saveNativeRaw(fact: IntegerQuickPingFact, fromBatch = false): Promise<void> {
   const scope = nativeScope.value
-  const taskId = nativeTaskId.value
-  const sessionId = nativeSessionId.value
-  const sequence = Number(fact?.probe_sequence)
-  const digest = fact?.raw_receipt_sha256
-  const selected = nativeFacts.value.find(item => Number(item.probe_sequence) === sequence
-    && item.raw_receipt_sha256 === digest)
-  if (!scope || !exactNativeScope(scope) || nativeHistoryState.value !== 'verified'
-    || nativeLoading.value || nativeRawSaving.value !== null
+  const batch = fromBatch ? batchHistory.value : undefined
+  const taskId = batch ? integerQuickPingIdText(batch.item.task_id) : nativeTaskId.value
+  const sessionId = batch ? integerQuickPingIdText(batch.item.session_id) : nativeSessionId.value
+  const { probe_sequence: sequence, raw_receipt_sha256: digest } = fact
+  if (!scope || (fromBatch && !batch) || !taskId || !sessionId || nativeRawSaving.value !== null
     || !/^[1-9][0-9]{0,18}$/.test(taskId) || BigInt(taskId) > 9223372036854775807n
     || !/^[1-9][0-9]{0,18}$/.test(sessionId) || BigInt(sessionId) > 9223372036854775807n
-    || !Number.isInteger(sequence) || sequence < 0 || sequence > 2
-    || typeof digest !== 'string' || !/^[a-f0-9]{64}$/i.test(digest) || !selected) return
+    || typeof sequence !== 'number' || !Number.isInteger(sequence) || sequence < 0 || sequence > 2
+    || !hasProbeRaw(digest)) return
   const generation = nativeGeneration
-  const current = () => generation === nativeGeneration
-    && getRuntimeConfig().integerPersistentReadOnly?.siteId === scope.siteId
-    && getRuntimeConfig().integerPersistentReadOnly?.launchId === scope.launchId
-    && nativeTaskId.value === taskId && nativeSessionId.value === sessionId
-    && nativeFacts.value.some(item => Number(item.probe_sequence) === sequence
-      && item.raw_receipt_sha256 === digest)
-  nativeRawSaving.value = sequence; nativeRawNotice.value = ''
+  const current = () => generation === nativeGeneration && exactNativeScope(scope) && (batch
+    ? batchHistory.value === batch && batchHistoryReadable(batch.item) && batch.facts.includes(fact)
+    : nativeHistoryState.value === 'verified' && !nativeLoading.value
+      && nativeTaskId.value === taskId && nativeSessionId.value === sessionId && nativeFacts.value.includes(fact))
+  if (!current()) return
+  const request = { fact }
+  const notice = batch ? batchRawNotice : nativeRawNotice
+  nativeRawSaving.value = request
+  notice.value = ''
   try {
     const result = await downloadBackendResource({
       apiPath: `/api/v2/integer/quick-ping/history/${taskId}/raw`,
@@ -516,13 +521,13 @@ async function saveNativeRaw(fact: IntegerQuickPingFact): Promise<void> {
         probe_sequence: String(sequence), receipt_sha256: digest },
       suggestedName: `NetConsole-V2-Quick-Ping-${taskId}-probe-${sequence + 1}.raw`,
     })
-    if (current()) nativeRawNotice.value = result.status === 'saved' ? '已校验并保存所选探测 Raw'
+    if (current()) notice.value = result.status === 'saved' ? '已校验并保存所选探测 Raw'
       : result.status === 'cancelled' ? '已取消保存探测 Raw'
         : result.status === 'started' ? '已开始保存探测 Raw' : result.error || '探测 Raw 保存未确认'
   } catch {
-    if (current()) nativeRawNotice.value = '探测 Raw 保存未确认，可重新选择该记录重试'
+    if (current()) notice.value = '探测 Raw 保存未确认，可重新选择该记录重试'
   } finally {
-    if (current() && nativeRawSaving.value === sequence) nativeRawSaving.value = null
+    if (nativeRawSaving.value === request) nativeRawSaving.value = null
   }
 }
 async function readRuntimeAdmittedTarget(scope: { siteId: string; launchId: string }, signal: AbortSignal,
@@ -791,6 +796,7 @@ async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<vo
   const current=()=>generation===nativeGeneration&&batchHistoryController===request&&!request.signal.aborted
     &&exactNativeScope(scope)&&sequence===batchResult.value?.batch_sequence&&batchHistoryReadable(item)
   batchHistoryLoading.value=true;batchHistory.value=undefined;batchHistoryFailure.value=''
+  batchRawNotice.value = ''
   try {
     const history=await getIntegerQuickPingBatchHistory(scope.siteId,scope.launchId,String(item.task_id),String(item.session_id),request.signal)
     if(!current()) return
@@ -1349,9 +1355,14 @@ onBeforeUnmount(() => {
       <div v-if="batchHistory" data-testid="native-batch-history-result">
         <h3>{{ batchName(batchHistory.item) }} · {{ batchHistory.address }}</h3>
         <QuickPingChart v-if="batchChart" :rows="batchChart.rows" :interval-ms="0" :active="active" :start="batchChart.start" :end="batchChart.end" discrete-samples />
-        <table><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
-          <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence"><td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td><td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td></tr></tbody>
+        <table><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>Raw</th></tr></thead>
+          <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence">
+            <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td>
+            <td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td>
+            <td><el-button v-if="hasProbeRaw(fact.raw_receipt_sha256)" text :disabled="nativeRawSaving !== null" :loading="nativeRawSaving?.fact === fact" :data-testid="`native-batch-quick-ping-raw-${fact.probe_sequence}`" @click="saveNativeRaw(fact, true)">保存</el-button><span v-else>无可核证 Raw</span></td>
+          </tr></tbody>
         </table>
+        <p v-if="batchRawNotice" role="status" data-testid="native-batch-quick-ping-raw-status">{{ batchRawNotice }}</p>
       </div>
     </div>
     <div v-if="nativeTaskId" class="detail">
@@ -1364,7 +1375,7 @@ onBeforeUnmount(() => {
         <tbody><tr v-for="fact in nativeFacts" :key="String(fact.probe_sequence)">
           <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td>
           <td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td>
-          <td><el-button v-if="fact.raw_receipt_sha256" text :disabled="nativeLoading || nativeRawSaving !== null" :loading="nativeRawSaving === fact.probe_sequence" :data-testid="`native-quick-ping-raw-${fact.probe_sequence}`" @click="saveNativeRaw(fact)">保存</el-button><span v-else>无可核证 Raw</span></td>
+          <td><el-button v-if="hasProbeRaw(fact.raw_receipt_sha256)" text :disabled="nativeLoading || nativeRawSaving !== null" :loading="nativeRawSaving?.fact === fact" :data-testid="`native-quick-ping-raw-${fact.probe_sequence}`" @click="saveNativeRaw(fact)">保存</el-button><span v-else>无可核证 Raw</span></td>
         </tr></tbody>
       </table>
       <p v-if="nativeRawNotice" role="status" data-testid="native-quick-ping-raw-status">{{ nativeRawNotice }}</p>
