@@ -2,26 +2,51 @@
 
 ## 使用范围
 
-本清单原盘点基线为 `nc-v2@c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`。C086 和 E097 已按本地与 GitHub 独立回读一致的 `nc-v2@67340cf6407aaedf848517aad34b8a9d3e2160f5` 补录。F103、A100、B095 的本轮证据按 nc-v2@9600cd0aca37d743aeee77709f803bdefb8d2aff 核对。这些历史切片的 V1 参考为冻结 `github/main@3c4c23fd2681a2058f00d69318fce51364ea2234`；源码版本标记为 `v1.5.30`，稳定发布版和现场部署版未核实。本清单依据源码和测试文件记录产品缺口及未验收边界。历史测试结果继续按其原 SHA 与范围理解；Windows、真实设备和现场验收仍未完成。
+本报告记录正式 `nc-v2` 在 `7d160cf849b0172c236d905116fcb2c220a29ba8` 的阶段交付。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
-2026-12-30 本轮正式 `nc-v2` 已回读至 `2ce5d5929c7889f5614718328072b6dac23b075f`。各维度按该格明确的正式入口和业务范围独立判断。定向证据对应各自提交与执行环境。
+各行均为**部分接管**。表中“接通”和“通过”只适用于列出的生产链路及隔离场景。四库列记录每源适用范围。Windows 受管 Backend 用例独立计证。十源的 Electron 正式窗口、真实设备、生产数据及长稳均待现场验收。隔离 Electron smoke 的启动与实际页面验收分别记录，独立 GUI 数据根仍需核验 Windows Known Folder 授权。
 
-状态说明。「已确认」指该格列出的正式生产代码、功能或数据链已接通。「已验证」指列出的范围有集成证据。「已接入」指列出的生产准入、调度和生命周期已使用共享机制，适用的专用协议执行及父子任务可沿用。全局无人值守列按已验证场景确认，跨源共用退出条件独立列出。「未验收」用于尚无现场证据的范围。每个业务主功能按适用的 Owner、数据和正式消费者判定。共用缺口及责任统一列在详细证据后。
-
-| 采集来源 | V2 原生代码 | 正式业务功能 | 统一引擎 | V2 原生数据链 | 全局无人值守 | 集成验证 | 现场验收 |
+| 来源 | V2 原生及正式入口 | Owner 与调度 | 四库链 | 无人值守 | 集成验证及 Windows Backend | Windows GUI | 真实设备 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| AC | 已确认资源采集与连接记录 | 已确认主备地址采集、历史及原命令回放 | 已接入。单次、批次及周期资源采集走共享调度，已接入 Ground 启停 | 已确认原任务回执、资源 Current 和 History | 已验证专用周期与九项计划 | 已验证普通批强退、旧地址回放、有效观测保留 | 未验收 |
-| FIT-AP | 已确认 AC 发现和独立光衰采集 | 已确认盘点、单采、批采及原归属期回放，覆盖早期登记的已核证零号归属期 | 已接入。光衰单采及批采走共享有界调度，已接入 Ground 计划 | 已确认整数身份、归属代次及光衰四库链 | 已验证九项计划续采 | 已验证冷启、陈旧目标拒绝及原批回读 | 未验收 |
-| 轨旁 AP | 已确认专页、光衰及父子任务 | 已确认任务启停、位置查询、异常筛选和表格导出 | 已接入。父批共享光衰 Owner，子任务走有界调度，与 Ground 光衰计划共用准入 | 已确认位置时点关联、父子 Tasks、原光衰和有效 Current | 已验证普通父批、专用计划、混合计划的受管边界 | 已验证换址移站、批次互斥、强退回读及后继采集 | 未验收 |
-| 交换机端口 | 已确认正式端口采集 Owner | 已确认端口及光模块采集、历史、Raw 与所选事实另存 | 已接入。普通端口采集共享调度，父批与 Ground 组合接管启停 | 已确认端口整数身份、原 Task/Session、Raw、Facts、Current 和 History | 已验证父批和混合计划 | 已验证二局点生命周期、组合强退及普通单批受管恢复 | 未验收 |
-| LLDP | 已确认正式邻居采集 Owner | 已确认邻居采集、端口及轨旁关联、历史和所选邻居另存 | 已接入。普通 LLDP 采集共享调度，父批与 Ground 组合接管启停 | 已确认本地端口、邻居、原任务及 Raw 回执 | 已验证父批和混合计划 | 已验证二局点生命周期、组合强退及普通单批受管恢复 | 未验收 |
-| MESH | 已确认在线 AC/MR 和正式离线分析 | 已确认在线采集、归档，任务中心按原 Task/Session 回放并显式保存离线报告与原日志 | 已接入。在线 AC/MR 单采与周期共享调度，离线任务纳入宿主关闭排空 | 已确认在线原 Task/Raw/History 和离线封存链 | 已验证在线组合续采与离线封存续作 | 已验证隔离 Windows、离线旧实现隔离、原 Raw 冷启读回和任务中心保存请求 | 未验收 |
-| MR | 已确认在线整数工作台和原生归档 | 已确认在线 Mesh-Link、切换历史、Channel Busy 和已关闭地址回放 | 已接入。在线 Mesh-Link、切换历史与 Channel Busy 通过共享调度，Ground 持有在线周期 | 已确认整数地址及车辆归属、任务、Raw、Current 和 History | 已验证单 MR 和 AC Mesh-Link＋MR 双强退，以及 MR＋Heartbeat 在中间写者激活前后强退的续采与证据冲突拒绝 | 已验证受管恢复、原地址回放及精确原轮次证据 | 未验收 |
-| Syslog | 已确认正式 TCP/UDP 监听和归档 | 已确认监听、归档、历史、回放和中断封段保存 | 已接入。Ground 统一管理已保存计划的监听、停止与排空，精确校验监听归属 | 已确认原 Run/Session、Raw、Facts 与 History，正式 WMESH 查询和导出核证原生采集或回传 | 已验证回环组合续采和中断尾批回读 | 已验证隔离受管 Backend、TCP/UDP 分帧及新旧历史去重 | 未验收 |
-| Quick Ping | 已确认正式探测 Owner | 已确认有限丢包/时延探测、任务与精确探针 Raw 查询 | 已接入。直接与有界批次探测共用调度，已接入 Ground 计划 | 已确认探针事实、会话时间、原 Raw 及地址历史 | 已验证混合组合强退续采、未派发排空和再启动 | 已验证受管续采、异常/未执行和原探针回放 | 未验收 |
-| Heartbeat | 已确认正式窗口及常驻 Owner | 已确认窗口和常驻探测、状态与历史 | 已接入。探测窗口有界批次共用调度，已接入 Ground 计划启停 | 已确认窗口 Tasks、原槽证据、Current 与 History | 已验证混合组合及 MR＋Heartbeat 在中间写者激活前后强退的续采与证据冲突拒绝 | 已验证原槽授权、异常强退、坏 Raw 拒绝及有效 Current 保留 | 未验收 |
+| AC | [无线管理](../../apps/desktop_renderer/src/views/ac-management/WirelessWorkbenchView.vue)及 Ground，含资源采集、主备和原连接记录回放 | [AC Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py)经 Catalog 共享调度单采、批次及周期 | Static 整数 AC、地址角色，Tasks 会话、Raw、盘点 Facts、有效 Current 和原地址 History | 已验专用周期与九项计划，C171 核验限流后原任务，跨 Owner SSH 预算待验 | Windows 受管 Backend／模拟 SSH 核验普通批强退、旧地址回放和有效观测保留 | BLOCKED | 待现场 |
+| FIT-AP | [无线管理](../../apps/desktop_renderer/src/views/ac-management/WirelessWorkbenchView.vue)的 AC 盘点、光衰单采及批次 | AC 资源或[光衰 Owner](../../src/netconsole/backend/v2_product_runtime_optical.py)走共享有界调度 | Static 独立 FIT-AP 整数 ID 和归属代次，原 Task/Session、光衰 Raw、Facts、Current 和归属期 History | 已验九项计划续采，跨 Owner 资源上限待验 | Windows 受管 Backend／模拟 SSH 核验旧归属回读、陈旧目标拒绝及原批冷恢复 | BLOCKED | 待现场 |
+| 轨旁 AP | [轨旁 AP 专页](../../apps/desktop_renderer/src/views/rail-transit/TracksideApBusinessView.vue)及 Ground，含父子采集、位置、异常筛选和导出 | 共享光衰 Owner，父批及子任务走 Catalog 和有界调度 | Static FIT-AP、AC、交换机和位置时点，父子 Tasks、光衰 Raw、Facts、有效 Current 和 History | 已验专用及混合计划和普通父批互斥。D175 核验限流中保留已接纳的子任务，跨 Owner 压力待验 | Windows 受管 Backend／模拟 SSH 核验强退回读、后继及原目标换址移站 | BLOCKED | 待现场 |
+| 交换机端口 | [设备采集](../../apps/desktop_renderer/src/views/devices/V2SwitchBatchPanel.vue)及 Ground，含端口、光模块、历史和另存 | [端口 Owner](../../src/netconsole/backend/v2_product_runtime_switch_ports.py)，普通、父批及周期走共享调度 | Static 设备、地址、端口，原 Task/Session、Raw、Facts、Current、History | 已验父批、混合恢复及 D176 精确停监听，跨源资源压力待验 | Windows 受管 Backend／模拟 SSH 核验独立及组合强退。D176 有隔离 HTTP、SQLite 和 UDP 回环证据 | BLOCKED | 待现场 |
+| LLDP | [邻居采集](../../apps/desktop_renderer/src/views/devices/V2SwitchLldpPanel.vue)及 Ground，含邻居回放、端口关联和另存 | [LLDP Owner](../../src/netconsole/backend/v2_product_runtime_switch_lldp.py)，普通、父批及周期走共享调度 | Static 本地端口和采集地址，原 Task/Session、Raw 回执、邻居 Facts、Current、History | 已验父批、混合恢复及 D176 精确停监听，跨源资源压力待验 | Windows 受管 Backend／模拟 SSH 核验两局点生命周期及强退。D176 与端口同组 | BLOCKED | 待现场 |
+| MESH | [原生在线 MR](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.vue)、AC Mesh-Link 和[离线分析](../../src/netconsole/backend/v2_local_mesh_log.py)，任务中心读原日志及保存报告 | [Mesh Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py)共享在线调度，离线有限处理受任务及宿主管理 | 在线 Static 地址、Task/Session、Raw、Facts、有效 Current 和 History，离线原日志、分析事实及封存报告 | 已验在线组合续采及离线封存任务恢复。离线输入无需周期采集 | Windows 受管 Backend／合成传输和日志核验 Raw 冷读、分析恢复及保存请求 | BLOCKED | 待现场 |
+| MR | [原生在线 MR](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.vue)、[Ground MR](../../apps/desktop_renderer/src/views/rail-transit/MrMeshLinkPage.vue)和 [Radio 统计](../../apps/desktop_renderer/src/views/rail-transit/NativeMrChannelBusyPanel.vue) | [MR Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py)走 IPC、Catalog 和共享调度，Radio 为单次操作 | Static 原设备／地址／车辆，Tasks、Raw、Facts 和 History。Mesh-Link 有 Current，Radio 按原任务回放 | 已验 Mesh-Link 专用及混合轮次，Radio 周期、车辆聚合、归档工作台和回传入口仍有缺口 | Windows 受管 Backend／模拟 MR 核验原轮次冷启。另有 Radio 受管 Static 换机夹具、停机升级和 Renderer 排空回归 | BLOCKED | 待现场 |
+| Syslog | [地面 Syslog](../../apps/desktop_renderer/src/views/rail-transit/SyslogPage.vue)及统一归档，含 TCP/UDP、历史和中断封段 | [Syslog Owner](../../src/netconsole/backend/v2_product_runtime_syslog.py)绑定原运行，Ground 管准入、停止和排空 | Static 监听配置及精确发送方，Tasks 原运行／会话、Raw、结构化 Facts、History，Current 为核证运行态 | 已验回环组合续采和 D176 精确停止、已接纳任务排空、关闭后准入拒绝 | Windows 受管 Backend／TCP、UDP 回环核验末批回读及冷启去重。D176 有前后基线 | BLOCKED | 待现场 |
+| Quick Ping | [地面 Quick Ping](../../apps/desktop_renderer/src/views/rail-transit/QuickPingPage.vue)及车辆历史，含原探针回放和下载 | [Quick Ping Owner](../../src/netconsole/application/rail_transit/v2_persistent_quick_ping_runner.py)共享单次、批次和周期探测调度 | Static 地址角色，Tasks、原探针 Raw、Facts 和 History，页面显示本次探测结果 | 已验混合强退及空准备结算，已验 F183 精确原身份拒绝，非本机源换址门禁仍有缺口 | A171 Schema 组合及 F181 精确终态通过，含 Windows 受管 Backend 强退和随包 fping 回环。非本机超时后换址 409 另列 | BLOCKED | 待现场 |
+| Heartbeat | [地面 Heartbeat](../../apps/desktop_renderer/src/views/rail-transit/HeartbeatPage.vue)及地面／车辆历史 | [Heartbeat Owner](../../src/netconsole/backend/v2_product_runtime_heartbeat.py)共享窗口、分片、批次及常驻调度 | Static 地址角色，Tasks、原槽 Raw、Facts、有效 Dynamic Current 和 History | 已验 MR＋Heartbeat 与交换机等组合，已验 A170 精确前任的恢复和撤销，其他混合计划范围待扩 | F181 隔离终态和 Windows Backend 回归通过。坏证、未执行槽和原 Current 保留有独立证据 | BLOCKED | 待现场 |
+
+### P0 八阶段交付状态
+
+| 阶段 | 已交付范围 | 当前缺口 |
+| --- | --- | --- |
+| 统一采集引擎 | 十源对应生命周期见上表。C171／D175 保留限流中的原任务并核验精确取消。D177 接通单 Backend 进程的采集与终端共享 SSH 预算 | 多 Owner 多连接压力、跨进程资源约束、全来源超时与停采释放 |
+| 四库一致性 | 已有整数地址角色、任务证据和有效 Current 的隔离回归，原地址 Quick Ping 可回放 | 非本机采集源超时终态后的换址门禁；各类替换、退役和跨库故障组合 |
+| 基础设备及核心业务 | 正式 Static 维护、AC/FIT-AP、轨旁 AP、端口、LLDP 和三类地面探测已有生产入口 | B191 发现后登记；设备改址到实际采集及历史的完整验证 |
+| MESH／MR | 原生在线、离线封存与历史，Radio 单采和原任务回放 | Radio 周期及完整归档、车辆聚合和现场协议验证 |
+| AC／FIT-AP 接入事件 | 原生连接记录和主链路切换保存原事件、Task/Session、Raw 和原地址。已核证的事件时点可补位置 | 更多设备与地址代际下的事件关联，真实数据覆盖率和缺证时的现场表现 |
+| 全来源无人值守 | D176、F181/F183 和 A170 扩大精确停止、排空及冷启验证范围 | F182 双强退后 Quick Ping 原任务结算；实际资源压力下的跨源恢复、锁冲突和长期稳定性 |
+| 正式产品功能 | V2 Electron 正式路由、任务、History、回放与多个报告保存入口可达 | 真实 Electron 窗口操作，以及剩余消费者和文件保存实机核证 |
+| 车辆质量 | 多源历史、事件时点证据、时间轴和同时间窗 XLSX 已有正式路径 | MR Radio 聚合、实际覆盖率、完整现场样本及长窗口性能 |
+
+### 本轮交付与待验证事项
+
+- **E191 MR 射频统计。** `45f169f7` 接通 Ground 的 Radio 单采、原任务控制、History Facts 和 Raw 下载。Electron 及 Catalog 核验原局点、启动实例、设备、地址和 Radio 1–3，Owner 经共享 Scheduler 执行。新局点初始化支持对应 Schema，既有 V2 局点采用停机升级。`6bb9c2ba` 为换机回归接入受管 Static 发布夹具。`364f118e` 验证切移页或重挂载后仍以原作用域与 Radio 请求排空。射频统计依据原任务读取。`9a671ce3` 的隔离复验为 Python 43 PASS、Node 11 PASS／1 SKIP，额外五项探针验证封存冷启 RAW_ONLY、缺失或错误原身份拒绝、换机旧 Raw 连续、两次冷启去重。证据 `E-MR-intake-9a671ce3`。周期、独立归档工作台与车辆聚合待接入。详情页目前显示的回传操作会被后端拒绝为 HTTP 400。E193 负责修正该入口，单机原任务 Raw 链已验证。[MR 历史及 Raw 回归](../../tests/test_v2_persistent_mr_mesh_link.py) [停机升级回归](../../tests/test_v2_config_snapshot_schema.py) [切页回归](../../apps/desktop_renderer/src/views/rail-transit/NativeMrChannelBusyPanel.test.ts)
+- **D176 Syslog 与交换机精确停采。** `f445abeb` 使停止原监听时只关闭后续准入。SQLite 已提交的端口或 LLDP Task 仍派发一次，随后按同一 Task/Session、Raw 回执和 History 结算。尚未准入的目标不生成记录，已停止计划冷启不再派发。正式父提交的两项已准入用例失败，正式提交的定向组合 10 PASS，完整常驻交换机和普通端口、LLDP 组合 202 PASS。Ground 扩展组 77 PASS、1 FAIL，父提交和候选都能遇到夹具先读到启动瞬态 `WAITING`，其原 Tasks 快照与零 SSH 不变。验证使用 Windows、隔离 SQLite、HTTP、UDP 回环及模拟 SSH。证据目录 `G023-d176-*`。[停止与回滚回归](../../tests/test_v2_product_runtime_resident_switch.py) [Ground 准入回归](../../tests/test_v2_ground_switch_launch.py)
+- **A171 Quick Ping 与 MR Schema。** `20b4761a` 补齐启用 MR Radio Schema 后 Quick Ping 的原生共有任务关联。正式组合 199 PASS，含 Schema、地址、Quick Ping 单批及恢复、MR 生产路径。证据 `A171/radio-schema-final-01`。[Schema 回归](../../tests/test_v2_config_snapshot_schema.py)
+- **F181 周期探针冷恢复。** `9a671ce3` 核验 Quick Ping 和 Heartbeat 原 Tasks、Session、原始证据与终态。隔离正式回归共 222 PASS，包含 1 项 Windows 受管子进程强退和 1 项随包 fping 回环校验，覆盖原证据保全、新轮次和适用的统一停采。另一次独立故障注入中，原 Quick Ping 准入身份被改变时仍未拒绝，证据 `F181-combined-evidence-9a671ce3/exact`。F183 正式 `51f52996e` 要求原 Quick Ping 准入与受保护证据同时绑定同一原 Task/Session 和启动实例，拒绝错证。正式回归共 155 PASS，含 Quick Ping 105 项、常驻计划 48 项、Windows 受管连续强退和随包 fping 回环 2 项。证据 `F181-9a671ce3-*` 和 `F183-51f52996-*`。[Quick Ping 恢复](../../tests/test_v2_product_runtime_quick_ping_recovery.py) [Heartbeat 恢复](../../tests/test_v2_product_runtime_heartbeat.py) [常驻计划回归](../../tests/test_v2_product_runtime_resident_plan.py)
+- **A170 周期探针计划恢复。** `6a901cf8` 接通正式 Catalog 的精确前任核证。对原 Quick Ping、Heartbeat 已准入任务核验原终态和证据后续采或撤销，纯探针 `START_PENDING` 要求确证原写者，适用的部分准入保留原任务边界。定向计划、Quick Ping、AC 批量、Ground 混合与冷启 124 PASS。另有实际 Windows 受管 Backend 隔离测试 4 PASS，覆盖原任务恢复、坏 Raw 拒绝、混合停采及 `START_PENDING` 冷启。证据 `A171/F183-A170-final-6a901cf8-*`。[受管周期恢复回归](../../tests/test_v2_product_periodic_probe_managed_restart.py)
+- **四库与换址。** `6b7a408a` 已接通已完成 Quick Ping 的原地址任务回放和 Raw 下载，新探测按当前已登记地址创建。ROG B 复现了独立换址缺口，已登记 CW 负责，接手待确认。非本机采集源的单次及批量 Quick Ping 在原 Task/Session 已终结为 `FAILED / QUICK_PING_NATIVE_DEADLINE`、占用已释放且 Raw 可冷启下载的情况下，正式管理地址变更仍误返 409。源、代次、角色和双摘要应随原身份复核，保留对未排空任务的 409。复现证据 `ROG-I-four-store-continuity/f445abeb9-deadline-cutover-01a2c6b0`。[原地址页面回归](../../apps/desktop_renderer/src/views/rail-transit/QuickPingPage.test.ts) [超时回归](../../tests/test_v2_product_quick_ping_batch.py)
+- **C171／D175 限流及精确取消。** `5cf9bbca` 让普通 AC 批次在限流时保留原任务，支持按原批次取消。`3330ae08` 将连接等待与精确停止接到轨旁光衰、AC/FIT-AP 与交换机父子链，原任务排队、派发、排空及证据保全按原身份结算。组合正式 `5ed0c390` 回归 204 PASS，含 5 个 Windows 受管 Backend、隔离局点和模拟 SSH 用例。此前组合候选 389 PASS、1 个辅助用例 SKIP，证据仍按该候选计。
+- **D177 出站 SSH 预算。** 正式提交 `64f9b2203` 和 `ee85913bf` 让单个 V2 Backend 进程内的原生 SSH 采集与终端共用连接槽，代码默认上限为 16。Windows 容量 1 的 `socketpair` 隔离验证覆盖现有终端连接保护、等待与取消、未确认关闭时保留槽、确认关闭后释放及后续派发。正式 `ee85913bf` 的终端、传输、中继和 MESH/MR 回归 226 PASS，AC、光衰、交换机、LLDP、配置和调度消费者回归 316 PASS，另有 1 项辅助用例 SKIP。诊断另测的 3 个用例在父提交和候选均 FAIL，未计入上述通过数。证据 `D177-combined-terminal-relay-ee85913b` 和 `D177-combined-owners-ee85913b`。实际设备、默认容量下的多 Owner 压力和跨进程限额待验。[采集资源](../../src/netconsole/core/v2_collection_resources.py) [共享调度](../../src/netconsole/core/v2_collection_scheduler.py) [原生 SSH 槽位回归](../../tests/test_v2_product_runtime_terminal.py)
+
+- **F182 Windows 双强退恢复。** 正式基线 `7d160cf84` 的隔离红例为 FAIL。连续强退后，原 Quick Ping Task/Session 仍为 `DISPATCH_CLAIMED`，没有对应 History 或 Facts。损坏的 handoff 会拦截写回并保全原证据。F 负责修复可信交接下的原任务结算，保持坏证拒绝。证据 `F182-intermediate-writer/native-red-7d160cf8`。
+- **Current MESH 关系分页。** `7d160cf84` 让基础数据关系页与 AP 运行态投影继续读取首批 200 条后的关系，关系页再按自己的条件筛选与分页。H 在该 SHA 的定向回归 19 PASS，含模拟底层返回 201 条关系并验证关系页第 201 条可见。每一页重新选择最新 Current 快照，页间发布时的漏行、重复或混合风险待实际 SQLite 复现。后页异常当前返回空，错误处理待验证。正式 GUI 与大数据量性能待验。[基础数据查询](../../src/netconsole/services/rail_transit/base_data_query_service.py) [分页回归](../../tests/test_rail_transit_base_data_query_service.py)
 
 ### 各来源调用链与证据
 
@@ -44,16 +69,19 @@
 
 | 范围 | 具体缺口及业务影响 | 公共依赖 | 责任 | 可验退出条件 |
 | --- | --- | --- | --- | --- |
-| 跨源车辆时点位置、质量、报告与时间线 | `v2_ap_connection_history` 需要事件时点的 Radio/BSSID 别名、整数 AP 有效期和站区归属；当前 AC 资源采集只保留当次 BSSID 与 collected_at/Raw，AC connection history 有 AP ID/时间但无 Radio，WMESH 有 peer radio/事件时点却无精确整数 AP 绑定，`v2_ap_connection_evidence.py` 会返回 `EVENT_TIME_ASSOCIATIONS_UNAVAILABLE`。不能用车辆运营范围或采样时刻推定实际位置。`NativeVehicleHistoryTimeline`、`NativeVehicleQualityHistory` 与 MR 归档消费者还需贯通完整车辆指标及报告 Artifact | MESH、MR、WMESH 与各探测源的核证数据及统一时间窗 | CW 负责车辆质量、报告和时间线；E/C 提供原任务、AP 身份及有效期证据 | 正式回放按可核验证据的事件时点别名关联车辆、AP 与站区，缺证返回 `UNKNOWN`；同一时间窗查询和导出，按原任务和授权 Artifact 保存，取消不发布半成品 |
-| 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A；C/D/E/F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
-| 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | B 核验四库；E/B 核验回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
-| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活前后双强退恢复及证据不全拒绝。A161（`57e90802d`）在 Windows 受管 Backend 验证不启用 Syslog 的端口或 LLDP＋Quick Ping＋Heartbeat 两组续采与统一停采，以及三组损坏 Raw 或认领证据拒绝。端口 History 再冷启逐行相同。另一次压力复现中 LLDP 续采首轮返回 `SWITCH_ROUND_UNCONFIRMED`，三源已持久化且 LLDP History 为 `OBSERVED`，自然反例未捕捉异常。证据 `A161-switch-probe-recovery/57e90802d-G-lldp-history-dedupe01/observation-state-c70dec92b1c13e1274bcc7a17ca36698.json` | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 独立核证 | 其他组合仍须验证部分准入、连续强退、缺谱系拒绝和连接释放 |
+| 基础资料与设备管理 | 组织、线路、局点、站区、车辆、设备及地址已有正式 Static 入口。各设备类别的导入、主备变更、移站、替换、退役和采集联动仍需逐类验证。B191 正在补本地 FIT-AP 发现后无整数身份的正式登记闭环 | Static、角色和归属期、原任务与地址门禁 | B 与 CW 核验身份和设备业务，C／D 按 AC、FIT-AP、交换机及端口补消费者，ROG 协调涉及公共任务的变更 | 用隔离正式入口证明合法更新在冷启后按当前整数 ID 和角色采集，拒绝冲突和中途失败原子回滚。旧设备或旧地址的 Task/Session、Raw 和 History 仍可回放。活动或未确认排空占用仍阻止变更，核证终态释放后可重试。再由现场验证真实设备和 GUI |
+| 跨源车辆时点位置、质量、报告与时间线 | `05f43a0e0` 等已核证正式 Syslog、整数 AP 与车辆有效期、原 Raw、时间线及同窗 XLSX。覆盖范围限于具备事件时点和精确证据的源记录。缺 Radio/BSSID、有界归属期或可信时点时保留 `UNKNOWN`／`AMBIGUOUS`。其他来源、生产样本覆盖率和剩余 MR 聚合待验 | MESH、MR、WMESH 与各探测源的核证数据及统一时间窗 | CW 负责车辆质量、报告和时间线；E/C 提供原任务、AP 身份及有效期证据 | 正式回放按可核验证据的事件时点别名关联车辆、AP 与站区，缺证返回 `UNKNOWN`；同一时间窗查询和导出，按原任务和授权 Artifact 保存，取消不发布半成品 |
+| 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A 管公共调度，D177 管出站 SSH；C／D／E／F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
+| 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | ROG 管公共四库事务、启动证明和恢复。B／CW 核验 Static 身份和业务连续性。E／CW 核验 History、Raw 和回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
+| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活前后双强退恢复及证据不全拒绝。A161（`57e90802d`）在 Windows 受管 Backend 验证不启用 Syslog 的端口或 LLDP＋Quick Ping＋Heartbeat 两组续采与统一停采，以及三组损坏 Raw 或认领证据拒绝。端口 History 再冷启逐行相同。另一次压力复现中 LLDP 续采首轮返回 `SWITCH_ROUND_UNCONFIRMED`，三源已持久化且 LLDP History 为 `OBSERVED`，自然反例未捕捉异常。证据 `A161-switch-probe-recovery/57e90802d-G-lldp-history-dedupe01/observation-state-c70dec92b1c13e1274bcc7a17ca36698.json` | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 独立核证 | 在正式入口验证部分准入、连续强退、缺谱系或错证拒绝，以及 SQLite 锁冲突后只结算一次原任务。按原代次完成停止、封账和释放，再冷启不重复派发或归档 |
 
 - A163（`2ce5d5929`）修复交换机公共轮次封账遇到短时 Tasks 只读事务的问题。G 在 A161 父提交 `2236bdd03` 以可控只读事务复现 LLDP 已 `OBSERVED`、封账提交返回 `SQLITE_BUSY` 的机制。修复后隔离 Windows 受管 Backend 验证 120 ms 读锁释放后原轮次成功封账。900 ms 读锁在约 501 ms 到达等待上限，保留原 Raw、Facts 和 History，停采释放 Owner，再冷启证据一致。同一正式 SHA 在无注入读锁的隔离强退续采复跑中，再冷启后 History 逐行一致。早期偶发自然反例未捕捉异常，触发条件仍未知。基线证据 `A161-switch-probe-recovery/G-lldp-round-close-investigation/2236bdd03-baseline-reader01`，G 复验证据 `A161-switch-probe-recovery/G-A163-switch-round-reader/2ce5d5929-short-reader01` 与 `A161-switch-probe-recovery/G-A163-switch-round-reader/2ce5d5929-long-reader01`，无注入复跑见 `A161-switch-probe-recovery/G-lldp-round-close-investigation/2ce5d5929-a163-natural-lldp01/history-verification.json`。[轮次封账实现](../../src/netconsole/repositories/v2_ground_switch_dispatch_origins.py) [轮次回归](../../tests/test_v2_ground_switch_cycle.py)
 
 AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有相应隔离证据。当前记录的共用生命周期、历史消费者和集成缺口按公共项推进。普通缺陷按实际影响跟踪。两次早期 AC 首轮 `UNCONFIRMED` 仍缺异常栈。CW 车辆时间线的全量类型检查已有 10 个诊断，E186 基线及候选输出逐字节一致，见 `g-review/type-baseline.log` 和 `type-candidate.log`。大规模吞吐、低配性能和长稳单列验收。真实设备与现场数据、Electron 实机和 Windows 安装环境沿用对应阶段证据。
 
 ### Windows 运行边界
+
+- **Electron 正式入口烟测 PASS。** H 以源码 `6a901cf8bedd3751947d0a2d0f0d76ba6c6e2e31`、Windows Electron 43.1.1 和隔离 TEST 配置运行 `--v2-product`，到达 `NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY` 并以 0 退出。该模式在创建原生窗口和启动 Backend 前退出，SQLite 文件数为 0。独立验证中，Node Main 契约 3 PASS，Python 首启与主机授权 33 PASS。证据 `H-ROG-v2-electron-source/run-WNAeYN/source-smoke.json` 及 `first-run-backend-contract`。正式窗口、四库创建、设备登记及冷启为 BLOCKED，待具备隔离 Windows Known Folder 的 DATA/CONTROL 授权后验证。[Electron 正式入口](../../apps/desktop_electron/src/main/persistent-catalog-entry.ts) [首启回归](../../tests/test_v2_product_first_run.py) [主机授权回归](../../tests/test_v2_product_host_approval.py)
 
 - `cd7858e1c` [受管写恢复](../../src/netconsole/backend/v2_product_abrupt_writer_recovery.py)已在 Windows 实际 Backend 进程验证。受管会话两次 Static 正式写入后强退，凭连续凭证重新开放站点写入并轮换启动身份。存活旧写者、损坏凭证、不可证实的 Static 谱系和异常 SQLite 旁车均被拦截。[受管启动回归](../../tests/test_v2_native_launch_lifecycle_child.py)
 - `0b2482f65` 修复[有限采集 SQLite 头部校验](../../src/netconsole/backend/v2_product_finite_collection_readback.py)。Windows 实际 Backend 的 AC/FIT-AP 资源采集曾因使用完整文件读取规则校验 100 字节文件头而被拒绝。修复从已固定句柄取首个有界块并复核文件大小。实验证据覆盖 Windows NTFS、Tasks/History 文件身份、整段 Raw 和固定 Product 中普通 AC 的 Raw、History、Current。[Windows 句柄回归](../../tests/test_v2_windows_capture_probe.py)
@@ -264,6 +292,6 @@ A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地�
 
 ## 当前最高优先级
 
-1. 推进基础设备正式入口、持久化与历史连续性，补齐车辆实际位置观测与事件关联，以及各类别设备、AC 和轨旁 AP 的业务闭环。
-2. 推进十源统一采集实际接管，逐源核验派发、连接、取消、超时、重试、排空，并补四库和 Raw 的一致性。
-3. 补齐各来源强退后的旧任务续排空、统一无人值守及历史消费者。真实设备、Electron 实机及长稳按对应阶段取证。沿用已有软件包、VM 和验收证据。
+1. B191 补正式 FIT-AP 无身份登记闭环。B 与 CW 验证终态 Quick Ping 放行换址、活动任务仍受保护、新地址采集与旧 Raw 回放。
+2. 在 D177 共享出站 SSH 预算基础上，按 AC、光衰、交换机、LLDP、MESH、MR 与终端验证多 Owner 压力、局部停采、超时及资源释放，定界跨进程连接约束。
+3. ROG 与 A／F 优先修复并复验 F182 双强退后 Quick Ping 原任务结算，再扩展跨源恢复，覆盖部分准入、SQLite 锁冲突、坏证拒绝及重复恢复后原任务、Raw 和 History 去重。
