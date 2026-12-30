@@ -223,12 +223,13 @@ function currentTarget() {
   } as const
 }
 function refresh() { void loadOrganizations(); void load(true) }
+const pendingSearch = computed(() => searchInput.value.trim() !== search.value)
 const exportBusy = ref(false)
 const exportMessage = ref('')
 const exportFilter = computed(() => [props.expectedSiteId, props.expectedLaunchId, group.value, kind.value, search.value].join(':'))
 watch(exportFilter, () => { exportMessage.value = '' }, { flush: 'sync' })
 async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
-  if (exportBusy.value || loading.value || !loaded.value || error.value || !rows.value.length) return
+  if (pendingSearch.value || exportBusy.value || loading.value || !loaded.value || error.value || !rows.value.length) return
   const scope = exportFilter.value
   const query: Record<string, string> = { site_id: props.expectedSiteId, requested_launch_id: props.expectedLaunchId }
   if (format === 'xlsx') query.format = format
@@ -391,9 +392,9 @@ async function saveRaw(item: ArchiveHistoryItem) {
     <main v-if="!focusedDeviceId" class="archive-main" :aria-busy="loading">
       <header class="content-card archive-heading">
         <div><h1>设备档案</h1><small>{{ siteName }} · 已登记基础资料与真实采集档案</small></div>
-        <div><el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
-          @click="exportArchive">导出筛选范围 CSV</el-button>
-        <el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
+        <div><el-button :icon="Download" :loading="exportBusy" :disabled="pendingSearch || loading || !loaded || !!error || !rows.length"
+          @click="exportArchive()">导出筛选范围 CSV</el-button>
+        <el-button :icon="Download" :loading="exportBusy" :disabled="pendingSearch || loading || !loaded || !!error || !rows.length"
           @click="exportArchive('xlsx')">导出筛选范围 XLSX</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button></div>
       </header>
@@ -407,7 +408,8 @@ async function saveRaw(item: ArchiveHistoryItem) {
           <el-button native-type="submit">搜索</el-button>
           <RouterLink :to="{ name: 'device-management' }">管理设备基础资料</RouterLink>
         </form>
-        <small>CSV 和 XLSX 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
+        <small v-if="pendingSearch" role="status">搜索条件尚未应用，请先搜索再导出。</small>
+        <small v-else>CSV 和 XLSX 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
         <p v-if="exportMessage" role="status">{{ exportMessage }}</p>
         <small>档案不推断在线状态；厂商、型号及序列号仅显示 V2 已确认资料，未登记保持缺失。</small>
       </div>
@@ -415,12 +417,14 @@ async function saveRaw(item: ArchiveHistoryItem) {
       <section class="content-card archive-table-card">
         <el-skeleton v-if="loading && !loaded" :rows="6" />
         <NcDataTable v-else v-loading="loading" compact table-id="device-archive-list-v2" route-key="/devices/archive"
-          :data="rows" :columns="archiveColumns" row-key="device_id" height="100%" empty-text="没有符合条件的在库设备档案" @row-dblclick="showDetail($event)">
+          :data="rows" :columns="archiveColumns" row-key="device_id" height="100%" :empty-text="error ? '设备档案读取失败' : '没有符合条件的设备档案'" @row-dblclick="showDetail($event)">
           <template #cell-retired="{ row }"><el-tag :type="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</el-tag></template>
           <template #cell-actions="{ row }"><el-button link type="primary" :icon="View" @click="showDetail(row)">查看</el-button></template>
         </NcDataTable>
         <div class="archive-heading">
-          <span>第 {{ page }} 页 · 本页 {{ rows.length }} 台</span>
+          <span v-if="loading">正在读取档案</span>
+          <span v-else-if="error">{{ rows.length ? '保留上次档案结果' : '档案数量未知' }}</span>
+          <span v-else>第 {{ page }} 页 · 本页 {{ rows.length }} 台</span>
           <el-select v-model="size" aria-label="档案每页设备数量">
             <el-option v-for="n in [20, 50, 100]" :key="n" :value="n" :label="n + ' 台/页'" />
           </el-select>
