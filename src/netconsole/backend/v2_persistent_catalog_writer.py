@@ -13,6 +13,10 @@ from threading import RLock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
+from netconsole.backend.v2_product_static_publication import (
+    DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD, PendingStaticPublication, catalog_successor_bytes,
+    require_no_pending_publication,
+)
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import (
@@ -204,13 +208,11 @@ class PersistentCatalogWriteOwner:
             ):
                 raise PermissionError("persistent Catalog writer root identity changed")
             with _protected_profile(self.selection.location.directory) as control:
-                from netconsole.backend.v2_product_device_replacement_recovery import require_no_pending_replacement
-
                 if (control.volume_id, control.file_id) != (
                     self.selection.location.volume_id, self.selection.location.file_id,
                 ):
                     raise PermissionError("persistent Catalog writer control identity changed")
-                require_no_pending_replacement(control.canonical_root)
+                require_no_pending_publication(control.canonical_root)
                 api = _Win32()
                 acl = _PrivateCaptureAcl()
                 receipt_path = control.canonical_root / _RECEIPT
@@ -287,10 +289,10 @@ class PersistentCatalogWriteOwner:
                     original_error = sys.exc_info()[1]
                     if runtime is not None and session.receipt != self.receipt:
                         try:
-                            if session.pending_replacement is None:
+                            if session.pending_publication is None:
                                 runtime.accept_static_successor(self.receipt, session.receipt)
                             else:
-                                runtime.accept_static_successor(self.receipt, session.receipt, replacement_publication=True)
+                                runtime.accept_static_successor(self.receipt, session.receipt, recoverable_publication=True)
                         except BaseException as exc:
                             session.stop_unaccepted_successor()
                             raise PersistentCatalogWriteBlocked(
@@ -310,10 +312,10 @@ class PersistentCatalogWriteOwner:
                             ) from exc
                         if original_error is None:
                             raise
-                    if original_error is None and session.pending_replacement is not None:
-                        from netconsole.backend.v2_product_device_replacement_recovery import retire_pending_replacement
+                    if original_error is None and session.pending_publication is not None:
+                        from netconsole.backend.v2_product_static_publication import retire_pending_publication
 
-                        retire_pending_replacement(control, session.pending_replacement)
+                        retire_pending_publication(control, session.pending_publication)
 
 @dataclass(slots=True)
 class PersistentCatalogWriteSession:
@@ -337,7 +339,7 @@ class PersistentCatalogWriteSession:
     additive_verify: Callable[[], None] | None = None
     runtime_pins: object | None = None
     launch_id: str | None = None
-    pending_replacement: tuple[bytes, str] | None = field(default=None, init=False, repr=False)
+    pending_publication: PendingStaticPublication | None = field(default=None, init=False, repr=False)
     _lock: RLock = field(default_factory=RLock, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
 
@@ -392,12 +394,12 @@ class PersistentCatalogWriteSession:
                 fit_ap_controller_history, fit_ap_mac_periods,
         ))
                 or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan) and not unattended_plan
-                or recover_replacement and not device_replacement):
+                or recover_replacement and not device_replacement or fit_ap_mac_periods and device_replacement):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
-            if self.pending_replacement is not None:
-                raise PersistentCatalogWriteBlocked("pending replacement requires writer publication to complete")
+            if self.pending_publication is not None:
+                raise PersistentCatalogWriteBlocked("pending Static publication requires writer completion")
             with ExitStack() as writing:
                 marker_handle, marker_identity = self.api.open_checked(
                     self.marker, writing, directory=False, read_control=True, raw_writer=True,
@@ -458,27 +460,29 @@ class PersistentCatalogWriteSession:
                 device_org_periods_approved = False
                 controller_history_approved = False
                 mac_periods_approved = False
-                replacement_options = {}
-                if recover_replacement:
-                    from netconsole.backend.v2_product_device_replacement_recovery import stage_pending_replacement
+                publication_options = {}
+                if recover_replacement or fit_ap_mac_periods:
+                    from netconsole.backend.v2_product_static_publication import stage_pending_publication
+
+                    operation_kind = DEVICE_REPLACEMENT if recover_replacement else FIT_AP_MAC_PERIOD
 
                     def before_commit(snapshot):
                         self._verify_dependent_namespace()
-                        self.pending_replacement = stage_pending_replacement(
-                            self, marker_raw, receipt_raw, hashlib.sha256(snapshot).hexdigest(),
+                        self.pending_publication = stage_pending_publication(
+                            self, marker_raw, receipt_raw, hashlib.sha256(snapshot).hexdigest(), operation_kind,
                         )
 
-                    replacement_options["before_commit"] = before_commit
+                    publication_options["before_commit"] = before_commit
                 try:
                     try:
                         if device_organization_periods:
-                            result = operation(self.site, allow_organization_period_schema=False, **replacement_options)
+                            result = operation(self.site, allow_organization_period_schema=False, **publication_options)
                         elif fit_ap_controller_history:
                             result = operation(self.site, allow_history_schema=False)
                         elif fit_ap_mac_periods:
-                            result = operation(self.site, allow_mac_period_schema=False)
+                            result = operation(self.site, allow_mac_period_schema=False, **publication_options)
                         else:
-                            result = operation(self.site, **replacement_options)
+                            result = operation(self.site, **publication_options)
                     except FitApControllerHistorySchemaRequired:
                         if not fit_ap_controller_history or controller_history_before:
                             raise
@@ -490,13 +494,13 @@ class PersistentCatalogWriteSession:
                             raise
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-mac-periods")
                         mac_periods_approved = True
-                        result = operation(self.site, allow_mac_period_schema=True)
+                        result = operation(self.site, allow_mac_period_schema=True, **publication_options)
                     except DeviceOrganizationPeriodSchemaRequired:
                         if not device_organization_periods or device_org_periods_before:
                             raise
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension="device-organization-periods")
                         device_org_periods_approved = True
-                        result = operation(self.site, allow_organization_period_schema=True, **replacement_options)
+                        result = operation(self.site, allow_organization_period_schema=True, **publication_options)
                     except FitApSegmentPeriodSchemaRequired:
                         if not fit_ap_segment_periods or segment_periods_before:
                             raise
@@ -527,8 +531,8 @@ class PersistentCatalogWriteSession:
                         vehicle_scope_approved = True
                         result = operation(self.site, allow_scope_schema=True)
                     committed = True
-                    if recover_replacement and self.pending_replacement is None:
-                        raise PermissionError("replacement did not record its Static publication before commit")
+                    if publication_options and self.pending_publication is None:
+                        raise PermissionError("mutation did not record its Static publication before commit")
                     if not metadata_before and self._metadata_extension_present() and not (device_metadata or organization_retirement):
                         raise PermissionError("unapproved Static device metadata extension publication")
                     if not retire_before and self._organization_retirement_present() and not organization_retirement:
@@ -729,17 +733,15 @@ class PersistentCatalogWriteSession:
             # A semantic no-op is not a new primary revision and must not
             # consume an ordinal or create a duplicate forward proof.
             return digest
-        from netconsole.backend.v2_product_device_replacement_recovery import catalog_successor_bytes
-
         receipt_raw = self._read_handle(receipt_handle)
         if _parse(receipt_raw, self.selection.location, self.site.site_id, _SCHEMA_VERSION,
                   additive=self.selection.additive) != self.receipt:
             raise PermissionError("persistent Catalog writer receipt changed during update")
         marker_raw, updated_receipt = catalog_successor_bytes(self.marker_value, receipt_raw, digest)
-        if self.pending_replacement is not None:
-            pending = json.loads(self.pending_replacement[0])
+        if self.pending_publication is not None:
+            pending = json.loads(self.pending_publication.payload)
             if (pending["next_marker"].encode(), pending["next_receipt"].encode()) != (marker_raw, updated_receipt):
-                raise PermissionError("committed replacement differs from its approved Static publication")
+                raise PermissionError("committed mutation differs from its approved Static publication")
         _write_marker_handle(marker_handle, marker_raw)
         ready_digest = hashlib.sha256(marker_raw).hexdigest()
         _write_marker_handle(receipt_handle, updated_receipt)

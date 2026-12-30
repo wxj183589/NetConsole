@@ -14,7 +14,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_bootstrap 
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
-from netconsole.backend import v2_product_device_replacement_recovery as replacement_recovery
+from netconsole.backend import v2_product_static_publication as replacement_recovery
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_local_source as local_source

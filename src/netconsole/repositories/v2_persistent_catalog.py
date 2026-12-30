@@ -13,7 +13,7 @@ import sqlite3
 from threading import Event
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
-from netconsole.repositories.v2_integer_foundation import _DATA_LAYERS, _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _DATA_LAYERS, _SCHEMA_VERSION
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -26,6 +26,28 @@ _MARKER_KEYS = {
 _DOMAINS = ("static", "dynamic", "tasks", "history")
 _SQLITE = b"SQLite format 3\x00"
 _MAX_MARKER = 4096
+
+
+class StaticPublicationUnconfirmed(PermissionError):
+    """A recoverable Static publication has no verified generation."""
+
+
+def require_published_static_extensions(site, db, expected_digest: str | None) -> None:
+    """Reader-side proof for extensions with a protected publish-after-commit window."""
+    with db:
+        db.execute("BEGIN")
+        recoverable = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name IN ('device_replacements', 'fit_ap_mac_periods') LIMIT 1"
+        ).fetchone()
+        if recoverable is None:
+            return
+        catalog = PersistentIntegerSite(site.directory.parent, site.site_id)
+        try:
+            digest = hashlib.sha256(catalog._export_complete_static_snapshot(connection=db)).hexdigest()
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
+            raise StaticPublicationUnconfirmed("approved Static publication cannot be verified") from exc
+        if digest != expected_digest:
+            raise StaticPublicationUnconfirmed("Static database is not the approved published generation")
 
 
 def _hex(value: object, width: int) -> bool:
@@ -249,8 +271,9 @@ def _open_pinned_catalog_scope(
         held.callback(closed.set)
         site = _ReadOnlySite(directory, enrollment.site_id, closed, domains)
         for domain in domains:
-            with closing(site._open(domain)):
-                pass
+            with closing(site._open(domain)) as db:
+                if domain == "static":
+                    require_published_static_extensions(site, db, enrollment.approved_snapshot_sha256)
         yield site
 
 

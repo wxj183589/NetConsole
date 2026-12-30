@@ -82,8 +82,11 @@ def _require_assignment(db, period: FitApMacPeriod) -> None:
         raise FitApMacPeriodConflict("FIT-AP MAC evidence exceeds the verified controller assignment")
 
 
-def _preflight(site, db) -> None:
-    preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
+def _preflight(site, db, before_commit=None) -> None:
+    snapshot = site._export_complete_static_snapshot(connection=db)
+    preflight_static_snapshot(snapshot, expected_site_id=site.site_id)
+    if before_commit is not None:
+        before_commit(snapshot)
 
 
 def close_fit_ap_mac_periods_for_lifecycle(
@@ -117,7 +120,7 @@ def record_fit_ap_mac_device_retirement(site, db, *, device_ids: tuple[int, ...]
 def add_fit_ap_mac_period(
     site, fit_ap_id: int, ac_id: int, *, assignment_period: int, vendor: str, mac: str,
     effective_from_ns: int | None, effective_until_ns: int | None, evidence_reference: str,
-    allow_mac_period_schema: bool = False,
+    allow_mac_period_schema: bool = False, before_commit=None,
 ) -> FitApMacPeriod:
     """Register an operator-verified interval with the exact FIT-AP controller scope."""
     key = require_fit_ap_mac("AP_CHASSIS_MAC", mac)
@@ -144,13 +147,13 @@ def add_fit_ap_mac_period(
             (fit_ap_id, ac_id, assignment_period, vendor, key, start, effective_until_ns,
              evidence_reference, recorded),
         )
-        _preflight(site, db)
+        _preflight(site, db, before_commit)
         return _read_period(db, cursor.lastrowid)
 
 
 def close_fit_ap_mac_period(
     site, period_id: int, *, fit_ap_id: int, ac_id: int, assignment_period: int,
-    effective_until_ns: int | None = None, evidence_reference: str,
+    effective_until_ns: int | None = None, evidence_reference: str, before_commit=None,
 ) -> FitApMacPeriod:
     """Close an exact open interval while preserving its registration audit."""
     require_id(period_id)
@@ -167,7 +170,7 @@ def close_fit_ap_mac_period(
         _require_assignment(db, period)
         db.execute("""UPDATE fit_ap_mac_periods SET effective_until_ns=?,close_evidence_reference=?,closed_at_ns=?
                       WHERE period_id=?""", (end, evidence_reference, closed, period_id))
-        _preflight(site, db)
+        _preflight(site, db, before_commit)
         return period
 
 
