@@ -2,10 +2,10 @@
 
 No independent parser or second fact store: the verified Syslog reader supplies
 the committed mapping, original payload, parsed H3C radio event and terminal
-segment binding. MR/AC polling observations are not transition events. The
-current integer Static contract has no authoritative radio/chassis MAC history;
-do not equate reported MACs, names, or current LLDP with historical AP identity.
+segment binding. Event-time attribution requires the corresponding typed Static
+MAC period and rail placement. MR/AC polling observations are not transitions.
 """
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import re
 
@@ -13,6 +13,7 @@ from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_history_index_scope import history_epoch_millis, history_epoch_nanos
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
+from netconsole.repositories.v2_persistent_rail_placement import read_fit_ap_segment_candidates_at_times
 from netconsole.services.local_network_services.v2_syslog_radio_event import APMGR_TRANSITIONS, SyslogRadioEvent
 
 _WMESH_EVENTS={
@@ -22,6 +23,7 @@ _WMESH_EVENTS={
 }
 _HEX64=re.compile(r"[a-f0-9]{64}")
 _MACHINE_LOCATOR=re.compile(r"machine-transfer/[a-f0-9]{16}-[1-9][0-9]{0,18}\.raw")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _wire_source(value):
@@ -55,6 +57,9 @@ def resolve_reported_switch_vehicle(assignments, *, reported_ns: int, received_n
         if start <= received_ns and (end is None or reported_ns < end):
             matches.append((assignment, start, end))
     if len(matches) != 1:
+        ordered = sorted(matches, key=lambda match: match[1])
+        if any(end is None or end > following[1] for (_, _, end), following in zip(ordered, ordered[1:])):
+            return {"status": "AMBIGUOUS"}
         return {"status": "UNKNOWN"}
     assignment, start, end = matches[0]
     opened, closed = assignment["address_period"] or (None, None)
@@ -85,6 +90,76 @@ def describe_wmesh_switch_position(item: dict) -> dict[str, str]:
     else:
         reason = "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"
     return {"status": "UNKNOWN", "reason": reason}
+
+
+def _unicast_mac(value: str | None) -> str | None:
+    mac = normalize_mac_key(value)
+    return mac if mac not in (None, "000000000000") and not int(mac[:2], 16) & 1 else None
+
+
+def resolve_verified_wmesh_switch_position(site, item: dict, *, vehicle: dict, assignment: dict | None = None) -> dict:
+    """Resolve the destination of one verified ACTIVE_LINK_SWITCH at device time."""
+    if item["event_kind"] != "ACTIVE_LINK_SWITCH":
+        return {"status": "UNKNOWN", "reason": "SWITCH_UNCONFIRMED"}
+    if item["origin"] != "NATIVE_CAPTURE":
+        return {"status": "UNKNOWN", "reason": "NATIVE_SWITCH_PROVENANCE_UNAVAILABLE"}
+    timestamp = reported_wmesh_switch_time_ns(item)
+    if not timestamp:
+        return {"status": "UNKNOWN", "reason": "DEVICE_TIME_UNAVAILABLE"}
+    if vehicle["status"] == "AMBIGUOUS":
+        return {"status": "AMBIGUOUS", "reason": "VEHICLE_ADDRESS_ASSIGNMENT_AMBIGUOUS"}
+    if vehicle["status"] != "MATCHED":
+        return {"status": "UNKNOWN", "reason": "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"}
+    if assignment is not None and (
+        vehicle["vehicle_id"], item["reporter_role_evidence"], vehicle["effective_from"], vehicle["effective_until"],
+    ) != (
+        encode_id(assignment["vehicle_id"]), assignment["role"], assignment["effective_from"], assignment["effective_until"],
+    ):
+        return {"status": "UNKNOWN", "reason": "EVENT_TIME_ASSIGNMENT_OUTSIDE_SELECTION"}
+
+    # A legacy single-MAC endpoint reports a Mesh peer. A two-MAC endpoint
+    # explicitly provides the destination peer radio in a separate field.
+    has_radio = item["peer_radio_mac"] is not None
+    mac_kind = "MESH_PEER_RADIO_MAC" if has_radio else "MESH_PEER_MAC"
+    mac = _unicast_mac(item["peer_radio_mac"] if has_radio else item["peer_mac"])
+    if mac is None:
+        return {"status": "UNKNOWN", "reason": "DESTINATION_MESH_MAC_UNAVAILABLE"}
+
+    from netconsole.repositories.v2_persistent_fit_ap_mac_periods import read_fit_ap_mac_periods_at
+
+    candidates = read_fit_ap_mac_periods_at(site, mac_kind=mac_kind, mac=mac, at_ns=timestamp)
+    if not candidates:
+        return {"status": "UNKNOWN", "reason": "FIT_AP_RADIO_PERIOD_UNAVAILABLE"}
+    if len(candidates) != 1:
+        return {"status": "AMBIGUOUS", "reason": "FIT_AP_RADIO_AMBIGUOUS"}
+    candidate, = candidates
+
+    # Static placements use half-open UTC milliseconds. Flooring a timestamp
+    # preserves membership at both boundaries of those stored intervals.
+    at = (_EPOCH + timedelta(milliseconds=timestamp // 1_000_000)).isoformat(timespec="milliseconds")
+    at = at.replace("+00:00", "Z")
+    placements = read_fit_ap_segment_candidates_at_times(site, fit_ap_id=candidate.fit_ap_id, times=(at,))[at]
+    if not placements:
+        return {"status": "UNKNOWN", "reason": "FIT_AP_SEGMENT_PERIOD_UNAVAILABLE"}
+    if len(placements) != 1:
+        return {"status": "AMBIGUOUS", "reason": "FIT_AP_SEGMENT_PERIOD_OVERLAP"}
+    segment_id, from_station, to_station = placements[0]
+    return {
+        "status": "MATCHED", "reason": "EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED",
+        "vehicle_id": vehicle["vehicle_id"], "fleet_code": vehicle["fleet_code"],
+        "ap_device_id": encode_id(candidate.fit_ap_id), "segment_id": encode_id(segment_id),
+        "from_station_id": encode_id(from_station), "to_station_id": encode_id(to_station),
+        "event_time_ns": str(timestamp), "time_basis": "DEVICE_REPORTED",
+        "device_time_with_offset": item["device_time_with_offset"], "received_ns": item["received_ns"],
+        "mac_evidence": {
+            "period_id": encode_id(candidate.period_id), "ac_id": encode_id(candidate.ac_id),
+            "assignment_period": str(candidate.assignment_period),
+            "mac_kind": mac_kind, "mac": mac, "physical_mac": candidate.mac, "radio_id": candidate.matched_radio_id,
+            "effective_from_ns": str(candidate.effective_from_ns), "effective_until_ns": (
+                None if candidate.effective_until_ns is None else str(candidate.effective_until_ns)
+            ),
+        },
+    }
 
 
 def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRadioEvent,

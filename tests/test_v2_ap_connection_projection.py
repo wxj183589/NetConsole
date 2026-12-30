@@ -52,7 +52,11 @@ def test_reported_switch_vehicle_requires_one_address_and_assignment_covering_bo
                     {"effective_from": "2026-12-30T04:00:00.001Z"},
                     {"effective_until": "2026-12-30T04:00:01.000Z"}):
         assert resolve_reported_switch_vehicle([record | changes], **interval) == {"status": "UNKNOWN"}
-    assert resolve_reported_switch_vehicle([record, record | {"vehicle_id": 8}], **interval) == {"status": "UNKNOWN"}
+    assert resolve_reported_switch_vehicle([record, record | {"vehicle_id": 8}], **interval) == {"status": "AMBIGUOUS"}
+    cutover = "2026-12-30T04:00:00.500Z"
+    first = record | {"effective_until": cutover}
+    second = record | {"vehicle_id": 8, "effective_from": cutover}
+    assert resolve_reported_switch_vehicle([first, second], **interval) == {"status": "UNKNOWN"}
     assert reported_wmesh_switch_time_ns(item | {"received_ns": str(reported - 1)}) is None
 
 
