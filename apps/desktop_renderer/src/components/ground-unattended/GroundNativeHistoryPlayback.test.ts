@@ -14,6 +14,10 @@ const binding = { siteId: '19', launchId: 'a'.repeat(32) }
 const readQuickPingRaw = vi.hoisted(() => vi.fn())
 const readSyslogRaw = vi.hoisted(() => vi.fn())
 const readApRaw = vi.hoisted(() => vi.fn())
+const closedAddressHistory = vi.hoisted(() => vi.fn())
+vi.mock('../../api/v2DeviceInventory', async original => ({
+  ...await original<typeof import('../../api/v2DeviceInventory')>(), getSwitchManagementAddressHistory: closedAddressHistory,
+}))
 vi.mock('../../api/v2CollectionHistory', async original => ({
   ...await original<typeof import('../../api/v2CollectionHistory')>(), getV2QuickPingHistoryRawEvidence: readQuickPingRaw,
 }))
@@ -109,6 +113,111 @@ it('includes verified AP connection events in the native combined timeline and k
   } finally { wrapper.unmount() }
 })
 afterEach(() => { vi.resetAllMocks(); activeSiteContext.value = null; siteContextState.value = 'loading' })
+
+it('replays separate WMESH facts and raw evidence for the current and closed address of one MR', async () => {
+  const mr = { ...device, name: '车载 MR', kind: 'mr' }
+  const oldAddress = { address_id: 13, address: '10.0.0.3', role: 'BACKUP', opened_at_ns: null, closed_at_ns: '1797814800000000000' }
+  const replacement = { address_id: '9007199254740995', address: '10.0.0.4', role: 'BACKUP' }
+  const oldEvent: ApConnectionEvent = {
+    site_id:19,source_id:4,generation_id:5,device_id:17,address_id:13,current_catalog_role:'BACKUP',historical_role:null,
+    task_id:6,task_session_id:8,raw_session_id:8,raw_stream_id:2,run_id:9,segment_id:10,sequence:11,
+    received_ns:'1797811200123456789',reported_time_text:null,device_time_with_offset:null,raw_locator:'old.raw',
+    raw_sha256:'a'.repeat(64),segment_receipt_sha256:'b'.repeat(64),raw_bytes:8,origin:'NATIVE_CAPTURE',
+    reported_event_type:'MESH_ACTIVELINK_SWITCH',event_kind:'ACTIVE_LINK_SWITCH',evidence_state:'PARSED',ap_name:null,ap_reported_state:null,
+    peer_mac:'02:00:00:00:00:01',previous_peer_mac:null,peer_radio_mac:null,previous_peer_radio_mac:null,old_active_link_missing:true,
+    ap_device_id:null,previous_ap_device_id:null,ap_identity_state:'UNKNOWN',previous_ap_identity_state:'UNKNOWN',
+    transport:'UDP',source_ip:oldAddress.address,source_port:514,reported_rssi:32,previous_reported_rssi:null,
+    interface_name:null,reason_code:null,reason_raw:null,switch_reason_code:null,source_catalog_name:null,source_catalog_name_state:'UNAVAILABLE',
+    reported_switch_position:{status:'UNKNOWN',reason:'DEVICE_TIME_UNAVAILABLE'},
+  }
+  const newEvent: ApConnectionEvent = {
+    ...oldEvent, address_id:replacement.address_id, task_id:16, task_session_id:18, raw_session_id:18,
+    received_ns:'1797818400123456789', raw_locator:'new.raw', raw_sha256:'c'.repeat(64), segment_receipt_sha256:'d'.repeat(64),
+    peer_mac:'02:00:00:00:00:02', source_ip:replacement.address,
+  }
+  const empty = {items:[],has_more:false,next_cursor:null}
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.devices.mockResolvedValue({...wire, ...empty, items:[mr]})
+  mocks.detail.mockResolvedValue({...wire,device:mr,addresses:{...empty,items:[replacement]}})
+  closedAddressHistory.mockResolvedValue({...wire,model:'netconsole-v2-integer',schema_version:1,device_id:17,items:[oldAddress],next_cursor:null})
+  mocks.index.mockResolvedValue(empty)
+  mocks.enrolledSyslog.mockResolvedValue(empty)
+  mocks.mr.mockResolvedValue(empty)
+  mocks.ap.mockImplementation(async target => ({...empty,items:[target.addressId === '13' ? oldEvent : newEvent]}))
+  readApRaw.mockImplementation(async (_target, event) => new TextEncoder().encode(event.raw_locator))
+  const wrapper = open(true)
+  try {
+    const selectValue = async (label:string, value:string) => {
+      wrapper.findAllComponents({name:'ElSelect'}).find(field => field.attributes('aria-label') === label)!.vm.$emit('update:modelValue',value)
+      await flushPromises()
+    }
+    const replayEvent = async (addressId:string, event:ApConnectionEvent, other:ApConnectionEvent) => {
+      await selectValue('管理地址', addressId)
+      await wrapper.findAll('button').find(item => item.text() === '多来源时间轴')!.trigger('click')
+      await flushPromises()
+      const target = {...binding,deviceId:'17',addressId,role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
+      expect(mocks.ap).toHaveBeenLastCalledWith(target,expect.objectContaining({signal:expect.anything()}))
+      const lane = wrapper.get('[aria-label="AP 接入事件"]')
+      expect(lane.text()).toContain(event.peer_mac)
+      expect(lane.text()).not.toContain(other.peer_mac)
+      expect(lane.text()).toContain('事件位置未确认')
+      await lane.get('[data-testid="combined-ap-raw-read"]').trigger('click')
+      await flushPromises()
+      expect(readApRaw).toHaveBeenLastCalledWith(target,event,expect.objectContaining({signal:expect.anything()}))
+      expect(lane.get('[data-testid="combined-ap-raw-preview"]').text()).toBe(event.raw_locator)
+    }
+    await flushPromises()
+    await selectValue('设备','17')
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')])
+    await replayEvent(replacement.address_id,newEvent,oldEvent)
+    await wrapper.get('[data-testid="ground-closed-addresses"]').trigger('click'); await flushPromises()
+    expect(closedAddressHistory).toHaveBeenCalledWith('19',binding.launchId,'17',null,expect.anything())
+    expect(wrapper.findAll('el-option-stub').some(option => option.attributes('label')?.includes('10.0.0.3（已关闭）'))).toBe(true)
+    await replayEvent('13', oldEvent, newEvent)
+  } finally { wrapper.unmount() }
+})
+
+it('rejects an unverified history address page and discards a pending page after an MR change', async () => {
+  const first = {...device,kind:'mr'}
+  const second = {...first,device_id:18}
+  const empty = {items:[],has_more:false,next_cursor:null}
+  const page = {...wire,model:'netconsole-v2-integer',schema_version:1,device_id:17,next_cursor:null,
+    items:[{address_id:13,address:'10.0.0.3',role:'BACKUP',opened_at_ns:null,closed_at_ns:'1797814800000000000'}]}
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.devices.mockResolvedValue({...wire,...empty,items:[first,second]})
+  mocks.detail.mockImplementation(async (_site,id) => ({...wire,device:id==='17'?first:second,addresses:empty}))
+  let releasePage!: (value:typeof page) => void
+  closedAddressHistory.mockResolvedValueOnce({...page,site_id:20})
+    .mockResolvedValueOnce({...page,items:[{...page.items[0],role:'STATUS'}]})
+    .mockImplementationOnce(() => new Promise(resolve => { releasePage=resolve }))
+  const wrapper = open(true)
+  try {
+    const selectDevice = async (value:string) => {
+      wrapper.findAllComponents({name:'ElSelect'}).find(field => field.attributes('aria-label') === '设备')!.vm.$emit('update:modelValue',value)
+      await flushPromises()
+    }
+    const loadClosed = async () => {
+      await wrapper.get('[data-testid="ground-closed-addresses"]').trigger('click'); await flushPromises()
+    }
+    const containsClosed = () => wrapper.findAll('el-option-stub').some(option => option.attributes('label')?.includes('已关闭'))
+    await flushPromises()
+    await selectDevice('17')
+    await loadClosed()
+    expect(wrapper.text()).toContain('历史管理地址未能核实')
+    expect(containsClosed()).toBe(false)
+    await loadClosed()
+    expect(wrapper.text()).toContain('历史管理地址未能核实')
+    expect(containsClosed()).toBe(false)
+    await loadClosed()
+    const pendingSignal = closedAddressHistory.mock.calls.at(-1)?.[4] as AbortSignal
+    await selectDevice('18')
+    expect(pendingSignal.aborted).toBe(true)
+    releasePage(page); await flushPromises()
+    expect(containsClosed()).toBe(false)
+    expect(mocks.ap).not.toHaveBeenCalled()
+    expect(readApRaw).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
 
 it('uses visible device, role and date selection, keyset page and selected fact without manual IDs', async () => {
   const wrapper = open(); await flushPromises()
