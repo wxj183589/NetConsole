@@ -1,16 +1,20 @@
 from dataclasses import dataclass
-from concurrent.futures import Future
-from threading import Event
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
+from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
+from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch, QuickPingBatchTarget
 from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
-from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
 from test_v2_persistent_collector_lease import enrolled as enrolled
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
@@ -72,6 +76,123 @@ def test_heartbeat_batch_continues_after_one_scheduler_admission_rejection():
     assert calls == ["HEARTBEAT:8:11", "HEARTBEAT:8:33"]
     assert result["state"] == "FAILED"
     assert all(row["reason"] == ScheduleAdmission.RESOURCE_HOLD for row in result["items"])
+
+
+@pytest.mark.parametrize("owner_kind", ["quick_ping", "heartbeat_batch", "heartbeat_single"])
+@pytest.mark.parametrize(("phase", "outcome"), [
+    ("submission", "resume"), ("worker", "resume"), ("worker", "stop"), ("submission", "hard_pressure"),
+])
+def test_periodic_finite_owner_retains_exact_target_through_connection_pressure(
+    monkeypatch, tmp_path, enrolled, owner_kind, phase, outcome,
+):
+    owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
+    first, second = QuickPingBatchTarget(11, 22), QuickPingBatchTarget(33, 23)
+    single = owner_kind == "heartbeat_single"
+    stop, armed, observed, released, disk_stop = (Event() for _ in range(5))
+    started = []
+
+    def pressure():
+        if disk_stop.is_set():
+            return Pressure(ResourceAction.STOP_CAPTURE, ("DISK_RESERVE",))
+        if armed.is_set() and not released.is_set() and (
+            observed.is_set() or phase == "submission" or current_thread().name.startswith("v2-collection-")
+        ):
+            observed.set()
+            return Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+        return Pressure(ResourceAction.NORMAL, ())
+
+    scheduler = CollectionScheduler(max_active=1, resource_probe=pressure)
+    if single:
+        owner = _HeartbeatProductOwner(None, owned, scheduler)
+
+        def start_native(selection, *, scheduled_stop):
+            assert not scheduled_stop.is_set()
+            started.append(selection)
+            owner._application = SimpleNamespace(drained=True)
+            return {"run_id": "1033", "state": "RUNNING"}
+
+        monkeypatch.setattr(owner, "_start_native", start_native)
+        armed.set()
+
+        def run():
+            return owner.start((second.device_id, second.address_id), connection_hold_stop=stop)
+    elif owner_kind == "quick_ping":
+        owner = ProductQuickPingBatch(owned, scheduler, lease_active=lambda: True)
+
+        def capture(row, _):
+            started.append((row.device_id, row.address_id))
+            owner._update(row, state="COMPLETED", persisted_state="COMPLETED", task_id=1000 + row.device_id)
+            armed.set()
+
+        monkeypatch.setattr(owner, "_capture", capture)
+
+        def run():
+            return owner.start({"targets": [
+                {"device_id": str(target.device_id), "address_id": str(target.address_id)}
+                for target in (first, second)
+            ]}, connection_hold_stop=stop)
+    else:
+        owner = ProductHeartbeatBatch(owned, scheduler, lambda: True)
+
+        def dispatch(row, target, _):
+            started.append((target.device_id, target.address_id))
+            owner._update(row, state="COMPLETED", run_id=str(1000 + target.device_id), observed=1)
+            armed.set()
+
+        monkeypatch.setattr(owner, "_dispatch", dispatch)
+
+        def run():
+            return owner.run((first, second), connection_hold_stop=stop)
+
+    completed = [] if single else [(first.device_id, first.address_id)]
+    identity = "task_id" if owner_kind == "quick_ping" else "run_id"
+    expected_identity = 1011 if owner_kind == "quick_ping" else "1011"
+    resumed_identity = 1033 if owner_kind == "quick_ping" else "1033"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(run)
+        try:
+            assert observed.wait(3)
+            _wait(lambda: scheduler.active_count == scheduler.pending_count == 0)
+            assert not future.done()
+            assert started == completed
+            if single:
+                _wait(lambda: owner._scheduled is None)
+            else:
+                _wait(lambda: owner.snapshot()["items"][1]["reason"] == "WAITING_FOR_SHARED_SLOT")
+                held = owner.snapshot()
+                assert held["items"][0][identity] == expected_identity
+                assert held["items"][1][identity] is None
+            if outcome == "stop":
+                stop.set()
+            elif outcome == "hard_pressure":
+                disk_stop.set()
+            else:
+                released.set()
+            if single and outcome != "resume":
+                with pytest.raises(HTTPException) as failure:
+                    future.result(timeout=3)
+                assert failure.value.status_code == 503
+                assert failure.value.detail == ("Heartbeat owner is stopping" if outcome == "stop" else "RESOURCE_STOP")
+            else:
+                result = future.result(timeout=3)
+                if single:
+                    assert result["run_id"] == "1033"
+                else:
+                    sequence = "batch_sequence" if owner_kind == "quick_ping" else "round"
+                    assert result[sequence] == held[sequence]
+                    assert result["items"][0][identity] == expected_identity
+                    expected_reason = {
+                        "resume": None, "stop": "STOPPED_BEFORE_ADMISSION",
+                        "hard_pressure": "RESOURCE_ADMISSION_REJECTED" if owner_kind == "quick_ping" else "RESOURCE_STOP",
+                    }
+                    second_row = result["items"][1]
+                    assert second_row["reason"] == expected_reason[outcome]
+                    assert second_row[identity] == (resumed_identity if outcome == "resume" else None)
+            assert started == completed + ([(second.device_id, second.address_id)] if outcome == "resume" else [])
+            _wait(lambda: scheduler.active_count == scheduler.pending_count == 0)
+        finally:
+            stop.set()
+            scheduler.shutdown()
 
 
 def test_all_source_shutdown_retries_original_heartbeat_tasks_after_native_exit(monkeypatch, tmp_path, enrolled):

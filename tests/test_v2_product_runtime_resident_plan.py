@@ -717,7 +717,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
 
 
 @pytest.mark.parametrize("recovery_case", [
-    "active", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
+    "active", "mixed-connection-hold", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
     "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
     "local-revoke-failure", "local-revoke-uncertain",
     "closed-stop-quick-ping", "closed-stop-heartbeat", "closed-stop-mixed", "closed-stop-wrong-owner",
@@ -727,7 +727,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     import json
     import sqlite3
     from contextlib import ExitStack, closing, contextmanager
-    from threading import Event
+    from threading import Event, current_thread
 
     from fastapi.testclient import TestClient
     from test_v2_persistent_collector_lease import _RAW_TIME
@@ -771,8 +771,11 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
     from netconsole.backend import v2_unattended_plan as plan_review
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
     from netconsole.storage import v2_host_operator_approval as grants
 
+    connection_hold = recovery_case == "mixed-connection-hold"
     channel_busy = recovery_case == "active-channel-busy-revoke"
     closed_stop = recovery_case.startswith("closed-stop-")
     wrong_owner = recovery_case == "closed-stop-wrong-owner"
@@ -868,6 +871,20 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             task_count, = db.execute("SELECT count(*) FROM tasks").fetchone()
         return task_count, frozenset(path for path in (leaf / "raw").rglob("*") if path.is_file())
 
+    armed, held, release = Event(), Event(), Event()
+    if connection_hold:
+        resource_pressure = CollectionScheduler.resource_pressure
+
+        def observe_connection_pressure(scheduler):
+            if armed.is_set() and not release.is_set() and (
+                held.is_set() or current_thread().name.startswith("v2-collection-")
+            ):
+                held.set()
+                return Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+            return resource_pressure(scheduler)
+
+        monkeypatch.setattr(CollectionScheduler, "resource_pressure", observe_connection_pressure)
+
     def consume_ticket(admission):
         receipt = admission.static_receipt
         ticket, _ = stage(control, dict(launch_record(receipt), launch_id=admission.launch_id))
@@ -901,10 +918,26 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
 
             return start_cycle(owner, *args, check_wait=signal_waiting, **kwargs)
 
+        if connection_hold:
+            before_hold = probe_evidence()
+            armed.set()
         with monkeypatch.context() as observe:
             observe.setattr(catalog.UnattendedCycleOwner, "start", observe_first_round)
             started = first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload)
         assert started.status_code == 202, started.text
+        if connection_hold:
+            try:
+                assert held.wait(3)
+                held_intent = owned.read_resident_plan_intent()
+                assert held_intent.action == "ACTIVE" and held_intent.plan == plan
+                held_status = first_client.get(base + "unattended/status", params=base_scope, headers=headers)
+                assert held_status.status_code == 200, held_status.text
+                held_cycle = held_status.json()["cycle"]
+                assert held_cycle["rounds_started"] == 1 and held_cycle["rounds_completed"] == 0
+                assert held_cycle["fault"] is None
+                assert not actual_runs and probe_evidence() == before_hold
+            finally:
+                release.set()
         # Read the HTTP status once the continuation enters its real inter-round wait.
         first_round_waiting.wait(3)
         first_status = first_client.get(base + "unattended/status", params=base_scope, headers=headers)
@@ -916,6 +949,16 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload).status_code == 409
         first_intent = owned.read_resident_plan_intent()
         assert first_intent.action == "ACTIVE" and first_intent.plan == plan
+        if connection_hold:
+            assert first_intent == held_intent
+            assert first_cycle["generation"] == held_cycle["generation"]
+            assert probe_evidence()[0] > before_hold[0]
+            expected_runs = [
+                (operation, owned.preview_target(int(target["device_id"]), int(target["address_id"])).address)
+                for operation, selections in (("quick_ping", [chosen]), ("heartbeat", heartbeat_targets))
+                for target in selections
+            ]
+            assert sorted(actual_runs) == sorted(expected_runs)
         start_count = len(actual_runs)
         assert start_count == len(heartbeat_targets) + int(selects_quick_ping)
         if closed_stop and not (wrong_owner or active_stop):

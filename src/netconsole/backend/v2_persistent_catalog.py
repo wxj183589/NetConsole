@@ -2482,6 +2482,7 @@ def open_v2_persistent_catalog(
                 try:
                     return {**binding,**batch.start(payload,peer_complete=peer_complete,
                         **({"on_device_complete":on_device_complete} if on_device_complete is not None else {}),
+                        **({"connection_hold_stop":plan_stop} if plan_stop is not None else {}),
                         **({"cancel_before_start":pending[1] if pending is not None else plan_stop} if pending is not None or plan_stop is not None else {}))}
                 except ValueError:
                     raise HTTPException(400,"select valid distinct management addresses",headers=_NO_STORE) from None
@@ -4430,7 +4431,7 @@ def open_v2_persistent_catalog(
                 try:return runtime_heartbeat_batch.run(heartbeat_targets,
                     defer_devices=qp_devices&hb_devices if peer_complete is not None else frozenset(),
                     peer_complete=peer_complete,release_peer_slot=release_peer_slot,
-                    **({"cancel_before_start":plan_stop} if plan_stop is not None else {}),
+                    **({"cancel_before_start":plan_stop,"connection_hold_stop":plan_stop} if plan_stop is not None else {}),
                     **({"peer_device_ready":peer_device_ready,"yield_peer_slot":yield_peer_slot} if peer_device_ready is not None else {}))
                 except (HTTPException,OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):return None
             if not parallel:
@@ -4976,6 +4977,8 @@ def open_v2_persistent_catalog(
                     single_heartbeat_cycle = (heartbeat is not None and not targets and not heartbeat_targets
                                               and syslog_revision is None)
                     plan_stop = Event() if heartbeat is None or single_heartbeat_cycle else None
+                    round_stop = plan_stop if plan_stop is not None else quick_ping_stopping
+
                     def round_stopping():
                         return quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set()
 
@@ -5138,19 +5141,21 @@ def open_v2_persistent_catalog(
                                 return outcomes, fault
                         heartbeat_started = False
                         heartbeat_run_id = None
-                        if heartbeat is not None and not heartbeat_collides:
+                        if heartbeat is not None and not heartbeat_collides and not round_stopping():
                             try:
-                                hb = heartbeat_owner.start(heartbeat)
+                                hb = heartbeat_owner.start(heartbeat, connection_hold_stop=round_stop)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
                                 heartbeat_run_id = hb.get("run_id")
-                                if not heartbeat_started:
-                                    fault = "HEARTBEAT_WINDOW_FAILED"
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
-                                fault = "HEARTBEAT_WINDOW_FAILED"
+                                pass
                             if not heartbeat_started:
-                                outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
+                                if round_stopping():
+                                    outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
+                                else:
+                                    fault = fault or "HEARTBEAT_WINDOW_FAILED"
+                                    outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                         if targets and heartbeat_targets:
-                            batch,result=mixed_finite_batches(Response(),site_id,requested_launch,targets,heartbeat_targets,plan_stop=plan_stop)
+                            batch,result=mixed_finite_batches(Response(),site_id,requested_launch,targets,heartbeat_targets,plan_stop=round_stop)
                             qp_state=batch.get("status") if batch else "cancelled" if round_stopping() else None
                             outcomes.append({"owner":"quick_ping","status":"COMPLETED" if qp_state=="completed" else
                                              "CANCELLED" if qp_state=="cancelled" else "PARTIAL" if qp_state=="partial" else "UNCONFIRMED"})
@@ -5166,7 +5171,7 @@ def open_v2_persistent_catalog(
                             try:
                                 # Existing batch scheduler and durable native run;
                                 # this call waits until its own jobs terminate.
-                                batch = run_quick_ping_batch(Response(), site_id, requested_launch, wire_targets,aggregate=True,plan_stop=plan_stop)
+                                batch = run_quick_ping_batch(Response(), site_id, requested_launch, wire_targets,aggregate=True,plan_stop=round_stop)
                                 state = batch["status"]
                                 outcomes.append({"owner":"quick_ping","status":(
                                     "COMPLETED" if state == "completed" else "CANCELLED" if state == "cancelled"
@@ -5178,21 +5183,25 @@ def open_v2_persistent_catalog(
                                 fault = fault or "QUICK_PING_ROUND_INCOMPLETE"
                         if heartbeat_collides and not round_stopping():
                             try:
-                                hb = heartbeat_owner.start(heartbeat)
+                                hb = heartbeat_owner.start(heartbeat, connection_hold_stop=round_stop)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
                                 heartbeat_run_id = hb.get("run_id")
-                                if not heartbeat_started:
-                                    fault = "HEARTBEAT_WINDOW_FAILED"
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
-                                fault = "HEARTBEAT_WINDOW_FAILED"
+                                pass
                             if not heartbeat_started:
-                                outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
+                                if round_stopping():
+                                    outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
+                                else:
+                                    fault = fault or "HEARTBEAT_WINDOW_FAILED"
+                                    outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                         if heartbeat_targets and not targets:
                             if round_stopping():
                                 outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
                             else:
                                 try:
-                                    result = runtime_heartbeat_batch.run(heartbeat_targets,cancel_before_start=plan_stop)
+                                    result = runtime_heartbeat_batch.run(
+                                        heartbeat_targets, cancel_before_start=round_stop, connection_hold_stop=round_stop,
+                                    )
                                     status = _heartbeat_batch_status(result)
                                     outcomes.append({"owner":"heartbeat","status":status})
                                     if status == "UNCONFIRMED" and not round_stopping():
@@ -5297,8 +5306,7 @@ def open_v2_persistent_catalog(
                     def await_round_admission():
                         fault = resident_activation_fault()
                         if fault is None and not wait_for_catalog_connection_capacity(
-                            collection_scheduler, plan_stop if plan_stop is not None else quick_ping_stopping,
-                            lambda: site.active() and not round_stopping(),
+                            collection_scheduler, round_stop, lambda: site.active() and not round_stopping(),
                         ):
                             fault = "LEASE_ENDED"
                         if fault is not None:
