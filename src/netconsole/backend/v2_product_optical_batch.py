@@ -1,25 +1,26 @@
 """One explicitly selected FIT-AP group, using the existing finite Task and SSH owners."""
-from dataclasses import dataclass, asdict
-from concurrent.futures import CancelledError, wait, FIRST_COMPLETED
+from dataclasses import asdict, dataclass, field
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from ipaddress import ip_address
 from sqlite3 import DatabaseError
-from threading import Event, RLock, Thread
-from time import monotonic
+from threading import Event, Lock, RLock, Thread
 from secrets import token_hex
 import json
 import re
 
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
-from netconsole.backend.v2_persistent_collection_admission import _RAW_LIMIT, _QUEUE_START_SECONDS, catalog_collection_job_id
+from netconsole.backend.v2_persistent_collection_admission import (
+    CatalogCollectionNotStarted, catalog_collection_job_id, run_catalog_collection,
+)
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged, OpticalBatchPreparationFailed
-from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import require_id, encode_id
 from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task, read_collection_history_task
 
 _MAX_TARGETS = 1000
+_BATCH_ERRORS = (OSError, RuntimeError, ValueError, DatabaseError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,15 @@ class OpticalGroupTarget:
     ac_id: str
     role: str
     address: str
+
+
+@dataclass(slots=True)
+class _ActiveOpticalTarget:
+    dispatch: str
+    device_id: int
+    stop: Event = field(default_factory=Event)
+    cancel_lock: Lock = field(default_factory=Lock)
+    owner: object | None = None
 
 
 def parse_targets(items):
@@ -52,7 +62,7 @@ def parse_targets(items):
 
 
 class ProductOpticalBatch:
-    """One orchestration thread; all capture executes on the shared scheduler.
+    """Bounded admission waits; all capture executes on the shared scheduler.
 
     Unsubmitted targets are not persisted as fictitious Tasks. Once prepared,
     the native owner must drain and provides exact committed Tasks/History/Raw.
@@ -67,12 +77,10 @@ class ProductOpticalBatch:
         self._group = None
         self._status = "idle"
         self._rows = []
-        self._pending = {}
         self._dispatch = {}
         self._parked = {}
         self._unmounted = {} # exact admitted Tasks with no native owner and unresolved terminal evidence
         self._preparation_admissions = {} # current group's pre-owner failures, including verified terminal records
-        self._individual_cancelled=set()
 
     @property
     def busy(self):
@@ -96,7 +104,8 @@ class ProductOpticalBatch:
                 raise PermissionError("optical group active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
-            self._stop.clear();self._individual_cancelled.clear();self._preparation_admissions.clear()
+            self._stop.clear()
+            self._preparation_admissions.clear()
             self._rows = [asdict(t) | {"state": "waiting", "reason": None, "task_id": None, "session_id": None,
                                       "fact_count": None, "raw_receipt_sha256": None, "name": None} for t in targets]
         try:
@@ -111,13 +120,15 @@ class ProductOpticalBatch:
             if group is not None and self._group != group:
                 raise PermissionError("optical group scope changed")
             self._stop.set()
-            pending, dispatches = list(self._pending.values()), list(self._dispatch.values())
-        for job, future, _ in pending:
-            self.scheduler.cancel_pending(job,future)
-        for dispatch in dispatches:
+            dispatches = tuple(self._dispatch.values())
+            for target in dispatches:
+                target.stop.set()
+        for target in dispatches:
+            if target.owner is None:
+                continue
             try:
-                self.coordinator.cancel(dispatch)
-            except (OSError, RuntimeError, ValueError, DatabaseError):
+                self._stop_target(target, target.owner)
+            except _BATCH_ERRORS:
                 pass
 
     def owns_parked_owner(self,owner):
@@ -125,27 +136,42 @@ class ProductOpticalBatch:
             return any(value is owner for value in self._parked.values())
 
     def cancel_exact_owner(self,owner,dispatch,device_id):
-        # The private group row token belongs to its originally submitted
-        # scheduler job. Never signal another target or set the group stop.
         with self._lock:
-            index=next((i for i,value in self._dispatch.items() if value==dispatch),None)
+            active = next((target for target in self._dispatch.values()
+                           if (target.dispatch, target.device_id) == (dispatch, device_id)), None)
             parked=next((i for i,value in self._parked.items() if value is owner),None)
-            if index is None and parked is None:return False
-            if index is not None:
-                self._individual_cancelled.add(index)
-                token=self._rows[index]
-            else:token=None
-        owner.request_shutdown()
-        if index is not None:
-            self.scheduler.cancel_owned(catalog_collection_job_id("FIT_AP_OPTICAL",self.runtime.enrollment.site_id,device_id),token)
-        if parked is not None and self.coordinator.recover_parked_owner(owner,self.scheduler,device_id):
+            if active is None and parked is None:
+                return False
+        if active is not None:
+            self._stop_target(active, owner)
+        else:
+            owner.request_shutdown()
+        if parked is not None and self._recover_owner(owner, device_id):
             self._mark_recovered(parked,owner)
             with self._lock:
-                if self._status=="drain_unconfirmed" and not self._parked and all(row["state"]!="drain_unconfirmed" for row in self._rows):self._status="partial"
+                if (self._status == "drain_unconfirmed" and not self._parked
+                        and all(row["state"] != "drain_unconfirmed" for row in self._rows)):
+                    self._status = "partial"
         return True
 
+    def _stop_target(self, active, owner):
+        with active.cancel_lock:
+            active.stop.set()
+            self.scheduler.cancel_owned(self._job_id(active.device_id), owner)
+            owner.request_shutdown()
+
     def owns_active_dispatch(self,dispatch):
-        with self._lock:return dispatch in self._dispatch.values()
+        with self._lock:
+            return any(target.dispatch == dispatch for target in self._dispatch.values())
+
+    def _recover_owner(self, owner, device_id):
+        key = f"{self.runtime.enrollment.site_id}:{device_id}"
+        if self.scheduler.owns_parked_device(key, owner):
+            return self.coordinator.recover_parked_owner(owner, self.scheduler, device_id)
+        try:
+            return owner.recover_dispatch(preparation_only=True) and owner.shutdown_drained
+        except _BATCH_ERRORS:
+            return False
 
     def recover(self, group=None):
         """Confirm exact retained owners only; never reissue an optical command."""
@@ -160,7 +186,7 @@ class ProductOpticalBatch:
             )
             unmounted=tuple(self._unmounted.items())
         for index, owner, device in parked:
-            if self.coordinator.recover_parked_owner(owner, self.scheduler, device):
+            if self._recover_owner(owner, device):
                 self._mark_recovered(index,owner)
         for index,preparation in unmounted:
             if self._confirm_unmounted_failure(*preparation):
@@ -246,6 +272,17 @@ class ProductOpticalBatch:
                 return
             row=self._rows[index].copy()
         evidence={}
+        state = "failed"
+        try:
+            snapshot = owner.task_snapshot()
+            if snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1:
+                terminal = snapshot["tasks"][0]
+                if (str(terminal["task_id"]), str(terminal["session_id"]), terminal["state"], terminal["outcome"]) == (
+                    str(row["task_id"]), str(row["session_id"]), "CANCELLED", "CANCELLED",
+                ):
+                    state = "cancelled"
+        except _BATCH_ERRORS:
+            pass
         try:
             proof=owner.read_collection_evidence(owner.last_task_id)
             item=proof.item
@@ -263,7 +300,7 @@ class ProductOpticalBatch:
         with self._lock:
             if self._parked.get(index) is owner:
                 self._parked.pop(index)
-                self._rows[index].update(state="failed",reason="native_exit_confirmed_after_prior_failure",**evidence)
+                self._rows[index].update(state=state,reason="native_exit_confirmed_after_prior_failure",**evidence)
 
     @staticmethod
     def _ids(row):
@@ -334,205 +371,166 @@ class ProductOpticalBatch:
                     self._status = "cancelled"
                 else:
                     self._status = "partial"
-                self._pending.clear()
                 self._dispatch.clear()
                 self._active = False
 
-    def _run_waves(self,targets,keys,store):
-        remaining=list(range(len(targets)))
-        active={}
-        halted=False
-        try:
-            while remaining or active:
-                if self._stop.is_set() or not self.lease_active():
-                    halted=True
-                # Distinct AC/target groups only. Retain admitted futures,
-                # regardless of later admission failure.
-                while not halted and remaining and len(active)<2:
-                    acs={targets[i].ac_id for i in active}
-                    pos=next((p for p,i in enumerate(remaining) if targets[i].ac_id not in acs),None)
-                    if pos is None:
-                        break
-                    index=remaining.pop(pos)
-                    queued=self._submit(index,targets[index],keys[index],store)
-                    if queued is None:
-                        # Keep independent FIT-AP targets eligible after one
-                        # target's scheduler admission is rejected.
-                        continue
-                    active[index]=queued
-                if not active:
-                    break
-                # Stop expired/unsubmitted work only. Running owners continue
-                # until native closure, preserving every durable receipt.
-                for index,(job,future,deadline) in tuple(active.items()):
-                    if self._stop.is_set() or monotonic()>=deadline:
-                        self.scheduler.cancel_pending(job,future)
-                wait([future for _,future,_ in active.values()],timeout=.05,return_when=FIRST_COMPLETED)
-                for index,(job,future,_) in tuple(active.items()):
-                    if not future.done():
-                        continue
-                    try:
-                        if not future.result():
-                            continue
-                    except CancelledError:
-                        self._change(index,state="not_submitted",reason="stopped_or_expired_before_dispatch")
-                    except CollectionPrelaunchResourceBlocked:
-                        self._change(index,state="not_submitted",reason="resource_prelaunch_blocked")
-                    except (OSError,RuntimeError,ValueError,DatabaseError):
-                        # Scheduler resource rejection before command is not
-                        # a started Task. A native dispatch exception remains
-                        # unconfirmed, never converted to a clean idle slot.
-                        with self._lock:
-                            state=self._rows[index]["state"]
-                        self._change(index,state="not_submitted" if state=="queued" else "drain_unconfirmed",
-                                     reason="resource_or_dispatch_unconfirmed")
-                    finally:
-                        del active[index]
-                        with self._lock:
-                            self._pending.pop(index,None)
-                if halted:
-                    for job,future,_ in active.values():
-                        self.scheduler.cancel_pending(job,future)
-        finally:
-            # A coordinator exception must never abandon an already admitted
-            # native task. Signal cancellation and join exact futures.
-            for index,(job,future,_) in active.items():
-                self.scheduler.cancel_pending(job,future)
-                try:
-                    future.result()
-                except (CancelledError,OSError,RuntimeError,ValueError,DatabaseError):
-                    with self._lock:
-                        if self._rows[index]["state"] in ("running","preparing"):
-                            self._rows[index].update(state="drain_unconfirmed",reason="group_exception")
-                finally:
-                    with self._lock:
-                        self._pending.pop(index,None)
+    def _run_waves(self, targets, keys, store):
+        remaining = list(range(len(targets)))
+        active = {}
+        limit = min(2, self.scheduler.max_active)
+        # Capacity waits retain the admitted Owner without holding a scheduler ticket.
+        with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="v2-optical-admission") as executor:
+            try:
+                while True:
+                    while remaining and len(active) < limit and not self._stop.is_set() and self.lease_active():
+                        controllers = {targets[index].ac_id for index in active.values()}
+                        position = next((p for p, i in enumerate(remaining) if targets[i].ac_id not in controllers), None)
+                        if position is None:
+                            break
+                        index = remaining.pop(position)
+                        future = executor.submit(self._run_target, index, targets[index], keys[index], store)
+                        active[future] = index
+                    if not active:
+                        return
+                    completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        active.pop(future)
+                        future.result()
+            except BaseException:
+                self.stop()
+                raise
 
-    def _submit(self, index, target, key, store):
+    def _job_id(self, device_id):
+        return catalog_collection_job_id("FIT_AP_OPTICAL", self.runtime.enrollment.site_id, device_id)
+
+    def _run_target(self, index, target, key, store):
         device, address = self._ids(target)
-        job = catalog_collection_job_id("FIT_AP_OPTICAL",self.runtime.enrollment.site_id,device)
-        deadline = monotonic() + _QUEUE_START_SECONDS
-        def run(stop):
-            if stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self.lease_active():
-                return False
-            return self._capture(index,target,key,store)
-        self._change(index,state="queued")
-        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, dependency_keys=(f"{self.runtime.enrollment.site_id}:{target.ac_id}",),owner_token=self._rows[index])
-        if admission != ScheduleAdmission.ACCEPTED or future is None:
-            self._change(index,state="not_submitted",reason="scheduler_unavailable")
-            return None
-        queued=(job,future,deadline)
+        active = _ActiveOpticalTarget(token_hex(16), device)
         with self._lock:
-            self._pending[index]=queued
-        if self._stop.is_set():
-            self.scheduler.cancel_pending(job,future)
-        return queued
-
-    def _capture(self,index,target,key,store):
-        dispatch = token_hex(16)
-        device,address = self._ids(target)
-        prepared = False
-        owner_token = None
+            if self._stop.is_set() or not self.lease_active():
+                return
+            origin = FiniteBatchOrigin(self._group, index + 1, len(self._rows))
+            self._dispatch[index] = active
+            self._rows[index]["state"] = "preparing"
         try:
-            if self._credential_key(store,target)[0] != key or self._stop.is_set():
+            if self._credential_key(store, target)[0] != key:
                 raise PermissionError("optical selected credential changed")
-            self._change(index,state="preparing")
-            with self._lock:
-                origin = FiniteBatchOrigin(self._group, index + 1, len(self._rows))
+            if active.stop.is_set() or not self.lease_active():
+                self._change(index, state="not_submitted", reason="stopped_before_admission")
+                return
             scope = self.coordinator.prepare_batch_target(
-                device, address, dispatch, int(target.ac_id), target.role, target.address, ordinary_origin=origin,
+                device, address, active.dispatch, int(target.ac_id), target.role, target.address, ordinary_origin=origin,
             )
-            prepared = True
-            owner_token = self.coordinator.batch_owner_token(dispatch)
-            with self._lock:
-                self._dispatch[index] = dispatch
-            if (scope.get("fit_ap_id"),scope.get("address_id"),scope.get("ac_id"),scope.get("role"),scope.get("address")) != (
-                target.device_id,target.address_id,target.ac_id,target.role,target.address
+            active.owner = self.coordinator.batch_owner_token(active.dispatch, device, address)
+            if (scope.get("fit_ap_id"), scope.get("address_id"), scope.get("ac_id"), scope.get("role"), scope.get("address")) != (
+                target.device_id, target.address_id, target.ac_id, target.role, target.address,
             ):
                 raise OpticalBatchScopeChanged("prepared optical scope changed")
-            if not self.lease_active():
-                raise PermissionError("optical batch lease ended")
-            self._validate_target(target)
-            config = store.resolve(device,address,expected_scope=key)
-            if config is None or self._stop.is_set():
-                raise PermissionError("saved optical credential unavailable or operation stopped")
-            self.coordinator.provide(dispatch,scope,config.port,config.username,config.password)
-            del config
-            self._change(index,state="running")
-            try:
-                self.coordinator.run(device,address,dispatch_id=dispatch)
-            except NativeFitApOpticalDeferred:
-                pass
-            proof = self.coordinator.read_batch_evidence(dispatch)
-            item = proof.item
-            task = item.task_id
-            if item.outcome not in ("OBSERVED","RAW_ONLY") or (item.device_id,item.address_id,item.role) != (device,address,target.role):
-                raise PermissionError("optical exact terminal evidence differs")
-            self._change(index,state=item.outcome.lower(),task_id=str(task),session_id=str(item.session_id),
-                         fact_count=item.fact_count,raw_receipt_sha256=item.raw_receipt_sha256)
-            with self._lock:individual=index in self._individual_cancelled
-            return item.outcome == "OBSERVED" or individual and item.outcome=="RAW_ONLY"
+            task = active.owner._runtime_binding.admission
+            self._change(index, state="queued", task_id=str(task.task_id), session_id=str(task.session_id))
+            site_id = self.runtime.enrollment.site_id
+            run_catalog_collection(
+                self.scheduler, operation="FIT_AP_OPTICAL", site_id=site_id, device_id=device,
+                lease_active=self.lease_active, owner_token=active.owner, exclusive=False,
+                dependency_keys=(f"{site_id}:{target.ac_id}",), connection_hold_stop=active.stop,
+                run=lambda: self._capture(index, target, key, store, active, scope),
+            )
+        except CatalogCollectionNotStarted as blocked:
+            reason = "scheduler_unavailable" if blocked.admission is not None else "stopped_or_expired_before_dispatch"
+            self._settle_target(index, active, "not_submitted", reason, rejection=blocked.admission)
         except OpticalBatchPreparationFailed as error:
-            admission=error.admission
-            preparation=(admission,error.error_code)
-            verified=self._confirm_unmounted_failure(*preparation)
+            admission = error.admission
+            preparation = (admission, error.error_code)
+            verified = self._confirm_unmounted_failure(*preparation)
             with self._lock:
-                # Retain only the immutable admission/error code, not a
-                # traceback that could retain native handles or frames.
-                self._preparation_admissions[index]=preparation
+                self._preparation_admissions[index] = preparation
                 if not verified:
-                    self._unmounted[index]=preparation
-            self._change(index,state="failed" if verified else "drain_unconfirmed",
-                reason="native_preparation_failed" if verified else "admission_terminal_unconfirmed",
-                task_id=str(admission.task_id),session_id=str(admission.session_id))
-            return False
-        except (OSError, RuntimeError, ValueError, DatabaseError) as exc:
-            state, facts = "failed", {}
-            changed_scope=isinstance(exc,OpticalBatchScopeChanged)
-            if not prepared:
-                # If an exceptional return occurred after registration, find
-                # only this exact dispatch owner and retain its actual Task.
+                    self._unmounted[index] = preparation
+            self._change(index, state="failed" if verified else "drain_unconfirmed",
+                         reason="native_preparation_failed" if verified else "admission_terminal_unconfirmed",
+                         task_id=str(admission.task_id), session_id=str(admission.session_id))
+        except _BATCH_ERRORS as exc:
+            if active.owner is None:
+                # An exceptional response can occur after exact owner registration.
                 try:
-                    owner_token=self.coordinator.batch_owner_token(dispatch,device,address)
-                    prepared=True
-                except (OSError,RuntimeError,ValueError,DatabaseError):
+                    active.owner = self.coordinator.batch_owner_token(active.dispatch, device, address)
+                except _BATCH_ERRORS:
                     pass
-            if prepared:
-                # Discard any pending credential and close the admitted task
-                # before reading its terminal state. An unstarted admission
-                # can transition ADMITTED -> CANCELLED during this stop.
-                try:
-                    drained = self.coordinator.cancel(dispatch)
-                except (OSError, RuntimeError, ValueError, DatabaseError):
-                    drained = False
-                try:
-                    snapshot = self.coordinator.batch_task_snapshot(dispatch)
-                    task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
-                except (OSError,RuntimeError,ValueError,DatabaseError):
-                    task = None
-                if task:
-                    facts = {"task_id":task["task_id"],"session_id":task["session_id"]}
-                if not drained or task is None:
-                    state = "drain_unconfirmed"
-                    # Before this actual worker returns, retain its exact
-                    # device key and Raw budget for the unconfirmed owner.
-                    # Do not release on a failed Task read or timed-out SSH.
-                    self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{device}",owner_token)
-                    with self._lock:
-                        self._parked[index]=owner_token
-                elif task["outcome"] in ("OBSERVED","RAW_ONLY"):
-                    state = "readback_unconfirmed"
-                else:
-                    with self._lock:individual=index in self._individual_cancelled
-                    if (self._stop.is_set() or individual or changed_scope) and task["state"]=="CANCELLED":state="cancelled"
-            reason=("target_scope_changed_after_admission" if prepared else "target_scope_changed_before_admission") if changed_scope else (
-                "task_stopped" if state=="cancelled" else "capture_or_verified_readback_failed")
-            self._change(index,state=state,reason=reason,**facts)
-            with self._lock:individual=index in self._individual_cancelled
-            return individual and state=="cancelled"
+            self._settle_capture_failure(index, active, exc)
         finally:
             with self._lock:
-                self._dispatch.pop(index,None)
+                self._dispatch.pop(index, None)
+
+    def _capture(self, index, target, key, store, active, scope):
+        device, address = self._ids(target)
+        dispatch = active.dispatch
+        try:
+            if active.stop.is_set() or not self.lease_active() or self._credential_key(store, target)[0] != key:
+                raise PermissionError("optical selected credential changed or operation stopped")
+            config = store.resolve(device, address, expected_scope=key)
+            if config is None or active.stop.is_set():
+                raise PermissionError("saved optical credential unavailable or operation stopped")
+            self.coordinator.provide(dispatch, scope, config.port, config.username, config.password)
+            del config
+            self._change(index, state="running")
+            try:
+                self.coordinator.run(device, address, dispatch_id=dispatch)
+            except NativeFitApOpticalDeferred:
+                pass
+            item = self.coordinator.read_batch_evidence(dispatch).item
+            if item.outcome not in ("OBSERVED", "RAW_ONLY") or (item.device_id, item.address_id, item.role) != (
+                device, address, target.role,
+            ):
+                raise PermissionError("optical exact terminal evidence differs")
+            self._change(index, state=item.outcome.lower(), task_id=str(item.task_id), session_id=str(item.session_id),
+                         fact_count=item.fact_count, raw_receipt_sha256=item.raw_receipt_sha256)
+        except _BATCH_ERRORS as exc:
+            self._settle_capture_failure(index, active, exc, in_scheduler=True)
+
+    def _settle_capture_failure(self, index, active, error, *, in_scheduler=False):
+        changed_scope = isinstance(error, OpticalBatchScopeChanged)
+        reason = "capture_or_verified_readback_failed"
+        if changed_scope:
+            reason = "target_scope_changed_after_admission" if active.owner is not None else "target_scope_changed_before_admission"
+        self._settle_target(index, active, "failed", reason, changed_scope=changed_scope, in_scheduler=in_scheduler)
+
+    def _settle_target(self, index, active, state, reason, *, rejection=None, changed_scope=False, in_scheduler=False):
+        task = None
+        parked = None
+        if active.owner is not None:
+            with active.cancel_lock:
+                try:
+                    if rejection is not None and not active.stop.is_set():
+                        active.owner.reject_before_dispatch(rejection)
+                        drained = active.owner.shutdown_drained
+                    else:
+                        drained = self.coordinator.cancel(active.dispatch)
+                except _BATCH_ERRORS:
+                    drained = False
+                try:
+                    snapshot = self.coordinator.batch_task_snapshot(active.dispatch)
+                    if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1:
+                        task = snapshot["tasks"][0]
+                except _BATCH_ERRORS:
+                    pass
+            if not drained or task is None:
+                state = "drain_unconfirmed"
+                if in_scheduler:
+                    self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{active.device_id}", active.owner)
+                parked = active.owner
+            elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):
+                state = "readback_unconfirmed"
+            elif task["state"] == "CANCELLED" and (active.stop.is_set() or changed_scope):
+                state = "cancelled"
+                if not changed_scope:
+                    reason = "task_stopped"
+        with self._lock:
+            row = self._rows[index]
+            row.update(state=state, reason=reason)
+            if task is not None:
+                row.update(task_id=str(task["task_id"]), session_id=str(task["session_id"]))
+            if parked is not None:
+                self._parked[index] = parked
 
 
 def optical_batch_private_command(message, *, coordinator, site_id, launch_id, running, output):

@@ -1,5 +1,3 @@
-from concurrent.futures import Future
-from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -31,21 +29,18 @@ def test_one_scheduler_rejection_does_not_halt_independent_batch_target(batch_ty
         target_type("13", "14", "23", "PRIMARY", "192.0.2.13"),
     )
 
-    def submit(index, target, key, store):
+    def run_target(index, *_args):
         if index == 0:
             batch._change(index, state="not_submitted", reason="scheduler_unavailable")
-            return None
-        future = Future()
+            return
         batch._change(index, state="observed")
-        future.set_result(True)
-        return f"job-{index}", future, monotonic() + 5
 
+    batch._run_target = run_target
+    args = (targets, ("scope-1", "scope-2"), None)
     if batch_type is ProductAcResourceBatch:
-        batch._run_target = lambda index, target, key, store, _origin: submit(index, target, key, store)
-        batch._run_waves(targets, ("scope-1", "scope-2"), None, None)
+        batch._run_waves(*args, None)
     else:
-        batch._submit = submit
-        batch._run_waves(targets, ("scope-1", "scope-2"), None)
+        batch._run_waves(*args)
 
     assert batch._rows[0]["state"] == "not_submitted"
     assert batch._rows[1]["state"] == "observed"

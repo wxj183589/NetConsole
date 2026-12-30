@@ -1027,11 +1027,14 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
 def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw(ordinary, monkeypatch, tmp_path, request, use_relay):
     relay = request.getfixturevalue("optical_relay") if use_relay else None
     import sqlite3
+    from threading import current_thread
     from time import sleep, monotonic
     from test_v2_config_read_runtime_origin import _upgrade_diagnostic
     from netconsole.backend import v2_persistent_catalog as product
     from netconsole.backend import v2_product_ssh_credentials as credentials
     from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
     f=ordinary
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     with f.runtime.hold_site() as (scope,_,__):
@@ -1104,6 +1107,23 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
                     return value
                 sleep(.01)
             pytest.fail("optical batch not drained")
+
+        scheduler = f.coordinator.batch.scheduler
+        hold = Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+        normal = Pressure(ResourceAction.NORMAL, ())
+
+        def waiting_row(client, index):
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                rows = client.get(path, params=scope, headers=headers).json()["items"]
+                usage = scheduler.budget_snapshot()
+                if rows[index]["state"] == "queued" and rows[index]["task_id"] and (
+                    usage["dispatched_slots"] == usage["pending_tickets"] == usage["reserved_raw_bytes"] == 0
+                ):
+                    return rows[index]
+                sleep(.01)
+            pytest.fail("optical target did not wait outside the finite scheduler")
+
         with TestClient(app) as client:
             assert client.get(path,params=scope).status_code==401
             assert client.get(path,params=scope|{"summary":"1"},headers=headers).json()=={
@@ -1115,11 +1135,48 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             assert not f.calls
             store.save(second,second_address,config)
             assert start("d"*32)=="failed"
-            assert start("e"*32)=="accepted"
-            result=wait(client)
+            prelaunch, released = Event(), Event()
+
+            def hold_at_prelaunch():
+                if released.is_set():
+                    return normal
+                if current_thread().name.startswith("v2-collection-"):
+                    prelaunch.set()
+                return hold if prelaunch.is_set() else normal
+
+            with monkeypatch.context() as patch:
+                patch.setattr(scheduler, "_resource_probe", hold_at_prelaunch)
+                assert start("e" * 32) == "accepted"
+                assert prelaunch.wait(5)
+                waiting = waiting_row(client, 0)
+                assert not f.calls
+                # The second target shares the controller and has not been prepared.
+                assert f.coordinator.batch.snapshot()["items"][1]["task_id"] is None
+                task_id = int(waiting["task_id"])
+                dispatch = next(iter(f.coordinator._prepared))
+                target = {"fit_ap_id": waiting["device_id"], "address_id": waiting["address_id"]}
+                recovery = client.post(path.removesuffix("/batch/status") + "/recover", params=scope | target,
+                                       headers=headers | {"x-netconsole-optical-request": dispatch})
+                assert recovery.status_code == 200 and recovery.json()["status"] == "unconfirmed"
+                recovery = f.private({"command": "recover-fit-ap-preparation", "operation": "fit-ap",
+                                      "request_id": "7" * 32, "site_id": scope["site_id"], "launch_id": f.launch,
+                                      "device_id": target["fit_ap_id"], "address_id": target["address_id"],
+                                      "dispatch_id": dispatch})
+                assert recovery["status"] == "unconfirmed"
+                with f.runtime.hold_site() as (native, _, __):
+                    task = read_collection_task(native, task_id)
+                    assert (task.session_id, task.state, task.outcome) == (int(waiting["session_id"]), "ADMITTED", None)
+                    assert read_collection_history_task(native, task_id) is None
+                    with closing(native._open("dynamic")) as dynamic:
+                        assert dynamic.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+                raw_files = (f.site.directory / "raw").rglob("*")
+                assert all(file.stat().st_size == 0 for file in raw_files if file.is_file())
+                released.set()
+                result = wait(client)
             assert result["status"]=="completed",result
             assert [r["state"] for r in result["items"]]==["observed","observed"]
             first = result["items"][0]
+            assert (first["task_id"], first["session_id"]) == (waiting["task_id"], waiting["session_id"])
             assert client.get(path, params=scope | {"task_id": first["task_id"], "session_id": first["session_id"]},
                               headers=headers).status_code == 404
             assert f.calls==["display transceiver diagnosis interface","closed"]*2
@@ -1129,6 +1186,52 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
                 assert evidence.payload==f.payload
                 assert evidence.item.device_id==int(row["device_id"]) and evidence.item.role==row["role"]
                 assert evidence.item.raw_receipt_sha256==row["raw_receipt_sha256"]
+            with monkeypatch.context() as patch:
+                patch.setattr(scheduler, "_resource_probe", lambda: hold)
+                assert start("a" * 32) == "accepted"
+                waiting = waiting_row(client, 0)
+                cancel_scope = {"site_id": scope["site_id"], "launch_id": f.launch, "operation": "FIT_AP_OPTICAL",
+                                "session_id": waiting["session_id"]}
+                cancel_path = f'/api/v2/integer/unattended/tasks/{waiting["task_id"]}/cancel'
+                assert client.post(cancel_path, params=cancel_scope | {"session_id": "1000"}, headers=headers).status_code == 403
+                cancelled = client.post(cancel_path, params=cancel_scope, headers=headers)
+                assert cancelled.status_code in (200, 202) and cancelled.json()["state"] == "CANCELLED", cancelled.text
+                next_target = waiting_row(client, 1)
+                drained = client.post(cancel_path, params=cancel_scope, headers=headers)
+                assert drained.status_code == 200 and drained.json()["drain"] == "DRAINED", drained.text
+                stop = client.post(path.replace("/status", "/stop"), params=scope | {"batch_id": "a" * 32}, headers=headers)
+                assert stop.status_code == 200, stop.text
+                stopped = wait(client)
+            assert stopped["status"] == "cancelled"
+            for row, retained in zip(stopped["items"], (waiting, next_target), strict=True):
+                assert (row["task_id"], row["session_id"], row["state"]) == (retained["task_id"], retained["session_id"], "cancelled")
+                with f.runtime.hold_site() as (native, _, __):
+                    history = read_collection_history_task(native, int(retained["task_id"]))
+                assert history.outcome == "CANCELLED" and history.raw_receipt_sha256 is None
+            pressure_cases = (
+                ("b" * 32, Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT", "DURABLE_BACKLOG_LIMIT"))),
+                ("8" * 32, Pressure(ResourceAction.STOP_CAPTURE, ("DISK_RESERVE",))),
+            )
+            for request_id, pressure in pressure_cases:
+                with monkeypatch.context() as patch:
+                    patch.setattr(scheduler, "_resource_probe", lambda pressure=pressure: pressure)
+                    assert start(request_id) == "accepted"
+                    rejected = wait(client)
+                assert [row["state"] for row in rejected["items"]] == ["not_submitted", "not_submitted"]
+                with f.runtime.hold_site() as (native, _, __):
+                    for row in rejected["items"]:
+                        task = read_collection_task(native, int(row["task_id"]))
+                        history = read_collection_history_task(native, task.task_id)
+                        assert (task.session_id, task.state, task.outcome) == (int(row["session_id"]), "FAILED", "FAILED")
+                        assert (history.outcome, history.raw_receipt_sha256, history.raw_locator) == ("FAILED", None, None)
+            for row in result["items"]:
+                evidence = f.coordinator.read_batch_evidence(next(
+                    dispatch for dispatch, item in f.coordinator._prepared.items()
+                    if item.owner.last_task_id == int(row["task_id"])
+                ))
+                assert evidence.payload == f.payload
+                assert evidence.item.raw_receipt_sha256 == row["raw_receipt_sha256"]
+            assert f.calls==["display transceiver diagnosis interface","closed"]*2
             # The user may stop after exact Task admission but before the
             # saved credential is supplied. Read the terminal state *after*
             # the owner closes, not the earlier ADMITTED snapshot.
@@ -1149,7 +1252,6 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             before_capture=wait(client)
             assert before_capture["status"]=="cancelled"
             assert [row["state"] for row in before_capture["items"]]==["cancelled","not_submitted"],before_capture
-            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
             with f.runtime.hold_site() as (native,_,__):
                 task=read_collection_task(native,int(before_capture["items"][0]["task_id"]))
                 assert task.state=="CANCELLED" and task.outcome=="CANCELLED"
@@ -1881,11 +1983,12 @@ def test_optical_job_center_direct_native_drain_preserves_ap_and_controller_fenc
         cold.closed.set()
 
 
-@pytest.mark.parametrize("drift",["before-ac","before-address","after-admission-ac","after-admission-address","after-registered-ac"])
+@pytest.mark.parametrize("drift",["before-ac","before-address","after-admission-ac","after-admission-address","after-registered-ac","while-held-address"])
 def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(ordinary,monkeypatch,drift):
     from time import monotonic,sleep
     from netconsole.backend import v2_product_ssh_credentials as credentials
     from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_history_task
     f=ordinary
@@ -1938,6 +2041,11 @@ def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(or
         install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
         query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
+        released = Event()
+        if drift == "while-held-address":
+            hold = Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+            normal = Pressure(ResourceAction.NORMAL, ())
+            monkeypatch.setattr(scheduler, "_resource_probe", lambda: normal if released.is_set() else hold)
         msg={"command":"start-fit-ap-batch","site_id":query["site_id"],"launch_id":f.launch,"request_id":"d"*32,"targets":[target]}
         out=StringIO()
         assert optical_batch_private_command(msg,coordinator=f.coordinator,site_id=f.site.site_id,launch_id=f.launch,running=lambda:True,output=out)
@@ -1949,9 +2057,15 @@ def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(or
                 assert response.status_code==200
                 state=response.json()
                 if state["status"] not in ("running","preflight"):break
+                if drift == "while-held-address" and not released.is_set() and state["items"][0]["state"] == "queued":
+                    retained = state["items"][0]
+                    change_scope()
+                    released.set()
                 sleep(.01)
             else:pytest.fail("scope-drift optical task did not terminate")
         row=state["items"][0]
+        if drift == "while-held-address":
+            assert (row["task_id"], row["session_id"]) == (retained["task_id"], retained["session_id"])
         assert entered==[True] and not f.calls
         assert all(row[key]==value for key,value in target.items())
         assert state["status"]=="partial" and row["raw_receipt_sha256"] is None and row["fact_count"] is None
