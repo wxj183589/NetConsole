@@ -23,7 +23,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_collector_
     ("plan","无人值守轻量包.json"),("legacy-plan","旧版无人值守轻量包.json"),
     ("vehicle-scope", "车辆运营范围.json"),
 ])
-def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6,filename):
+def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,caplog,schema6,filename):
     empty=schema6=="empty"
     has_plan=schema6 in ("plan","legacy-plan")
     site_id=1 if empty else 55
@@ -158,6 +158,25 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     first.verify_first_run_completion(operator,receipt)
     launch=native.consume_product_native_launch(selection,receipt)
     reopened=runtime.ProductRuntimeAdmission(selection,receipt,launch)
+    if empty:
+        from netconsole.backend import v2_product_runtime_config_snapshot_recovery as recovery
+        from netconsole.backend.v2_product_runtime_config_snapshot import ProductRuntimeConfigSnapshotCoordinator
+        from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+        monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
+        assert reopened.local_source_state() == "SETUP_REQUIRED"
+        with reopened.hold_site() as (site, _, __):
+            with pytest.raises(PermissionError, match="current machine-local source provenance unavailable"):
+                with reopened.hold_local_source(site):
+                    pytest.fail("an empty first-run site has no local collector source")
+            stores = {name: site.directory / f"{name}.sqlite3" for name in ("static", "dynamic", "tasks", "history")}
+        before_recovery = {name: path.read_bytes() for name, path in stores.items()}
+        budget = ResourceBudget()
+        ProductRuntimeConfigSnapshotCoordinator(
+            reopened, "CONFIG_SNAPSHOT", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
+        assert "CONFIG_SNAPSHOT recovery unavailable" not in caplog.text
+        assert {name: path.read_bytes() for name, path in stores.items()} == before_recovery
     with reopened.hold_site() as (site,_,__):
         with closing(site._open("static")) as db:
             assert db.execute("SELECT display_name FROM site_profile").fetchone()==(("Blank first line" if empty else "First imported line"),)

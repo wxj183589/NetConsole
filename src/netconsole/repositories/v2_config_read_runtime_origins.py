@@ -79,6 +79,27 @@ def admit_runtime_config_read(site, *, operation, target, launch_id, scope_sha25
     return admission
 
 
+def has_pending_config_read_tasks(site, operation):
+    """Check for configuration work before treating a missing source as first-run setup."""
+    if operation not in _ORIGIN_FACTS:
+        raise ValueError("configuration read recovery requires a supported operation")
+    tasks._require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        _verify_collection_schema(db, "tasks")
+        if _require_origin_schema(db) and db.execute(
+            """SELECT 1 FROM config_read_runtime_origins AS origin
+               LEFT JOIN collection_admissions AS a USING(task_id)
+               WHERE a.task_id IS NULL LIMIT 1""",
+        ).fetchone() is not None:
+            raise PermissionError("configuration read origin has no admission")
+        return db.execute(
+            """SELECT 1 FROM collection_admissions AS a LEFT JOIN tasks AS t USING(task_id)
+               WHERE a.operation=? AND (t.state IS NULL OR t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED'))
+               LIMIT 1""",
+            (operation,),
+        ).fetchone() is not None
+
+
 def read_unstarted_config_read_origins(
     site, *, operation, current_launch_id, source_id, generation_id, after_task_id, limit,
 ):

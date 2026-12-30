@@ -10,6 +10,7 @@ import pytest
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend import v2_product_runtime_config_snapshot as reads
+from netconsole.backend import v2_product_runtime_config_snapshot_recovery as recovery
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -56,6 +57,39 @@ def _write_closed_launch_fixture(runtime, launch_id, *, successor=None, previous
     return closed
 
 
+def test_config_recovery_without_source_preserves_prior_admission(ordinary, monkeypatch, caplog):  # noqa: F811
+    monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
+    prior = ordinary.runtime
+    site = ordinary.site
+    operation = "CONFIG_SNAPSHOT"
+    device = site.register_device("Config recovery switch", kind="switch")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    owner = _owner(prior, operation)
+    request = "b" * 32
+    owner.prepare(device, address, request)
+    admission = owner.exact_dispatch_owner(device, address, request)._drain_admission()
+    _write_closed_launch_fixture(prior, prior.launch_id)
+    profile = prior._selection.location.directory / local_source.profile_filename(site.site_id)
+    profile.unlink()
+    databases = tuple(site.directory.glob("*.sqlite3"))
+    assert {path.name for path in databases} == {"static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3"}
+    folder = site.directory / "raw" / "config_snapshot" / f"session-{admission.session_id}"
+    evidence_before = {path: path.read_bytes() for path in (*databases, *folder.iterdir())}
+
+    cold = ProductRuntimeAdmission(prior._selection, prior._receipt, "c" * 32)
+    assert cold.local_source_state() == "SETUP_REQUIRED"
+    caplog.clear()
+    monkeypatch.setattr(reads, "_open_direct", lambda *_a, **_kw: pytest.fail("cold startup dispatched SSH"))
+    _owner(cold, operation)
+
+    assert "CONFIG_SNAPSHOT recovery unavailable: PermissionError" in caplog.text
+    with cold.hold_site() as (view, _, __):
+        task = tasks.read_collection_task(view, admission.task_id)
+        assert (task.task_id, task.session_id, task.state) == (admission.task_id, admission.session_id, "ADMITTED")
+        assert tasks.read_collection_history_task(view, admission.task_id) is None
+    assert {path: path.read_bytes() for path in evidence_before} == evidence_before
+
+
 @pytest.mark.parametrize("operation", ["CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"])
 @pytest.mark.parametrize(("evidence", "expected"), [
     ("verified", "CANCELLED"),
@@ -77,6 +111,7 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(
     ordinary, monkeypatch, tmp_path, operation, evidence, expected,
 ):
     prior = ordinary.runtime
+    monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
     monkeypatch.setattr(native_bootstrap, "pin_operator_private_windows_profile", local_source._protected_profile)
     site = ordinary.site
     diagnostic = operation == "DEVICE_DIAGNOSTIC"
@@ -234,6 +269,7 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(
 def test_diagnostic_cold_cancel_preserves_previous_software_version(product_save, monkeypatch):
     prior = product_save.runtime
     site = product_save.site
+    monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
     monkeypatch.setattr(native_bootstrap, "pin_operator_private_windows_profile", local_source._protected_profile)
     device, address = product_save.diagnose(kind="switch")
     current = site.directory / "dynamic.sqlite3"
