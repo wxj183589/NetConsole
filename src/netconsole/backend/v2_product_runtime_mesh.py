@@ -743,10 +743,11 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                     resident_round=(resident_ac_round[0], selected.address) if resident_ac_round is not None else None,
                 )
             elif radio_cycle_round is not None:
-                cycle_id, round_number, _, address, period_seconds = radio_cycle_round
+                cycle_id, round_number, _, address, period_seconds, resident_plan_sha256 = radio_cycle_round
                 admitted = admit_mr_radio_cycle_round(
                     site, target=target, launch_id=self._admission.launch_id, cycle_id=cycle_id,
                     round_number=round_number, address=address, radio=radio, period_seconds=period_seconds,
+                    resident_plan_sha256=resident_plan_sha256,
                 )
             elif online_session is None:
                 admitted = admit_collection_task(
