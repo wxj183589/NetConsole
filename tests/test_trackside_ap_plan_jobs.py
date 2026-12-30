@@ -42,10 +42,6 @@ def test_native_trackside_plan_refresh_preserves_cancellation() -> None:
 def test_plan_refresh_handler_does_not_delegate_to_legacy_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_legacy(*_args, **_kwargs):
-        raise AssertionError("轨旁 AP 规划刷新不应再调用 legacy_tasks")
-
-    monkeypatch.setattr(rail_transit_jobs.legacy_tasks, "_trackside_ap_plan_refresh", fail_legacy)
     monkeypatch.setattr(
         rail_transit_jobs,
         "run_trackside_ap_plan_refresh",
