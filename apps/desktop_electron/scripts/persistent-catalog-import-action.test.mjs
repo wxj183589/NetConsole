@@ -42,6 +42,18 @@ test('Static preview preserves exact organization and FIT-AP controller history 
   }
 })
 
+test('Static preview requires verified FIT-AP MAC periods for schema 25', () => {
+  const mac = {...summary, snapshot_schema: 25, base_snapshot_schema: 4, fit_ap_mac_periods: 4}
+  const dedicated = {...mac, base_snapshot_schema: 7, unattended_plan_options: 1, unattended_plan_targets: 0, unattended_plan_dedicated_targets: 1}
+  for (const valid of [mac, dedicated]) {
+    assert.deepEqual(validateStaticImportPreview(valid, summary.site_id), valid)
+  }
+  for (const invalid of [{...mac, fit_ap_mac_periods: 0}, {...mac, fit_ap_mac_periods: undefined},
+    {...mac, fit_ap_mac_periods: 50000}, {...mac, fit_ap_ac: 0}, {...mac, snapshot_schema: 24}]) {
+    assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid approved/)
+  }
+})
+
 test('native confirmation receives exact verified preview; cancel and stale cannot write', async () => {
   const seen = []
   const owned = { importSiteId: summary.site_id, importPreview: summary, importStaticSnapshot: async (...args) => {

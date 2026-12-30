@@ -25,6 +25,9 @@ from netconsole.repositories.v2_persistent_device_organization_periods import (
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
     FitApControllerHistorySchemaRequired, fit_ap_controller_history_schema_present,
 )
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+    FitApMacPeriodSchemaRequired, fit_ap_mac_period_schema_present,
+)
 from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
 )
@@ -378,7 +381,7 @@ class PersistentCatalogWriteSession:
         device_engineering=False,
         device_replacement=False, recover_replacement=False, fit_ap_segment_periods=False, management_address_periods=False,
         fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False,
-        fit_ap_controller_history=False,
+        fit_ap_controller_history=False, fit_ap_mac_periods=False,
     ):
         """Run one DB transaction and publish its generation under one native gate."""
         if (not callable(operation) or any(type(flag) is not bool for flag in (
@@ -386,7 +389,7 @@ class PersistentCatalogWriteSession:
                 unattended_switch_plan, unattended_dedicated_plan, device_engineering, device_replacement, recover_replacement,
                 fit_ap_segment_periods,
                 management_address_periods, fit_ap_point_metadata, vehicle_operating_scope, device_organization_periods,
-                fit_ap_controller_history,
+                fit_ap_controller_history, fit_ap_mac_periods,
         ))
                 or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan) and not unattended_plan
                 or recover_replacement and not device_replacement):
@@ -428,6 +431,7 @@ class PersistentCatalogWriteSession:
                     vehicle_scope_before = vehicle_operating_scope_schema_present(db)
                     device_org_periods_before = device_organization_period_schema_present(db)
                     controller_history_before = fit_ap_controller_history_schema_present(db)
+                    mac_periods_before = fit_ap_mac_period_schema_present(db)
                 new_extensions = [
                     name for requested, present, name in (
                         (unattended_plan, plan_before[0], "unattended-plan"),
@@ -453,6 +457,7 @@ class PersistentCatalogWriteSession:
                 vehicle_scope_approved = False
                 device_org_periods_approved = False
                 controller_history_approved = False
+                mac_periods_approved = False
                 replacement_options = {}
                 if recover_replacement:
                     from netconsole.backend.v2_product_device_replacement_recovery import stage_pending_replacement
@@ -470,6 +475,8 @@ class PersistentCatalogWriteSession:
                             result = operation(self.site, allow_organization_period_schema=False, **replacement_options)
                         elif fit_ap_controller_history:
                             result = operation(self.site, allow_history_schema=False)
+                        elif fit_ap_mac_periods:
+                            result = operation(self.site, allow_mac_period_schema=False)
                         else:
                             result = operation(self.site, **replacement_options)
                     except FitApControllerHistorySchemaRequired:
@@ -478,6 +485,12 @@ class PersistentCatalogWriteSession:
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-controller-history")
                         controller_history_approved = True
                         result = operation(self.site, allow_history_schema=True)
+                    except FitApMacPeriodSchemaRequired:
+                        if not fit_ap_mac_periods or mac_periods_before:
+                            raise
+                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-mac-periods")
+                        mac_periods_approved = True
+                        result = operation(self.site, allow_mac_period_schema=True)
                     except DeviceOrganizationPeriodSchemaRequired:
                         if not device_organization_periods or device_org_periods_before:
                             raise
@@ -539,6 +552,7 @@ class PersistentCatalogWriteSession:
                         vehicle_scope_after = vehicle_operating_scope_schema_present(db)
                         device_org_periods_after = device_organization_period_schema_present(db)
                         controller_history_after = fit_ap_controller_history_schema_present(db)
+                        mac_periods_after = fit_ap_mac_period_schema_present(db)
                     if (replacement_before and not replacement_after
                             or not replacement_before and replacement_after and not device_replacement):
                         raise PermissionError("unapproved Static device replacement extension change")
@@ -559,6 +573,8 @@ class PersistentCatalogWriteSession:
                         not controller_history_after or not controller_history_approved
                     ):
                         raise PermissionError("unapproved Static FIT-AP controller history extension change")
+                    if mac_periods_before != mac_periods_after and (not mac_periods_after or not mac_periods_approved):
+                        raise PermissionError("unapproved Static FIT-AP MAC period extension change")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
@@ -567,7 +583,8 @@ class PersistentCatalogWriteSession:
                     if not committed and (device_metadata or managed_transfer or organization_retirement
                                           or unattended_plan or device_engineering or device_replacement
                                           or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata
-                                          or vehicle_operating_scope or device_organization_periods or fit_ap_controller_history):
+                                          or vehicle_operating_scope or device_organization_periods or fit_ap_controller_history
+                                          or fit_ap_mac_periods):
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:

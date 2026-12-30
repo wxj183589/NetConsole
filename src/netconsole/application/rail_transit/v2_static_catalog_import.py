@@ -74,6 +74,7 @@ class StaticCatalogImportPreview:
     vehicle_operating_segments: int | None = None
     device_organization_periods: int | None = None
     fit_ap_controller_transitions: int | None = None
+    fit_ap_mac_periods: int | None = None
     unattended_plan_dedicated_targets: int | None = None
 
 
@@ -172,6 +173,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         vehicle_operating_segments=len(records["vehicle_operating_segments"]) if "vehicle_operating_segments" in records else None,
         device_organization_periods=len(records["device_organization_periods"]) if "device_organization_periods" in records else None,
         fit_ap_controller_transitions=len(records["fit_ap_controller_transitions"]) if "fit_ap_controller_transitions" in records else None,
+        fit_ap_mac_periods=len(records["fit_ap_mac_periods"]) if "fit_ap_mac_periods" in records else None,
         unattended_plan_dedicated_targets=len(records[DEDICATED_PLAN_TABLE]) if DEDICATED_PLAN_TABLE in records else None,
     )
 

@@ -138,6 +138,8 @@ def parse_device_retirement(payload):
     if type(payload) is not dict or set(payload)!={"targets"}:raise ValueError("explicit selected retirement targets required")
     return parse_device_move({"targets":payload["targets"],"destination":None})[0]
 def retire_device_selection(site,targets):
+    from netconsole.repositories.v2_persistent_fit_ap_mac_periods import record_fit_ap_mac_device_retirement
+
     ids=[r[0] for r in targets];ph=",".join("?" for _ in ids)
     with closing(site._open("static",writable=True)) as db,db:
         db.execute("BEGIN IMMEDIATE");current=_read_devices(db,targets)
@@ -146,7 +148,7 @@ def retire_device_selection(site,targets):
         WHERE r.ac_id IN ({ph}) AND d.retired=0 AND r.fit_ap_id NOT IN ({ph}) LIMIT 1""",ids+ids).fetchone():
             raise BatchScopeChanged("current FIT-AP dependents must be explicitly selected")
         db.execute(f"UPDATE devices SET retired=1 WHERE device_id IN ({ph})",ids)
-        record_device_organization_periods(site, db, device_ids=tuple(ids))
+        record_fit_ap_mac_device_retirement(site, db, device_ids=tuple(ids))
         after=_read_devices(db,targets)
         if any(after.get(r[0])!=(*r[1:],1) for r in targets):raise BatchScopeChanged("batch retirement readback mismatch")
         return ids

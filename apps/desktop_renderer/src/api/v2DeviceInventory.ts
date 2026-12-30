@@ -244,6 +244,40 @@ export function saveFitApController(
   )
 }
 
+export interface FitApMacPeriodScope {
+  siteId: string
+  launchId: string
+  fitApId: string
+  acId: string
+  assignmentPeriod: string
+}
+
+export interface FitApMacPeriod {
+  period_id: IntegerWireId
+  vendor: string
+  mac: string
+  effective_from_ns: string
+  effective_until_ns: string | null
+  evidence_reference: string
+  close_evidence_reference: string | null
+}
+
+export function requestFitApMacPeriod(
+  scope: FitApMacPeriodScope,
+  change?: { mac: string; vendor: string; evidence_reference: string } | { period_id: string; evidence_reference: string },
+) {
+  const params = new URLSearchParams({
+    site_id: scope.siteId, requested_launch_id: scope.launchId, ac_id: scope.acId, assignment_period: scope.assignmentPeriod,
+  })
+  return apiRequest<{ site_id: IntegerWireId; launch_id: string; fit_ap_id: IntegerWireId; ac_id: IntegerWireId;
+    assignment_period: string; period: FitApMacPeriod | null }>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(scope.fitApId)}/fit-ap-mac-period?${params}`,
+    change === undefined ? { coalesce: false } : {
+      method: 'period_id' in change ? 'PUT' : 'POST', body: JSON.stringify(change), coalesce: false,
+    },
+  )
+}
+
 export function addRegisteredDevicePorts(siteId:string,launchId:string,deviceId:string,deviceName:string,deviceKind:string,expectedOrgId:string|null,portNames:string[]){
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_id:IntegerWireId;ports:{port_id:IntegerWireId;name:string}[]}>(
