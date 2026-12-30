@@ -4,7 +4,9 @@ import pytest
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import (
     describe_wmesh_switch_position, project_verified_syslog_ap_connection,
+    reported_wmesh_switch_time_ns, resolve_reported_switch_vehicle,
 )
+from netconsole.core.v2_history_index_scope import history_epoch_nanos
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
     SyslogRadioEvent,
@@ -19,6 +21,7 @@ from netconsole.services.local_network_services.v2_syslog_radio_event import (
     ({"peer_radio_mac": "0100-0000-0003"}, "PEER_RADIO_UNAVAILABLE"),
     ({"reporter_vehicle_location": {"status": "UNLOCATED"}}, "REPORTER_VEHICLE_UNCONFIRMED"),
     ({}, "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"),
+    ({"reported_switch_vehicle": {"status": "MATCHED"}}, "PEER_RADIO_PERIOD_UNAVAILABLE"),
 ])
 def test_switch_position_depends_on_event_time_evidence(changes, reason):
     item = {
@@ -29,6 +32,28 @@ def test_switch_position_depends_on_event_time_evidence(changes, reason):
         "reporter_vehicle_location": {"status": "MATCHED", "vehicle_id": 7},
     }
     assert describe_wmesh_switch_position(item | changes) == {"status": "UNKNOWN", "reason": reason}
+
+
+def test_reported_switch_vehicle_requires_one_address_and_assignment_covering_both_times():
+    item = {"event_kind": "ACTIVE_LINK_SWITCH", "device_time_with_offset": "2026-12-30T12:00:00+08:00",
+            "received_ns": str(history_epoch_nanos("2026-12-30T04:00:01Z"))}
+    reported = reported_wmesh_switch_time_ns(item)
+    received = int(item["received_ns"])
+    assert reported == history_epoch_nanos("2026-12-30T04:00:00Z")
+    record = {"vehicle_id": 7, "fleet_code": "Train-7", "effective_from": "2026-12-30T04:00:00.000Z",
+              "effective_until": None, "address_period": (reported, None)}
+    interval = dict(reported_ns=reported, received_ns=received)
+    assert resolve_reported_switch_vehicle([record], **interval) == {
+        "status": "MATCHED", "vehicle_id": 7, "fleet_code": "Train-7",
+        "effective_from": record["effective_from"], "effective_until": None,
+    }
+    for changes in ({"address_period": None}, {"address_period": (None, None)},
+                    {"address_period": (reported + 1, None)}, {"address_period": (1, received)},
+                    {"effective_from": "2026-12-30T04:00:00.001Z"},
+                    {"effective_until": "2026-12-30T04:00:01.000Z"}):
+        assert resolve_reported_switch_vehicle([record | changes], **interval) == {"status": "UNKNOWN"}
+    assert resolve_reported_switch_vehicle([record, record | {"vehicle_id": 8}], **interval) == {"status": "UNKNOWN"}
+    assert reported_wmesh_switch_time_ns(item | {"received_ns": str(reported - 1)}) is None
 
 
 def _evidence():

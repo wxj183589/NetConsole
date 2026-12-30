@@ -357,8 +357,12 @@ def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_su
     assert calls == ["receipt"]
 
 
-@pytest.mark.parametrize("additive", [False, True])
-def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
+@pytest.mark.parametrize(("additive", "clock_case"), [
+    (False, "missing"), (True, "missing"), (False, "covered"), (False, "before_assignment"),
+])
+def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
+    monkeypatch, tmp_path, enrolled, additive, clock_case,
+):
     import sqlite3
     from contextlib import closing
     from datetime import UTC, datetime, timedelta
@@ -376,9 +380,16 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         from netconsole.services.local_network_services import syslog_tcp_transport
         monkeypatch.setattr(syslog_tcp_transport,"time_ns",lambda:tied_ns)
     from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
+    reported_clock = clock_case != "missing"
     fixtures=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()
     datagrams=(fixtures[1],fixtures[3])
-    streams=(fixtures[2],b"<34>Dec 22 12:00:00 host TCP-1")
+    reported_at = datetime.now(UTC) - timedelta(seconds=3)
+    switch_raw = fixtures[2]
+    if reported_clock:
+        device_time = reported_at.isoformat(timespec="milliseconds").encode("ascii")
+        message = switch_raw.split(b"%%10", 1)[1]
+        switch_raw = b"<189>1 " + device_time + b" TEST-MR-CT - - - - %%10" + message
+    streams=(switch_raw,b"<34>Dec 22 12:00:00 host TCP-1")
     expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
     first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     monkeypatch.setattr(heartbeat_fixture, "seed_runtime_heartbeat_catalog",
@@ -544,8 +555,25 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         cutover = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=cutover_ns // 1_000_000))
         cutover = cutover.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-        def record_assignments(site):
+        previous_start = "1970-01-01T00:00:00.000Z"
+        if reported_clock:
+            shift = 1 if clock_case == "before_assignment" else -1
+            previous_start = (reported_at + timedelta(seconds=shift)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def record_assignments(site, *, allow_period_schema=False):
             with closing(site._open("static", writable=True)) as db, db:
+                if reported_clock:
+                    from netconsole.core.v2_history_index_scope import history_epoch_nanos
+                    from netconsole.repositories.v2_persistent_management_address import (
+                        MANAGEMENT_ADDRESS_PERIODS_DDL, ManagementAddressPeriodSchemaRequired,
+                        management_address_period_schema_present,
+                    )
+                    if not management_address_period_schema_present(db):
+                        if not allow_period_schema:
+                            raise ManagementAddressPeriodSchemaRequired()
+                        db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+                    db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)",
+                               (22, history_epoch_nanos(previous_start)))
                 _create_vehicle_assignment_schema(db)
                 line_id, = db.execute("SELECT line_org_id FROM site_profile WHERE site_id=?", (site.site_id,)).fetchone()
             start = site.register_organization("Operating station A", "station", line_id)
@@ -555,7 +583,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             current = site.register_vehicle("WMESH-Current")
             target = dict(device_id=11, address_id=22, role="BACKUP", expected_address="127.0.0.1")
             interval = add_vehicle_device_address_assignment(
-                site, vehicle_id=previous, **target, effective_from="1970-01-01T00:00:00.000Z",
+                site, vehicle_id=previous, **target, effective_from=previous_start,
             )
             close_vehicle_device_address_assignment(site, assignment_id=interval, expected_effective_until=None,
                                                      effective_until=cutover)
@@ -563,7 +591,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             return previous, current, {"station_ids": [str(start), str(end)], "segment_ids": [str(segment)]}
 
         with owned.metadata_writer().open(runtime=owned) as writer:
-            previous_vehicle, current_vehicle, operating_scope = writer.mutate(record_assignments)
+            previous_vehicle, current_vehicle, operating_scope = writer.mutate(
+                record_assignments, management_address_periods=reported_clock,
+            )
     assert_runtime_syslog_counts(leaf)
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
     if additive:
@@ -723,9 +753,15 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 assert item["source_catalog_name"]==local_identity.name
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
             if item["event_kind"] == "ACTIVE_LINK_SWITCH":
-                assert item["reported_switch_position"] == {"status": "UNKNOWN", "reason": "DEVICE_TIME_UNAVAILABLE"}
+                reason = {"covered": "PEER_RADIO_PERIOD_UNAVAILABLE", "missing": "DEVICE_TIME_UNAVAILABLE",
+                          "before_assignment": "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"}[clock_case]
+                assert item["reported_switch_position"] == {"status": "UNKNOWN", "reason": reason}
+                assert item["reported_switch_vehicle"] == ({
+                    "status": "MATCHED", "vehicle_id": previous_vehicle, "fleet_code": "WMESH-Previous",
+                    "effective_from": previous_start, "effective_until": cutover,
+                } if clock_case == "covered" else {"status": "UNKNOWN"})
             else:
-                assert "reported_switch_position" not in item
+                assert "reported_switch_position" not in item and "reported_switch_vehicle" not in item
             assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
             assert item["reporter_role_evidence"]=="BACKUP"
             if additive:

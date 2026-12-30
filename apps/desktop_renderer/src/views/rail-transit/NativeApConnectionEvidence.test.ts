@@ -38,15 +38,20 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
   const old={...row(sha),sequence:35,received_ns:String(BigInt(received)+1n)}
   const unlocated={...old,sequence:36,reporter_role_evidence:'BACKUP',
     reporter_vehicle_location:{status:'UNLOCATED',vehicle_id:null,fleet_code:null}}
+  const matched={...old,sequence:37,reporter_role_evidence:'BACKUP',device_time_with_offset:'2026-12-24T08:00:00+08:00',
+    reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'},
+    reported_switch_vehicle:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71',
+      effective_from:'2026-12-24T00:00:00.000Z',effective_until:null},
+    reported_switch_position:{status:'UNKNOWN',reason:'PEER_RADIO_PERIOD_UNAVAILABLE'}}
   m.api.mockResolvedValue({...header,items:[{...row(sha),reporter_role_evidence:'PRIMARY',
     reported_switch_position:{status:'UNKNOWN',reason:'DEVICE_TIME_UNAVAILABLE'},
-    reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},old,unlocated],
-    scanned_count:3,has_more:false,next_cursor:null})
+    reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},old,unlocated,matched],
+    scanned_count:4,has_more:false,next_cursor:null})
   const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
   try{
     await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
     const rows=wrapper.findAll('[data-testid="ap-connection-row"]')
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(4)
     expect(rows[0]!.text()).toContain('当前目录备用地址')
     expect(rows[0]!.text()).toContain('采集时报告地址：主用')
     expect(rows[0]!.text()).toContain('接收时车辆归属：Train-71')
@@ -55,6 +60,8 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
     expect(rows[1]!.text()).toContain('采集时地址角色未核证')
     expect(rows[1]!.text()).not.toContain('接收时车辆归属')
     expect(rows[2]!.text()).toContain('接收时车辆归属：未确认')
+    expect(rows[3]!.text()).toContain('报告时间对应车辆：Train-71')
+    expect(rows[3]!.text()).toContain('事件位置未确认 · 缺少切入端 Radio 的有效期证据')
   }finally{wrapper.unmount()}
 })
 
@@ -67,6 +74,8 @@ it.each([
   {reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},
   {reporter_role_evidence:'PRIMARY',reporter_vehicle_location:{status:'MATCHED',vehicle_id:'0',fleet_code:'Train-71'}},
   {reporter_role_evidence:'PRIMARY',reporter_vehicle_location:{status:'UNLOCATED',vehicle_id:null,fleet_code:'Train-71'}},
+  {reported_switch_vehicle:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71',
+    effective_from:'2026-12-24T00:00:00.000Z',effective_until:null}},
   {reported_switch_position:{status:'MATCHED',reason:'DEVICE_TIME_UNAVAILABLE'}},
   {reported_switch_position:{status:'UNKNOWN',reason:'SWITCH_UNCONFIRMED'}},
   {reported_switch_position:{status:'UNKNOWN',reason:'NOT_SUPPORTED'}},

@@ -212,6 +212,7 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
           接收时间：{{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
           <span> · 设备自报时间：{{row.device_time_with_offset ?? '未确认'}}</span>
           <span v-if="row.reporter_vehicle_location"> · 接收时车辆归属：{{row.reporter_vehicle_location.fleet_code ?? '未确认'}}</span>
+          <span v-if="row.reported_switch_vehicle?.status==='MATCHED'"> · 报告时间对应车辆：{{row.reported_switch_vehicle.fleet_code}}</span>
           <span v-if="row.reported_switch_position" :title="switchPositionReasons[row.reported_switch_position.reason]"> · 事件位置未确认</span>
           <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
           <el-button link :disabled="apLoading || !!rawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
