@@ -242,10 +242,26 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
             deleted = client.request("DELETE", plan_path, params=restarted_scope, headers=headers, json=delete)
             assert deleted.status_code == 200 and deleted.json()["management"]["state"] == "ABSENT", deleted.text
             assert deleted.json()["schema_ready"] and deleted.json()["plan"] is None
+            old_scope = restarted_scope | {"plan_generation": "1", "limit": "1"}
+            executions_response = client.get(plan_path + "/executions", params=old_scope, headers=headers)
+            assert executions_response.status_code == 200
+            assert executions_response.headers["Cache-Control"] == "no-store"
+            current_execution, = executions_response.json()["items"]
+            assert current_execution["run_id"] == str(current["run_id"])
+            assert current_execution["origin_launch_id"] == restarted.launch_id and current_execution["tasks"] == []
+            old_scope |= {"cursor": executions_response.json()["next_cursor"]}
+            executions_response = client.get(plan_path + "/executions", params=old_scope, headers=headers)
+            assert executions_response.status_code == 200 and executions_response.json()["next_cursor"] is None
+            original_execution, = executions_response.json()["items"]
+            assert original_execution["run_id"] == str(prior_run["run_id"])
+            assert original_execution["origin_launch_id"] == owned.launch_id
+            assert original_execution["state"] == "COMPLETED"
+            assert [item["task_id"] for item in original_execution["tasks"]] == [str(task_id) for task_id, _ in original_tasks]
             for task_id, locator in original_tasks:
                 task, raw_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(restarted, task_id)
                 assert (task.outcome, task.raw_locator) == ("OBSERVED", locator)
                 assert raw_bytes == (leaf / "raw" / locator).read_bytes()
+                assert original_execution["tasks"][0]["history"]["raw_receipt_sha256"] == task.raw_receipt_sha256
             recreated = client.put(plan_path, params=restarted_scope, headers=headers, json={
                 "plan": start_plan, "expected_revision": None, "syslog_revision": revision,
             })
