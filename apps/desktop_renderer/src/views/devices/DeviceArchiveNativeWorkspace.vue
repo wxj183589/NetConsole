@@ -10,6 +10,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Download, Refresh, Search, View, Edit } from '@element-plus/icons-vue'
 import { downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
+import { ApiRequestError } from '../../api/client'
 import { getArchiveMetadata, putArchiveMetadata, type DeviceArchiveMetadata } from '../../api/v2DeviceArchiveMetadata'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
@@ -126,8 +127,12 @@ async function saveMetadata() {
     }
     archiveMetadata.value=current
     metadataEditor.value=false
-  } catch {
+  } catch (cause) {
     if(revision===archiveMetadataRevision&&key===archiveMetadataKey.value) {
+      if (cause instanceof ApiRequestError && cause.status === 409 && cause.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+        archiveMetadataError.value = '基础资料超过快照容量上限，档案变更未保存。'
+        return
+      }
       archiveMetadataError.value='设备资料保存未能确认；请重新读取，不要覆盖其他变更。'
       metadataEditor.value=false
       archiveMetadata.value=undefined

@@ -106,6 +106,8 @@ def write_device_metadata(site,device_id,*,vendor,model,serial,expected_updated_
             expected=DeviceArchiveMetadata(*values,"USER_CONFIRMED",stamp)
             if _record(db,device_id)!=expected:
                 raise RuntimeError("device archive metadata failed transactional readback")
+            if isinstance(site, foundation.PersistentIntegerSite):
+                site._export_complete_static_snapshot(connection=db)
             db.commit()
             return expected
         except BaseException:

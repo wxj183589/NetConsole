@@ -2,6 +2,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ApiRequestError } from '../../api/client'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import DeviceArchiveListView from './DeviceArchiveListView.vue'
 import DeviceDetailView from './DeviceDetailView.vue'
@@ -21,7 +22,9 @@ vi.mock('../../api/deviceManagement', () => ({
   getDeviceEditProfile: vi.fn(), getDeviceOverview: vi.fn(), getDeviceMaintenanceOptions: vi.fn(), previewDeviceMaintenance: vi.fn(),
   executeDeviceMaintenance: vi.fn(), retryDeviceMaintenance: vi.fn(), patchDeviceMaintenance: vi.fn(),
 }))
-vi.mock('../../api/client', () => ({ apiRequest: m.taskRequest }))
+vi.mock('../../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/client')>(), apiRequest: m.taskRequest,
+}))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
@@ -903,6 +906,40 @@ it('shows only confirmed archive fields, updates exact current revision and inde
   expect(region.text()).toContain('S-data')
   expect(region.find('form').exists()).toBe(false)
   assertNoLegacy()
+  wrapper.unmount()
+})
+
+it('keeps the archive draft and its committed revision when Static refuses the save at capacity', async () => {
+  m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1, profile: 'persistent-readonly',
+    status: 'ready', device_archive_metadata_edit_enabled: true })
+  const old = { vendor: 'H3C', model: 'Original', serial: null, source: 'USER_CONFIRMED', updated_at_ns: '1797990123456789012' }
+  const fresh = { ...old, model: 'Confirmed', updated_at_ns: '1797990123456789013' }
+  m.archiveRead.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh)
+  m.archiveWrite.mockRejectedValueOnce(new ApiRequestError('snapshot at capacity', 409, 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED'))
+    .mockResolvedValueOnce(fresh)
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click')
+  await flushPromises()
+  const region = wrapper.get('[aria-label="设备档案基础资料"]')
+  await button(wrapper, '维护基础档案').trigger('click')
+  const form = region.get('form')
+  const model = form.get<HTMLInputElement>('input[aria-label="档案型号"]')
+  await model.setValue('Longer draft')
+  await form.trigger('submit')
+  await flushPromises()
+  expect(region.text()).toContain('基础资料超过快照容量上限，档案变更未保存。')
+  expect(region.text()).toContain('Original')
+  expect(model.element.value).toBe('Longer draft')
+  expect(m.archiveRead).toHaveBeenCalledTimes(1)
+
+  await model.setValue('Confirmed')
+  await form.trigger('submit')
+  await flushPromises()
+  expect(m.archiveWrite).toHaveBeenLastCalledWith({ siteId: site, launchId: launch, deviceId: device },
+    { vendor: 'H3C', model: 'Confirmed', serial: null, expected_updated_at_ns: old.updated_at_ns })
+  expect(m.archiveRead).toHaveBeenCalledTimes(2)
+  expect(region.text()).toContain('Confirmed')
+  expect(region.find('form').exists()).toBe(false)
   wrapper.unmount()
 })
 
