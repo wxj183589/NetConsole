@@ -2002,14 +2002,13 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
             _assert_imported_fit_ap_first_collection(admitted,monkeypatch,reopened,fit,fit_address,replacement)
 
 
-def _assert_imported_fit_ap_first_collection(admitted, monkeypatch, owner, fit, address, controller):
+def _configure_native_fit_ap_fixture(monkeypatch):
     from netconsole.application.rail_transit import v2_persistent_fit_ap as fit_ap
     from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
     from netconsole.backend import v2_product_fit_ap_optical_approval as native_optical
     from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
     from netconsole.core.runtime_mode import RuntimeMode
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
 
     def write_marker(path, data):
         path.write_bytes(data)
@@ -2041,13 +2040,34 @@ def _assert_imported_fit_ap_first_collection(admitted, monkeypatch, owner, fit, 
         yield SimpleNamespace(host=slot.target.approved_address, send_command_timing=send)
 
     monkeypatch.setattr(native_optical, "open_native_fit_ap_ssh_session", open_session)
-    owner.register_local_source(fit, address)
     budget = ResourceBudget()
-    coordinator = ProductRuntimeOpticalCoordinator(
-        owner, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    return lambda owner: ProductRuntimeOpticalCoordinator(
+        owner, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1)
     )
-    request_id, token = "c" * 32, "a" * 32
+
+
+def _capture_native_fit_ap(client, coordinator, params, headers, request_id, controller):
     path = "/api/v2/integer/catalog/fit-ap-optical"
+    empty = client.get(path, params=params, headers=headers)
+    assert empty.status_code == 200 and empty.json()["items"] == [], empty.text
+    prepared = coordinator.prepare(int(params["fit_ap_id"]), int(params["address_id"]), request_id)
+    coordinator.provide(request_id, prepared, 22, "fixture", "fixture")
+    capture = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": request_id})
+    assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
+    current = client.get(path, params=params, headers=headers)
+    assert current.status_code == 200, current.text
+    row, = current.json()["items"]
+    assert row["ac_id"] == controller and row["rx_dbm"] == -7.55
+    return int(capture.json()["task_id"])
+
+
+def _assert_imported_fit_ap_first_collection(admitted, monkeypatch, owner, fit, address, controller):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
+    make_coordinator = _configure_native_fit_ap_fixture(monkeypatch)
+    owner.register_local_source(fit, address)
+    coordinator = make_coordinator(owner)
+    request_id, token = "c" * 32, "a" * 32
     params = {"site_id": "20", "requested_launch_id": owner.launch_id,
               "fit_ap_id": str(fit), "address_id": str(address)}
     headers = {"x-netconsole-session": token}
@@ -2055,18 +2075,9 @@ def _assert_imported_fit_ap_first_collection(admitted, monkeypatch, owner, fit, 
         owner.enrollment, session_token=token, launch_id=owner.launch_id, runtime_admission=owner,
         live_static_enrollment=owner.live_static_enrollment, runtime_finite_owners={"FIT_AP_OPTICAL": coordinator},
     ) as app, TestClient(app) as client:
-        empty = client.get(path, params=params, headers=headers)
-        assert empty.status_code == 200 and empty.json()["items"] == [], empty.text
-        prepared = coordinator.prepare(fit, address, request_id)
-        coordinator.provide(request_id, prepared, 22, "fixture", "fixture")
-        capture = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": request_id})
-        assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
-        current = client.get(path, params=params, headers=headers)
-        assert current.status_code == 200, current.text
-        row, = current.json()["items"]
-        assert row["ac_id"] == controller and row["rx_dbm"] == -7.55
+        task = _capture_native_fit_ap(client, coordinator, params, headers, request_id, controller)
     with owner.hold_site() as (site, _, __):
-        history = read_collection_history_task(site, int(capture.json()["task_id"]))
+        history = read_collection_history_task(site, task)
     raw = (admitted.root / "20" / "raw" / history.raw_locator).with_suffix(".receipt").read_bytes()
     receipt = json.loads(raw)
     assert (receipt["schema"], receipt["assignment_period"]) == (2, 1)

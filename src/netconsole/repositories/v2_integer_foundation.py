@@ -17,6 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
+    FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
@@ -29,6 +30,9 @@ from netconsole.repositories.v2_persistent_device_organization_periods import (
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
+)
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
+    FIT_AP_CONTROLLER_TRANSITION_DDL, FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS, fit_ap_controller_history_schema_present,
 )
 from netconsole.repositories.v2_persistent_management_address import (
     MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, active_management_address_filter,
@@ -2000,9 +2004,13 @@ class IntegerSite:
                 if not include_site_profile:
                     raise ValueError("vehicle operating scope requires the complete site profile")
                 projections += VEHICLE_OPERATING_SCOPE_PROJECTIONS
-            if has_vehicle_scope or has_device_org_periods:
+            has_controller_history = fit_ap_controller_history_schema_present(db)
+            if has_controller_history:
+                projections += FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
+            if has_vehicle_scope or has_device_org_periods or has_controller_history:
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
+                schema = (FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
+                          else DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
                           else VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA)
             else:
                 append(b'{')
@@ -2025,7 +2033,8 @@ class IntegerSite:
                         for row in rows:
                             payload = dict(zip(columns, row, strict=True))
                             for index in integer_ids:
-                                if row[index] is not None:
+                                if row[index] is not None and not (table == "fit_ap_controller_transitions"
+                                                                   and columns[index] == "assignment_period" and row[index] == 0):
                                     payload[columns[index]] = encode_id(row[index])
                             if table == "devices":
                                 payload["retired"] = bool(payload["retired"])
@@ -2955,6 +2964,8 @@ def _build_integer_site(
                     connection.execute(DEVICE_REPLACEMENTS_DDL)
                 if "fit_ap_assignment_periods" in snapshot.records:
                     connection.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
+                if "fit_ap_controller_transitions" in snapshot.records:
+                    connection.execute(FIT_AP_CONTROLLER_TRANSITION_DDL)
                 if "fit_ap_segment_assignment_periods" in snapshot.records:
                     connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
                 if "management_address_periods" in snapshot.records:
@@ -2989,6 +3000,7 @@ def _build_integer_site(
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                     + DEVICE_REPLACEMENT_PROJECTIONS
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
+                    + FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
                     + fit_ap_point_metadata_projections(snapshot.base_schema)

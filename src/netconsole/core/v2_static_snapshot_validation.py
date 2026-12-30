@@ -44,6 +44,10 @@ FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA = 19
 FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA = 20
 VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA = 21
 DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA = 22
+FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA = 23
+FIT_AP_CONTROLLER_TRANSITION_FIELDS = (
+    "transition_id", "fit_ap_id", "assignment_period", "previous_ac_id", "ac_id", "effective_from_ns",
+)
 DEVICE_ORGANIZATION_PERIOD_FIELDS = (
     "period_id", "device_id", "org_id", "station_org_id", "effective_from_ns", "effective_until_ns",
 )
@@ -98,6 +102,7 @@ _FIT_AP_POINT_METADATA_FIELDS = {
     "fit_ap_point_metadata": ("fit_ap_id", "mileage", "location_note", "updated_at_ns"),
 }
 _TABLE_ID_FIELD = {
+    "fit_ap_controller_transitions": "transition_id",
     "device_organization_periods": "period_id",
     "fit_ap_point_metadata": "fit_ap_id",
     "management_address_periods": "address_id",
@@ -393,6 +398,16 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_assignment_periods.fit_ap_id"),
             "assignment_period": _id(row["assignment_period"], "fit_ap_assignment_periods.assignment_period"),
         }
+    if table == "fit_ap_controller_transitions":
+        period = row["assignment_period"]
+        return {
+            "transition_id": _id(row["transition_id"], "FIT-AP controller transition ID"),
+            "fit_ap_id": _id(row["fit_ap_id"], "FIT-AP transition AP ID"),
+            "assignment_period": 0 if type(period) is int and period == 0 else _id(period, "FIT-AP transition period"),
+            "previous_ac_id": _nullable_id(row["previous_ac_id"], "FIT-AP transition previous AC ID"),
+            "ac_id": _id(row["ac_id"], "FIT-AP transition AC ID"),
+            "effective_from_ns": _id(row["effective_from_ns"], "FIT-AP transition start"),
+        }
     if table == "device_organization_periods":
         result = {field: _id(row[field], field) for field in DEVICE_ORGANIZATION_PERIOD_FIELDS[:-1]}
         end = row["effective_until_ns"]
@@ -418,7 +433,7 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 def _parse_records(
     records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
-    device_organization_periods: bool = False,
+    device_organization_periods: bool = False, fit_ap_controller_history: bool = False,
 ) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
@@ -530,6 +545,8 @@ def _parse_records(
         tables.update(VEHICLE_OPERATING_SCOPE_FIELDS)
     if device_organization_periods:
         tables["device_organization_periods"] = DEVICE_ORGANIZATION_PERIOD_FIELDS
+    if fit_ap_controller_history:
+        tables["fit_ap_controller_transitions"] = FIT_AP_CONTROLLER_TRANSITION_FIELDS
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -559,6 +576,28 @@ def _parse_records(
             items.append(item)
         parsed[table] = tuple(items)
     return parsed
+
+
+def _validate_fit_ap_controller_history(records, devices):
+    transitions = records["fit_ap_controller_transitions"]
+    if not transitions:
+        raise ValueError("FIT-AP controller history requires a witnessed transition")
+    current = {row["fit_ap_id"]: row["ac_id"] for row in records["fit_ap_ac"]}
+    periods = {row["fit_ap_id"]: row["assignment_period"] for row in records.get("fit_ap_assignment_periods", ())}
+    latest = {}
+    for row in transitions:
+        ap, previous, ac, period = (row[key] for key in ("fit_ap_id", "previous_ac_id", "ac_id", "assignment_period"))
+        if (ap not in current or devices.get(ac, {}).get("kind") != "ac" or previous == ac
+                or (period == 0) != (previous is None)
+                or previous is not None and devices.get(previous, {}).get("kind") != "ac"):
+            raise ValueError("FIT-AP controller transition has incompatible device identities")
+        prior = latest.get(ap)
+        if prior and (period != prior["assignment_period"] + 1 or previous != prior["ac_id"]
+                      or row["effective_from_ns"] <= prior["effective_from_ns"]):
+            raise ValueError("FIT-AP controller transition history does not follow the witnessed assignment")
+        latest[ap] = row
+    if any((row["ac_id"], row["assignment_period"]) != (current[ap], periods.get(ap, 0)) for ap, row in latest.items()):
+        raise ValueError("FIT-AP controller transition history differs from the current assignment")
 
 
 def _validate_device_organization_periods(periods, devices, organizations):
@@ -729,6 +768,8 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         assigned_aps = {row["fit_ap_id"] for row in records["fit_ap_ac"]}
         if not periods or any(row["fit_ap_id"] not in assigned_aps for row in periods):
             raise ValueError("FIT-AP assignment period requires an existing controller relationship")
+    if "fit_ap_controller_transitions" in records:
+        _validate_fit_ap_controller_history(records, devices)
 
     segment_ids = set()
     segment_keys = set()
@@ -905,11 +946,13 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     schema_value = body.get("schema") if type(body) is dict else None
     period_schema = schema_value == DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA
     scope_schema = schema_value == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+    controller_history_schema = schema_value == FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA
+    has_extended_schema = scope_schema or period_schema or controller_history_schema
     fields = {"kind", "schema", "site_id", "records"}
-    if scope_schema or period_schema:
+    if has_extended_schema:
         fields.add("base_schema")
     root = _keys(body, fields, "Static snapshot")
-    base_schema = root["base_schema"] if scope_schema or period_schema else root["schema"]
+    base_schema = root["base_schema"] if has_extended_schema else root["schema"]
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
         or type(base_schema) is not int or base_schema not in (
@@ -930,8 +973,10 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(
         root["records"], base_schema,
-        vehicle_operating_scope=scope_schema or period_schema and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys()),
-        device_organization_periods=period_schema,
+        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema)
+                                                and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys())),
+        device_organization_periods=period_schema or controller_history_schema and "device_organization_periods" in root["records"],
+        fit_ap_controller_history=controller_history_schema,
     )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)

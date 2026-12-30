@@ -5,22 +5,24 @@ from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _fit_ap_assignment_schema_present, read_fit_ap_assignment_periods,
 )
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import record_fit_ap_controller_transition
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
-def register_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac_primary,ac_backup):
+def register_fit_ap_controller(site,ap_id,ap_name,ap_org,ac_id,ac_name,ac_org,ac_primary,ac_backup, *, allow_history_schema=None):
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         _require_assignment_targets(db, ap_id, ap_name, ap_org, ac_id, ac_name, ac_org, ac_primary, ac_backup)
         if db.execute("SELECT 1 FROM fit_ap_ac WHERE fit_ap_id=?",(ap_id,)).fetchone():
             raise BatchScopeChanged("FIT-AP already has a registered controller; no replacement allowed")
         db.execute("INSERT INTO fit_ap_ac(fit_ap_id,ac_id) VALUES (?,?)",(ap_id,ac_id))
+        record_fit_ap_controller_transition(site, db, ap_id, 0, None, ac_id, allow_schema=allow_history_schema)
         return ac_id
 
 
 def replace_fit_ap_controller(
     site, ap_id, ap_name, ap_org, ac_id, ac_name, ac_org, ac_primary, ac_backup, *,
-    expected_ac_id, expected_assignment_period,
+    expected_ac_id, expected_assignment_period, allow_history_schema=None,
 ):
     expected_ac_id = require_id(expected_ac_id)
     if type(expected_assignment_period) is not int or expected_assignment_period != 0:
@@ -44,6 +46,7 @@ def replace_fit_ap_controller(
                ON CONFLICT(fit_ap_id) DO UPDATE SET assignment_period=excluded.assignment_period""",
             (ap_id, period),
         )
+        record_fit_ap_controller_transition(site, db, ap_id, period, expected_ac_id, ac_id, allow_schema=allow_history_schema)
     return ac_id
 
 

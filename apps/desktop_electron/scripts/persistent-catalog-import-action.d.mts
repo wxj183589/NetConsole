@@ -23,6 +23,8 @@ export interface StaticCatalogImportPreview {
   readonly base_snapshot_schema?: number
   readonly vehicle_operating_stations?: number
   readonly vehicle_operating_segments?: number
+  readonly device_organization_periods?: number
+  readonly fit_ap_controller_transitions?: number
   readonly vehicles: number
   readonly device_metadata?: number
   readonly organization_retirements?: number

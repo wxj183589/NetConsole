@@ -422,6 +422,7 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
         vehicle_operating_scope_schema_present,
     )
     from netconsole.repositories.v2_persistent_device_replacement import replacement_schema_present
+    from netconsole.repositories.v2_persistent_fit_ap_controller_history import fit_ap_controller_history_schema_present
     from netconsole.application.rail_transit.v2_machine_transfer import _normalize_resource_metadata
     from netconsole.repositories.v2_persistent_management_address import management_address_period_schema_present
     metadata = {}
@@ -429,6 +430,8 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
         db.execute("BEGIN")
         if vehicle_operating_scope_schema_present(db):
             raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry vehicle operating scope; use full Static snapshot")
+        if fit_ap_controller_history_schema_present(db):
+            raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry FIT-AP controller history; use full Static snapshot")
         if fit_ap_point_metadata_schema(db):
             raise UnsupportedStaticMetadataTransfer("machine resource delta cannot carry FIT-AP point metadata; use full Static snapshot")
         if management_address_period_schema_present(db):

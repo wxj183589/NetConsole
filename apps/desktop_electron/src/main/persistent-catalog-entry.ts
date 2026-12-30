@@ -464,6 +464,8 @@ async function presentPersistentCatalog(
                 + (preview.fit_ap_station_overrides !== undefined ? `FIT-AP 车站覆盖 ${preview.fit_ap_station_overrides} 条\n` : '')
                 + (preview.fit_ap_point_directions !== undefined ? `FIT-AP 线路方向 ${preview.fit_ap_point_directions} 条\n` : '')
                 + (preview.vehicle_operating_stations !== undefined ? `车辆运营站点 ${preview.vehicle_operating_stations} 条 / 运营区间 ${preview.vehicle_operating_segments} 条\n` : '')
+                + (preview.device_organization_periods !== undefined ? `设备组织归属有效期 ${preview.device_organization_periods} 条\n` : '')
+                + (preview.fit_ap_controller_transitions !== undefined ? `FIT-AP 控制器归属历史 ${preview.fit_ap_controller_transitions} 条\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
                   : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),

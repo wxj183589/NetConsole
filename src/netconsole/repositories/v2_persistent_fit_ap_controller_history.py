@@ -1,0 +1,99 @@
+"""Witnessed native FIT-AP controller registration and reassignment."""
+from contextlib import closing
+from dataclasses import dataclass
+from time import time_ns
+
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_static_snapshot_validation import FIT_AP_CONTROLLER_TRANSITION_FIELDS, preflight_static_snapshot
+
+
+FIT_AP_CONTROLLER_TRANSITION_DDL = """CREATE TABLE fit_ap_controller_transitions (
+    transition_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(transition_id > 0),
+    fit_ap_id INTEGER NOT NULL REFERENCES fit_ap_ac(fit_ap_id),
+    assignment_period INTEGER NOT NULL CHECK(assignment_period >= 0),
+    previous_ac_id INTEGER REFERENCES devices(device_id),
+    ac_id INTEGER NOT NULL REFERENCES devices(device_id),
+    effective_from_ns INTEGER NOT NULL CHECK(effective_from_ns > 0),
+    CHECK((assignment_period=0 AND previous_ac_id IS NULL) OR
+          (assignment_period>0 AND previous_ac_id IS NOT NULL AND previous_ac_id<>ac_id)),
+    UNIQUE(fit_ap_id,assignment_period)
+) STRICT"""
+FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS = (
+    ("fit_ap_controller_transitions", FIT_AP_CONTROLLER_TRANSITION_FIELDS, (0, 1, 2, 3, 4, 5)),
+)
+_PAGE_SIZE = 20
+
+
+class FitApControllerHistorySchemaRequired(ValueError):
+    """The first recorded controller change requires a pre-change Static backup."""
+
+
+def fit_ap_controller_history_schema_present(db):
+    from netconsole.repositories.v2_integer_foundation import _verify_exact_table
+
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='fit_ap_controller_transitions'").fetchone() is None:
+        return False
+    _verify_exact_table(db, "fit_ap_controller_transitions", FIT_AP_CONTROLLER_TRANSITION_DDL,
+                        "Static FIT-AP controller transitions")
+    return True
+
+
+def record_fit_ap_controller_transition(site, db, ap_id, period, previous_ac, next_ac, *, allow_schema):
+    """Append the observed transition inside the current assignment transaction."""
+    if not fit_ap_controller_history_schema_present(db):
+        if allow_schema is None:
+            return
+        if not allow_schema:
+            raise FitApControllerHistorySchemaRequired()
+        db.execute(FIT_AP_CONTROLLER_TRANSITION_DDL)
+    changed_at = require_id(time_ns())
+    latest = db.execute(
+        """SELECT assignment_period,ac_id,effective_from_ns FROM fit_ap_controller_transitions
+           WHERE fit_ap_id=? ORDER BY assignment_period DESC LIMIT 1""", (ap_id,),
+    ).fetchone()
+    if latest is not None and (latest[:2] != (period - 1, previous_ac) or changed_at <= latest[2]):
+        raise ValueError("FIT-AP controller transition does not follow the last recorded assignment")
+    db.execute(
+        """INSERT INTO fit_ap_controller_transitions(fit_ap_id,assignment_period,previous_ac_id,ac_id,effective_from_ns)
+           VALUES (?,?,?,?,?)""", (ap_id, period, previous_ac, next_ac, changed_at),
+    )
+    preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
+
+
+@dataclass(frozen=True, slots=True)
+class FitApControllerTransition:
+    assignment_period: int
+    previous_ac_id: int | None
+    previous_ac_name: str | None
+    ac_id: int
+    ac_name: str
+    effective_from_ns: int
+    effective_until_ns: int | None
+
+
+def read_fit_ap_controller_history(site, ap_id, *, before_period=None):
+    """Read recorded change points and their next witnessed boundary, newest first."""
+    require_id(ap_id)
+    args = [ap_id]
+    before = ""
+    if before_period is not None:
+        before = " AND t.assignment_period<?"
+        args.append(require_id(before_period))
+    args.append(_PAGE_SIZE + 1)
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT kind FROM devices WHERE device_id=?", (ap_id,)).fetchone() != ("fit_ap",):
+            return None
+        if not fit_ap_controller_history_schema_present(db):
+            return [], None
+        rows = db.execute(
+            """SELECT t.assignment_period,t.previous_ac_id,old.name,t.ac_id,new.name,t.effective_from_ns,
+                      following.effective_from_ns
+               FROM fit_ap_controller_transitions t JOIN devices new ON new.device_id=t.ac_id
+               LEFT JOIN devices old ON old.device_id=t.previous_ac_id
+               LEFT JOIN fit_ap_controller_transitions following
+                 ON following.fit_ap_id=t.fit_ap_id AND following.assignment_period=t.assignment_period+1
+               WHERE t.fit_ap_id=?""" + before + " ORDER BY t.assignment_period DESC LIMIT ?", args,
+        ).fetchall()
+    items = [FitApControllerTransition(*row) for row in rows[:_PAGE_SIZE]]
+    return items, items[-1].assignment_period if len(rows) > _PAGE_SIZE else None
