@@ -19,7 +19,9 @@ from netconsole.services.ac.ac_models import (
     FIT_AP_SNAPSHOT_STATUS_SUCCESS_WITH_ROWS,
 )
 from netconsole.services.ac.ac_resource_service import AcResourceRefreshCancelled, AcResourceService
+from netconsole.services.ac.ac_overview_service import build_ac_overview
 from netconsole.services.background_job import BackgroundJob
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.job_center.handlers import ac_jobs
 from netconsole.services.job_center.job_runner import run_job
 
@@ -453,8 +455,8 @@ def test_ac_fit_ap_resource_job_keeps_legacy_load_mode(monkeypatch: pytest.Monke
 
 def test_local_overview_terminal_payload_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        ac_jobs.legacy_tasks,
-        "_ac_overview_refresh",
+        ac_jobs,
+        "build_ac_overview",
         lambda *_args: {
             "overview_rows": [
                 {"site": f"站点-{index}", "total": 30, "online": 20, "offline": 10}
@@ -471,6 +473,32 @@ def test_local_overview_terminal_payload_is_bounded(monkeypatch: pytest.MonkeyPa
     assert result.result["overview_row_count"] == 2000
     assert result.result["offline_ap_ledger_row_count"] == 2000
     assert len(json.dumps(result.to_event(), ensure_ascii=False).encode("utf-8")) < 64 * 1024
+
+
+def test_local_overview_job_does_not_delegate_to_legacy_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_legacy(*_args, **_kwargs):
+        raise AssertionError("AC 在线概览不应再调用 legacy_tasks")
+
+    monkeypatch.setattr(ac_jobs.legacy_tasks, "_ac_overview_refresh", fail_legacy)
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_ac_overview",
+        lambda *_args: {
+            "overview_rows": [{"site": "站点-1", "total": 1, "online": 1, "offline": 0}],
+            "offline_ap_ledger_rows": [],
+            "uses_trackside_plan": False,
+        },
+    )
+
+    result = run_job(BackgroundJob(job_id="overview-native", task_type="ac_overview_refresh"))
+
+    assert result.ok is True
+    assert result.result["overview_summary"] == {"total": 1, "online": 1, "offline": 0}
+
+
+def test_native_overview_service_preserves_job_cancellation() -> None:
+    with pytest.raises(BackgroundTaskCancelled, match="后台任务已取消"):
+        build_ac_overview({}, should_cancel=lambda: True)
 
 
 def test_ac_info_and_fit_ap_detail_jobs_deliver_collection_results(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
