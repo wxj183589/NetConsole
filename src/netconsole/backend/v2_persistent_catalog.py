@@ -403,6 +403,38 @@ def _install_catalog_device_reads(app, scope, binding):
                            "opened_at_ns": None if row.opened_at_ns is None else str(row.opened_at_ns),
                            "closed_at_ns": str(row.closed_at_ns)} for row in items]}
 
+    @app.get("/api/v2/integer/catalog/devices/{device_id}/station-assignments")
+    def station_assignments(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                            device_id: str, before_period_id: str | None = None) -> dict:
+        from netconsole.repositories.v2_persistent_device_organization_periods import read_device_station_assignments
+
+        catalog = scope(site_id, response)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        expected = {"site_id", "requested_launch_id"}
+        if before_period_id is not None:
+            expected.add("before_period_id")
+        if requested_launch_id != binding["launch_id"] or len(keys) != len(expected) or set(keys) != expected:
+            raise HTTPException(409, "device station assignment scope changed", headers=_NO_STORE)
+        identity, before = _optional_id(device_id), _optional_id(before_period_id)
+        if identity is None or (before_period_id is not None and before is None):
+            raise HTTPException(400, "device station assignment identities required", headers=_NO_STORE)
+        result = _read_catalog(lambda: read_device_station_assignments(catalog.site, identity, before_period_id=before))
+        if not catalog.site.active():
+            raise HTTPException(503, "device station assignment lease ended", headers=_NO_STORE)
+        if result is None:
+            raise HTTPException(404, "persistent V2 device station assignments unavailable", headers=_NO_STORE)
+        items, next_cursor = result
+        return {
+            **binding, "device_id": encode_id(identity),
+            "next_cursor": None if next_cursor is None else encode_id(next_cursor),
+            "items": [{
+                "period_id": encode_id(row.period_id), "org_id": encode_id(row.org_id), "org_name": row.org_name,
+                "station_org_id": encode_id(row.station_org_id), "station_name": row.station_name,
+                "effective_from_ns": str(row.effective_from_ns),
+                "effective_until_ns": None if row.effective_until_ns is None else str(row.effective_until_ns),
+            } for row in items],
+        }
+
     @app.get("/api/v2/integer/catalog/devices/{device_id}")
     def device(response: Response, site_id: str, device_id: str,
                after_address_id: str | None = None, after_port_id: str | None = None,

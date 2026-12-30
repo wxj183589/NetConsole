@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_history_index_scope import history_epoch_nanos
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories import v2_persistent_device_organization_periods as periods
@@ -26,7 +27,7 @@ def _timestamp(ns):
 
 
 @pytest.mark.parametrize("operation", ["batch", "edit", "parent"])
-def test_station_address_scope_uses_the_requested_time_after_device_move(admitted, operation):
+def test_station_address_scope_uses_the_requested_time_after_device_move(admitted, operation, monkeypatch):
     owner = admitted.owner
     with owner.metadata_writer().open(runtime=owner) as session:
         origin = session.mutate(lambda site: site.register_organization("Origin", "station", admitted.line))
@@ -76,7 +77,8 @@ def test_station_address_scope_uses_the_requested_time_after_device_move(admitte
             })
             assert moved.status_code == 200, moved.text
 
-    restarted = admitted.admission()
+    restarted = ProductRuntimeAdmission(admitted.selection, owner.static_receipt, "b" * 32)
+    previous_scope = scope.copy()
     scope["requested_launch_id"] = restarted.launch_id
     after_move = _utc_now()
     with catalog.open_v2_persistent_catalog(
@@ -123,6 +125,34 @@ def test_station_address_scope_uses_the_requested_time_after_device_move(admitte
             "retired": False, "placement_from_ns": old["placement_from_ns"],
             "placement_until_ns": old["placement_until_ns"],
         }
+        assignment_path = f"{device_path}/{device}/station-assignments"
+        assert client.get(assignment_path, params=scope).status_code == 401
+        assert client.get(assignment_path, params=previous_scope, headers=headers).status_code == 409
+        assert client.get(assignment_path, params=scope | {"site_id": "9"}, headers=headers).status_code == 409
+        assert client.get(assignment_path, params=scope | {"before_period_id": "0"}, headers=headers).status_code == 400
+        assert client.get(f"{device_path}/9999/station-assignments", params=scope, headers=headers).status_code == 404
+
+        monkeypatch.setattr(periods, "_PAGE_SIZE", 1)
+        newest = client.get(assignment_path, params=scope, headers=headers)
+        assert newest.status_code == 200, newest.text
+        assert newest.headers["cache-control"] == "no-store"
+        response = newest.json()
+        assert response["device_id"] == device and response["launch_id"] == restarted.launch_id
+        current, = response["items"]
+        assert current == {
+            "period_id": response["next_cursor"], "org_id": cabinet if operation == "parent" else destination,
+            "org_name": "Cabinet" if operation == "parent" else "Destination", "station_org_id": destination,
+            "station_name": "Destination", "effective_from_ns": str(end), "effective_until_ns": None,
+        }
+        earlier = client.get(assignment_path, params=scope | {"before_period_id": response["next_cursor"]}, headers=headers)
+        assert earlier.status_code == 200, earlier.text
+        assert earlier.json()["next_cursor"] is None
+        closed, = earlier.json()["items"]
+        assert closed == {
+            "period_id": closed["period_id"], "org_id": cabinet, "org_name": "Cabinet" if operation == "parent" else "Origin",
+            "station_org_id": origin, "station_name": "Origin", "effective_from_ns": str(begin), "effective_until_ns": str(end),
+        }
+        assert closed["period_id"] < current["period_id"]
 
     with restarted.hold_site() as (site, _, __):
         snapshot = export_static_catalog(site, site_id=8)
@@ -176,6 +206,11 @@ def test_vehicle_scope_and_witnessed_device_placement_survive_cold_restore(admit
             {"vehicle_id": vehicle, "station_org_id": station} for station in (start, end)
         )
         assert schema_21.records["vehicle_operating_segments"] == ({"vehicle_id": vehicle, "segment_id": segment},)
+
+        assignment_path = f"{base}/devices/{legacy_device}/station-assignments"
+        no_witness = client.get(assignment_path, params=scope, headers=headers)
+        assert no_witness.status_code == 200, no_witness.text
+        assert no_witness.json()["items"] == []
 
         created = client.post(f"{base}/devices", params=site_scope, headers=headers, json=device_payload)
         assert created.status_code == 200, created.text
@@ -268,3 +303,12 @@ def test_retirement_closes_station_placement_before_replacement(admitted, batch)
         assert addresses_at(_timestamp(int(prior["placement_until_ns"]))) == []
         active, = addresses_at(_utc_now())
         assert active["device_id"] == successor and active["address_id"] != original_address
+        old_archive = client.get(f"{original_path}/station-assignments", params=scope, headers=headers)
+        new_archive = client.get(f"{devices}/{successor}/station-assignments", params=scope, headers=headers)
+        assert old_archive.status_code == new_archive.status_code == 200
+        old_assignment, = old_archive.json()["items"]
+        new_assignment, = new_archive.json()["items"]
+        assert old_archive.json()["device_id"] == original and new_archive.json()["device_id"] == successor
+        assert old_assignment["effective_until_ns"] == prior["placement_until_ns"]
+        assert new_assignment["effective_until_ns"] is None
+        assert new_assignment["period_id"] != old_assignment["period_id"]

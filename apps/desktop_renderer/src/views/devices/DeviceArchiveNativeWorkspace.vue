@@ -4,6 +4,7 @@
 // read path as device management; no legacy device/archive API.
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
+import DeviceOrganizationHistory from './DeviceOrganizationHistory.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Download, Refresh, Search, View, Edit } from '@element-plus/icons-vue'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -437,7 +438,10 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <dt>设备类型</dt><dd>{{ kinds[detail.device.kind] ?? detail.device.kind }}</dd>
               <dt>组织归属</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd>
               <dt>所属 AC</dt><dd>{{ detail.device.kind === 'fit_ap' ? detail.controller_name ?? '未登记' : '不适用' }}</dd>
-            </dl></section>
+            </dl>
+              <DeviceOrganizationHistory v-if="detail.device.kind !== 'fit_ap' && !detailError"
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)" />
+            </section>
             <section v-if="replacementLinks.length"><h3>设备更换记录</h3><dl>
               <template v-for="link in replacementLinks" :key="link.id">
                 <dt>{{ link.label }}</dt><dd><RouterLink :to="link.to">设备 #{{ link.id }}</RouterLink></dd>
