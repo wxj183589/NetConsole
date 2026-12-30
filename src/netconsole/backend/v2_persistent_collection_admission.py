@@ -37,23 +37,29 @@ def catalog_disk_resource_status(data_root: Path) -> dict:
 
 
 class CatalogRuntimeResourceProbe:
-    """One selected volume; host CPU deltas and current backend RSS, no tree claims."""
-    def __init__(self, data_root: Path):
+    """Sample the selected volume, host CPU, backend RSS and local Syslog TCP handlers."""
+    def __init__(self, data_root: Path, *, syslog_tcp_connections: Callable[[], int | None] | None = None):
         self.data_root = data_root
+        self._syslog_tcp_connections = syslog_tcp_connections
         self._prior_cpu = None
         self._lock = Lock()
 
+    def disk_status(self) -> dict:
+        return catalog_disk_resource_status(self.data_root)
+
     def status(self) -> dict:
         with self._lock:
-            observed = catalog_disk_resource_status(self.data_root)
+            observed = self.disk_status()
             ticks = _cpu_ticks()
             cpu = _cpu_percent(ticks, self._prior_cpu)
             self._prior_cpu = ticks
             rss = _rss_bytes()
-            observed.update(host_cpu_percent=cpu, backend_rss_bytes=rss)
+            connections = self._syslog_tcp_connections() if self._syslog_tcp_connections is not None else None
+            observed.update(host_cpu_percent=cpu, backend_rss_bytes=rss, syslog_tcp_active_connections=connections)
             if observed["free_bytes"] is not None:
                 pressure = decide_pressure(ResourceSample(
                     max(0, observed["free_bytes"] - _RAW_BUDGET), cpu_percent=cpu, rss_bytes=rss,
+                    open_connections=connections,
                 ), _DISK_BUDGET)
                 observed.update(action=pressure.action.value, reasons=list(pressure.reasons))
             return observed

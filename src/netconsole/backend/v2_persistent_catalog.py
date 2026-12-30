@@ -708,7 +708,18 @@ def open_v2_persistent_catalog(
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
     finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
-    collection_resources = CatalogRuntimeResourceProbe(runtime_admission.enrollment.root) if runtime_admission is not None else None
+    syslog_application = None
+
+    def syslog_tcp_connections() -> int | None:
+        # The ingress snapshot takes its own short lock and counts Raw drain.
+        owner = syslog_application
+        if type(owner) is ProductRuntimeSyslog:
+            return owner.traffic_snapshot.get("TCP", {}).get("active_connections")
+        return None
+
+    collection_resources = CatalogRuntimeResourceProbe(
+        runtime_admission.enrollment.root, syslog_tcp_connections=syslog_tcp_connections,
+    ) if runtime_admission is not None else None
     with lease as site, (
         runtime_admission.hold_identity(verify_exit=False) if runtime_admission is not None else nullcontext()
     ), (
@@ -1300,7 +1311,6 @@ def open_v2_persistent_catalog(
 
         app.state.request_quick_ping_shutdown = request_product_shutdown
         syslog_lock = Lock()
-        syslog_application = None
         binding = {
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
@@ -4469,7 +4479,8 @@ def open_v2_persistent_catalog(
                     mixed_dedicated = is_combined_dedicated_plan(selected_resident[0])
                 if targets and runtime_quick_ping_request.locked():
                     raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
-                if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
+                # An admitted finite cycle waits for TCP capacity before its round.
+                if collection_resources.disk_status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
                     raise HTTPException(503, "new unattended capture paused by disk safety budget", headers=_NO_STORE)
                 if runtime_admission.local_source_state() != "READY":
                     raise HTTPException(403, "initialize current local collector source first", headers=_NO_STORE)

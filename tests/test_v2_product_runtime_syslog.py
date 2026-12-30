@@ -4027,6 +4027,167 @@ def test_native_syslog_complete_history_keeps_primary_backup_and_cross_run_curso
                        and row["origin"]=="NATIVE_CAPTURE" for row in rows)
 
 
+@pytest.mark.parametrize("release", ["peer_closed", "cycle_stopped", "disk_reserve"])
+def test_live_syslog_tcp_pressure_holds_the_exact_ground_plan(monkeypatch, tmp_path, enrolled, release):  # noqa: F811
+    from contextlib import ExitStack
+    from threading import Event
+
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_native as qp_native,
+        v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_runner as qp_runner,
+    )
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
+    from netconsole.backend import v2_persistent_collection_admission as resources
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+    owned, leaf, _, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment, qp_facts, qp_raw, qp_runner, qp_provision):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence, qp_raw, qp_provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+    monkeypatch.setattr(evidence, "_protected_profile", protected)
+    monkeypatch.setattr(qp_desktop, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+
+    dispatched = []
+
+    class QuickChild:
+        def __init__(self, target):
+            self.target = target
+
+        def records(self):
+            for sequence in range(3):
+                response = {"resp": {"host": self.target, "seq": sequence, "size": 72, "rtt": .1}}
+                yield json.dumps(response).encode() + b"\n", _RAW_TIME, 100
+            summary = {"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}
+            yield json.dumps(summary).encode() + b"\n", "2026-12-21T00:01:01.123+08:00", 100
+
+        def request_stop(self):
+            pass
+
+        def finish(self):
+            return 0
+
+    def spawn(target, _count, _elapsed):
+        dispatched.append(target)
+        return QuickChild(target)
+
+    monkeypatch.setattr(qp_native, "_spawn_desktop", spawn)
+    wait_entered = Event()
+    wait_capacity = catalog.wait_for_catalog_connection_capacity
+
+    def observed_wait(scheduler, stop, lease_active):
+        if scheduler.resource_pressure().connection_limited:
+            wait_entered.set()
+        return wait_capacity(scheduler, stop, lease_active)
+
+    monkeypatch.setattr(catalog, "wait_for_catalog_connection_capacity", observed_wait)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    local_target = {"device_id": "11", "address_id": "22"}
+    selected_target = {"device_id": "33", "address_id": "23"}
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    message = b"<34>Dec 22 12:00:00 host live-while-finite-held"
+    base = "/api/v2/integer/"
+
+    with catalog.open_v2_persistent_catalog(owned.enrollment, session_token=token, launch_id=owned.launch_id,
+            runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client, ExitStack() as sockets:
+        def request(method, path, expected=200, **kwargs):
+            result = client.request(method, base + path, params=scope, headers=headers, **kwargs)
+            assert result.status_code == expected, result.text
+            return result.json()
+
+        def ready():
+            return client.get(base + "ready", headers=headers).json()
+
+        def resource():
+            return ready()["collection_disk_resources"]
+
+        def cycle():
+            return request("GET", "unattended/status")["cycle"]
+
+        def connect():
+            return sockets.enter_context(socket.create_connection((config.address, config.port), timeout=2))
+
+        assert resource()["syslog_tcp_active_connections"] is None
+        request("POST", "runtime/local-source", json=local_target)
+        saved = request("GET", "syslog/config")["saved_listener"]
+        request("PUT", "syslog/config", json={**config.as_settings(), "expected_revision": saved["revision"]})
+        request("POST", "syslog/reopen")
+        assert resource()["syslog_tcp_active_connections"] == 0
+        peers = [connect() for _ in range(15)]
+        _wait(lambda: resource()["syslog_tcp_active_connections"] == 15)
+        assert resource()["action"] in {"NORMAL", "DEFER_ANALYSIS"}
+        batch = request("POST", "quick-ping/batch/start", json={"targets": [local_target]})
+        assert batch["status"] == "completed" and dispatched == ["127.0.0.1"]
+
+        peers.append(connect())
+        _wait(lambda: resource()["syslog_tcp_active_connections"] == 16)
+        assert resource()["action"] == "HOLD_NEW_CAPTURE"
+        assert resource()["reasons"] == ["CONNECTION_LIMIT"]
+        started = request("POST", "unattended/start", expected=202, json={
+            "quick_ping_targets": [selected_target], "heartbeat_targets": [],
+            "syslog": False, "syslog_revision": None, "period_seconds": 3600,
+        })
+        generation = started["cycle"]["generation"]
+        assert wait_entered.wait(3)
+
+        extra = connect()
+        _wait(lambda: resource()["syslog_tcp_active_connections"] == 17)
+        extra.sendall(str(len(message)).encode() + b" " + message)
+        _wait(lambda: request("GET", "syslog/status")["traffic"]["TCP"]["raw_confirmed_records"] == 1)
+        extra.close()
+        _wait(lambda: resource()["syslog_tcp_active_connections"] == 16)
+        held = cycle()
+        assert held["generation"] == generation and held["active"] and held["state"] == "WAITING"
+        assert held["rounds_started"] == held["rounds_completed"] == 0
+        assert ready()["collection_finite_budget"]["pending_tickets"] == 0
+        assert dispatched == ["127.0.0.1"]
+
+        if release == "peer_closed":
+            peers.pop().close()
+            _wait(lambda: cycle()["rounds_completed"] == 1)
+            finished = cycle()
+            assert finished["generation"] == generation and finished["rounds_started"] == 1
+            assert dispatched == ["127.0.0.1", "192.0.2.3"]
+        elif release == "disk_reserve":
+            with monkeypatch.context() as disk:
+                disk.setattr(resources, "disk_usage", lambda _path: SimpleNamespace(free=0))
+                _wait(lambda: cycle()["state"] == "FAILED")
+                assert cycle()["fault"] == "RESOURCE_HOLD"
+                blocked = resource()
+                assert blocked["syslog_tcp_active_connections"] == 16
+                assert blocked["action"] == "STOP_CAPTURE" and blocked["reasons"] == ["DISK_RESERVE"]
+
+        if release != "disk_reserve":
+            def drained():
+                stopped = client.post(base + "unattended/cycle/stop", params=scope, headers=headers,
+                                      json={"generation": generation})
+                assert stopped.status_code in (200, 202), stopped.text
+                return stopped.status_code == 200
+
+            _wait(drained)
+            assert cycle()["state"] == "STOPPED" and not cycle()["active"]
+        if release != "peer_closed":
+            peers.pop().close()
+            _wait(lambda: resource()["syslog_tcp_active_connections"] == 15)
+            assert dispatched == ["127.0.0.1"] and cycle()["rounds_completed"] == 0
+        assert request("GET", "syslog/status")["state"] == "RUNNING"
+        terminal = request("POST", "syslog/stop")
+        assert terminal["traffic"]["TCP"]["active_connections"] == 0
+        assert terminal["storage"]["sealed_records"] == terminal["confirmed_facts"] == 1
+        assert resource()["syslog_tcp_active_connections"] == 0
+    assert_synthetic_syslog_raw_hashes(leaf, [message], expected_runs=1)
+
+
 def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_blocks(monkeypatch,tmp_path,enrolled):
     """Application counts must advance before disk receipt, not wait behind its lock."""
     from concurrent.futures import ThreadPoolExecutor
@@ -4086,6 +4247,7 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
         with socket.create_connection(addr,timeout=2) as tcp,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp,ThreadPoolExecutor(max_workers=1) as worker:
             tcp.sendall(str(len(tcp_first)).encode()+b" "+tcp_first)
             assert entered.wait(2)
+            tcp.shutdown(socket.SHUT_WR)
             udp.sendto(udp_first,addr)
             def wait_observed():
                 _wait(lambda:status()["traffic"]["UDP"]["received_records"]==1)
@@ -4099,6 +4261,8 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
                 assert pending["traffic"]["UDP"]=={"received_records":1,"received_payload_bytes":len(udp_first),
                     "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
                 assert pending["storage"]["sealed_records"]==0
+                ready = worker.submit(client.get, "/api/v2/integer/ready", headers=headers).result(timeout=2)
+                assert ready.json()["collection_disk_resources"]["syslog_tcp_active_connections"] == 1
                 assert pending["live_raw_preview"]=={"items":[],"total_count":0,"has_more":False,"coverage":"LATEST_CONFIRMED_RAW_PREVIEW"}
                 def read_tasks():
                     response=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers)
