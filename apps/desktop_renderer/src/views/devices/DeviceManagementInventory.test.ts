@@ -2196,7 +2196,7 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it('registers a replacement for a retired backup-only device without inventing a primary address', async () => {
+  it('retries a backup-only replacement after a confirmed snapshot capacity refusal', async () => {
     m.replaceDevice.mockReset()
     const retired = { ...device, primary_address: null, retired: true }
     const newId = '9007199254740994'
@@ -2212,11 +2212,19 @@ describe('mature inventory write authorization', () => {
       addresses: { ...detail.addresses, items: [{ ...backup, address_id: '9007199254741012' }] },
       replacements: { predecessor_id: highId, successor_id: null },
     })
-    m.replaceDevice.mockResolvedValue({ site_id: 8, launch_id: launch, old_device_id: highId, device_id: newId })
+    m.replaceDevice
+      .mockRejectedValueOnce(new ApiRequestError('snapshot at capacity', 409, 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED'))
+      .mockResolvedValue({ site_id: 8, launch_id: launch, old_device_id: highId, device_id: newId })
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
     await clickText(wrapper, '登记替换设备'); await flushPromises()
-    expect(m.replaceDevice).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
+    expect(m.warning).toHaveBeenCalledWith('基础资料超过快照容量上限，变更未写入。')
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.detail).not.toHaveBeenCalledWith('8', newId, expect.anything())
+
+    await clickText(wrapper, '登记替换设备'); await flushPromises()
+    expect(m.replaceDevice).toHaveBeenCalledTimes(2)
+    expect(m.replaceDevice).toHaveBeenLastCalledWith('8', launch, highId, {
       name: device.name, kind: 'switch', org_id: 2, primary_address: null, backup_address: retired.backup_address,
       expected_primary_address_id: null, expected_backup_address_id: oldAddressId,
     })
