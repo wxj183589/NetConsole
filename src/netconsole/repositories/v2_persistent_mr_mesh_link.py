@@ -38,9 +38,10 @@ class IntegerMrMeshTarget:
             raise ValueError("MR Mesh-Link requires exact integer MR identity and address role")
 
 
-def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *, allow_retired: bool = False) -> str:
+def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *, allow_retired: bool = False,
+                            observed_at_ns=None) -> str:
     """Resolve an exact enrolled MR address, including old endpoints for historical readback."""
-    from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+    from netconsole.repositories.v2_persistent_management_address import management_address_is_closed, management_address_role_at
 
     if type(site) is not _ReadOnlySite or type(target) is not IntegerMrMeshTarget or not site.active() or target.site_id != site.site_id:
         raise PermissionError("MR Mesh-Link site scope is not active")
@@ -48,15 +49,18 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *,
     with site.transaction_guard(), closing(site._open("static")) as db:
         db.execute("BEGIN")
         address = db.execute(
-            """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
-               WHERE d.device_id=? AND d.kind='mr' AND (d.retired=0 OR ?) AND a.address_id=? AND a.role=?
+            """SELECT a.address,a.role FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
+               WHERE d.device_id=? AND d.kind='mr' AND (d.retired=0 OR ?) AND a.address_id=?
                AND ?=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)
                AND EXISTS(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id
                           AND b.source_id=? AND b.generation_id=? AND b.local_device_id=?)""",
-            (target.device_id, allow_retired, target.address_id, target.role, key.generation_id, key.source_id,
+            (target.device_id, allow_retired, target.address_id, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
         if address is None or (not allow_retired and management_address_is_closed(db, target.address_id)):
+            raise PermissionError("MR Mesh-Link approved address or source scope changed")
+        role = address[1] if observed_at_ns is None else management_address_role_at(db, target.address_id, address[1], observed_at_ns)
+        if role != target.role:
             raise PermissionError("MR Mesh-Link approved address or source scope changed")
     return address[0]
 
@@ -68,7 +72,6 @@ def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, ta
         raise ValueError("unsupported exact MR operation")
     require_id(task_id)
     require_id(session_id)
-    address = current_mr_mesh_address(site, target, allow_retired=allow_retired)
     key = target.source
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         task = db.execute(
@@ -84,6 +87,8 @@ def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, ta
     status = read_collection_task(site, task_id)
     if status is None or (status.session_id, status.operation, status.state) != (session_id, operation, task[0]):
         raise PermissionError("MR Mesh-Link task readback changed")
+    address = current_mr_mesh_address(site, target, allow_retired=allow_retired,
+                                      observed_at_ns=status.completed_at_ns if allow_retired else None)
     return address, status
 
 

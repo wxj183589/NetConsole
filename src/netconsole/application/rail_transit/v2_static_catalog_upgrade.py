@@ -13,7 +13,7 @@ from time import time_ns
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import (
-    AC_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE, MAX_SNAPSHOT_BYTES,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
 from netconsole.core.v2_unattended_plan_contract import (
@@ -61,6 +61,7 @@ def _projections(snapshot):
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
             +foundation.MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
+            +foundation.MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS
             +foundation.fit_ap_point_metadata_projections(snapshot.base_schema)
             +foundation.VEHICLE_OPERATING_SCOPE_PROJECTIONS
             +foundation.DEVICE_ORGANIZATION_PERIOD_PROJECTIONS
@@ -92,6 +93,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         raise ValueError("Static upgrade cannot change device organization periods")
     if previous.records.get("management_address_periods") != following.records.get("management_address_periods"):
         raise ValueError("Static upgrade cannot change management address periods")
+    if previous.records.get(MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE) != following.records.get(MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE):
+        raise ValueError("Static upgrade cannot change management address role swap history")
     if previous.records.get("fit_ap_point_metadata") != following.records.get("fit_ap_point_metadata"):
         raise ValueError("Static upgrade cannot change FIT-AP point metadata")
     if any(previous.records.get(table) != following.records.get(table) for table in foundation.VEHICLE_OPERATING_SCOPE_FIELDS):

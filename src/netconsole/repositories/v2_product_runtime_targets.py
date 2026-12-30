@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_is_closed, read_management_address_role_revision,
+)
 from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
 
 
@@ -77,10 +79,11 @@ def preview_runtime_target(site, device_id: int, address_id: int):
         ).fetchone()
         if row is None or management_address_is_closed(db, address_id):
             raise PermissionError("selected management address is not current")
+        role_revision = read_management_address_role_revision(db, device_id, address_id)
     address = ip_address(row[3])
     if str(address) != row[3] or address.is_unspecified or address.is_multicast:
         raise PermissionError("selected address is not a usable canonical management address")
-    return RuntimeTargetPreview(*row)
+    return RuntimeTargetPreview(*row, role_revision)
 
 @dataclass(frozen=True, slots=True)
 class RuntimeTargetPreview:
@@ -89,3 +92,4 @@ class RuntimeTargetPreview:
     role: str
     address: str
     kind: str
+    role_revision: int | None = None
