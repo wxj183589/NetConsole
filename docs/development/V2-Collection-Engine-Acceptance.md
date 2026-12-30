@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `3160e58a1e4a6907db4e8dd6d6367add676bac68`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `ea3bfd101985fdd5d4e58d02e677a90e4194cb88`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 

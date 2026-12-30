@@ -16,6 +16,8 @@
 
 任务中心使用 Host 返回的 `can_pause`、`can_resume`、`can_delete`。状态包括 `ABSENT`、`READY`、`STOPPED`、`PAUSED`、`STARTING`、`ACTIVE`、`PAUSE_PENDING`、`STOP_PENDING` 和 `BLOCKED`。动作 token 绑定当前启动、计划代次、计划摘要、生命周期日志版本和所选管理地址的角色版本，按回包原样提交。主备互换及换回会使相关令牌失效，恢复前需重新读取审查结论。代次从 1 起，线上使用十进制字符串。保存和修改用计划修订号做条件写入，删除在同一 Static 事务中推进代次。409 时重读后再判断能否操作，400 表示请求形状无效，401 表示桌面会话欠缺，403 表示写入权限不可用，503 表示租约或读链暂不可用。[计划事务](../../src/netconsole/repositories/v2_persistent_unattended_plan.py) · [Renderer API](../../apps/desktop_renderer/src/api/v2IntegerUnattended.ts)
 
+E203 在 `ea3bfd101985fdd5d4e58d02e677a90e4194cb88` 接通独立的 `mr_radio_targets` 周期计划。一次选择一个 MR 整数设备、管理地址 ID、当前角色、地址和 Radio 1–3，周期为 5–3600 秒。Static schema 29 保存选择，原 MR Radio Owner 负责执行和排空。错误地址角色请求返回 409，Static 保持逐字节一致，备份及凭证零新增。合法变更按正式写入流程备份并可冷读原修订号。[目标契约](../../src/netconsole/core/v2_unattended_plan_contract.py) · [保存回归](../../tests/test_v2_saved_unattended_plan.py)
+
 Quick Ping、Heartbeat 和 MR 的目标地址已关闭时，审查回包保留原 `address`、`role` 和整数身份，状态为 `UNAVAILABLE`，原因是 `ADDRESS_CLOSED`。桌面可读取计划及其管理权限。保存或恢复时，正式 Owner 仍按当前有效端点审查。计划暂停操作处理原计划意图并保留配置。`POST /cycle/stop` 对应当前有限轮次的精确 `generation`，`POST /stop` 对应当前启动的全局排空，Syslog 专用停止操作接受原 Run 和 Session。[目标审查](../../src/netconsole/backend/v2_unattended_plan.py) · [关闭地址消费者回归](../../apps/desktop_renderer/src/views/job-center/ResidentPlanManager.test.ts)
 
 ## 当前执行与下次可执行时间
@@ -30,7 +32,7 @@ Quick Ping、Heartbeat 和 MR 的目标地址已关闭时，审查回包保留�
 
 `GET /api/v2/integer/unattended/plan/executions` 需要当前 `site_id` 和 `launch_id`，可传 `plan_generation`、`cursor` 和 `limit`。默认每页 20 行，范围 1–50。省略代次时查询当前局点保留的所有可确认代次。响应回显请求局点、启动和代次，包含 `items`、`next_cursor` 及 `unindexed_sources`。游标只用于相同局点及代次筛选，`null` 表示末页。[历史路由](../../src/netconsole/backend/v2_product_resident_plan_execution_routes.py) · [原始归因与分页](../../src/netconsole/backend/v2_product_resident_plan_execution_history.py)
 
-先按激活序号降序，再按固定来源顺序，再按该来源的轮次或原始键降序。来源顺序为 `SWITCH`、`FIT_AP_OPTICAL`、`MR_MESH_LINK`、`SYSLOG`、`AC_FIT_AP_RESOURCES`、`AC_MESH_LINK`、`QUICK_PING`、`HEARTBEAT`。混合交换机轮次的 AC 任务归入该轮。Quick Ping 按原轮分组，Heartbeat 按原窗口分组，Syslog 可显示已确认分配但没有消息分片的原 Run。缺少来源索引时使用 `unindexed_sources` 报告覆盖缺口。原任务归因只接受准入、认领或持久运行凭证。[归因实现](../../src/netconsole/backend/v2_product_resident_execution_origins.py) · [跨启动与范围回归](../../tests/test_v2_product_resident_plan_execution_history.py)
+先按激活序号降序，再按固定来源顺序，再按该来源的轮次或原始键降序。来源顺序为 `SWITCH`、`FIT_AP_OPTICAL`、`MR_MESH_LINK`、`SYSLOG`、`AC_FIT_AP_RESOURCES`、`AC_MESH_LINK`、`QUICK_PING`、`HEARTBEAT`、`MR_RADIO_STATISTICS`。射频来源追加在末尾，既有游标来源编号继续有效。混合交换机轮次的 AC 任务归入该轮。Quick Ping 按原轮分组，Heartbeat 按原窗口分组，Syslog 可显示已确认分配但没有消息分片的原 Run。缺少来源索引时使用 `unindexed_sources` 报告覆盖缺口。原任务归因只接受准入、认领或持久运行凭证。射频计划回读以原周期、Task、Session、History 和 Raw 为证据，保留零轮及预派发失败的边界。[归因实现](../../src/netconsole/backend/v2_product_resident_execution_origins.py) · [跨启动与范围回归](../../tests/test_v2_product_resident_plan_execution_history.py) · [射频强退回归](../../tests/test_v2_product_mr_radio_cycle_managed_restart.py)
 
 每行含 `execution_key`、`plan_generation`、`activation_sequence`、`origin_launch_id`、`source`、`round_number`、`run_id`、`parent_task_id`、`state`、执行时间、失败原因及 `tasks`。子项带原 `task_id`、`session_id`、操作、状态、结果、准入时间和可用的结束证据。`history` 为 `null` 或含 `fact_count`、`raw_receipt_sha256`。缺少终态 History 或 Heartbeat 窗口证据时，执行可能为 `UNCONFIRMED`。`RAW_ONLY` 保留原始证据和单独的任务结果。计划删除或启动切换后，只要原始链路仍可验证，历史继续用原身份显示。
 

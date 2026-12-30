@@ -1,6 +1,6 @@
 # Gate C：V2 产品运行隔离与 V1 退役证据
 
-当前主线验收基线为 GitHub `nc-v2@3160e58a1e4a6907db4e8dd6d6367add676bac68`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
+当前主线验收基线为 GitHub `nc-v2@ea3bfd101985fdd5d4e58d02e677a90e4194cb88`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
 
 **Gate C 为 PARTIAL。** 正式入口、受管调用、旧入口拒绝及构建隔离的定向验证通过。待验范围包括同源正式制品、实际运行中的 Backend 构建身份、Windows GUI、V1 实物保全和现场停用。V1 历史批量导入继续暂缓。[接管缺口](V2-Takeover-Gaps.md) · [数据保全](V1-Data-Preservation-Plan.md) · [V1 退役路线](V1-Retirement-Roadmap.md)
 
@@ -39,6 +39,8 @@ Product 和 Catalog 跳过项要求显式 Windows 原生 CONTROL 启用与一次
 ## Windows 制品与运行验收
 
 E204 分别从 `4765014ef7bf959c616476ca1781c2f998db3d4a`、`31c0fa82938c8de0a446943240f576d9e9718b3a` 和 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 启动固定 Product Backend 模块，并以原生 Windows CONTROL、合成四库和独立局点运行。三个源码版本各 **1 PASS**。每版完成首次和冷启动、认证 readiness、正式整数 Catalog 读取和正常子进程退出。每次加载的 390 个 NetConsole 模块集合一致，退役名单零命中。观测到 Static、Dynamic、Tasks、History 分别 71、40、95、58 次 SQLite 打开，路径和四库文件身份均匹配，未观察到 ATTACH 或未批准 SQLite 打开，关闭后 `quick_check` 全部通过。启动探针首次尝试在 SQLite 初始化前启用审计钩子导致自身失败，另一次在用例结束后遇到夹具文件占用。只有正常退出的最终探针批次计为通过，最新证据 `E204-gatec-product-runtime/0f1db80a1-source-product-tip-02/summary.json`。该结果支持源码 Product Backend 运行边界，当前同源正式包、GUI 和真实资产验收保持待验。[正式 Product child](../../src/netconsole/backend/v2_persistent_product_child.py)
+
+F 在 `0c16e195e8a5fca1e2c76cb4bddd78cc07e9e1de` 复用 E204 夹具，以真实 Windows Product Python child、合成 Renderer 静态挂载和隔离四库验证首启及冷启动。两次的认证 `/ready` 均为 200，原生整数 Catalog 可读，四库 `quick_check` 通过，child 正常关闭。启动公告和认证 `/ready` 均省略 `backend_build`，符合源码模式的 `UNKNOWN`。启动身份合同 10 PASS，Python 随包元数据合同 46 PASS。证据 `F-GateC-identity/0c16e195-build-announcement-01/authenticated-build-announcement.json`。正式 Electron Preload 和 Renderer 的运行层及当前同源制品继续待验。[认证取值](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Preload](../../apps/desktop_electron/src/preload/persistent-catalog.ts)
 
 G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 2026-12-30 独立回读 GitHub `nc-v2@50f8c680a0727e6ead1bccb31ac4f30935255dae`。受查的 Workspace 候选和构建报告均未提供绑定该回读提交的正式可交互制品。以下 Windows 验收证据绑定各自的来源提交。
 
