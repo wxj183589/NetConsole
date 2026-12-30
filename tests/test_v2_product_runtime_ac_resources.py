@@ -1198,6 +1198,7 @@ def test_runtime_ac_resource_capability_requires_both_actual_schemas(ordinary,do
 def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, monkeypatch):
     from hashlib import sha256
     from itertools import count
+    from threading import current_thread
     from time import monotonic,sleep
     from datetime import datetime,timedelta,timezone
     from netconsole.backend import v2_product_ssh_credentials as local_ssh
@@ -1205,6 +1206,7 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
     from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command, parse_targets
     from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction
     from netconsole.services import h3c_ac_collect_service as parser
     f=ordinary;site=f.site
     targets=[]
@@ -1322,10 +1324,98 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         with closing(site._open("history",writable=True)) as db,db:
             db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",(terminal["raw_receipt_sha256"],terminal["task_id"]))
         assert control()==terminal
+
+        scheduler = owner.batch.scheduler
+        allowed = Pressure(ResourceAction.NORMAL, ())
+        connection_hold = Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+        mixed_hold = Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT", "DURABLE_BACKLOG_LIMIT"))
+
+        def waiting_targets():
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                current = owner.batch.snapshot()["items"]
+                usage = scheduler.budget_snapshot()
+                if (len(current) == 2 and all(row["state"] == "queued" and row["task_id"] for row in current)
+                        and usage["reserved_raw_bytes"] == usage["pending_tickets"] == usage["dispatched_slots"] == 0):
+                    return current
+                sleep(.02)
+            pytest.fail("AC targets did not wait outside the finite scheduler")
+
+        for batch_key, prelaunch in (("1", False), ("2", True)):
+            held, released = Event(), Event()
+            def probe():
+                if released.is_set():
+                    return allowed
+                if not prelaunch or current_thread().name.startswith("v2-collection-"):
+                    held.set()
+                return connection_hold if held.is_set() else allowed
+
+            before_calls = len(calls)
+            with monkeypatch.context() as patch:
+                patch.setattr(scheduler, "_resource_probe", probe)
+                start(batch_key * 32, targets)
+                assert held.wait(5)
+                waiting = waiting_targets()
+                assert len(calls) == before_calls
+                first, second = waiting
+                cancel_scope = {"site_id": str(site.site_id), "launch_id": f.launch,
+                                "session_id": first["session_id"], "operation": "AC_FIT_AP_RESOURCES"}
+                task_path = f'/api/v2/integer/unattended/tasks/{first["task_id"]}/cancel'
+                stale = client.post(task_path, params=cancel_scope | {"session_id": second["session_id"]}, headers=headers)
+                assert stale.status_code == 403, stale.text
+                cancelled = client.post(task_path, params=cancel_scope, headers=headers)
+                assert cancelled.status_code in {200, 202} and cancelled.json()["state"] == "CANCELLED", cancelled.text
+                deadline = monotonic() + 5
+                while owner.batch.snapshot()["items"][0]["state"] != "cancelled" and monotonic() < deadline:
+                    sleep(.02)
+                drained = client.post(task_path, params=cancel_scope, headers=headers)
+                assert drained.status_code == 200 and drained.json()["drain"] == "DRAINED", drained.text
+                assert len(calls) == before_calls
+                released.set()
+                completed = finished()
+            assert completed["status"] == "partial", completed
+            assert [item["state"] for item in completed["items"]] == ["cancelled", "observed"]
+            assert [(item["task_id"], item["session_id"]) for item in completed["items"]] == [
+                (item["task_id"], item["session_id"]) for item in waiting
+            ]
+            assert {host for host, _ in calls[before_calls:]} == {targets[1]["address"]}
+            assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+
+        before_calls = len(calls)
+        disk_stop = Pressure(ResourceAction.STOP_CAPTURE, ("DISK_RESERVE",))
+        for batch_key, blocking_pressure in (("3", mixed_hold), ("5", disk_stop)):
+            with monkeypatch.context() as patch:
+                patch.setattr(scheduler, "_resource_probe", lambda: blocking_pressure)
+                start(batch_key * 32, targets)
+                hard_blocked = finished()
+            assert [item["state"] for item in hard_blocked["items"]] == ["not_submitted", "not_submitted"]
+            with f.runtime.hold_site() as (native, _, __):
+                for item in hard_blocked["items"]:
+                    task_id, session_id = int(item["task_id"]), int(item["session_id"])
+                    task = collection_tasks.read_collection_task(native, task_id)
+                    history = collection_tasks.read_collection_history_task(native, task_id)
+                    assert (task.session_id, task.state, history.session_id, history.outcome) == (
+                        session_id, "FAILED", session_id, "FAILED",
+                    )
+                    assert history.raw_receipt_sha256 is None
+            assert len(calls) == before_calls
+            assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler, "_resource_probe", lambda: connection_hold)
+            start("4" * 32, targets)
+            waiting = waiting_targets()
+            response = client.post(path + "/batch/stop", params=scope | {"batch_id": "4" * 32}, headers=headers)
+            assert response.status_code == 200, response.text
+            stopped = finished()
+        assert stopped["status"] == "cancelled", stopped
+        assert [item["state"] for item in stopped["items"]] == ["cancelled", "cancelled"]
+        assert [item["task_id"] for item in stopped["items"]] == [item["task_id"] for item in waiting]
+        assert len(calls) == before_calls
+
         # A real admitted running owner is individually canceled through the TaskCenter;
         # its unrelated target still completes the normal immutable capture.
         block_first.set()
-        previous={str(row["task_id"]) for row in result["items"]}
+        previous={str(item.owner.last_task_id) for item in owner._prepared.values()}
         start("c"*32,targets)
         try:
             assert entered.wait(5),"controlled native AC command was not entered"
@@ -1383,6 +1473,8 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         assert pending["status"] == "drain_unconfirmed"
         row = pending["items"][0]
         task_id, session_id = int(row["task_id"]), int(row["session_id"])
+        parked_cancel_path = f"/api/v2/integer/unattended/tasks/{task_id}/cancel"
+        parked_cancel_scope = ground_scope | {"session_id": str(session_id), "operation": "AC_FIT_AP_RESOURCES"}
         parked = next(item.owner for item in owner._prepared.values() if item.owner.last_task_id == task_id)
         scheduler = owner.batch.scheduler
         device_key = f"{site.site_id}:{target['ac_id']}"
@@ -1396,6 +1488,8 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         try:
             assert scheduler.owns_parked_device(device_key, parked)
             assert scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
+            exact_pending = client.post(parked_cancel_path, params=parked_cancel_scope, headers=headers)
+            assert exact_pending.status_code == 202 and exact_pending.json()["drain"] == "DRAIN_PENDING"
             with pytest.raises(PermissionError):
                 owner.start_batch("e" * 32, parse_targets([target]))
             with f.runtime.hold_site() as (native, _, __):
@@ -1466,6 +1560,8 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
             assert client.get(path, params=target_scope, headers=headers).json() == before
             assert not scheduler.owns_parked_device(device_key, parked)
             assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+            exact_drained = client.post(parked_cancel_path, params=parked_cancel_scope, headers=headers)
+            assert exact_drained.status_code == 200 and exact_drained.json()["drain"] == "DRAINED"
             assert f.runtime.collector_guard_drained
             final = client.post("/api/v2/integer/unattended/stop", params=ground_scope, headers=headers)
             assert final.status_code == 200 and final.json()["owners"]["ac_fit_ap_resources"]["drain"] == "DRAINED"
@@ -2801,6 +2897,10 @@ def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(mon
         assert status.status_code == 200, status.text
         return status.json()["cycle"]
 
+    def first_round_finished(client, launch_id):
+        current = cycle(client, launch_id)
+        return current["rounds_completed"] == 1 or current["state"] == "FAILED"
+
     initial_receipt = runtime.static_receipt
     ticket, _ = stage(control, launch_record(initial_receipt) | {"launch_id": runtime.launch_id})
     assert native.consume_product_native_launch(runtime._selection, initial_receipt) == runtime.launch_id
@@ -2829,7 +2929,7 @@ def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(mon
         local_ssh.ProductSshCredentialStore(runtime).save(ac_id, address_id, local_ssh.SshConfiguration(22, "fixture", "synthetic"))
         start = client.post(ground + "/start", params=params, headers=headers, json=plan | {"syslog_revision": None})
         assert start.status_code == 202, start.text
-        _wait(lambda: cycle(client, runtime.launch_id)["state"] in {"WAITING", "FAILED"})
+        _wait(lambda: first_round_finished(client, runtime.launch_id))
         assert cycle(client, runtime.launch_id)["rounds_completed"] == 1, cycle(client, runtime.launch_id)
         active = runtime.read_resident_plan_intent()
         assert active.action == "ACTIVE" and calls == [address]
@@ -2914,7 +3014,7 @@ def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(mon
         return
 
     with open_catalog(second) as app, TestClient(app) as client:
-        _wait(lambda: cycle(client, second.launch_id)["state"] in {"WAITING", "FAILED"})
+        _wait(lambda: first_round_finished(client, second.launch_id))
         current = cycle(client, second.launch_id)
         assert current["rounds_completed"] == 1 and calls == [address, address], current
         successor = second.read_resident_plan_intent()

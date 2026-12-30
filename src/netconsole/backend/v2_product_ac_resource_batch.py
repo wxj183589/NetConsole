@@ -1,22 +1,23 @@
 """Bounded AC/FIT-AP resource batch using the shared finite runtime owners."""
 
-from concurrent.futures import CancelledError, FIRST_COMPLETED, wait
-from dataclasses import asdict, dataclass
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field
 from ipaddress import ip_address
 from secrets import token_hex
 from sqlite3 import DatabaseError
-from threading import Event, RLock, Thread
-from time import monotonic
+from threading import Event, Lock, RLock, Thread
 import json
 import re
 
-from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
+from netconsole.backend.v2_persistent_collection_admission import (
+    CatalogCollectionNotStarted, catalog_collection_job_id, run_catalog_collection,
+)
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
-from netconsole.core.v2_collection_scheduler import CollectionPrelaunchResourceBlocked, ScheduleAdmission
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 
 _MAX_TARGETS = 1000
+_BATCH_ERRORS = (OSError, RuntimeError, ValueError, DatabaseError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,15 @@ class AcResourceBatchTarget:
     address_id: str
     role: str
     address: str
+
+
+@dataclass(slots=True)
+class _ActiveTarget:
+    dispatch: str
+    device_id: int
+    stop: Event = field(default_factory=Event)
+    cancel_lock: Lock = field(default_factory=Lock)
+    owner: object | None = None
 
 
 def parse_targets(items):
@@ -70,10 +80,8 @@ class ProductAcResourceBatch:
         self._cycle_devices = frozenset()
         self._status = "idle"
         self._rows = []
-        self._pending = {}
         self._dispatch = {}
         self._parked = {}
-        self._individual_cancelled = set()
 
     @property
     def busy(self):
@@ -129,7 +137,6 @@ class ProductAcResourceBatch:
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
             self._stop.clear()
-            self._individual_cancelled.clear()
             self._rows = [asdict(target) | {"state": "waiting", "reason": None, "task_id": None,
                 "session_id": None, "fact_count": None, "raw_receipt_sha256": None, "name": None} for target in targets]
         try:
@@ -144,13 +151,15 @@ class ProductAcResourceBatch:
             if group is not None and self._group != group:
                 raise PermissionError("AC resource batch scope changed")
             self._stop.set()
-            pending, dispatches = list(self._pending.values()), list(self._dispatch.values())
-        for job, future, _ in pending:
-            self.scheduler.cancel_pending(job, future)
-        for dispatch in dispatches:
+            dispatches = tuple(self._dispatch.values())
+            for target in dispatches:
+                target.stop.set()
+        for target in dispatches:
+            if target.owner is None:
+                continue  # Preparation observes stop before it can dispatch.
             try:
-                self.coordinator.cancel(dispatch)
-            except (OSError, RuntimeError, ValueError, DatabaseError):
+                self._stop_target(target, target.owner)
+            except _BATCH_ERRORS:
                 pass
 
     def owns_parked_owner(self, owner):
@@ -159,29 +168,30 @@ class ProductAcResourceBatch:
 
     def owns_active_dispatch(self, dispatch):
         with self._lock:
-            return dispatch in self._dispatch.values()
+            return any(target.dispatch == dispatch for target in self._dispatch.values())
 
     def cancel_exact_owner(self, owner, dispatch, device_id):
         with self._lock:
-            index = next((i for i, value in self._dispatch.items() if value == dispatch), None)
+            target = next((target for target in self._dispatch.values()
+                           if (target.dispatch, target.device_id) == (dispatch, device_id)), None)
             parked = next((i for i, value in self._parked.items() if value is owner), None)
-            if index is None and parked is None:
+            if target is None and parked is None:
                 return False
-            if index is not None:
-                self._individual_cancelled.add(index)
-                token = self._rows[index]
-            else:
-                token = None
-        owner.request_shutdown()
-        if index is not None:
-            self.scheduler.cancel_owned(
-                catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device_id), token,
-            )
+        if target is not None:
+            self._stop_target(target, owner)
+        else:
+            owner.request_shutdown()
         if parked is not None:
             result = self.coordinator.recover_parked_owner(owner, self.scheduler, device_id)
             if result is not None:
                 self._retain_drained_failure(parked, owner, result)
         return True
+
+    def _stop_target(self, target, owner):
+        with target.cancel_lock:
+            target.stop.set()
+            self.scheduler.cancel_owned(self._job_id(target.device_id), owner)
+            owner.request_shutdown()
 
     def recover(self, group=None):
         with self._lock:
@@ -210,14 +220,16 @@ class ProductAcResourceBatch:
             task_id, session_id = str(result.task_id), str(result.session_id)
             known_task = task_id if row["task_id"] is None else str(row["task_id"])
             known_session = session_id if row["session_id"] is None else str(row["session_id"])
-            if (result.outcome, result.fact_count) == ("FAILED", None) and (
+            state = "failed"
+            if result.outcome in ("FAILED", "CANCELLED") and result.fact_count is None and (
                 str(result.device_id), str(result.address_id), result.role
             ) == (row["ac_id"], row["address_id"], row["role"]) and (
                 known_task, known_session
             ) == (task_id, session_id):
                 row.update(task_id=task_id, session_id=session_id, raw_receipt_sha256=result.raw_receipt_sha256)
+                state = result.outcome.lower()
             self._parked.pop(index)
-            row.update(state="failed", reason="native_exit_confirmed_after_prior_failure")
+            row.update(state=state, reason="native_exit_confirmed_after_prior_failure")
             if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
                 self._status = "partial"
 
@@ -280,118 +292,83 @@ class ProductAcResourceBatch:
                     self._status = "cancelled"
                 else:
                     self._status = "partial"
-                self._pending.clear()
                 self._dispatch.clear()
                 self._active = False
 
     def _run_waves(self, targets, keys, store, origin):
-        remaining = list(range(len(targets)))
-        active = {}
-        halted = False
+        remaining = iter(enumerate(zip(targets, keys, strict=True)))
+        active = set()
         wave_limit = max(1, int(getattr(self.scheduler, "max_active", 1)))
-        try:
-            while remaining or active:
-                if self._stop.is_set() or not self.lease_active():
-                    halted = True
-                while not halted and remaining and len(active) < wave_limit:
-                    index = remaining.pop(0)
-                    queued = self._submit(index, targets[index], keys[index], store, origin)
-                    if queued is None:
-                        # One target's admission result is isolated; the
-                        # remaining exact targets still receive their own
-                        # scheduler decision.
-                        continue
-                    active[index] = queued
-                if not active:
-                    break
-                for job, future, deadline in active.values():
-                    if self._stop.is_set() or monotonic() >= deadline:
-                        self.scheduler.cancel_pending(job, future)
-                wait([future for _, future, _ in active.values()], timeout=.05, return_when=FIRST_COMPLETED)
-                for index, (job, future, _) in tuple(active.items()):
-                    if not future.done():
-                        continue
-                    try:
-                        if not future.result():
-                            continue
-                    except CancelledError:
-                        self._change(index, state="not_submitted", reason="stopped_or_expired_before_dispatch")
-                    except CollectionPrelaunchResourceBlocked:
-                        self._change(index, state="not_submitted", reason="resource_prelaunch_blocked")
-                    except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
-                        with self._lock:
-                            state = self._rows[index]["state"]
-                        self._change(index, state="not_submitted" if state == "queued" else "drain_unconfirmed",
-                                     reason="resource_or_dispatch_unconfirmed")
-                    finally:
-                        del active[index]
-                        with self._lock:
-                            self._pending.pop(index, None)
-                if halted:
-                    for job, future, _ in active.values():
-                        self.scheduler.cancel_pending(job, future)
-        finally:
-            for index, (job, future, _) in active.items():
-                self.scheduler.cancel_pending(job, future)
-                try:
-                    future.result()
-                except (CancelledError, OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
-                    with self._lock:
-                        if self._rows[index]["state"] in ("running", "preparing"):
-                            self._rows[index].update(state="drain_unconfirmed", reason="group_exception")
-                finally:
-                    with self._lock:
-                        self._pending.pop(index, None)
+        # Waiting for capacity uses these bounded batch workers. Only the
+        # shared scheduler can start a native capture or reserve Raw bytes.
+        with ThreadPoolExecutor(max_workers=wave_limit, thread_name_prefix="v2-ac-resource-admission") as executor:
+            try:
+                while True:
+                    while len(active) < wave_limit and not self._stop.is_set() and self.lease_active():
+                        item = next(remaining, None)
+                        if item is None:
+                            break
+                        index, (target, key) = item
+                        active.add(executor.submit(self._run_target, index, target, key, store, origin))
+                    if not active:
+                        return
+                    done, active = wait(active, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+            except BaseException:
+                self.stop()
+                raise
 
-    def _submit(self, index, target, key, store, origin):
+    def _job_id(self, device_id):
+        return catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device_id)
+
+    def _run_target(self, index, target, key, store, origin):
         device, address = int(target.ac_id), int(target.address_id)
-        job = catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device)
-        deadline = monotonic() + _QUEUE_START_SECONDS
-
-        def run(stop):
-            if stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self.lease_active():
-                return False
-            return self._capture(index, target, key, store, origin)
-
-        self._change(index, state="queued")
-        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run,
-            estimated_raw_bytes=_RAW_LIMIT, owner_token=self._rows[index])
-        if admission != ScheduleAdmission.ACCEPTED or future is None:
-            self._change(index, state="not_submitted", reason="scheduler_unavailable")
-            return None
-        queued = (job, future, deadline)
+        active = _ActiveTarget(token_hex(16), device)
         with self._lock:
-            self._pending[index] = queued
-        if self._stop.is_set():
-            self.scheduler.cancel_pending(job, future)
-        return queued
-
-    def _capture(self, index, target, key, store, origin):
-        dispatch = token_hex(16)
-        device, address = int(target.ac_id), int(target.address_id)
-        prepared = False
-        owner_token = None
+            if self._stop.is_set() or not self.lease_active():
+                return
+            self._dispatch[index] = active
+            self._rows[index]["state"] = "preparing"
         try:
-            if self._credential_key(store, target)[0] != key or self._stop.is_set():
-                raise PermissionError("AC selected credential changed")
-            self._change(index, state="preparing")
             origin_args = dict(origin or {})
             if ordinary_group := origin_args.pop("ordinary_group", None):
                 from netconsole.repositories.v2_ac_resource_batch_origins import AcResourceBatchOrigin
 
                 group, count = ordinary_group
                 origin_args["ordinary_origin"] = AcResourceBatchOrigin(group, index + 1, count)
-            scope = self.coordinator.prepare_batch_target(device, address, dispatch, target.role, target.address, **origin_args)
-            prepared = True
-            owner_token = self.coordinator.batch_owner_token(dispatch)
-            with self._lock:
-                self._dispatch[index] = dispatch
+            scope = self.coordinator.prepare_batch_target(
+                device, address, active.dispatch, target.role, target.address, **origin_args,
+            )
+            active.owner = self.coordinator.batch_owner_token(active.dispatch)
             if (scope.get("ac_id"), scope.get("address_id"), scope.get("role"), scope.get("address")) != (
                 target.ac_id, target.address_id, target.role, target.address
-            ) or not self.lease_active():
+            ):
                 raise PermissionError("prepared AC resource scope changed")
+            task = active.owner._drain_admission()
+            self._change(index, state="queued", task_id=str(task.task_id), session_id=str(task.session_id))
+            run_catalog_collection(
+                self.scheduler, operation="AC_FIT_AP_RESOURCES", site_id=self.runtime.enrollment.site_id,
+                device_id=device, lease_active=self.lease_active, runtime_shared_owner=True,
+                owner_token=active.owner, connection_hold_stop=active.stop,
+                run=lambda: self._capture(index, target, key, store, active, scope),
+            )
+        except CatalogCollectionNotStarted as blocked:
+            reason = "scheduler_unavailable" if blocked.admission is not None else "stopped_or_expired_before_dispatch"
+            self._settle_target(index, active, "not_submitted", reason, rejection=blocked.admission)
+        except _BATCH_ERRORS:
+            self._settle_target(index, active, "failed", "capture_or_verified_readback_failed")
+        finally:
+            with self._lock:
+                self._dispatch.pop(index, None)
+
+    def _capture(self, index, target, key, store, active, scope):
+        device, address, dispatch = active.device_id, int(target.address_id), active.dispatch
+        try:
+            if active.stop.is_set() or not self.lease_active() or self._credential_key(store, target)[0] != key:
+                raise PermissionError("AC selected credential changed or operation stopped")
             config = store.resolve(device, address, expected_scope=key)
-            if config is None or self._stop.is_set():
+            if config is None or active.stop.is_set():
                 raise PermissionError("saved AC credential unavailable or operation stopped")
             self.coordinator.provide(dispatch, scope, config.port, config.username, config.password)
             del config
@@ -403,36 +380,43 @@ class ProductAcResourceBatch:
                 raise PermissionError("AC resource exact terminal evidence differs")
             self._change(index, state=item.outcome.lower(), task_id=str(item.task_id), session_id=str(item.session_id),
                          fact_count=item.fact_count, raw_receipt_sha256=item.raw_receipt_sha256)
-            return True
-        except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
-            state, task = "failed", None
-            if prepared:
+        except _BATCH_ERRORS:
+            self._settle_target(index, active, "failed", "capture_or_verified_readback_failed", in_scheduler=True)
+
+    def _settle_target(self, index, active, state, reason, *, rejection=None, in_scheduler=False):
+        task = None
+        parked = None
+        if active.owner is not None:
+            with active.cancel_lock:
                 try:
-                    drained = self.coordinator.cancel(dispatch)
-                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
+                    if rejection is not None and not active.stop.is_set():
+                        drained = active.owner.reject_unstarted(error_code=rejection)
+                    else:
+                        drained = self.coordinator.cancel(active.dispatch)
+                except _BATCH_ERRORS:
                     drained = False
                 try:
-                    snapshot = self.coordinator.batch_task_snapshot(dispatch)
-                    task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
-                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
+                    snapshot = self.coordinator.batch_task_snapshot(active.dispatch)
+                    if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1:
+                        task = snapshot["tasks"][0]
+                except _BATCH_ERRORS:
                     pass
-                if not drained or task is None:
-                    state = "drain_unconfirmed"
-                    owner_token.park_batch_reservation(self.scheduler, f"{self.runtime.enrollment.site_id}:{device}")
-                    with self._lock:
-                        self._parked[index] = owner_token
-                elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):
-                    state = "readback_unconfirmed"
-                elif task["state"] == "CANCELLED" and (self._stop.is_set() or index in self._individual_cancelled):
-                    state = "cancelled"
-            self._change(index, state=state, reason="individual_task_stopped" if state == "cancelled" else "capture_or_verified_readback_failed",
-                         **({"task_id": task["task_id"], "session_id": task["session_id"]} if task else {}))
-            with self._lock:
-                individual = index in self._individual_cancelled
-            return individual and state == "cancelled"
-        finally:
-            with self._lock:
-                self._dispatch.pop(index, None)
+            if not drained or task is None:
+                state = "drain_unconfirmed"
+                if in_scheduler:
+                    active.owner.park_batch_reservation(self.scheduler, f"{self.runtime.enrollment.site_id}:{active.device_id}")
+                parked = active.owner
+            elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):
+                state = "readback_unconfirmed"
+            elif task["state"] == "CANCELLED" and active.stop.is_set():
+                state, reason = "cancelled", "individual_task_stopped"
+        with self._lock:
+            row = self._rows[index]
+            row.update(state=state, reason=reason)
+            if task is not None:
+                row.update(task_id=str(task["task_id"]), session_id=str(task["session_id"]))
+            if parked is not None:
+                self._parked[index] = parked
 
 
 def ac_resource_batch_private_command(message, *, coordinator, site_id, launch_id, running, output):
