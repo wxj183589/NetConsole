@@ -3,7 +3,9 @@ from concurrent.futures import CancelledError, TimeoutError
 from threading import Event, Lock
 from time import monotonic
 
-from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id, _RAW_LIMIT
+from netconsole.backend.v2_persistent_collection_admission import (
+    _RAW_LIMIT, catalog_collection_job_id, wait_for_catalog_connection_capacity,
+)
 from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import encode_id
@@ -215,7 +217,19 @@ class ProductHeartbeatBatch:
                 self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{target.device_id}",owner)
                 self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
 
-    def run(self,targets,*,defer_devices=frozenset(),peer_complete:Event|None=None,release_peer_slot:Event|None=None,peer_device_ready=None,yield_peer_slot=None,cancel_before_start:Event|None=None):
+    def run(
+        self, targets, *, defer_devices=frozenset(), peer_complete: Event | None = None,
+        release_peer_slot: Event | None = None, peer_device_ready=None, yield_peer_slot=None,
+        cancel_before_start: Event | None = None, connection_hold_stop: Event | None = None,
+    ):
+        def admission_active():
+            return self._lease_active() and (connection_hold_stop is None or not connection_hold_stop.is_set())
+
+        def dispatch(row, target, stop):
+            if connection_hold_stop is not None and connection_hold_stop.is_set():
+                self._update(row,state="NOT_STARTED",reason="STOPPED_BEFORE_DISPATCH")
+                return
+            self._dispatch(row,target,stop)
         if (defer_devices and peer_complete is None or peer_device_ready is not None and not callable(peer_device_ready)
                 or yield_peer_slot is not None and not callable(yield_peer_slot)):
             raise ValueError('deferred Heartbeat devices require an exact finite peer completion event')
@@ -246,9 +260,11 @@ class ProductHeartbeatBatch:
             remaining=list(rows)
             inflight={}
             wake=Event()
+            waiting_connection = False
             while remaining or inflight:
                 wake.clear()
-                for device_id,(row,job_id,future,deadline) in tuple(inflight.items()):
+                for device_id,(item,job_id,future,deadline) in tuple(inflight.items()):
+                    row, _ = item
                     if not future.done() and (future.running() or monotonic()<deadline):
                         continue
                     try:
@@ -258,7 +274,14 @@ class ProductHeartbeatBatch:
                                 self._update(row,state="NOT_STARTED",reason="QUEUE_START_DEADLINE")
                                 continue
                             future.result()
-                    except (CollectionPrelaunchResourceBlocked,CancelledError):
+                    except CollectionPrelaunchResourceBlocked as blocked:
+                        if connection_hold_stop is not None and blocked.pressure.connection_limited:
+                            self._update(row,state="NOT_STARTED",reason="WAITING_FOR_SHARED_SLOT")
+                            remaining.insert(0, item)
+                            waiting_connection = True
+                        else:
+                            self._update(row,state="NOT_STARTED",reason="RESOURCE_OR_STOP_BEFORE_DISPATCH")
+                    except CancelledError:
                         self._update(row,state="NOT_STARTED",reason="RESOURCE_OR_STOP_BEFORE_DISPATCH")
                     except Exception:
                         self._update(row,state="UNCONFIRMED",reason="DISPATCH_FAILED")
@@ -273,10 +296,17 @@ class ProductHeartbeatBatch:
                                 if next_target.device_id==device_id:
                                     remaining.remove(item)
                                     self._update(next_row,state="NOT_STARTED",reason="NATIVE_EXIT_UNCONFIRMED")
+                if waiting_connection:
+                    if not inflight:
+                        if not wait_for_catalog_connection_capacity(self._scheduler, self._stop, admission_active):
+                            break
+                        waiting_connection = False
+                    elif not self._scheduler.resource_pressure().connection_limited:
+                        waiting_connection = False
                 waiting_capacity=False
                 attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
-                       and self._lease_active()
+                       and not waiting_connection and admission_active()
                        and len(inflight)+(0 if peer_complete is not None else self._scheduler.budget_snapshot()["parked_native_slots"])<(
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
                     # Independent devices stay eligible even if a shared
@@ -291,9 +321,16 @@ class ProductHeartbeatBatch:
                     self._update(row,state="NOT_STARTED" if peer_complete is not None else "QUEUED",reason=None)
                     try:
                         admission,future=self._scheduler.submit(job_id,f"{self._runtime.enrollment.site_id}:{target.device_id}",
-                            lambda stop,row=row,target=target:self._dispatch(row,target,stop),
+                            lambda stop,row=row,target=target:dispatch(row,target,stop),
                             estimated_raw_bytes=_RAW_LIMIT,exclusive=False,owner_token=row,
-                            **({"immediate_slot": True} if peer_complete is not None else {}))
+                            **({"immediate_slot": True} if peer_complete is not None else {}),
+                            **({"raise_resource_blocked": True} if connection_hold_stop is not None else {}))
+                    except CollectionPrelaunchResourceBlocked as blocked:
+                        if connection_hold_stop is not None and blocked.pressure.connection_limited:
+                            self._update(row,state="NOT_STARTED",reason="WAITING_FOR_SHARED_SLOT")
+                            waiting_connection = True
+                            break
+                        admission,future=blocked.admission,None
                     except (OSError,RuntimeError,TypeError,ValueError):
                         self._update(row,state="NOT_STARTED",reason="ADMISSION_REJECTED")
                         remaining.remove(item)
@@ -312,16 +349,18 @@ class ProductHeartbeatBatch:
                             row["state"]="QUEUED"
                     if self._stop.is_set():
                         self._scheduler.cancel_pending(job_id,future)
-                    inflight[target.device_id]=(row,job_id,future,monotonic()+5)
+                    inflight[target.device_id]=(item,job_id,future,monotonic()+5)
                     future.add_done_callback(lambda _:wake.set())
                 if not inflight:
-                    if waiting_capacity and remaining and not self._stop.is_set() and self._lease_active():
+                    if waiting_connection:
+                        continue
+                    if waiting_capacity and remaining and not self._stop.is_set() and admission_active():
                         self._stop.wait(.05)
                         continue
                     # Shared devices are explicitly dependent on the other
                     # selected finite batch, not competing scheduler tickets.
                     if (remaining and not self._stop.is_set()
-                            and self._lease_active() and peer_complete is not None and not peer_complete.is_set()):
+                            and admission_active() and peer_complete is not None and not peer_complete.is_set()):
                         if release_peer_slot is not None and all(not eligible(item[1].device_id) for item in remaining):
                             # No independent Heartbeat job remains; yield its
                             # coordination slot to the still-running QP batch.
@@ -335,11 +374,13 @@ class ProductHeartbeatBatch:
                 # Peer completion can relax the one-slot cap while our
                 # current window remains active, so do not wait solely on
                 # the already running future's terminal callback.
-                if waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
+                if waiting_connection or waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
                     delay=.05 if delay is None else min(delay,.05)
                 wake.wait(delay)
         finally:
             with self._lock:
+                if connection_hold_stop is not None and connection_hold_stop.is_set():
+                    self._stop.set()
                 for row in self._rows:
                     if row["state"]=="NOT_STARTED" and row["reason"] in {None,"WAITING_FOR_QUICK_PING_DEVICE","WAITING_FOR_SHARED_SLOT"}:
                         row["reason"]="STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_HALTED"

@@ -10,7 +10,9 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response
 
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
-from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
+from netconsole.backend.v2_persistent_collection_admission import (
+    _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id, wait_for_catalog_connection_capacity,
+)
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -26,10 +28,11 @@ _FIELDS = ("role", "received_at", "outcome", "rtt_ms", "timeout_ms")
 class _HeartbeatProductOwner:
     """One explicit Host-approved application; never construct from status/GET."""
 
-    def __init__(self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None):
+    def __init__(self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None, *, lease_active=lambda: True):
         self._factory = factory if runtime is None else None
         self._runtime = runtime
         self._scheduler = scheduler if runtime is not None else None
+        self._lease_active = lease_active
         self._scheduled = None
         self._lock = RLock()
         self._stopping = Event()
@@ -142,12 +145,31 @@ class _HeartbeatProductOwner:
             wake.wait(.02)
         return True
 
-    def start(self, selection=None) -> dict:
+    def start(self, selection=None, *, connection_hold_stop: Event | None = None) -> dict:
         if self._scheduler is None:
             return self._start_native(selection)
+        while True:
+            try:
+                return self._start_scheduled(selection, connection_hold_stop=connection_hold_stop)
+            except CollectionPrelaunchResourceBlocked as blocked:
+                if connection_hold_stop is None or not blocked.pressure.connection_limited:
+                    raise HTTPException(503, str(blocked.admission), headers=_NO_STORE) from None
+                if not wait_for_catalog_connection_capacity(
+                    self._scheduler, connection_hold_stop,
+                    lambda: self._lease_active() and not self._stopping.is_set(),
+                ):
+                    raise HTTPException(503, "Heartbeat owner is stopping", headers=_NO_STORE) from None
+
+    def _start_scheduled(self, selection, *, connection_hold_stop: Event | None) -> dict:
+        def stopped():
+            return self._stopping.is_set() or connection_hold_stop is not None and (
+                connection_hold_stop.is_set() or not self._lease_active()
+            )
+
         started=Future()
+        dispatched = False
         with self._lock:
-            if self._stopping.is_set():
+            if stopped():
                 raise HTTPException(503,"Heartbeat owner is stopping",headers=_NO_STORE)
             if self._scheduled is not None or (self._application is not None and not self._application.drained):
                 raise HTTPException(409,"Heartbeat prior window not drained",headers=_NO_STORE)
@@ -159,9 +181,11 @@ class _HeartbeatProductOwner:
             self._scheduled=ticket
 
             def dispatch(stop):
+                nonlocal dispatched
+                dispatched = True
                 application=None
                 try:
-                    if stop.is_set() or self._stopping.is_set():
+                    if stop.is_set() or stopped():
                         raise RuntimeError("Heartbeat stopped before dispatch")
                     result=self._start_native(selection, scheduled_stop=stop)
                     application=self._application
@@ -184,7 +208,13 @@ class _HeartbeatProductOwner:
                             self._scheduler.park_device(key,token)
 
             try:
-                admission,future=self._scheduler.submit(job,key,dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=token)
+                admission,future=self._scheduler.submit(
+                    job,key,dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=token,
+                    **({"raise_resource_blocked": True} if connection_hold_stop is not None else {}),
+                )
+            except CollectionPrelaunchResourceBlocked:
+                self._scheduled=None
+                raise
             except (OSError,RuntimeError,TypeError,ValueError):
                 self._scheduled=None
                 raise HTTPException(503,"Heartbeat scheduler unavailable",headers=_NO_STORE) from None
@@ -192,6 +222,9 @@ class _HeartbeatProductOwner:
                 self._scheduled=None
                 raise HTTPException(503,str(admission),headers=_NO_STORE)
             def complete(done):
+                with self._lock:
+                    if self._scheduled is ticket and not self._scheduler.owns_parked_device(key,token):
+                        self._scheduled=None
                 if not started.done():
                     try:
                         done.result()
@@ -201,9 +234,6 @@ class _HeartbeatProductOwner:
                         started.set_exception(error)
                     else:
                         started.set_exception(RuntimeError("Heartbeat not dispatched"))
-                with self._lock:
-                    if self._scheduled is ticket and not self._scheduler.owns_parked_device(key,token):
-                        self._scheduled=None
             future.add_done_callback(complete)
         try:
             try:
@@ -214,7 +244,11 @@ class _HeartbeatProductOwner:
                 return started.result()
         except HTTPException:
             raise
-        except (CancelledError,CollectionPrelaunchResourceBlocked,*_ERRORS):
+        except CollectionPrelaunchResourceBlocked:
+            if connection_hold_stop is not None and not dispatched:
+                raise
+            raise HTTPException(503,"Heartbeat start unavailable",headers=_NO_STORE) from None
+        except (CancelledError,*_ERRORS):
             raise HTTPException(503,"Heartbeat start unavailable",headers=_NO_STORE) from None
 
     def _start_native(self, selection=None, *, scheduled_stop: Event | None = None) -> dict:
@@ -364,7 +398,7 @@ def install_persistent_heartbeat_routes(
         from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
         if type(runtime_admission) is not ProductRuntimeAdmission or not runtime_admission.matches(enrollment, launch_id):
             raise ValueError("Heartbeat runtime differs from exact product Catalog lease")
-    owner = _HeartbeatProductOwner(factory, runtime_admission, scheduler)
+    owner = _HeartbeatProductOwner(factory, runtime_admission, scheduler, lease_active=lease_active)
     binding = {
         "model": "netconsole-v2-integer", "site_id": encode_id(enrollment.site_id),
         "schema_version": 1, "launch_id": launch_id,

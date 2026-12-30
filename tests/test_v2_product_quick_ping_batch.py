@@ -748,7 +748,7 @@ def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     batch._active = {}
     submitted = []
 
-    def submit(row, *, immediate_slot):
+    def submit(row, *, immediate_slot, connection_hold_stop):
         assert immediate_slot is False
         submitted.append(row.device_id)
         if row.device_id == 1:
@@ -788,7 +788,7 @@ def test_cancelled_batch_aggregate_reflects_retained_raw_evidence(monkeypatch, r
     batch._pending = {}
     batch._active = {}
 
-    def stop_after_native_evidence(row, *, immediate_slot=False):
+    def stop_after_native_evidence(row, *, immediate_slot=False, connection_hold_stop=None):
         assert immediate_slot is False
         batch._stop.set()
         row.state = "CANCELLED"

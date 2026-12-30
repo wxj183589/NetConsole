@@ -22,7 +22,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_native import 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped, _owned_cancel_evidence
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_collection_admission import (
-    _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id,
+    _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id, wait_for_catalog_connection_capacity,
 )
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_local_source import hold_profile
@@ -252,7 +252,14 @@ class ProductQuickPingBatch:
         finally:
             self._drain_lock.release()
 
-    def start(self, payload, *, peer_complete: Event | None = None, on_device_complete: Callable[[int], None] | None = None, cancel_before_start: Event | None = None):
+    def start(
+        self, payload, *, peer_complete: Event | None = None,
+        on_device_complete: Callable[[int], None] | None = None, cancel_before_start: Event | None = None,
+        connection_hold_stop: Event | None = None,
+    ):
+        def admission_active():
+            return self._lease_active() and (connection_hold_stop is None or not connection_hold_stop.is_set())
+
         targets = parse_quick_ping_batch(payload)
         with self._lock:
             if self._closed or not self._lease_active():
@@ -273,6 +280,7 @@ class ProductQuickPingBatch:
                 for row in self._rows:device_rows.setdefault(row.device_id,[]).append(row)
             inflight = {}
             wake = Event()
+            waiting_connection = False
             # One accepted ticket per device; completion of an independent
             # device permits the next address without waiting for a slow peer.
             while remaining or inflight:
@@ -281,8 +289,12 @@ class ProductQuickPingBatch:
                     _, _, future, deadline = ticket
                     if not future.done() and (future.running() or monotonic() < deadline):
                         continue
-                    self._join_one(*ticket)
+                    retry = self._join_one(*ticket, hold_connections=connection_hold_stop is not None)
                     del inflight[device_id]
+                    if retry:
+                        remaining.insert(0, ticket[0])
+                        waiting_connection = True
+                        continue
                     if on_device_complete is not None and not self._stop.is_set():
                         with self._lock:
                             verified=all(row.state=="COMPLETED" and row.persisted_state=="COMPLETED"
@@ -292,15 +304,26 @@ class ProductQuickPingBatch:
                             # fence released; all selected addresses have
                             # separately verified durable completion.
                             on_device_complete(device_id)
+                if waiting_connection:
+                    if not inflight:
+                        if not wait_for_catalog_connection_capacity(self._scheduler, self._stop, admission_active):
+                            break
+                        waiting_connection = False
+                    elif not self._scheduler.resource_pressure().connection_limited:
+                        waiting_connection = False
                 waiting_capacity=False
                 attempted_waiting=set()
                 while (remaining and not self._stop.is_set()
-                       and self._lease_active() and len(inflight) < (
+                       and not waiting_connection and admission_active() and len(inflight) < (
                            self._scheduler.max_active if peer_complete is None or peer_complete.is_set() else 1)):
                     row = next((item for item in remaining if item.device_id not in inflight and item.device_id not in attempted_waiting), None)
                     if row is None:
                         break
-                    ticket = self._submit_one(row, immediate_slot=peer_complete is not None)
+                    ticket = self._submit_one(row, immediate_slot=peer_complete is not None,
+                                              connection_hold_stop=connection_hold_stop)
+                    if ticket == ScheduleAdmission.RESOURCE_HOLD:
+                        waiting_connection = True
+                        break
                     if ticket == ScheduleAdmission.WAITING_CAPACITY:
                         # Keep this row outside the queue and try another
                         # independent device (same mixed owner only).
@@ -315,18 +338,22 @@ class ProductQuickPingBatch:
                     inflight[row.device_id] = ticket
                     ticket[2].add_done_callback(lambda _: wake.set())
                 if not inflight:
-                    if waiting_capacity and remaining and not self._stop.is_set() and self._lease_active():
+                    if waiting_connection:
+                        continue
+                    if waiting_capacity and remaining and not self._stop.is_set() and admission_active():
                         self._stop.wait(.05)
                         continue
                     break
                 deadlines = [ticket[3] for ticket in inflight.values()
                              if not ticket[2].running() and not ticket[2].done()]
                 wait=max(0.0,min(deadlines)-monotonic()) if deadlines else None
-                if waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
+                if waiting_connection or waiting_capacity or peer_complete is not None and remaining and len(inflight)<self._scheduler.max_active:
                     wait=.05 if wait is None else min(wait,.05)
                 wake.wait(wait)
         finally:
             with self._lock:
+                if connection_hold_stop is not None and connection_hold_stop.is_set():
+                    self._stop.set()
                 for row in self._rows:
                     if row.admission == "NOT_SUBMITTED":
                         row.reason = "STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_ADMISSION_HALTED"
@@ -349,12 +376,13 @@ class ProductQuickPingBatch:
             return "PARTIAL" if has_evidence else "CANCELLED"
         return "PARTIAL"
 
-    def _submit_one(self, row, *, immediate_slot=False):
+    def _submit_one(self, row, *, immediate_slot=False, connection_hold_stop=None):
         deadline = monotonic() + _QUEUE_START_SECONDS
         job_id = catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
 
         def dispatch(stop):
-            if stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self._lease_active():
+            if (stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self._lease_active()
+                    or connection_hold_stop is not None and connection_hold_stop.is_set()):
                 self._update(row,state="NOT_STARTED",reason="STOPPED_OR_EXPIRED_BEFORE_DISPATCH")
                 return
             self._update(row,state="PREPARING",admission="DISPATCHED")
@@ -365,7 +393,13 @@ class ProductQuickPingBatch:
             admission, future = self._scheduler.submit(
                 job_id,f"{self._runtime.enrollment.site_id}:{row.device_id}",dispatch,estimated_raw_bytes=_RAW_LIMIT,owner_token=row,
                 **({"immediate_slot": True} if immediate_slot else {}),
+                **({"raise_resource_blocked": True} if connection_hold_stop is not None else {}),
             )
+        except CollectionPrelaunchResourceBlocked as blocked:
+            if connection_hold_stop is not None and blocked.pressure.connection_limited:
+                self._update(row,state="NOT_STARTED",admission="NOT_SUBMITTED",reason="WAITING_FOR_SHARED_SLOT")
+                return ScheduleAdmission.RESOURCE_HOLD
+            admission, future = blocked.admission, None
         except (OSError, RuntimeError, TypeError, ValueError):
             self._update(row,state="NOT_STARTED",admission="SUBMISSION_FAILED",reason="ADMISSION_REJECTED")
             return None
@@ -387,7 +421,8 @@ class ProductQuickPingBatch:
             self._scheduler.cancel_pending(job_id,future)
         return row, job_id, future, deadline
 
-    def _join_one(self, row, job_id, future, deadline):
+    def _join_one(self, row, job_id, future, deadline, *, hold_connections):
+        """Report whether the same unstarted target can be submitted again."""
         try:
             try:
                 future.result(timeout=max(0.0,deadline-monotonic()))
@@ -399,6 +434,9 @@ class ProductQuickPingBatch:
                 # owner result or claim that accepted Raw has been discarded.
                 future.result()
         except CollectionPrelaunchResourceBlocked as blocked:
+            if hold_connections and blocked.pressure.connection_limited and row.admission == "ACCEPTED":
+                self._update(row,state="NOT_STARTED",admission="NOT_SUBMITTED",reason="WAITING_FOR_SHARED_SLOT")
+                return True
             self._update(row,state="NOT_STARTED",admission=blocked.admission,reason="RESOURCE_CHANGED_BEFORE_DISPATCH")
             return False
         except CancelledError:
@@ -411,7 +449,7 @@ class ProductQuickPingBatch:
         finally:
             with self._lock:
                 self._pending.pop(job_id, None)
-        return not self._stop.is_set() and self._lease_active()
+        return False
 
     def _record_persisted(self, application, row, *, retry_cancel: QuickPingStopped | None = None):
         try:
