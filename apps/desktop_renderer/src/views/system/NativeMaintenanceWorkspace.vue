@@ -6,6 +6,7 @@ import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getPlatformAdapter,getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { readRuntimeRequests,type RuntimeRequestEvent } from './v2RuntimeDiagnostics'
+import type { AppInfo } from '../../../../desktop_electron/src/shared/bridge'
 const route=useRoute(),router=useRouter()
 const CommandReferenceView=defineAsyncComponent(()=>import('../command-reference/CommandReferenceView.vue'))
 const tab=computed(()=>route.query.tab==='about'?'about':route.query.tab==='command-reference'?'command-reference':'logs')
@@ -15,7 +16,10 @@ const copying=ref(false),copyNotice=ref('')
 const runtimeReady=ref(getPlatformRuntimeStatus().state==='ready')
 let confirmedScope: {siteId:string;launchId:string}|undefined
 let generation=0
-const appInfo=ref<{version:string;platform:string;isPackaged:boolean}>()
+const appInfo=ref<AppInfo>()
+const backendBuild = computed(() => runtimeReady.value && appInfo.value?.backendBuild?.status === 'VERIFIED'
+  ? appInfo.value.backendBuild : undefined)
+let appInfoRead = 0
 const build = computed(() => {
   if (tab.value !== 'about' || !appInfo.value?.isPackaged) return
   const tag = document.querySelector<HTMLMetaElement>('meta[name="nc-renderer-build"]')
@@ -93,12 +97,30 @@ async function copyVisibleDiagnostics(){
 function selectTab(name:unknown){
   if(name==='logs'||name==='about'||name==='command-reference')void router.replace({name:'logs',query:{tab:name}})
 }
-watch(tab,value=>{invalidate();if(value==='logs')void refresh()})
+async function refreshAppInfo() {
+  const read = ++appInfoRead
+  appInfo.value = undefined
+  try {
+    const info = await getPlatformAdapter().getAppInfo()
+    if (!disposed && read === appInfoRead && tab.value === 'about' && info.version) appInfo.value = info
+  } catch {
+    // Leave the identity unverified when the desktop bridge is unavailable.
+  }
+}
+watch(tab,value=>{
+  invalidate()
+  if(value==='logs')void refresh()
+  if(value==='about')void refreshAppInfo()
+})
 watch([activeSiteContext,siteContextState],()=>invalidate())
 onMounted(()=>{
-  remove=onPlatformRuntimeStatusChanged(status=>{runtimeReady.value=status.state==='ready';invalidate()})
+  remove=onPlatformRuntimeStatusChanged(status=>{
+    runtimeReady.value=status.state==='ready'
+    invalidate()
+    if(tab.value==='about')void refreshAppInfo()
+  })
   if(tab.value==='logs')void refresh()
-  void getPlatformAdapter().getAppInfo().then(info=>{if(!disposed&&info.version)appInfo.value=info}).catch(()=>undefined)
+  if(tab.value==='about')void refreshAppInfo()
 })
 onBeforeUnmount(()=>{disposed=true;invalidate();remove?.()})
 </script>
@@ -134,7 +156,8 @@ onBeforeUnmount(()=>{disposed=true;invalidate();remove?.()})
             <p>构建时间 {{ build.time }} · 工作树 {{ build.dirty ? '有修改' : '干净' }}</p>
           </template>
           <p v-else>未核验随包 Renderer 构建身份</p>
-          <p>Backend Build ID 未提供，前后端一致性未核验</p>
+          <p data-testid="backend-build-status">Backend Build ID {{ backendBuild?.buildId ?? '未核验（UNKNOWN）' }}</p>
+          <p v-if="backendBuild" data-testid="backend-build-details">后端版本 {{ backendBuild.version }} · commit {{ backendBuild.commit }}</p>
           <router-link :to="{name:'runtime-self-check'}">正式包环境自检</router-link>
           <p class="hint">此处仅显示实际运行信息，不表示 RC1 已验收，不提供旧版日志清理、旧版任务日志或远程诊断。</p>
         </div>

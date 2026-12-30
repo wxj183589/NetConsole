@@ -4,17 +4,20 @@ import { createRouter,createMemoryHistory } from 'vue-router'
 import { defineComponent } from 'vue'
 import { afterEach,beforeAll,beforeEach,expect,it,vi } from 'vitest'
 import { setSiteContextMode,clearSiteContext } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn(),scope:'3',launch:'a'.repeat(32),runtimeState:'ready',listener:undefined as undefined|((status:{state:string})=>void)}))
+const m=vi.hoisted(()=>({api:vi.fn(),appInfo:vi.fn(),clipboard:vi.fn(),scope:'3',launch:'a'.repeat(32),runtimeState:'ready',listener:undefined as undefined|((status:{state:string})=>void)}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('../../platform/runtime',()=>({
   downloadBackendResource:vi.fn(),
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
-  getPlatformAdapter:()=>({getAppInfo:async()=>({version:'1.6.0-dev.7',platform:'win32',isPackaged:true}),writeClipboardText:m.clipboard}),
+  getPlatformAdapter:()=>({getAppInfo:m.appInfo,writeClipboardText:m.clipboard}),
   getPlatformRuntimeStatus:()=>({state:m.runtimeState}),
   onPlatformRuntimeStatusChanged:(fn:(status:{state:string})=>void)=>{m.listener=fn;return()=>{m.listener=undefined}},
 }))
 vi.mock('./SystemMaintenanceView.vue',()=>({default:{template:'<div data-testid="legacy">legacy</div>'}}))
 import SystemMaintenanceEntry from './SystemMaintenanceEntry.vue'
+const desktopInfo={version:'1.6.0-dev.7',platform:'win32',isPackaged:true}
+const backendCommit='b'.repeat(40)
+const backendBuild={status:'VERIFIED',buildId:'1.6.0-dev.9+'+backendCommit,version:'1.6.0-dev.9',commit:backendCommit}
 const snapshot=()=>({site_id:'3',launch_id:m.launch,retention:'CURRENT_LAUNCH_BOUNDED',capacity:200,total_observed:2,items:[
   {sequence:2,observed_at:'2026-12-23T00:00:00Z',method:'GET',route_template:'/api/v2/integer/catalog/devices/{device_id}',http_status:404,completed:true,elapsed_ms:2.6},
   {sequence:1,observed_at:'2026-12-23T00:00:00Z',method:'POST',route_template:'/api/v2/integer/terminal/sessions/{handle}/input',http_status:200,completed:true,elapsed_ms:1.2},
@@ -41,7 +44,7 @@ async function mounted(tab='logs'){
 }
 // Compile the real lazy workspace before measuring user-operation assertions on cold workers.
 beforeAll(async()=>{await import('./NativeMaintenanceWorkspace.vue')},15000)
-beforeEach(()=>{m.scope='3';m.runtimeState='ready';m.clipboard.mockResolvedValue({success:true});setSiteContextMode('legacy');m.api.mockResolvedValue(snapshot())})
+beforeEach(()=>{m.scope='3';m.runtimeState='ready';m.appInfo.mockResolvedValue(desktopInfo);m.clipboard.mockResolvedValue({success:true});setSiteContextMode('legacy');m.api.mockResolvedValue(snapshot())})
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 it('native route renders actual API metadata, filters errors and shows running version without legacy endpoints',async()=>{
   const {view,router}=await mounted()
@@ -65,9 +68,38 @@ it('native route renders actual API metadata, filters errors and shows running v
     expect(view.text()).toContain('a'.repeat(40))
     expect(view.text()).toContain('当前实际应用版本：1.6.0-dev.7')
     expect(view.text()).toContain('正式随包运行')
+    expect(view.get('[data-testid="backend-build-status"]').text()).toBe('Backend Build ID 未核验（UNKNOWN）')
+    expect(view.find('[data-testid="backend-build-details"]').exists()).toBe(false)
     expect(m.api.mock.calls.map(([path])=>path)).toEqual([`/api/v2/integer/diagnostics/requests?site_id=3&requested_launch_id=${m.launch}`])
   }finally{view.unmount()}
 })
+
+it('shows only the current Host-verified Backend build across runtime status changes',async()=>{
+  m.appInfo.mockResolvedValueOnce({...desktopInfo,backendBuild})
+  const {view}=await mounted('about')
+  try{
+    expect(view.get('[data-testid="backend-build-status"]').text()).toBe('Backend Build ID '+backendBuild.buildId)
+    expect(view.get('[data-testid="backend-build-details"]').text()).toBe('后端版本 '+backendBuild.version+' · commit '+backendCommit)
+
+    let finish!:(value:unknown)=>void
+    m.appInfo.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    m.runtimeState='starting'
+    m.listener?.({state:'starting'})
+    await flushPromises()
+    expect(view.get('[data-testid="backend-build-status"]').text()).toContain('UNKNOWN')
+
+    m.appInfo.mockResolvedValueOnce({...desktopInfo,backendBuild:{status:'UNKNOWN'}})
+    m.runtimeState='ready'
+    m.listener?.({state:'ready'})
+    await flushPromises()
+    finish({...desktopInfo,backendBuild})
+    await flushPromises()
+    expect(view.get('[data-testid="backend-build-status"]').text()).toContain('UNKNOWN')
+    expect(view.find('[data-testid="backend-build-details"]').exists()).toBe(false)
+    expect(m.api).not.toHaveBeenCalled()
+  }finally{view.unmount()}
+})
+
 it('rejects wrong site and discards late prior-runtime diagnostics',async()=>{
   m.api.mockResolvedValue({...snapshot(),site_id:'4'})
   const {view}=await mounted()
