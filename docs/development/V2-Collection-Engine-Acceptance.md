@@ -43,7 +43,7 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 
 ## Gate A 逐项裁定
 
-当前主线局点切换复核补充了 Product 的真实生命周期模型。Electron Main 在 A→B 切换时先等待旧 Catalog child 和 owned window 的关闭证明，再以新的 launch 身份启动后继 child。`persistent-catalog-switch.test.mjs` 当前 30 PASS，覆盖旧 child 未关闭时禁止新 owner、关闭确认后的新 token 和冷 SQLite 回读。隔离 Backend Manager 另有 6 项启动/取消 PASS 和 5 项 drain/退出 PASS。该证据验证的是源码与合成 child 生命周期，正式打包、真实 Windows GUI、真实设备及长稳仍未验。
+在 `761c85871c87f4d85303d49a39b16f0e101bcad5` 上，Electron Product 局点切换合同 **30 PASS**，Backend Manager 生命周期定向 **10 PASS**。Electron Main 在 A→B 时先确认旧 owned window 和 Catalog child 关闭，再以新 launch 和 token 启动后继 child。验证覆盖旧 child 未确认时禁止新 owner、11 个合成 Owner 排空、监听器和 SQLite 关闭后的冷读、重复 token 拒绝。跨局点正式四库访问、原生 Windows GUI、真实设备与长稳待验。[切换调用链](../../apps/desktop_electron/scripts/persistent-catalog-switch.mjs) · [切换回归](../../apps/desktop_electron/scripts/persistent-catalog-switch.test.mjs) · [Backend Manager 回归](../../apps/desktop_electron/tests/backend-manager.test.ts)
 
 组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 验收了 J003 与 A181。J003 的 [Catalog 派发](../../src/netconsole/backend/v2_persistent_collection_admission.py) 在共用 [Scheduler](../../src/netconsole/core/v2_collection_scheduler.py) 申请原生 SSH 租约，等待期间保留原票及 Raw 预留，成功派发后把租约交给连接持有方。正式提交为 `eedccceed1fb29c4719a411f37298804fbb91ec0`、`3ef1e3790f6d5f4965577561d0add5cd8b6c129e`。A181 `c9a07e376522ae8293913cb8f1e1d2a0fb4a1c09` 从[原生监听和排空](../../src/netconsole/backend/v2_product_runtime_syslog.py)保存全协议绑定失败且未准入的正向证明，由[计划停止和冷启动恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)核验原代次、Raw 目录、Tasks 和 History 后结清。
 
