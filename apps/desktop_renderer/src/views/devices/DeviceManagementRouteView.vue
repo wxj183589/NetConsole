@@ -7,7 +7,7 @@ import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import { siteContextMode } from '../../stores/siteContext'
 
-const DeviceManagementView = defineAsyncComponent(() => import('./DeviceManagementView.vue'))
+const DeviceManagementView = import.meta.env.MODE === 'v2-product' ? null : defineAsyncComponent(() => import('./DeviceManagementView.vue'))
 type RouteMode = 'detecting' | 'legacy' | 'integer' | 'error'
 type Scope = { siteId: string; launchId: string; persistentReadOnly: boolean; organizationRenameEnabled: boolean; organizationCreateEnabled: boolean; enrolledHistoryRead: boolean; productSurface: boolean }
 
@@ -32,7 +32,7 @@ async function selectRuntime(): Promise<void> {
   controller?.abort()
   scope.value = undefined
   if (!binding) {
-    if (productSurface) {
+    if (productSurface || import.meta.env.MODE === 'v2-product') {
       mode.value = 'error'
       error.value = 'V2 Product 授权范围未加载，已拒绝回退旧设备页面'
     } else mode.value = 'legacy'
