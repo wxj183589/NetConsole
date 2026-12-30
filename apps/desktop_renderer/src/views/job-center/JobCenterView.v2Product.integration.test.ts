@@ -306,6 +306,33 @@ describe('JobCenterView V2 product integration', () => {
   }
   const priorLaunchNotice = '[data-testid="v2-task-prior-launch-notice"]'
 
+  it('reads scoped resident history, follows its generation cursor and rejects mismatched evidence',async()=>{
+    const record={execution_key:'5.AC_FIT_AP_RESOURCES.9',source:'AC_FIT_AP_RESOURCES',activation_sequence:'5',
+      origin_launch_id:'e'.repeat(32),plan_generation:'2',round_number:null,parent_task_id:null,run_id:'d'.repeat(32),
+      state:'UNCONFIRMED',tasks:[{operation:'AC_FIT_AP_RESOURCES',task_id:'9007199254740995',session_id:'17',
+        state:'FAILED',outcome:'RAW_ONLY',failure_reason:'STOPPED_BEFORE_DISPATCH',history:{fact_count:0,raw_receipt_sha256:'a'.repeat(64)}}]}
+    const page={site_id:'41',launch_id:scope.launchId,plan_generation:'2',items:[record],next_cursor:'v1.41.2.5.4.9',unindexed_sources:['SYSLOG']}
+    mocks.apiRequest.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,launch_id:'b'.repeat(32),next_cursor:null})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':AlertStub,'el-skeleton':true,RouterLink:true}}})
+    try{
+      await flushPromises()
+      const panel=wrapper.get('[data-testid="resident-history"]')
+      await panel.get('input').setValue('2')
+      await panel.get('form').trigger('submit')
+      await flushPromises()
+      expect(mocks.apiRequest.mock.lastCall?.[0]).toBe('/api/v2/integer/unattended/plan/executions?site_id=41&launch_id='+scope.launchId+'&limit=20&plan_generation=2')
+      expect(panel.text()).toContain('Task 9007199254740995 / Session 17')
+      expect(panel.text()).toContain('RAW_ONLY')
+      expect(panel.text()).toContain('缺少执行索引')
+      await panel.findAll('button').find(b=>b.text()==='下一页')!.trigger('click')
+      await flushPromises()
+      expect(mocks.apiRequest.mock.lastCall?.[0]).toContain('cursor=v1.41.2.5.4.9')
+      expect(panel.text()).toContain('当前仍显示上次读取的记录')
+      await panel.get('input').setValue('3')
+      expect(panel.text()).not.toContain('9007199254740995')
+    }finally{wrapper.unmount()}
+  })
+
   it('reads exact parent counts without a child session and rejects cross-site or inconsistent summaries', async () => {
     const id='9007199254740995'
     mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
