@@ -173,7 +173,8 @@ def _stopped_copy_syslog_history(site, *, start, end):
     seen = set()
     pending = set()
     while True:
-        page, more = read_site_syslog_export_keys(site, received_from_ns=start, received_before_ns=end, after=cursor)
+        page, more = read_site_syslog_export_keys(site, received_from_ns=start, received_before_ns=end, after=cursor,
+                                                  require_collection_index=True)
         for key in page:
             _, session, stream, _, run, segment = key
             segment_key = (run, session, stream, segment)
@@ -719,6 +720,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     while True:
                         page, more = read_site_syslog_export_keys(
                             site,received_from_ns=start,received_before_ns=end,after=cursor,limit=_ENROLLED_PAGE,
+                            require_collection_index=True,
                         )
                         for key in page:
                             received, session, stream, sequence, run, segment = key

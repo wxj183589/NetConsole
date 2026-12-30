@@ -2,7 +2,6 @@
 
 import os
 import sqlite3
-from base64 import b64decode
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
@@ -66,7 +65,6 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
     monkeypatch.setattr(replay, "_protected_profile", protected)
     runtime = object.__new__(ProductRuntimeAdmission)
     runtime._selection = SimpleNamespace(location=location)
-    runtime.pins = SimpleNamespace(history_file_id=grant.history_file_id, raw_layer_id=grant.raw_layer_id)
     runtime.enrollment, runtime.launch_id, runtime.hold_site = enrollment, "a" * 32, hold_site
     app = FastAPI()
 
@@ -77,7 +75,7 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
 
     install_persistent_history_index_route(app, enrollment, runtime.launch_id, lease_active=site.active,
                                            runtime_admission=runtime)
-    proof = directory / reader.legacy_wmesh_approval_name(site.site_id, grant.run_id)
+    proof = directory / f"legacy-wmesh-site-{site.site_id}-run-{grant.run_id}.proof"
     endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
     query = {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id, "limit": 1,
              "source_ip": "192.0.2.9", "mapping_state": "UNMAPPED",
@@ -87,58 +85,28 @@ def _assert_product_route(monkeypatch, tmp_path, site, root, enrollment, grant, 
     selection = {key: query[key] for key in ("site_id", "requested_launch_id", "source_ip", "mapping_state")}
     selection.update(from_at="2026-12-22T04:00:00.123Z", before_at="2026-12-22T04:00:00.124Z")
 
-    def approve(value):
-        proof.write_bytes(reader.encode_legacy_wmesh_control_approval(location, value))
-
     with TestClient(app) as client:
         assert client.get(endpoint, params=query).status_code == 401
-        assert client.get(endpoint, params=query, headers=headers).status_code == 503
-        approve(replace(grant, target_site=13))
-        assert client.get(endpoint, params=query, headers=headers).status_code == 403
-        assert client.get(export, params=selection, headers=headers).status_code == 403
-        approve(replace(grant, approved_receipt_sha256="f" * 64))
-        assert client.get(endpoint, params=query, headers=headers).status_code == 503
-        approve(grant)
-        verified = client.get(endpoint, params=query, headers=headers)
-        assert verified.status_code == 200, verified.text
-        page = verified.json()
-        assert page["evidence"] == "ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED"
-        first, = page["items"]
-        assert first["origin"] == "LEGACY_WMESH_CONVERSION"
-        assert first["device_id"] is None and first["address_id"] is None
-        assert page["has_more"] and page["next_cursor"]["sequence"] == 1
-        tail = client.get(endpoint, params=query | {f"after_{key}": str(value) for key, value in page["next_cursor"].items()},
-                          headers=headers)
-        assert tail.status_code == 200, tail.text
-        second, = tail.json()["items"]
-        assert second["sequence"] == 2 and second["received_ns"] == first["received_ns"] == str(_UTC_NS)
-        assert not tail.json()["has_more"]
-        wrong_scope = client.get(endpoint, params=query | {"site_id": "13"}, headers=headers)
-        assert wrong_scope.status_code == 409
         assert client.get(export, params=selection).status_code == 401
-        lease_modes.clear()
-        monkeypatch.setattr("netconsole.backend.v2_wmesh_event_export._PAGE", 1)
-        response = client.get(export, params=selection, headers=headers)
-        assert response.status_code == 200, response.text
-        assert lease_modes == [True]
-        document = response.json()
-        assert document["evidence"] == "SELECTED_COMMITTED_UNASSOCIATED_RAW_FACTS_RECONCILED"
-        assert [b64decode(item["original_payload_base64"]) for item in document["items"]] == [_UP, _PARTIAL]
-        for item in document["items"]:
-            assert item["origin"] == reader.ORIGIN and item["received_ns"] == str(_UTC_NS)
-            assert item["source_id"] is item["generation_id"] is None
-            assert item["device_id"] is item["address_id"] is None and item["mapping_state"] == "UNMAPPED"
-            assert item["segment_receipt_sha256"] == grant.approved_receipt_sha256
-        approve(replace(grant, approved_receipt_sha256="f" * 64))
-        rejected = client.get(export, params=selection, headers=headers)
-        assert rejected.status_code == 409 and "content-disposition" not in rejected.headers
-        approve(grant)
-        with pytest.raises(PermissionError):
-            replay.read_held_enrolled_syslog_page(
-                runtime, site, root, source_ip=query["source_ip"], mapping_state="UNMAPPED",
-                received_from_ns=_UTC_NS, received_before_ns=_UTC_NS+1, include_origins=True,
-                include_radio_events=True, include_original_payloads=True, include_collection_evidence=True,
-            )
+        for marker in (None, b"retired operator proof"):
+            if marker is not None:
+                proof.write_bytes(marker)
+            response = client.get(endpoint, params=query, headers=headers)
+            assert response.status_code == 200, response.text
+            page = response.json()
+            assert page["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
+            assert page["items"] == [] and page["next_cursor"] is None and not page["has_more"]
+            response = client.get(export, params=selection, headers=headers)
+            assert response.status_code == 200, response.text
+            document = response.json()
+            assert document["evidence"] == "SELECTED_COMMITTED_UNASSOCIATED_TASKS_RAW_FACTS_RECONCILED"
+            assert document["items"] == [] and document["summary"]["scanned_committed_rows"] == 0
+        assert lease_modes == [False, True, False, True]
+        excluded_cursor = {"after_received_ns": str(_UTC_NS), "after_session_id": str(grant.run_id),
+                           "after_raw_stream_id": str(grant.run_id), "after_sequence": "1"}
+        assert client.get(endpoint, params=query | excluded_cursor, headers=headers).status_code == 403
+        assert client.get(endpoint, params=query | {"site_id": "13"}, headers=headers).status_code == 409
+    assert proof.read_bytes() == b"retired operator proof"
 
 
 @pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows handles"))])

@@ -8,7 +8,7 @@ import re
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _SYSLOG_SITE_RANGE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_UNASSOCIATED_RANGE_DDL,
-    _syslog_reporter_role_schema_present, _verify_formal_syslog_schema,
+    _syslog_reporter_role_schema_present, _verify_collection_schema, _verify_formal_syslog_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
@@ -289,6 +289,21 @@ _COPY_UNASSOCIATED_IDENTITY = (
 _COPY_UNASSOCIATED_SCOPE = _COPY_UNASSOCIATED_IDENTITY + " AND received_ns>=? AND received_ns<?"
 
 
+# Select the indexed segment locator or the peer import's exact host session
+# before paging. The caller still verifies Raw and Tasks for selected bindings.
+_COLLECTION_SEGMENT_SCOPE = """ AND (
+    EXISTS (SELECT 1 FROM collection_history_index AS h
+            WHERE h.operation='SYSLOG' AND h.raw_locator=
+                'syslog/run-'||syslog_facts.run_id||'-session-'||syslog_facts.session_id
+                ||'-stream-'||syslog_facts.raw_stream_id||'/'||syslog_facts.segment_id||'.raw')
+    OR (syslog_facts.run_id=syslog_facts.session_id
+        AND syslog_facts.raw_stream_id=syslog_facts.session_id AND syslog_facts.segment_id=1
+        AND EXISTS (SELECT 1 FROM collection_history_index AS h
+                    WHERE h.session_id=syslog_facts.session_id AND h.operation='SYSLOG'
+                      AND h.raw_locator GLOB 'machine-transfer/*'))
+)"""
+
+
 def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
                                   received_before_ns, after=None, limit=32, max_work=None,
                                   run_id=None, session_id=None, transport="", keyword=""):
@@ -305,7 +320,8 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
 
 
 def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_state,
-                                                received_from_ns, received_before_ns, after=None, limit=32, max_work=None):
+                                                received_from_ns, received_before_ns, after=None, limit=32, max_work=None,
+                                                require_collection_index=False):
     """Read exactly one observed source and persisted no-identity state from a whole-site copy."""
     if (type(source_ip) is not str or "%" in source_ip or str(ip_address(source_ip)) != source_ip
             or mapping_state not in ("UNMAPPED", "AMBIGUOUS")):
@@ -314,11 +330,12 @@ def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_stat
         site, _COPY_UNASSOCIATED_SCOPE, (source_ip, mapping_state),
         lambda row: row[6] == source_ip and row[-3:] == (None, None, mapping_state),
         received_from_ns, received_before_ns, after, limit, max_work=max_work,
+        require_collection_index=require_collection_index,
     )
 
 
 def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit, *, max_work=None,
-                              run_id=None, session_id=None, transport="", keyword=""):
+                              run_id=None, session_id=None, transport="", keyword="", require_collection_index=False):
     if (type(received_from_ns) is not int or type(received_before_ns) is not int
             or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
             or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
@@ -331,6 +348,8 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
     if not mapped_scope and (transport or keyword):
         raise ValueError("Syslog Facts filters require exact mapped device and address")
     identity_scope = _COPY_MAPPED_IDENTITY if mapped_scope else _COPY_UNASSOCIATED_IDENTITY
+    if require_collection_index:
+        identity_scope += _COLLECTION_SEGMENT_SCOPE
     if run_id is not None:
         identity_scope += " AND run_id=?"
         identity = (*identity, require_id(run_id))
@@ -351,6 +370,8 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
         db.execute("BEGIN")
+        if require_collection_index:
+            _verify_collection_schema(db, "history")
         if max_work is not None:
             if type(max_work) is not int or not 1 <= max_work <= 10_000:
                 raise ValueError("invalid bounded Syslog History work budget")
@@ -431,7 +452,8 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
         return tuple(rows[:limit]), len(rows) > limit
 
 
-def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, after=None, limit=64):
+def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, after=None, limit=64,
+                                 require_collection_index=False):
     """Site-scoped committed receipt-time keys for explicitly whole-site export.
 
     There is no global receive-time index on older native stores. Limit SQLite
@@ -447,6 +469,9 @@ def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, 
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
         db.execute("BEGIN")
+        if require_collection_index:
+            _verify_collection_schema(db, "history")
+        segment_scope = _COLLECTION_SEGMENT_SCOPE if require_collection_index else ""
         work = 0
         def progress():
             nonlocal work
@@ -467,21 +492,23 @@ def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, 
                 raise ValueError("invalid site Syslog export cursor")
             for value in after[1:]:
                 require_id(value)
-            if db.execute("SELECT 1" + source + " WHERE (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
+            if db.execute("SELECT 1" + source + " WHERE (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?)"
+                          + segment_scope + " LIMIT 2",
                           after).fetchall() != [(1,)]:
                 raise PermissionError("site Syslog export cursor is not committed")
             # Seek the equal-nanosecond suffix directly on the composite
             # index, then fill the page from later timestamps. This avoids
             # rescanning long timestamp ties on every continuation.
             rows = db.execute(columns+source+" WHERE received_ns=? AND (session_id,raw_stream_id,sequence)>(?,?,?)"
-                              " ORDER BY session_id,raw_stream_id,sequence LIMIT ?", (*after,limit+1)).fetchall()
+                              + segment_scope + " ORDER BY session_id,raw_stream_id,sequence LIMIT ?",
+                              (*after,limit+1)).fetchall()
             start, comparison = after[0], ">"
         else:
             start, comparison = received_from_ns, ">="
         remaining = limit+1-len(rows)
         if remaining:
             rows.extend(db.execute(columns+source+f" WHERE received_ns{comparison}? AND received_ns<?"
-                                   " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?",
+                                   + segment_scope + " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?",
                                    (start,received_before_ns,remaining)).fetchall())
         for row in rows:
             if type(row[0]) is not int or not received_from_ns <= row[0] < received_before_ns:

@@ -103,7 +103,6 @@ APPROVED_DISTRIBUTIONS_PATH = (
 ANALYSIS_TOC = BUILD_ROOT / "NetConsoleBackend" / "Analysis-00.toc"
 V2_REQUIRED_BACKEND_MODULES = frozenset(
     {
-        "netconsole.application.rail_transit.v2_imported_wmesh_history",
         "netconsole.backend.v2_persistent_product_child",
         "netconsole.backend.v2_product_export_worker",
         "netconsole.backend.v2_product_first_run",
@@ -116,6 +115,7 @@ V2_REQUIRED_BACKEND_MODULES = frozenset(
     }
 )
 V2_RETIRED_BACKEND_MODULES = (
+    "netconsole.application.rail_transit.v2_imported_wmesh_history",
     "netconsole.application.rail_transit.v2_legacy_wmesh_conversion",
     "netconsole.application.rail_transit.v2_legacy_wmesh_history",
     "netconsole.application.rail_transit.v2_legacy_wmesh_test_history",

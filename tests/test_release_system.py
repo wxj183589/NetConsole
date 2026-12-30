@@ -543,6 +543,7 @@ def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
 
 
 @pytest.mark.parametrize("retired_module", [
+    "netconsole.application.rail_transit.v2_imported_wmesh_history",
     "netconsole.backend.api.main",
     "netconsole.backend.electron_runtime",
     "netconsole.services.job_center.job_context",

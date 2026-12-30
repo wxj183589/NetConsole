@@ -14,9 +14,9 @@ it('labels the original source separately in the table and clipboard', async () 
     received_ns:'1797912000123456789', session_id:77, raw_stream_id:77, sequence:1, run_id:77, segment_id:1,
     transport:'UDP', source_ip:'192.0.2.9', source_port:514, parse_state:'PARSED', format:null, priority:null,
     message:'WMESH', reported_time_text:null, device_time_with_offset:null, device_id:null, address_id:null,
-    mapping_state:'UNMAPPED', origin:'LEGACY_WMESH_CONVERSION',
+    mapping_state:'UNMAPPED', origin:'MACHINE_RETURN',
   }
-  mocks.read.mockResolvedValue({evidence:'ENROLLED_UNASSOCIATED_RAW_FACTS_RECONCILED',items:[row],has_more:false,next_cursor:null})
+  mocks.read.mockResolvedValue({evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[row],has_more:false,next_cursor:null})
   mocks.clipboard.mockResolvedValue({success:true})
   const input = defineComponent({ emits:['update:modelValue'], setup(_, {emit}) {
     return () => h('input',{onInput:(event:Event)=>emit('update:modelValue',(event.target as HTMLInputElement).value)})
@@ -32,10 +32,10 @@ it('labels the original source separately in the table and clipboard', async () 
     await wrapper.get('input').setValue(row.source_ip)
     await wrapper.findAll('button').find(button=>button.text()==='查询未关联日志')!.trigger('click')
     await flushPromises()
-    expect(wrapper.get('output').text()).toBe('V1 历史转换')
+    expect(wrapper.get('output').text()).toBe('其他电脑回传')
     await wrapper.findAll('button').find(button=>button.text()==='复制当前页')!.trigger('click')
     await flushPromises()
-    expect(mocks.clipboard).toHaveBeenCalledWith(expect.stringContaining('V1 历史转换已核对'))
+    expect(mocks.clipboard).toHaveBeenCalledWith(expect.stringContaining('其他电脑回传已核对'))
     expect(mocks.clipboard.mock.calls[0]?.[0]).not.toContain('本机原生')
   } finally {
     wrapper.unmount()

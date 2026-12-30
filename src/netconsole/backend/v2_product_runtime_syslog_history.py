@@ -9,9 +9,6 @@ import sqlite3
 from time import sleep
 from secrets import token_hex
 
-from netconsole.application.rail_transit.v2_imported_wmesh_history import (
-    read_held_legacy_wmesh_segment, read_legacy_wmesh_control_approval,
-)
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _rename_no_replace
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
@@ -630,7 +627,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             if device_id is not None or address_id is not None or run_id is not None or session_id is not None or transport or keyword:
                 raise ValueError("cannot mix associated and unassociated Syslog selection or filter")
             rows, more = read_stopped_copy_unassociated_syslog_facts(site,source_ip=source_ip,mapping_state=mapping_state,
-                received_from_ns=received_from_ns,received_before_ns=received_before_ns,after=after,limit=limit,max_work=2000)
+                received_from_ns=received_from_ns,received_before_ns=received_before_ns,after=after,limit=limit,max_work=2000,
+                require_collection_index=True)
         else:
             if device_id is None or address_id is None: raise ValueError("exact mapped Syslog selection required")
             detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
@@ -658,24 +656,8 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
             run = key[:3]
             if selected:
                 with ExitStack() as imported_pins:
-                    legacy = None
                     imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,_page_ledger=page_ledger)
-                    if imported is None and unassociated:
-                        grant = read_legacy_wmesh_control_approval(control, location, imported_pins,
-                            site_id=site.site_id, run_id=run_id, history_id=runtime.pins.history_file_id,
-                            raw_layer_id=runtime.pins.raw_layer_id)
-                        if grant is not None:
-                            if ((session_id, stream_id, segment_id) != (run_id, run_id, 1)
-                                    or include_collection_evidence or (include_original_payloads and not include_origins)):
-                                raise PermissionError("legacy WMESH requires its exact unassociated history scope")
-                            legacy = read_held_legacy_wmesh_segment(site, root, grant)
-                if legacy is not None:
-                    full, events = legacy.rows, legacy.radio_events
-                    origins[key] = legacy.origin
-                    if include_original_payloads:
-                        # Imported evidence has no native collector allocation or task.
-                        payloads, source = legacy.payloads, (None, None)
-                elif imported is not None:
+                if imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
                     events=imported[4] if include_radio_events else None
                     origins[key]="MACHINE_RETURN"

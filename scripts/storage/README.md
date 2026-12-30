@@ -64,7 +64,7 @@ python -m scripts.storage.reconcile_v1_ground_wmesh "<绝对索引路径>" --sou
 
 通过逐站核验的原始报文可供隔离先导验证。`v2_legacy_wmesh_history` 的写入入口只接受持有停止租约的 Workspace TEST 目标、独立批准的单段收据摘要和已登记的 Raw 文件身份。原文与接收时间冷读对账后使用既有 `syslog_facts`，来源为 `LEGACY_WMESH_CONVERSION`，归属为 `UNMAPPED`。先导不写任务、设备目录或当前事实，不授权正式数据写入。证据不全的 Raw 对保留，复跑不会清空或覆盖它。
 
-已登记产品的未关联来源 IP 回放只读取当前受保护 CONTROL 下固定的 `legacy-wmesh-site-<site-id>-run-<run-id>.proof`。该证明由独立批准方提供，必须绑定 CONTROL、目标 DATA 根、History、Raw 目录、原文与收据的文件身份和批准的收据摘要。查询在同一局点核验原始段和已提交事实，页面与剪贴板标记「V1 历史转换」。证明缺失、错误或不同局点的迁移段不能回放。映射查询、任务索引和整站副本保持原契约。产品回放入口只读，未启用正式数据批量迁移。
+正式产品的未关联来源查询和含 Raw 的导出只读取具备 V2 采集段索引的事实，并核验对应的原生采集或电脑回传证据。原始日志、先导转换 Raw、Facts 和独立批准材料保留，供隔离归档核验。显式打开的停机副本仍可按清单查看保存的 Facts。
 
 ## V1 交换机观测回放
 
