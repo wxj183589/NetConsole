@@ -509,7 +509,7 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
     "abrupt-writer-edited", "abrupt-writer-edited-unconfirmed",
     "additive-abrupt-writer", "additive-abrupt-writer-edited", "additive-abrupt-writer-edited-unconfirmed",
     "additive-abrupt-writer-edited-missing", "additive-legacy-clean", "additive-legacy-abrupt",
-    "additive-abrupt-writer-rotation",
+    "additive-abrupt-writer-rotation", "additive-abrupt-writer-intermediate-quick-ping",
     "acl", "junction", "pending", "ready-mismatch",
 ])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
@@ -616,6 +616,38 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                 retain(*args, **kwargs)
                 pause()
             recovery.retain_runtime_quick_ping_origin = retain_then_pause
+        if mode == 'park-intermediate-task':
+            from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+            from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import persist_quick_ping_raw
+            from netconsole.repositories.v2_persistent_quick_ping_admission import _claim_dispatch_under_held_pins
+
+            init_runtime = ProductRuntimeAdmission.__init__
+            mark_ready = rotation.persist_additive_handoff_ready
+            admissions = {}
+
+            def capture_runtime(instance, *args, **kwargs):
+                init_runtime(instance, *args, **kwargs)
+                admissions[instance.launch_id] = instance
+
+            def task_before_ready(selection, receipt, launch):
+                # Requests are admitted after handoff-ready. Park inside startup to
+                # exercise a durable task from a verified, unfinished writer.
+                admission = admissions[launch]
+                device, address = json.loads(marker.with_suffix('.target').read_bytes())
+                approval = admission.prepare_quick_ping(device, address).approval
+                dispatch = approval.start
+                with admission.hold_site() as (site, _, __):
+                    claimed = _claim_dispatch_under_held_pins(
+                        site, dispatch.scope.approved_request, dispatch.approved_admission, dispatch.approved_address,
+                    )
+                persist_quick_ping_raw(approval.slots[0], claimed, b'intermediate writer synthetic probe',
+                                       '2026-01-01T12:00:00.123+08:00', 1000)
+                marker.with_suffix('.launch').write_text(launch, encoding='ascii')
+                pause()
+                return mark_ready(selection, receipt, launch)
+
+            ProductRuntimeAdmission.__init__ = capture_runtime
+            rotation.persist_additive_handoff_ready = task_before_ready
         if mode.startswith('park-'):
             rotation._move_ticket = move_then_pause
             rotation.native._consume_held_launch = claim_then_pause
@@ -634,6 +666,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     edited = case.startswith("abrupt-writer-edited")
     legacy = case in {"legacy-clean", "legacy-abrupt"}
     rotating_writer = case == "abrupt-writer-rotation"
+    intermediate_ping = case == "abrupt-writer-intermediate-quick-ping"
 
     def await_marker(marker, child):
         deadline = monotonic() + 20
@@ -776,7 +809,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     child.kill()
                     assert child.wait(timeout=15) != 0
                 elif interrupted:
-                    if edited or rotating_writer:
+                    if edited or rotating_writer or intermediate_ping:
                         for number in ((1, 2) if edited else (1,)):
                             status, payload = post(announced, "catalog/devices", "requested_launch_id", {
                                 "name": f"Synthetic device {number}", "kind": "mr", "org_id": "1",
@@ -786,13 +819,14 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert_read_only_start()
                     assert len(list(control.glob("*-writer.proof"))) == 1
                     assert process_identity(pid) == creation_stamp
-                    if rotating_writer:
+                    if rotating_writer or intermediate_ping:
                         with closing(sqlite3.connect(site_directory / "static.sqlite3")) as db:
                             address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id = ?",
                                                      (int(payload["device_id"]),)).fetchone()
                         target = {"device_id": str(payload["device_id"]), "address_id": str(address_id)}
                         status, result = post(announced, "runtime/local-source", "launch_id", target)
                         assert status == 200, result
+                    if rotating_writer:
                         outcomes = Queue()
 
                         def start_original_ping():
@@ -811,7 +845,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     if rotating_writer:
                         request.join(timeout=10)
                         assert isinstance(outcomes.get(timeout=2), (ConnectionResetError, http.client.RemoteDisconnected))
-                    if edited or rotating_writer:
+                    if edited or rotating_writer or intermediate_ping:
                         assert (site_directory / "static.sqlite3").read_bytes() != databases[site_directory / "static.sqlite3"]
                         databases = {path: path.read_bytes() for path in databases}
                 else:
@@ -915,6 +949,82 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                         assert not retired.exists()
                     finally:
                         sidecar.unlink()
+                elif intermediate_ping:
+                    marker = control_temp / "park-intermediate-task"
+                    marker.with_suffix(".target").write_text(json.dumps([int(target["device_id"]), int(target["address_id"])]))
+                    with start("park-intermediate-task") as (rotating, _, intermediate_pid, _):
+                        interim = marker.with_suffix(".launch").read_text(encoding="ascii")
+                        assert interim != old_launch
+                        intermediate_proof = control / f"product-native-launch-{interim}-handoff.proof"
+                        proof = json.loads(intermediate_proof.read_bytes())
+                        assert proof["origin"]["launch_id"] == proof["previous"]["launch_id"] == old_launch
+                        assert not (control / f"product-native-launch-{interim}-handoff-ready.proof").exists()
+                        original, = quick_ping_rows()
+                        task_id, session_id = original[:2]
+                        assert original[2] == "DISPATCH_CLAIMED"
+                        with closing(sqlite3.connect(site_directory / "tasks.sqlite3")) as db:
+                            assert db.execute("SELECT launch_id FROM quick_ping_runtime_origins WHERE task_id=? AND session_id=?",
+                                              (task_id, session_id)).fetchone() == (interim,)
+                        raw_dir = site_directory / "raw" / "quick_ping" / f"task-{task_id}-session-{session_id}"
+                        original_raw = {path.name: path.read_bytes() for path in raw_dir.iterdir()}
+                        assert original_raw["1.raw"] == b"intermediate writer synthetic probe"
+                        receipt_sha = sha256(original_raw["1.receipt"]).hexdigest()
+                        rotating.kill()
+                        assert rotating.wait(timeout=15) != 0
+                        assert not process_identity(intermediate_pid)
+                    saved = intermediate_proof.read_bytes()
+                    wrong = json.loads(saved)
+                    wrong["previous"]["file_id"] = "e" * 32
+                    malformed = launch._canonical(wrong)
+                    intermediate_proof.write_bytes(malformed)
+                    before = {path: path.read_bytes() for path in databases}
+                    assert_read_only_start()
+                    assert quick_ping_rows() == [original]
+                    assert intermediate_proof.read_bytes() == malformed
+                    assert all(path.read_bytes() == snapshot for path, snapshot in before.items())
+                    assert {path.name: path.read_bytes() for path in raw_dir.iterdir()} == original_raw
+                    assert not (control / f"product-native-launch-{interim}-retired.json").exists()
+                    assert len(list(control.glob("*-consumed.proof"))) == 2
+                    intermediate_proof.write_bytes(saved)
+                    for attempt in range(2):
+                        with start() as (successor, events, _, next_announcement):
+                            assert assert_ready(next_announcement, read_only=False)["metadata_edit_enabled"]
+                            current = next_announcement["launch_id"]
+                            assert current not in {old_launch, interim}
+                            if attempt == 0:
+                                ready_proof = control / f"product-native-launch-{current}-handoff-ready.proof"
+                                lineage = json.loads(ready_proof.read_bytes())
+                                assert lineage["origin"]["launch_id"] == old_launch
+                                assert lineage["previous"]["launch_id"] == interim
+                            recovered, = quick_ping_rows()
+                            with closing(sqlite3.connect(site_directory / "history.sqlite3")) as db:
+                                history = db.execute("SELECT task_id,session_id,outcome FROM collection_history_index").fetchall()
+                                facts = db.execute("SELECT count(*) FROM quick_ping_facts").fetchone()[0]
+                            assert recovered == (*original[:2], "CANCELLED", *original[3:]), (recovered, history, facts)
+                            assert history == [(task_id, session_id, "CANCELLED")]
+                            assert facts == 0
+                            assert {path.name: path.read_bytes() for path in raw_dir.iterdir()} == original_raw
+                            proof_path, = control.glob(f"quick-ping-runtime-*-launch-{interim}-*-interrupted.proof")
+                            assert json.loads(proof_path.read_bytes())["receipts"][0]["receipt_sha256"] == receipt_sha
+                            with closing(http.client.HTTPConnection("127.0.0.1", next_announcement["port"], timeout=10)) as conn:
+                                conn.request("GET", f"/api/v2/integer/quick-ping/history/{task_id}/raw?site_id={site_id}"
+                                             f"&launch_id={current}&session_id={session_id}&probe_sequence=0"
+                                             f"&receipt_sha256={receipt_sha}&prior_launch_id={interim}", headers=_HEADERS)
+                                response = conn.getresponse()
+                                downloaded = response.read()
+                            assert response.status == 200 and downloaded == original_raw["1.raw"], (response.status, downloaded)
+                            if attempt == 1:
+                                status, result = post(next_announcement, "quick-ping/start", "launch_id", target)
+                                assert status == 200 and result["facts"] == 3, result
+                                retained, fresh = quick_ping_rows()
+                                assert retained == recovered and fresh[0] > task_id and fresh[1] > session_id
+                                assert fresh[2] == "COMPLETED"
+                            successor.stdin.close()
+                            assert successor.wait(timeout=15) == 0
+                            assert events.get(timeout=5) == {"event": "closed"}
+                    databases = {path: path.read_bytes() for path in databases}
+                    assert retired.is_file() and path.read_bytes() == writer_proof
+                    assert not (control / f"product-native-launch-{interim}-closed.proof").exists()
                 else:
                     if rotating_writer:
                         for phase, retired_present, ticket_present, consumed_count in (
@@ -1025,9 +1135,9 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert path.read_bytes() == writer_proof
                 assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
                 recovered = case in {"abrupt-writer", "abrupt-writer-edited", "abrupt-writer-rotation"}
-                expected_consumed = 5 if rotating_writer else 3 if recovered else 1
+                expected_consumed = 5 if rotating_writer else 4 if intermediate_ping else 3 if recovered else 1
                 assert len(list(control.glob("*-consumed.proof"))) == expected_consumed
-                expected_closed = 1 if rotating_writer else 2 if recovered else 0
+                expected_closed = 1 if rotating_writer else 2 if recovered or intermediate_ping else 0
                 assert len(list(control.glob("*-closed.proof"))) == expected_closed
             else:
                 assert len(list(control.glob("*-consumed.proof"))) == 1

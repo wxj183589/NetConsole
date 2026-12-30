@@ -156,6 +156,13 @@ def _settle_origin(runtime, site, root, control, path, identity, launch, task, s
         state = read_exact_quick_ping_task_state(site, target, admitted)
         if state not in ("ADMITTED", "DISPATCH_CLAIMED"):
             return False
+        if launch != runtime.recovered_writer_launch_id:
+            # These handoffs postdate the durable Tasks origin. Older primary
+            # recovery can still have a valid CONTROL origin without that row.
+            with closing(site._open("tasks")) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN")
+                _require_runtime_preparation_scope(db, target, admitted, launch)
         with closing(site._open("history")) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             # Once Facts exist, only the positive normal-completion recovery may
@@ -229,14 +236,16 @@ def _settle_preparation_without_raw(site, root, origin_path, identity, launch, r
 
 
 def recover_verified_writer_quick_ping(runtime):
-    """Settle the former worker's original Tasks without certifying observed Facts."""
+    """Settle the original Tasks of exited writers verified by this startup."""
     prior = getattr(runtime, "recovered_writer_launch_id", None)
     if prior is None:
         return 0, 0
     if not _hex(prior, 32) or prior in {runtime.launch_id, "0" * 32}:
         raise PermissionError("Quick Ping requires a distinct proven prior writer")
+    writers = (prior, *sorted(runtime._intermediate_writer_launch_ids))
     site_id = runtime.enrollment.site_id
-    pattern = re.compile(rf"quick-ping-runtime-site-{site_id}-launch-{prior}-task-([1-9][0-9]{{0,18}})-session-([1-9][0-9]{{0,18}})-origin.proof")
+    pattern = re.compile(rf"quick-ping-runtime-site-{site_id}-launch-([0-9a-f]{{32}})-task-([1-9][0-9]{{0,18}})-"
+                         r"session-([1-9][0-9]{0,18})-origin[.]proof")
     confirmed = unconfirmed = 0
     with (runtime.hold_site(exclusive=True) as (site, root, _), runtime.hold_local_source(site) as identity,
           hold_profile(runtime) as (control, _, local, file_id), site.transaction_guard(), scandir(control.canonical_root) as entries):
@@ -244,26 +253,28 @@ def recover_verified_writer_quick_ping(runtime):
             raise PermissionError("Quick Ping recovery source provenance changed")
         for entry in entries:
             match = pattern.fullmatch(entry.name)
-            if match is None:
+            if match is None or match[1] not in writers:
                 continue
             try:
-                task, session = (require_id(int(value)) for value in match.groups())
+                writer, task_id, session_id = match.groups()
+                task, session = require_id(int(task_id)), require_id(int(session_id))
                 confirmed += _settle_origin(runtime, site, root, control, control.canonical_root / entry.name,
-                                            identity, prior, task, session)
+                                            identity, writer, task, session)
             except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
                 unconfirmed += 1
 
-        after_task = 0
-        while page := read_runtime_quick_ping_preparation_page(site, prior, after_task):
-            after_task = page[-1][0]
-            for row in page:
-                task, session = row[:2]
-                path = control.canonical_root / _origin_name(site_id, prior, task, session)
-                try:
-                    if not _evidence_path_exists(path):
-                        confirmed += _settle_preparation_without_raw(site, root, path, identity, prior, row)
-                except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
-                    unconfirmed += 1
+        for writer in writers:
+            after_task = 0
+            while page := read_runtime_quick_ping_preparation_page(site, writer, after_task):
+                after_task = page[-1][0]
+                for row in page:
+                    task, session = row[:2]
+                    path = control.canonical_root / _origin_name(site_id, writer, task, session)
+                    try:
+                        if not _evidence_path_exists(path):
+                            confirmed += _settle_preparation_without_raw(site, root, path, identity, writer, row)
+                    except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
+                        unconfirmed += 1
     return confirmed, unconfirmed
 
 

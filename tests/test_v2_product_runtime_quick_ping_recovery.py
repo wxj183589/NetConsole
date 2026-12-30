@@ -69,7 +69,7 @@ def test_retired_quick_ping_empty_selection_requires_absence_of_admission_eviden
                 verify(allow_unadmitted=True)
 
 
-@pytest.mark.parametrize("case", ["unclaimed", "captured", "raw-without-receipt"])
+@pytest.mark.parametrize("case", ["unclaimed", "captured", "raw-without-receipt", "legacy-origin", "unbound-intermediate"])
 def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     owned.register_local_source(11, 22)
@@ -92,11 +92,26 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
         if case == "raw-without-receipt":
             (folder / "2.raw").write_bytes(b"interrupted write before the paired receipt")
 
+    if case in {"legacy-origin", "unbound-intermediate"}:
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+            db.execute("DELETE FROM quick_ping_runtime_origins WHERE task_id=?", (admitted.task_id,))
     expected = {path: path.read_bytes() for path in folder.iterdir()}
     successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
     assert recover_verified_writer_quick_ping(successor) == (0, 0)
-    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id",
-                        property(lambda instance: owned.launch_id if instance is successor else None), raising=False)
+    successor._recovered_writer_launch_id = owned.launch_id
+    if case == "unbound-intermediate":
+        successor._recovered_writer_launch_id = "f" * 32
+        successor._intermediate_writer_launch_ids = frozenset({owned.launch_id})
+        assert recover_verified_writer_quick_ping(successor) == (0, 1)
+        assert {path: path.read_bytes() for path in folder.iterdir()} == expected
+        assert not list(control.glob("quick-ping-runtime-*-interrupted.proof"))
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT task_id,session_id,state FROM tasks JOIN sessions USING (task_id)").fetchall() == [
+                (admitted.task_id, admitted.session_id, "DISPATCH_CLAIMED"),
+            ]
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            assert db.execute("SELECT task_id FROM collection_history_index").fetchall() == []
+        return
     pending = int(case == "raw-without-receipt")
     assert recover_verified_writer_quick_ping(successor) == (1 - pending, pending)
     assert recover_verified_writer_quick_ping(successor) == (0, pending)
@@ -114,7 +129,7 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
         if pending:
             with pytest.raises(PermissionError, match="lacks its terminal History record"):
                 verify(allow_unadmitted=True)
-        else:
+        elif case != "legacy-origin":
             with pytest.raises(PermissionError, match="complete target selection"):
                 verify()
             verify(allow_unadmitted=True)
@@ -134,7 +149,7 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
         proof = json.loads(proof_path.read_bytes())
         assert (proof["task_id"], proof["session_id"]) == (admitted.task_id, admitted.session_id)
         assert [receipt["raw_sha256"] for receipt in proof["receipts"]] == (
-            [hashlib.sha256(payload).hexdigest()] if case == "captured" else []
+            [hashlib.sha256(payload).hexdigest()] if case in {"captured", "legacy-origin"} else []
         )
         admitted_next = successor.prepare_quick_ping(11, 22).approval.start.approved_admission
         assert admitted_next.task_id > admitted.task_id and admitted_next.session_id > admitted.session_id
@@ -145,7 +160,7 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
         add_interrupted_quick_ping_receipts(restarted, site, rows)
         original, = (row for row in rows if row["task_id"] == admitted.task_id)
         assert original["quick_ping_fact_evidence"] is None
-        if case == "captured":
+        if case in {"captured", "legacy-origin"}:
             receipt = hashlib.sha256((folder / "1.receipt").read_bytes()).hexdigest()
             assert original["quick_ping_interrupted_raw"] == {
                 "capture_launch_id": owned.launch_id, "probes": [{"sequence": 0, "receipt_sha256": receipt}],
@@ -176,11 +191,12 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
                     read_interrupted_quick_ping_raw(restarted, site, root, **query)
 
 
-@pytest.mark.parametrize("case", ("exact", "legacy", "missing", "foreign_launch", "shared_conflict",
+@pytest.mark.parametrize("case", ("exact", "exact-intermediate", "legacy", "missing", "foreign_launch", "shared_conflict",
                                    "history_conflict", "raw_allocation", "claimed"))
 def test_retired_quick_ping_preparation_requires_exact_unused_origin(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     owned.register_local_source(11, 22)
+    exact = case in {"exact", "exact-intermediate"}
     successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
     with owned.hold_site() as (site, _, __), owned.hold_local_source(site) as source:
         target = resolve_runtime_target(site, 11, 22, source_id=source.source_id, generation_id=source.generation_id)
@@ -189,7 +205,7 @@ def test_retired_quick_ping_preparation_requires_exact_unused_origin(monkeypatch
         )
         if case == "claimed":
             _claim_dispatch_under_held_pins(site, request, admitted, target.address)
-        if case == "exact":
+        if exact:
             _, active = admit_runtime_quick_ping(site, target, runtime_launch_id=successor.launch_id)
 
     folder = leaf / "raw" / "quick_ping" / f"task-{admitted.task_id}-session-{admitted.session_id}"
@@ -218,7 +234,7 @@ def test_retired_quick_ping_preparation_requires_exact_unused_origin(monkeypatch
                 (admitted.task_id, admitted.session_id, admitted.site_id, request.source_id, request.generation_id,
                  request.device_id, request.address_id, request.role),
             )
-    if case == "exact":
+    if exact:
         peer = leaf.parent / str(admitted.site_id + 1)
         peer.mkdir()
         peer_tasks = peer / "tasks.sqlite3"
@@ -228,15 +244,17 @@ def test_retired_quick_ping_preparation_requires_exact_unused_origin(monkeypatch
                 other.execute("UPDATE site_meta SET site_id=?", (admitted.site_id + 1,))
         peer_before = peer_tasks.read_bytes()
     assert recover_verified_writer_quick_ping(successor) == (0, 0)
-    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id",
-                        property(lambda instance: owned.launch_id if instance is successor else None))
+    successor._recovered_writer_launch_id = owned.launch_id
+    if case == "exact-intermediate":
+        successor._recovered_writer_launch_id = "f" * 32
+        successor._intermediate_writer_launch_ids = frozenset({owned.launch_id})
     pending = int(case in {"shared_conflict", "history_conflict", "raw_allocation", "claimed"})
-    assert recover_verified_writer_quick_ping(successor) == (int(case == "exact"), pending)
+    assert recover_verified_writer_quick_ping(successor) == (int(exact), pending)
     assert recover_verified_writer_quick_ping(successor) == (0, pending)
 
-    expected_state = {"exact": "PREPARATION_ABANDONED", "claimed": "DISPATCH_CLAIMED"}.get(case, "ADMITTED")
+    expected_state = "PREPARATION_ABANDONED" if exact else "DISPATCH_CLAIMED" if case == "claimed" else "ADMITTED"
     expected_rows = [(admitted.task_id, admitted.session_id, expected_state)]
-    if case == "exact":
+    if exact:
         expected_rows.append((active.task_id, active.session_id, "ADMITTED"))
         assert peer_tasks.read_bytes() == peer_before
     with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
