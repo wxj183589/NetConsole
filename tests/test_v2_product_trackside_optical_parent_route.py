@@ -578,6 +578,93 @@ def test_archive_pages_terminal_parents_in_the_same_site_and_operation_across_la
         assert cold.get(base + "/archive", params=duplicate_cursor).status_code == 400
 
 
+@pytest.mark.parametrize(("result", "task_state", "observed_count", "failed_count", "cancelled_count"), [
+    ("SUCCESS", "COMPLETED", 2, 0, 0),
+    ("PARTIAL_SUCCESS", "FAILED", 1, 1, 0),
+    ("FAILED", "FAILED", 0, 2, 0),
+    ("FAILED", "FAILED", 0, 1, 1),
+    ("CANCELLED", "CANCELLED", 0, 0, 2),
+])
+def test_exact_native_task_reports_persisted_parent_progress(
+    route_runtime, monkeypatch, result, task_state, observed_count, failed_count, cancelled_count,
+):
+    from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries, install_persisted_task_history
+    from netconsole.repositories.v2_parent_child_journal import (
+        admit_parent_child_attempt, finish_pending_child, finish_child_attempt, read_parent_children, read_parent_journal,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        finish_collection_task, transition_collection_task,
+    )
+
+    site, runtime = route_runtime
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    path = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    client = _client(site, runtime, monkeypatch)
+    install_persisted_task_history(client.app, view, scope["requested_launch_id"], runtime)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        unrelated_task = db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid
+    assert client.get(f"/api/v2/integer/tasks/{unrelated_task}", params=scope).status_code == 404
+    started = client.post(path + "/start", params=scope, json={"role": "PRIMARY"},
+                          headers={"Idempotency-Key": "1" * 32})
+    assert started.status_code == 202, started.text
+    parent_id = int(started.json()["parent_task_id"])
+    task_path = f"/api/v2/integer/tasks/{parent_id}"
+    preparing = client.get(task_path, params=scope)
+    assert preparing.status_code == 200 and preparing.headers["Cache-Control"] == "no-store"
+    assert preparing.json()["task"]["state"] == "ADMITTED"
+    assert preparing.json()["task"]["business_status"] is None
+    assert preparing.json()["task"]["batch"]["counts"]["pending"] == 2
+    assert client.get(task_path, params=scope | {"site_id": "734"}).status_code == 409
+    assert client.get(task_path, params=scope | {"requested_launch_id": "b" * 32}).status_code == 409
+
+    parent = read_parent_journal(view, parent_id)
+    for index, child in enumerate(read_parent_children(view, parent_id)):
+        if index >= observed_count + failed_count:
+            assert client.post(path + "/stop", params=scope | {"parent_task_id": str(parent_id)}).status_code == 200
+            break
+        if index >= observed_count:
+            parent = finish_pending_child(view, parent_id, child.child_ref, expected_revision=parent.revision,
+                                          outcome="FAILED")
+            continue
+        attempt = admit_parent_child_attempt(view, parent_id, child.child_ref, expected_revision=parent.revision,
+                                            source_id=2, generation_id=3)
+        owner = attempt.admission
+        running = client.get(task_path, params=scope).json()["task"]
+        assert running["state"] == "RUNNING" and running["business_status"] is None
+        assert running["batch"]["counts"]["running"] == 1
+        exact_child = client.get(f"/api/v2/integer/tasks/{owner.task_id}", params=scope).json()["task"]
+        assert exact_child["session_id"] == owner.session_id and "batch" not in exact_child
+        transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+        finish_collection_task(view, owner, outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a" * 64,
+                               raw_file_id="b" * 32, receipt_file_id="c" * 32,
+                               raw_locator=f"{owner.operation.lower()}/session-{owner.session_id}/1.raw")
+        parent = finish_child_attempt(
+            view, parent_id, child.child_ref, attempt.attempt_number, expected_revision=parent.revision + 1,
+            outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a" * 64,
+            receipt_refs=[{"kind": "raw_receipt", "id": "c" * 32, "sha256": "a" * 64}],
+        )
+
+    cold_launch = "b" * 32
+    with _client(site, runtime, monkeypatch, launch_id=cold_launch) as cold:
+        install_closed_task_summaries(cold.app, view, cold_launch)
+        response = cold.get(task_path, params=scope | {"requested_launch_id": cold_launch})
+    assert response.status_code == 200, response.text
+    task = response.json()["task"]
+    assert (task["state"], task["business_status"]) == (task_state, result)
+    assert task["task_id"] == parent_id and task["session_id"] is None
+    assert task["completed_at_ns"] is None and task["created_at_ns"].isdecimal()
+    assert task["batch"]["cancel_requested"] is bool(cancelled_count)
+    assert task["batch"]["counts"] == {
+        "total": 2, "finished": 2, "pending": 0, "running": 0, "observed": observed_count,
+        "raw_only": 0, "failed": failed_count, "cancelled": cancelled_count, "drain_unconfirmed": 0,
+    }
+    assert {name: counts["total"] for name, counts in task["batch"]["by_operation"].items()} == {
+        "SWITCH_LLDP": 1, "SWITCH_PORT_INVENTORY": 1,
+    }
+
+
 @pytest.mark.parametrize(
     ("with_raw", "first_read", "reconcile"),
     [(False, "stop", "stop"), (False, "stop", "startup"),
@@ -586,6 +673,7 @@ def test_archive_pages_terminal_parents_in_the_same_site_and_operation_across_la
 def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, monkeypatch, with_raw, first_read, reconcile):
     from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
     from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
+    from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
     from netconsole.repositories.v2_parent_child_journal import (
         admit_parent_child_attempt, read_parent_children, read_parent_journal,
     )
@@ -605,6 +693,7 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     switch_adapter = CatalogSwitchParentChildAdapter(SimpleNamespace(_owner=lambda _: SimpleNamespace(_admission=switch_runtime)))
     adapters = {TracksideOpticalChildKind.SWITCH_LLDP: switch_adapter}
     client = _client(site, runtime, monkeypatch, adapters=adapters)
+    install_persisted_task_history(client.app, view, "a" * 32, runtime)
     base = "/api/v2/integer/catalog/fit-ap-optical/parent"
     scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
     headers = {"Idempotency-Key": "123456789abc123456789abc12345678"}
@@ -644,6 +733,14 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     assert {row["kind"]: row["state"] for row in first.json()["items"]} == {
         "SWITCH_LLDP": "drain_unconfirmed", "SWITCH_PORT_INVENTORY": "cancelled" if first_read == "stop" else "failed",
     }
+    exact = client.get(f"/api/v2/integer/tasks/{parent_id}", params=scope)
+    assert exact.status_code == 200, exact.text
+    task = exact.json()["task"]
+    assert task["state"] == "RUNNING" and task["business_status"] == "DRAIN_UNCONFIRMED"
+    assert task["batch"]["cancel_requested"] is True
+    assert task["batch"]["counts"]["finished"] == 1
+    assert task["batch"]["counts"]["drain_unconfirmed"] == 1
+    assert task["batch"]["by_operation"]["SWITCH_LLDP"]["finished"] == 0
     uncertain = next(row for row in first.json()["items"] if row["kind"] == "SWITCH_LLDP")
     assert (uncertain["fact_count"], uncertain["raw_receipt_sha256"]) == (None, raw_binding.get("raw_receipt_sha256"))
     assert client.post(f"{base}/stop", params=stop_scope).json() == first.json()

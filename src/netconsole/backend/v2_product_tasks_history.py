@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_parent_child_journal import read_parent_batch_progress
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_closed_collection_raw,
     read_collection_history_task,
@@ -144,10 +145,27 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
                 if "tasks" not in owned.domains:
                     raise ValueError("persistent Tasks domain is not admitted")
                 status = read_collection_task_summary(owned, exact_task_id)
+                parent = read_parent_batch_progress(owned, exact_task_id) if status is None else None
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError, PermissionError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
         if not site.active():
             raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
+        if parent is not None:
+            business_status = {
+                "SUCCEEDED": "SUCCESS",
+                "PARTIAL": "PARTIAL_SUCCESS" if parent.counts["observed"] else "FAILED",
+                "FAILED": "FAILED",
+                "CANCELLED": "CANCELLED",
+            }.get(parent.aggregate_state)
+            if parent.counts["drain_unconfirmed"]:
+                business_status = "DRAIN_UNCONFIRMED"
+            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, "task": {
+                "task_id": encode_id(exact_task_id), "session_id": None, "operation": parent.operation,
+                "state": parent.state, "outcome": None, "fact_count": None, "completed_at_ns": None,
+                "created_at_ns": encode_id(parent.created_at_ns), "business_status": business_status,
+                "batch": {"cancel_requested": parent.cancel_requested, "counts": parent.counts,
+                          "by_operation": parent.by_operation},
+            }}
         if status is None:
             raise HTTPException(404, "collection task not found", headers=_NO_STORE)
         summary = asdict(status)

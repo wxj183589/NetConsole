@@ -37,6 +37,10 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _CHILD_TERMINAL = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"})
 _PARENT_TERMINAL = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+_PARENT_TASK_STATES = {
+    "PENDING": "ADMITTED", "RUNNING": "RUNNING", "SUCCEEDED": "COMPLETED",
+    "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED",
+}
 _CHILD_OWNER_OPERATION_ALIASES = {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}
 MAX_PARENT_CHILDREN = 10_000
 _HASH_DOMAIN = b"netconsole-v2-parent-child-ref-v1:"
@@ -657,7 +661,7 @@ def finish_pending_child(
                 else "FAILED" if values == {"FAILED"}
                 else "PARTIAL"
             )
-            task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
+            task_state = _PARENT_TASK_STATES[aggregate]
             changed = db.execute(
                 "UPDATE parent_task_journals SET revision=revision+1,aggregate_state=? WHERE parent_task_id=? AND revision=?",
                 (aggregate, parent_task_id, expected_revision),
@@ -983,7 +987,7 @@ def finish_child_attempt(
         if states and all(item[0] in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"} for item in states):
             values = {item[0] for item in states}
             aggregate = "SUCCEEDED" if values == {"OBSERVED"} else "CANCELLED" if values == {"CANCELLED"} else "FAILED" if values == {"FAILED"} else "PARTIAL"
-            task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
+            task_state = _PARENT_TASK_STATES[aggregate]
             db.execute("UPDATE parent_task_journals SET revision=revision+1,aggregate_state=? WHERE parent_task_id=? AND revision=?", (aggregate, parent_task_id, expected_revision))
             db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (task_state, parent_task_id))
         else:
@@ -1069,7 +1073,7 @@ def resolve_child_drain(
         if states and all(item[0] in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"} for item in states):
             values = {item[0] for item in states}
             aggregate = "SUCCEEDED" if values == {"OBSERVED"} else "CANCELLED" if values == {"CANCELLED"} else "FAILED" if values == {"FAILED"} else "PARTIAL"
-            task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
+            task_state = _PARENT_TASK_STATES[aggregate]
             db.execute("UPDATE parent_task_journals SET revision=revision+1,aggregate_state=? WHERE parent_task_id=? AND revision=?", (aggregate, parent_task_id, expected_revision))
             db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (task_state, parent_task_id))
         else:
@@ -1122,6 +1126,63 @@ def read_terminal_parent_journal_summaries(
                     OR (p.aggregate_state='CANCELLED' AND t.state='CANCELLED'))
                 ORDER BY p.parent_task_id DESC LIMIT ?""", (*parameters, limit),
         ))
+
+
+@dataclass(frozen=True, slots=True)
+class ParentBatchProgress:
+    operation: str
+    state: str
+    aggregate_state: str
+    created_at_ns: int
+    cancel_requested: bool
+    counts: dict[str, int]
+    by_operation: dict[str, dict[str, int]]
+
+
+def read_parent_batch_progress(site: _ReadOnlySite, parent_task_id: int) -> ParentBatchProgress | None:
+    """Read the parent Tasks state and child progress from a single Tasks snapshot."""
+    parent_task_id = require_id(parent_task_id)
+    with _read_transaction(site) as db:
+        if not _journal_schema(db):
+            return None
+        row = db.execute(
+            "SELECT p.operation,t.state,p.aggregate_state,p.created_at_ns,p.cancel_intent,t.parent_task_id "
+            "FROM parent_task_journals p LEFT JOIN tasks t ON t.task_id=p.parent_task_id "
+            "WHERE p.parent_task_id=? AND p.site_id=?", (parent_task_id, site.site_id),
+        ).fetchone()
+        if row is None:
+            return None
+        operation, state, aggregate, created, cancel, ancestor = row
+        if ancestor is not None or state is None or state != _PARENT_TASK_STATES.get(aggregate):
+            raise ValueError("parent journal differs from its persisted Tasks state")
+        groups = db.execute(
+            "SELECT child_kind,state,COUNT(*) FROM parent_child_journals "
+            "WHERE parent_task_id=? GROUP BY child_kind,state ORDER BY child_kind,state", (parent_task_id,),
+        ).fetchall()
+
+    counts = dict.fromkeys(
+        ("pending", "running", "observed", "raw_only", "failed", "cancelled", "drain_unconfirmed"), 0,
+    )
+    by_operation: dict[str, dict[str, int]] = {}
+    for kind, child_state, count in groups:
+        key = child_state.lower()
+        if key not in counts:
+            raise ValueError("persisted parent child has an unknown state")
+        member_counts = by_operation.setdefault(_owner_operation(kind), dict.fromkeys(counts, 0))
+        member_counts[key] += count
+        counts[key] += count
+    for bucket in (counts, *by_operation.values()):
+        bucket["total"] = sum(bucket.values())
+        bucket["finished"] = sum(bucket[key] for key in ("observed", "raw_only", "failed", "cancelled"))
+    total = counts["total"]
+    expected_aggregate = "PENDING" if counts["pending"] == total else "RUNNING"
+    if counts["finished"] == total:
+        expected_aggregate = next((result for key, result in (
+            ("observed", "SUCCEEDED"), ("failed", "FAILED"), ("cancelled", "CANCELLED"),
+        ) if counts[key] == total), "PARTIAL")
+    if not 0 < total <= MAX_PARENT_CHILDREN or aggregate != expected_aggregate:
+        raise ValueError("persisted parent progress differs from its child journal")
+    return ParentBatchProgress(operation, state, aggregate, created, bool(cancel), counts, by_operation)
 
 
 def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[ChildJournal, ...]:
