@@ -499,10 +499,44 @@ it('prefills only a real catalog-matched approved native target and time range',
   wrapper.unmount()
 })
 
-it('does not prefill when the current address role differs from saved approval', async () => {
-  mocks.scope.mockResolvedValue({ ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' })
+it('prefills the approved historical role for an exact address ID after a role swap', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  mocks.index.mockResolvedValue({ items: [{ ...row, role: 'PRIMARY' }], has_more: false, next_cursor: null })
+  const wrapper = open(); await flushPromises()
+  expect(wrapper.text()).toContain('已选定当前局点')
+  expect(wrapper.text()).toContain('已批准的历史角色为主管理地址，当前目录角色为备用管理地址')
+  const query = wrapper.findAll('button').find(item => item.text() === '查询回放')!
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith(approved, expect.objectContaining({ signal: expect.anything() }))
+
+  const narrowed = { ...approved, from: '2026-12-21T01:00:00.000Z' }
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date(narrowed.from), new Date(narrowed.before)])
+  await flushPromises()
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith(narrowed, expect.objectContaining({ signal: expect.anything() }))
+
+  const addressSelect = wrapper.findAllComponents({ name: 'ElSelect' }).find(item => item.attributes('aria-label') === '管理地址')!
+  addressSelect.vm.$emit('update:modelValue', '')
+  addressSelect.vm.$emit('update:modelValue', '13')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('已批准的历史角色为')
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith({ ...narrowed, role: 'BACKUP' }, expect.objectContaining({ signal: expect.anything() }))
+  wrapper.unmount()
+})
+
+it.each(['unknown address', 'different device', 'ambiguous address'])('refuses approved prefill with %s', async mismatch => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(mismatch === 'unknown address' ? { ...approved, addressId: '77' } : approved)
+  if (mismatch === 'different device') mocks.devices.mockResolvedValueOnce({ ...wire, items: [{ ...device, device_id: 18 }], has_more: false, next_cursor: null })
+  if (mismatch === 'ambiguous address') {
+    const address = { address_id: 13, address: '10.0.0.3', role: 'BACKUP' }
+    mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [address, { ...address, role: 'PRIMARY' }], has_more: false, next_cursor: null } })
+  }
   const wrapper = open(); await flushPromises()
   expect(wrapper.text()).not.toContain('已选定当前局点')
+  expect(wrapper.text()).not.toContain('已批准的历史角色为')
   expect(wrapper.findAll('button').find(item => item.text() === '查询回放')!.attributes('disabled')).toBeDefined()
   expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100 }))
   wrapper.unmount()
