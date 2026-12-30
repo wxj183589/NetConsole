@@ -6,7 +6,7 @@
 
 ## P0 十源业务接管矩阵
 
-2026-12-30 本轮正式 `nc-v2` 已回读至 `6c6abc0f159067b1801f27e4a3a2cb18efca582b`。各维度按该格明确的正式入口和业务范围独立判断。定向证据对应各自提交与执行环境。
+2026-12-30 本轮正式 `nc-v2` 已回读至 `6212164ec6847ed1a2547304c515beb8a1460e11`。各维度按该格明确的正式入口和业务范围独立判断。定向证据对应各自提交与执行环境。
 
 状态说明。「已确认」指该格列出的正式生产代码、功能或数据链已接通。「已验证」指列出的范围有集成证据。统一引擎列按已接入的生产准入、调度和生命周期范围说明，专用协议执行及父子任务可沿用。跨源公共契约的验收条件独立列出。「未验收」用于尚无现场证据的范围。每个业务主功能按适用的 Owner、数据和正式消费者判定。共用缺口及责任统一列在详细证据后。
 
@@ -18,10 +18,10 @@
 | 交换机端口 | 已确认正式端口采集 Owner | 已确认端口及光模块采集、历史、Raw 与所选事实另存 | 普通端口采集共享调度，父批与 Ground 组合接管启停 | 已确认端口整数身份、原 Task/Session、Raw、Facts、Current 和 History | 已验证父批和混合计划 | 已验证二局点生命周期及组合强退 | 未验收 |
 | LLDP | 已确认正式邻居采集 Owner | 已确认邻居采集、端口及轨旁关联、历史和所选邻居另存 | 普通 LLDP 采集共享调度，父批与 Ground 组合接管启停 | 已确认本地端口、邻居、原任务及 Raw 回执 | 已验证父批和混合计划 | 已验证二局点生命周期及组合强退 | 未验收 |
 | MESH | 已确认在线 AC/MR 和正式离线分析 | 已确认在线采集、归档、离线报告及原日志另存；离线任务中心联动和事件时点位置待齐 | 在线 AC/MR 单采与周期共享调度，离线任务纳入宿主关闭排空 | 已确认在线原 Task/Raw/History 和离线封存链；位置事实待齐 | 已验证在线组合续采与离线封存续作，待公共无人值守出口 | 已验证隔离 Windows、离线旧实现隔离和原 Raw 冷启保存 | 未验收 |
-| MR | 已确认在线整数工作台和原生归档 | 已确认 Mesh-Link、切换历史、Channel Busy 和已关闭地址回放；完整车辆和报告闭环待齐 | 在线 Mesh-Link、切换历史与 Channel Busy 通过共享调度，Ground 持有在线周期 | 已确认整数地址及车辆归属、任务、Raw、Current 和 History；综合报告消费者待齐 | 已验证单 MR、AC Mesh-Link＋MR 双强退，以及 MR＋Heartbeat 单强退，后者双强退待齐 | 已验证受管恢复、原地址回放及精确原轮次证据 | 未验收 |
+| MR | 已确认在线整数工作台和原生归档 | 已确认 Mesh-Link、切换历史、Channel Busy 和已关闭地址回放；完整车辆和报告闭环待齐 | 在线 Mesh-Link、切换历史与 Channel Busy 通过共享调度，Ground 持有在线周期 | 已确认整数地址及车辆归属、任务、Raw、Current 和 History；综合报告消费者待齐 | 已验证单 MR、AC Mesh-Link＋MR 双强退，以及 MR＋Heartbeat 在中间写者激活后的双强退续采和拒绝场景 | 已验证受管恢复、原地址回放及精确原轮次证据 | 未验收 |
 | Syslog | 已确认正式 TCP/UDP 监听和归档 | 已确认监听、归档、历史、回放和中断封段保存 | Ground 统一管理已保存计划的监听、停止与排空，精确校验监听归属 | 已确认原 Run/Session、Raw、Facts 与 History；正式 WMESH 查询排除旧转换行待齐 | 已验证回环组合续采和中断尾批回读，待公共无人值守出口 | 已验证隔离受管 Backend、TCP/UDP 分帧及新旧历史去重 | 未验收 |
 | Quick Ping | 已确认正式探测 Owner | 已确认有限丢包/时延探测、任务与精确探针 Raw 查询 | 直接与有界批次探测共用调度，已接入 Ground 计划 | 已确认探针事实、会话时间、原 Raw 及地址历史 | 已验证混合组合强退续采、未派发排空和再启动，待公共无人值守出口 | 已验证受管续采、异常/未执行和原探针回放 | 未验收 |
-| Heartbeat | 已确认正式窗口及常驻 Owner | 已确认窗口和常驻探测、状态与历史 | 探测窗口有界批次共用调度，已接入 Ground 计划启停 | 已确认窗口 Tasks、原槽证据、Current 与 History | 已验证混合组合及 MR＋Heartbeat 单强退，后者双强退待齐 | 已验证原槽授权、异常强退、坏 Raw 拒绝及有效 Current 保留 | 未验收 |
+| Heartbeat | 已确认正式窗口及常驻 Owner | 已确认窗口和常驻探测、状态与历史 | 探测窗口有界批次共用调度，已接入 Ground 计划启停 | 已确认窗口 Tasks、原槽证据、Current 与 History | 已验证混合组合及 MR＋Heartbeat 在中间写者激活后的双强退续采和拒绝场景 | 已验证原槽授权、异常强退、坏 Raw 拒绝及有效 Current 保留 | 未验收 |
 
 ### 各来源调用链与证据
 
@@ -52,7 +52,7 @@
 | 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A；C/D/E/F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
 | Static 写入原子性 | B180 已在 `v2_integer_foundation.py` 的正式单台新增、同组织改名和补录备地址复现超容量后才返回 409，导致 Static 或持久标识已变化 | Static 快照容量和地址身份契约 | B（B180） | 正式入口拒绝时 Static、持久标识和采集目标均无变化；合法重试成功并在冷启后精确回读 |
 | 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | B 核验四库；E/B 核验回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
-| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和强退窗口；MR＋Heartbeat 已复现第二次强退后不派发，需精确验证中间写者窗口 | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 验收 | 组合正常停机、部分准入、原写者和中间写者连续强退后均以原身份安全结算；坏 Raw 或缺谱系拒绝续采，保留已有证据；停止后二次冷启无重复派发、历史和连接 |
+| 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活后双强退恢复及证据不全拒绝 | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 验收 | 组合正常停机、部分准入、原写者和中间写者连续强退后均以原身份安全结算；坏 Raw 或缺谱系拒绝续采，保留已有证据；停止后二次冷启无重复派发、历史和连接 |
 
 AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有相应隔离证据。当前记录的共用生命周期、历史消费者和集成缺口按公共项推进。普通缺陷按实际影响跟踪，例如两次早期 AC 首轮 `UNCONFIRMED` 仍缺异常栈。大规模吞吐、低配性能和长稳单列验收。真实设备与现场数据、Electron 实机和 Windows 安装环境沿用对应阶段证据。
 
@@ -107,9 +107,11 @@ AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有�
 
 - A157（`a61510945`）在受管写者谱系验证后，按原身份结算在线 MR 的原写者和中间写者轮次。G 在 Windows 隔离 Backend 的单独在线 MR 计划复验连续两次强退，已封存轮次保留原 Task/Session 及 Raw，结算为 `RAW_ONLY`。后继新轮完成，可统一停采。A 在同 SHA 验证含 AC Mesh-Link 和在线 MR 的组合。[精确旧轮次恢复](../../tests/test_v2_online_mr_cold_round_recovery.py) [常驻计划恢复](../../tests/test_v2_product_runtime_resident_plan.py)
 
-- A158/F173（`82ca454f3`）在 Windows 受管 Backend 的 MR＋Heartbeat 计划中核证单次强退。原 MR 已封存轮次为 `RAW_ONLY`，原 Raw 可回放，原 Current 保留至新结果。原 Heartbeat 窗口的 Tasks、History 与 Raw 回执匹配，新轮次完成并可停采。G 损坏原 Heartbeat Raw 后复验回放返回 409，计划拒绝续采且没有新派发，有效 Current 保留。双强退夹具中的原 MR 与中间写者轮次可结为 `RAW_ONLY` 并回放；Heartbeat 窗口的恢复判断仍限原写者，继任组合尚未派发。A159/F174 为待集成任务。[常驻计划恢复](../../tests/test_v2_product_runtime_resident_plan.py) [Heartbeat 原槽回归](../../tests/test_v2_heartbeat_pre_history_crash.py)
+- A158/F173（`82ca454f3`）在 Windows 受管 Backend 的 MR＋Heartbeat 计划中核证单次强退。原 MR 已封存轮次为 `RAW_ONLY`，原 Raw 可回放，原 Current 保留至新结果。原 Heartbeat 窗口的 Tasks、History 与 Raw 回执匹配，新轮次完成并可停采。G 损坏原 Heartbeat Raw 后复验回放返回 409，计划拒绝续采且没有新派发，有效 Current 保留。[常驻计划恢复](../../tests/test_v2_product_runtime_resident_plan.py) [Heartbeat 原槽回归](../../tests/test_v2_heartbeat_pre_history_crash.py)
 
-- 本轮隔离验证覆盖九项组合操作及 MR＋Heartbeat 单次强退。跨故障窗口恢复、全局无人值守、现场设备与业务数据、Electron GUI 和长稳按下列退出条件验收。
+- A159/F174 已合入 `6212164ec`。G 在 Windows 受管 Backend 的证据基线 `90f940d60` 复验 MR＋Heartbeat 在中间写者已激活后的双强退。两任 MR 已封存轮次各以原 Task/Session 收口为 `RAW_ONLY` 并回放。若中间 Heartbeat 槽的原 Raw、槽及任务封存证据齐全，继任者按原任务提交一次观测事实并取消 15 个未执行槽，两源继续采集、停止后可再次冷启。仅有槽封存证明时，原槽仍为 `RUNNING`，保留 Raw 和有效 Current，取消 15 个空槽，未写入该槽 Facts 或 History 索引，计划拒绝新派发。验收夹具为 `90f940d60-g-dbl-pending02`、`90f940d60-g-dbl-orphan02`。[Heartbeat 窗口恢复回归](../../tests/test_v2_product_runtime_heartbeat.py)
+
+- 本轮隔离验证覆盖九项组合操作，以及 MR＋Heartbeat 的单次强退和中间写者激活后的双强退。跨故障窗口恢复、全局无人值守、现场设备与业务数据、Electron GUI 和长稳按下列退出条件验收。
 
 ### 基础设备和跨业务约束
 
