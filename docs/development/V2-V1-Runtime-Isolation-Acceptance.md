@@ -56,6 +56,8 @@ F194 来源 `4f75dbd0038e40a36e9826ee5882efb849b4ab05`，正式集成 `5c1262d66
 
 [Product Backend 构建图](../../scripts/build/clean_build_spec.py)在 `48bfb98e7dae9ac4f7f12550590b77631306349c` 纳入 448 个项目模块，退役名单命中 0。`5c1262d66` 的构建源码相同，在该版本的入口图和归档拒绝测试 7 PASS。历史 H020 后端身份及 EXE 摘要匹配 `20ea4681`，检查实际 PYZ 和 `_internal` 均发现后来由 `23d881bc4` 迁出的旧 WMESH 转换模块，因此当前归档规则会拒绝该旧制品。本次没有验证当前 SHA 的实际安装包内资源。证据 `J003-runtime-review/gatec-freeze-70972ce4`。
 
+J005 来源 `e9e226415cd9d7a91a2e22bbc11d0b453b34378d`，正式集成 `b579cefce6a3680affd58e47784ecd5b0228c725`。复用已准备目录前，[Electron 打包入口](../../apps/desktop_electron/scripts/package-v2-product.mjs)调用现有 Python 归档检查，拒绝 PYZ 和 `_internal` 中的退役模块。正式集成的 Node 13 PASS、Electron 16 PASS、Python 7 PASS。只读验证实际 H020 `resources/backend` 明确拒绝旧 WMESH 模块，前后文件摘要一致。当前同源正式包、运行身份与 GUI 保持待验。
+
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
 在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
