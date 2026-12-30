@@ -27,6 +27,7 @@ from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegment
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_completed_syslog_raw_binding,
+    has_unfinished_syslog_admission,
     read_native_syslog_raw_only_runs, read_syslog_finalization_binding, read_collection_history_task, read_collection_task,
     read_native_syslog_abandoned_prefix,
 )
@@ -154,6 +155,54 @@ def require_resident_syslog_closed(runtime, site, root, data_held, control, held
     _verify_closed_marker(root, run, data_held, scope, owner["syslog_revision"], closed)
 
 
+def has_resident_syslog_interruption_hint(control, site_id, launch_id, run_id):
+    prefix = _runtime_syslog_proof_prefix(site_id, run_id, launch_id)
+    return os.path.lexists(control.canonical_root / f"{prefix}-interrupted.proof")
+
+
+def require_resident_syslog_archive(runtime, site, root, data_held, control, held, owner, *, admitted_from_ns):
+    """Return whether the exact resident listener needed interrupted archive recovery."""
+    try:
+        require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner)
+        return False
+    except FileNotFoundError:
+        pass
+    run_id = owner["switch_syslog_run_id"]
+    evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
+    _require_resident_syslog_owner(allocation, owner)
+    _interrupted_run_proof(runtime, control, allocation, held)
+    if has_unfinished_syslog_admission(site, admitted_from_ns=admitted_from_ns):
+        raise PermissionError("Syslog interrupted archive has an unfinished admission in its ownership interval")
+    prefix = read_native_syslog_abandoned_prefix(site, run_id)
+    raw_path = site.directory / "raw" / "syslog" / f"run-{run_id}-session-{run_id}-stream-{run_id}"
+    try:
+        _, directory_id = _pin_raw_object(root, raw_path, data_held, directory=True)
+    except FileNotFoundError:
+        if prefix:
+            raise PermissionError("Syslog interrupted archive lost its terminal Raw") from None
+        return True
+    run = _pin_run_directory(site, root, data_held, IntegerSyslogRawAdmission(site.site_id, run_id, run_id, run_id),
+                             runtime.pins.raw_layer_id, directory_id, forbidden={runtime.pins.reservation.guard_file_id})
+    files = 0
+    with os.scandir(run) as entries:
+        for entry in entries:
+            if entry.name == "run.closed":
+                continue
+            match = re.fullmatch(r"([1-9][0-9]{0,18})\.(raw|receipt)", entry.name)
+            if match is None or int(match[1]) > prefix or not entry.is_file(follow_symlinks=False):
+                raise PermissionError("Syslog interrupted archive has an unconfirmed Raw tail")
+            files += 1
+    if files != 2 * prefix:
+        raise PermissionError("Syslog interrupted archive has a missing Raw pair")
+    if prefix:
+        witness, admission = evidence.read_bound_segment(prefix)
+        tail = read_collection_history_task(site, admission.task_id)
+        if tail is None or witness.slot.run_directory_id != directory_id:
+            raise PermissionError("Syslog interrupted archive has no exact terminal tail")
+        _read_interrupted_syslog_task_raw(runtime, site, root, control, held, tail, evidence, allocation, prefix)
+    return True
+
+
 _ABANDONED_SEGMENT_BUDGET=128
 _INTERRUPTED_RUN_BUDGET = 4
 
@@ -260,8 +309,13 @@ def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity,
         pass
     else:
         return
-    if allocation["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None):
-        _interrupted_run_proof(runtime, control, allocation, held, retain=True)
+    interrupted = False
+    try:
+        _interrupted_run_proof(runtime, control, allocation, held,
+                               retain=allocation["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None))
+        interrupted = True
+    except FileNotFoundError:
+        pass
     prefix = read_native_syslog_abandoned_prefix(site, run_id)
     for segment_id in range(prefix + 1, 1 << 63):
         if next(budget, None) is None:
@@ -291,7 +345,7 @@ def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity,
                     "raw_file_id": slot.raw_file_id,
                     "receipt_file_id": slot.receipt_file_id,
                     "raw_locator": locator,
-                    "error_code": "SYSLOG_RAW_STOP_UNCONFIRMED",
+                    "error_code": "SYSLOG_WRITER_INTERRUPTED" if interrupted else "SYSLOG_RAW_STOP_UNCONFIRMED",
                 }
                 try:
                     finish_collection_task(site, admission, **terminal)
@@ -695,21 +749,51 @@ def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, 
     return (bound,*result)
 
 
-def _read_interrupted_syslog_task_raw(runtime, site, root, control, held, item, evidence, allocation, segment_id):
+def _syslog_task_raw_scope(locator):
+    if type(locator) is not str:
+        raise PermissionError("Syslog task lacks exact native Raw locator")
+    match = re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw", locator)
+    if match is None:
+        raise PermissionError("Syslog task lacks ordinary native Raw scope")
+    return tuple(require_id(int(value)) for value in match.groups())
+
+
+def _read_interrupted_syslog_segment(runtime, control, held, item, evidence, allocation, segment_id):
     try:
         _interrupted_run_proof(runtime, control, allocation, held)
     except FileNotFoundError:
         raise PermissionError("Syslog task is not independently sealed and terminal") from None
     retained, admission = evidence.read_bound_segment(segment_id)
     slot, seal = retained.slot, retained.seal
-    status = read_collection_task(site, item.task_id)
     if (item.outcome not in {"RAW_ONLY", "DRAIN_UNCONFIRMED"}
             or (item.task_id, item.session_id, item.source_id, item.generation_id, item.device_id,
                 item.address_id, item.role) != (admission.task_id, admission.session_id, None, None, None, None, None)
             or (item.fact_count, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id)
-            != (seal.count, seal.receipt_sha256, slot.raw_file_id, slot.receipt_file_id)
-            or status is None or (status.task_id, status.session_id, status.operation, status.state, status.outcome,
-                                  status.fact_count, status.raw_receipt_sha256, status.completed_at_ns)
+            != (seal.count, seal.receipt_sha256, slot.raw_file_id, slot.receipt_file_id)):
+        raise PermissionError("Syslog interrupted Task and History differ from the native segment")
+    return slot, seal
+
+
+def has_interrupted_syslog_task_index(runtime, site, item):
+    """Verify the independent metadata behind one matched Tasks/History summary."""
+    location = runtime._selection.location
+    try:
+        run, session, stream, segment = _syslog_task_raw_scope(item.raw_locator)
+        with _protected_profile(location.directory) as control, ExitStack() as held:
+            if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+                return False
+            evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run, session, stream)
+            _read_interrupted_syslog_segment(runtime, control, held, item, evidence, allocation, segment)
+            return site.active()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _read_interrupted_syslog_task_raw(runtime, site, root, control, held, item, evidence, allocation, segment_id):
+    slot, seal = _read_interrupted_syslog_segment(runtime, control, held, item, evidence, allocation, segment_id)
+    status = read_collection_task(site, item.task_id)
+    if (status is None or (status.task_id, status.session_id, status.operation, status.state, status.outcome,
+                           status.fact_count, status.raw_receipt_sha256, status.completed_at_ns)
             != (item.task_id, item.session_id, "SYSLOG", item.outcome, item.outcome, seal.count, seal.receipt_sha256,
                 item.observed_at_ns)):
         raise PermissionError("Syslog interrupted Task and History differ from the native segment")
@@ -735,12 +819,7 @@ def read_enrolled_syslog_task_raw(runtime, task_id):
             return None  # Other operations use their existing reader.
         if item.outcome not in {"RAW_ONLY", "OBSERVED", "DRAIN_UNCONFIRMED"}:
             raise PermissionError("Syslog task is not independently sealed and terminal")
-        if type(item.raw_locator) is not str:
-            raise PermissionError("Syslog task lacks exact native Raw locator")
-        match=re.fullmatch(r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator)
-        if match is None:
-            raise PermissionError("Syslog task lacks ordinary native Raw scope")
-        run_id,session_id,stream_id,segment_id=(require_id(int(value)) for value in match.groups())
+        run_id, session_id, stream_id, segment_id = _syslog_task_raw_scope(item.raw_locator)
         location=runtime._selection.location
         if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id):
             raise PermissionError("Syslog CONTROL profile identity changed")
