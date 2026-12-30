@@ -142,7 +142,7 @@ pnpm install --frozen-lockfile
 
 ```
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。在 `apps/desktop_electron` 执行 `pnpm dev:v2-product`。回到仓库根目录运行定向测试。
+Electron 的 `app.getPath('appData')/NetConsole-V2-Operator` 是 V2 的操作员控制目录，不是业务 DataRoot。V2 Product 启动时必须显式提供独立、绝对的 `NETCONSOLE_DATA_ROOT`（测试使用隔离 run-root）；不要把两者混为同一路径。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。在 `apps/desktop_electron` 执行 `pnpm dev:v2-product`。回到仓库根目录运行定向测试。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q
@@ -155,7 +155,7 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 .\.venv\Scripts\python.exe -m scripts.quality.local_gate --mode full
 ```
 
-本地 Gate 使用唯一 `<repository-parent>\test-data\NetConsole\<run-id>`，不会读取正式业务根；GitHub Actions 使用相同的路径推导规则。后续 Gate 以主机/副机本地定向测试、主机集成验证、必要的真实 `D:\NetConsoleData-dev` 验收和 Release Gate 为准。
+本地 Gate 使用唯一 `<repository-parent>\test-data\NetConsole\<run-id>`，不会读取正式业务根；GitHub Actions 使用相同的路径推导规则。后续 Gate 以主机/副机本地定向测试、主机集成验证、必要的显式隔离开发 DataRoot 验收和 Release Gate 为准。
 
 完整开发、测试和打包要求分别见 [开发规则](docs/DEVELOPMENT_RULES.md)、[测试基线](docs/testing/BASELINE.md) 和 [构建与发布](docs/release/BUILD_AND_RELEASE.md)。
 

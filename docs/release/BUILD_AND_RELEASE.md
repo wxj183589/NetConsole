@@ -44,6 +44,6 @@ pnpm --dir apps/desktop_electron run package:v2-product:nsis -- `
 
 ## 升级与维护
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 升级前关闭运行实例，核对来源提交及制品哈希，保留可恢复副本。在独立 Windows 账户验证首次启动、已有目录重开、卸载后数据保留和异常退出。记录实际结果。
+Electron 的 `app.getPath('appData')/NetConsole-V2-Operator` 仅是 V2 operator authority；业务 DataRoot 必须由 Electron 启动配置显式提供，并通过 `NETCONSOLE_DATA_ROOT` 传给受管 Backend。当前构建明确不引用 V1 `build/installer-data-root.nsh`，也没有证据证明 NSIS 已完成业务 DataRoot 选择/持久化接线；该项保留为 Windows 验收与 ROG 集成事项。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。升级前关闭运行实例，核对来源提交及制品哈希，保留可恢复副本。在独立 Windows 账户验证首次启动、已有目录重开、卸载后数据保留和异常退出。记录实际结果。
 
 旧 Full 外层构建入口及 `package:full` 已从 `nc-v2` 退役。旧版构建资料见[Full 安装与旧注册表策略归档](../archive/v1-packaging.md)，旧源码保存在冻结的 `nc-v1`。

@@ -119,9 +119,9 @@ AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。
 
 ## 6. 运行数据规则
 
-V2 源码与安装包通过 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator` 进入持久运行。局点和四库目录以[整数身份与四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)为准。程序安装目录保存程序及随包资源，业务数据位于独立数据根。隔离自动化使用 `RuntimeMode.TEST` 与 [Workspace 测试目录](workspace-layout.md#3-测试数据构建和报告)。
+Electron `app.getPath('appData')/NetConsole-V2-Operator` 只保存 V2 operator authority；它不承载业务四库。局点和四库目录以[整数身份与四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)为准，业务 DataRoot 由启动调用方显式提供 `NETCONSOLE_DATA_ROOT`。程序安装目录保存程序及随包资源，业务数据位于独立数据根。隔离自动化使用 `RuntimeMode.TEST` 与 [Workspace 测试目录](workspace-layout.md#3-测试数据构建和报告)。
 
-旧版安装器的 HKLM 指针和原局点目录见[历史数据根说明](../storage/DATA_ROOT.md#既有存储组件参考旧-hklm-指针和迁移流程不适用于-v2)。旧业务数据、原始日志和迁移证据依各自保留规则保护。
+旧版安装器的 HKLM 读取器和原局点目录仅作为兼容/迁移证据，当前 Product 启动不以其为事实源；数据根边界见[全局数据根](../storage/DATA_ROOT.md)。旧业务数据、原始日志和迁移证据依各自保留规则保护。
 
 正式报告写入用户选择的导出路径或业务 `outputs` 目录。原始日志、数据库、会话、备份和正式报告不得静默删除。仓库 `.local` 和根 `data` 若存在，只能作为历史迁移源或受控短期工具状态；不得承载 `D:\NetConsoleData-dev` 的完整副本。活动进程不得把业务数据写入这些目录，迁移核验后应移出仓库归档或删除。迁移和测试残留清理必须使用 `scripts/maintenance/` 的 dry-run/manifest/白名单工具，不得直接递归删除未知内容。
 

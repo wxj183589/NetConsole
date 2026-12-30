@@ -29,7 +29,7 @@ NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准
 
 ## Build & Release
 
-- [构建与发布](./release/BUILD_AND_RELEASE.md)：Python Backend、Electron、NSIS、Agent 和制品验证。
+- [构建与发布](./release/BUILD_AND_RELEASE.md)：Python Backend、Electron、NSIS 与制品验证。
 - [发布专题](./release/README.md)：版本、V2 Portable/NSIS、第三方依赖和正式包状态。
 
 ## Core Domains

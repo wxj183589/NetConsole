@@ -1,14 +1,14 @@
 # 局点与数据存储
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+Electron `app.getPath('appData')/NetConsole-V2-Operator` 是 V2 的 operator authority，用于桌面控制状态和受控运行目录；它不是业务 DataRoot。业务四库、局点和 Raw 必须位于单独的 `NETCONSOLE_DATA_ROOT` 下。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
 
 [正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
 
-## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+## V2 Product 存储边界
 
 NetConsole 的正式桌面产品是 Electron Main + Vue + FastAPI/Python Core。局点、数据根、迁移以及 `.ncsite` / `.ncresult` / `.zip` 数据包由 Python Application Service 管理，Electron Main 只提供原生选择器、受控目录打开和 Backend 重启。
 
-NSIS 安装器把程序安装位置和数据存放位置分开选择。正式业务数据根写入 `HKLM\Software\NetConsole\DataRoot`，当前机器为 `D:\NetConsoleData`，其顶层固定为 `config/`、`sites/`、`runtime/`、`agents/`、`migrations/` 和 `staging/`；普通局点安全删除时按需创建 `.trash/`。程序升级、修复和普通卸载均保留业务数据。源码/Electron 的真实开发验收使用长期开发 Authority `D:\NetConsoleData-dev`；自动测试仅可使用显式的 `<repository-parent>\test-data\NetConsole\<run-id>`。三者不可混用，不得使用 LocalAppData、用户目录、仓库、安装目录或系统 Temp 作为运行根。根锁、schema manifest、备份、冲突保留和迁移报告的约束见[数据根](./DATA_ROOT.md)。
+当前 V2 Product 的 Electron 配置要求显式、绝对的 `NETCONSOLE_DATA_ROOT`，并将其传给受管 Backend；Electron 的配置实现见 `apps/desktop_electron/src/main/config.ts`，Backend 注入见 `apps/desktop_electron/src/main/backend-manager.ts`。正式业务数据根不是 `appData/NetConsole-V2-Operator`，也不能由当前工作目录、仓库或安装目录推导。自动化测试仅可使用显式的 `<repository-parent>\test-data\NetConsole\<run-id>`。`src/netconsole/core/data_root_configuration.py` 仍保留通用的 Windows HKLM 读取/迁移兼容能力，但当前 Product 构建明确不引用 V1 `build/installer-data-root.nsh`；不能把 HKLM 读取器描述成已接通的 V2 Product 启动入口。NSIS 数据根选择和持久化接线尚未由本环境或 Windows 实机验证，见[数据根](./DATA_ROOT.md)与[构建与发布](../release/BUILD_AND_RELEASE.md)。
 
 Canonical 目录定义见[仓库目录规范](../development/repository-layout.md)，数据根事实和边界见[全局数据根](./DATA_ROOT.md)。
 
@@ -39,4 +39,4 @@ Canonical 目录定义见[仓库目录规范](../development/repository-layout.m
 统一按 `UNKNOWN_PROTECT` 处理。对应架构决策见
 [Storage Authority And Lifecycle ADR](../architecture/ADR-storage-authority-and-lifecycle.md)。
 
-当前功能已接入 `/api/v1/sites` 和 `/api/v1/storage/data-root`。`PATCH /api/v1/sites/{site_id}` 只更新显示名称、线路名称和项目类型，不修改稳定 ID 或物理目录；普通非当前局点通过 `POST /api/v1/sites/{site_id}/trash` 原子移动到 `.trash/` 后再注销 Registry。空壳局点的二阶段 cleanup、Demo 重建和局点数据保留清理都复用现有 Task Center，不建立第二套任务模型。保留清理先通过 `/retention/scan` 生成服务端令牌和相对路径候选，再由 `/retention/apply` 复验后执行；当前数据库、未知数据库、活动任务和证据不足的原始数据固定受保护。审计结果不等于清理授权，`.trash/` 和 cleanup 回收区也不会由自动缓存清理处理。
+旧存储维护能力仍有 `/api/v1/sites` 和 `/api/v1/storage/data-root` 消费者，但它们不是 V2 Product 的整数业务入口。V2 Product 的局点/四库健康消费者使用 `/api/v2/integer/catalog/site-storage/health`，设备、任务和历史页面使用对应的 `/api/v2/integer/*` 原生接口；不得用旧 `/api/v1` 页面或服务作为 Product 接管证据。旧维护接口的局点回收、保留清理和 Task Center 复用规则仅适用于仍注册的兼容/维护消费者，不能据此建立第二套 Product 任务模型。

@@ -155,8 +155,8 @@ branch-local green result does not replace final integrated consumer and full-su
 
 ## Real Data And Safety
 
-- Production `D:\NetConsoleData` and every discovered production database are read-only during
-  audit and regression.
+- The explicitly configured production DataRoot and every discovered production database are
+  read-only during audit and regression; never assume a fixed drive letter.
 - Copies, generated diagnostics, benchmarks, and destructive rehearsals stay below `D:\study`.
 - A real Ningbo Line 12 snapshot may be copied to an isolated development path and used for
   read-only source comparison plus destructive work on the copy only.

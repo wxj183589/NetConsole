@@ -1,6 +1,6 @@
 # 旧版桌面产品实现清单
 
-基线 `7d423a73`。以下索引取自受 Git 管理的实现。API 列出 Router 内声明的相对端点，完整 URL 还需拼接 Router 与挂载前缀。表声明是源码静态清单，包含迁移和派生库。实际安装、Feature 可见性和运行状态需独立验证。
+基线 `7d423a73`。以下索引取自该历史提交的受 Git 管理实现，不是当前 V2 Product 清单。API 列出 Router 内声明的相对端点，完整 URL 还需拼接 Router 与挂载前缀。表声明是源码静态清单，包含迁移和派生库。实际安装、Feature 可见性和运行状态需独立验证；当前 HEAD 已移除的路径明确标注为历史路径。
 
 ## 后端 API
 
@@ -114,7 +114,7 @@
 
 ### database_upgrade_router
 
-[实现](../../src/netconsole/backend/api/database_upgrade_router.py)
+实现：历史基线文件已从当前 HEAD 移除；现行数据库升级服务见 `src/netconsole/services/database_upgrade/`。
 
 | 方法 | Router 路径 | 处理函数 |
 | --- | --- | --- |
@@ -1010,7 +1010,7 @@
 - [api/client.ts](../../apps/desktop_renderer/src/api/client.ts)
 - [api/commandReference.ts](../../apps/desktop_renderer/src/api/commandReference.ts)
 - [api/configCollection.ts](../../apps/desktop_renderer/src/api/configCollection.ts)
-- [api/databaseUpgrades.ts](../../apps/desktop_renderer/src/api/databaseUpgrades.ts)
+- `api/databaseUpgrades.ts`：历史基线文件已从当前 HEAD 移除；V2 Product 四库健康消费者位于 `api/v2IntegerCatalog.ts`。
 - [api/deviceCompatibility.ts](../../apps/desktop_renderer/src/api/deviceCompatibility.ts)
 - [api/deviceManagement.ts](../../apps/desktop_renderer/src/api/deviceManagement.ts)
 - [api/deviceOperations.ts](../../apps/desktop_renderer/src/api/deviceOperations.ts)

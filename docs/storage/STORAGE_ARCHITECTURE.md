@@ -1,10 +1,10 @@
 # NetConsole Storage Architecture
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+Electron `app.getPath('appData')/NetConsole-V2-Operator` 是 V2 的 operator authority，用于桌面控制状态和受控运行目录；它不是业务 DataRoot。业务四库、局点和 Raw 必须位于单独的 `NETCONSOLE_DATA_ROOT` 下。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
 
 [正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
 
-## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+## V2 Product 存储边界
 
 ## Purpose
 

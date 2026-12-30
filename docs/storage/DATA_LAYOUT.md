@@ -1,25 +1,25 @@
 # 数据与路径布局
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+Electron `app.getPath('appData')/NetConsole-V2-Operator` 是 V2 的 operator authority，用于桌面控制状态和受控运行目录；它不是业务 DataRoot。业务四库、局点和 Raw 必须位于单独的 `NETCONSOLE_DATA_ROOT` 下。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
 
 [正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
 
-## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+## V2 Product 路径边界
 
 ## 路径原则
 
-`src/netconsole/core/paths.py` 的 `PathResolver` 是所有运行路径的唯一事实源。程序安装目录与业务数据根是两个不同概念：安装目录只保存只读发布物，开发、Electron、Python Backend、打包验证和正式安装包则共同使用安装器选择的机器级数据根。当前机器为 `D:\NetConsoleData`；不得根据运行方式切换到 LocalAppData、用户目录、当前目录、仓库或安装目录。
+`src/netconsole/core/paths.py` 的 `PathResolver` 是 Backend 业务路径的事实源。程序安装目录与业务数据根是两个不同概念；当前 Product Electron 要求调用方显式提供绝对 `NETCONSOLE_DATA_ROOT`，不得根据运行方式切换到当前目录、仓库或安装目录。`appData/NetConsole-V2-Operator` 只属于 Electron operator authority，不是四库数据根。
 
-持久根的解析顺序固定为：显式 `NETCONSOLE_DATA_ROOT`、`HKLM\Software\NetConsole\DataRoot`。未配置时停止启动并提示通过安装程序选择目录，绝不猜测或创建 C 盘/用户目录回退。安装器只接受非系统本地固定磁盘，验证可写、原子重命名、SQLite 写锁和至少 10 GB 可用空间；建议至少 100 GB。`config/storage-manifest.json` 同时记录该根、安装标识、创建/最近打开时间、schema 和迁移兼容信息。
+当前 Product Electron 的解析入口是显式 `NETCONSOLE_DATA_ROOT`（或受控调用方传入的等价 resolved root）；未配置时停止启动，绝不猜测或创建空白回退根。通用 Python 层仍保留 HKLM 读取/迁移兼容代码，但当前产品构建明确不引用 V1 `build/installer-data-root.nsh`，所以 HKLM 不能写成 Product 的已验证启动事实。Windows 安装器的选择、持久化、升级和恢复仍待实机验收。`config/storage-manifest.json` 若存在，记录该根的 manifest/兼容信息。
 
-自动测试必须显式设置 `RuntimeMode.TEST` 和 `NETCONSOLE_DATA_ROOT=<repository-parent>/test-data/NetConsole/<run-id>`。测试根不存在、直接指向 `<repository-parent>/test-data/NetConsole`、或位于该根以外都会失败。测试清理仅限自己的 `run-id`，不得接触 `D:\NetConsoleData`。
+自动测试必须显式设置 `RuntimeMode.TEST` 和 `NETCONSOLE_DATA_ROOT=<repository-parent>/test-data/NetConsole/<run-id>`。测试根不存在、直接指向 `<repository-parent>/test-data/NetConsole`、或位于该根以外都会失败。测试清理仅限自己的 `run-id`，不得接触任何未由本次测试显式分配的生产或开发数据根。
 
 根目录不得出现第二个 `data/` 或 `development/` 业务子树。历史仓库 `data/`、`.local/`、LocalAppData 和 `D:\study\NC-data*` 只可由受控迁移脚本读取；正常运行不会读取、创建或删除它们。
 
 ## 顶层布局
 
 ```text
-D:\NetConsoleData
+<data_root>
 ├─ config/
 │  ├─ application.json          # 当前局点和应用设置
 │  ├─ site_registry.json        # 局点 Registry
@@ -35,7 +35,6 @@ D:\NetConsoleData
 │  ├─ temp/
 │  ├─ database_upgrade/          # 升级 journal 与跨进程维护锁
 │  └─ locks/netconsole-backend.lock
-├─ agents/
 ├─ migrations/
 ├─ staging/
 └─ .trash/                       # 普通局点安全删除时按需创建
@@ -58,7 +57,7 @@ Electron 的 `userData`、`sessionData`、`cache`、`logs`、`crashDumps` 和 `t
 ├─ db/
 │  ├─ devices.db
 │  ├─ tasks.db
-│  ├─ agents.db
+│  ├─ agents.db                  # 仅旧数据/局点包兼容读取；当前 Product 无 active producer
 │  └─ site_ssh_credentials.sqlite3  # 仅 DPAPI 密文，不保存明文 Jump 密码
 ├─ files/
 │  ├─ backups/
@@ -74,7 +73,7 @@ Electron 的 `userData`、`sessionData`、`cache`、`logs`、`crashDumps` 和 `t
 
 切换局点只改变 `sites/<site>` 的业务上下文，不改变 `data_root`。局点名和稳定 `site_id` 的映射由 `config/site_registry.json` 管理；Repository、任务和历史数据继续使用受控的实际局点目录。不得以显示名称、当前工作目录或源代码位置推导局点路径。
 
-`devices.db`、`tasks.db`、`agents.db` 使用各自进程/线程独立的 SQLite 连接，保持 WAL、busy timeout、foreign keys 和幂等初始化。轨旁 AP 正式规划以 `rail_ap_design_project.published_version_id` 对应的已发布版本及其设计点为唯一事实源；`ac_trackside_ap_plan(mode='unified')` 仅作为尚未建立正式 AP 设计项目局点的历史兼容来源，并只补充 VLAN、备注等兼容元数据，不提供正式 AP 数量，也不与已发布设计点叠加统计。`rail_ap_vlan_plans / groups / group_members / assignments / allocations` 只作为历史留存，不由当前读取链投影，也不再由数据库初始化根据逐站规划生成。当前逐站保存不删除这些历史表。逐站字段和唯一索引升级在数据库初始化事务内幂等执行，失败整体回滚。不可逆 schema 升级必须先备份，并更新 storage manifest；不得以删除或重建真实数据库代替迁移。
+`devices.db`、`tasks.db` 使用各自进程/线程独立的 SQLite 连接，保持 WAL、busy timeout、foreign keys 和幂等初始化。`agents.db` 仅作为旧数据/局点包兼容读取对象，注册表标记为无 active producer，不由当前 Product 创建、更新或打包。轨旁 AP 正式规划以 `rail_ap_design_project.published_version_id` 对应的已发布版本及其设计点为唯一事实源；`ac_trackside_ap_plan(mode='unified')` 仅作为尚未建立正式 AP 设计项目局点的历史兼容来源，并只补充 VLAN、备注等兼容元数据，不提供正式 AP 数量，也不与已发布设计点叠加统计。`rail_ap_vlan_plans / groups / group_members / assignments / allocations` 只作为历史留存，不由当前读取链投影，也不再由数据库初始化根据逐站规划生成。当前逐站保存不删除这些历史表。逐站字段和唯一索引升级在数据库初始化事务内幂等执行，失败整体回滚。不可逆 schema 升级必须先备份，并更新 storage manifest；不得以删除或重建真实数据库代替迁移。
 
 `site_ssh_credentials.sqlite3` 只保存 Windows DPAPI 密文和凭据引用，不保存 Jump Host 明文密码；它按局点隔离，Relay 配置修改或切换局点时不会复用其他局点的 Transport。由于 DPAPI 绑定当前 Windows 安全上下文，跨电脑迁移不携带可用凭据，目标机器必须重新录入密码。
 

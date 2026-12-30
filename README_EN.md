@@ -143,7 +143,7 @@ pnpm install --frozen-lockfile
 
 ```
 
-Source and packaged V2 use the same persistent `NetConsole-V2-Operator` under Electron appData. Launch only under a dedicated test account. From `apps/desktop_electron` run `pnpm dev:v2-product`. Return to the repository root for targeted tests.
+Electron's `app.getPath('appData')/NetConsole-V2-Operator` is the V2 operator-control directory, not the business DataRoot. V2 Product startup must receive a separate absolute `NETCONSOLE_DATA_ROOT` (tests use an isolated run root); do not treat the two paths as interchangeable. Launch only under a dedicated test account. From `apps/desktop_electron` run `pnpm dev:v2-product`. Return to the repository root for targeted tests.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q

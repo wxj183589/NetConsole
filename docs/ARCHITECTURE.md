@@ -2,7 +2,7 @@
 
 NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
 
-从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 `legacy` 分派和 `/api/v1` 仍有源码消费者，不能由协议版本推断产品代际。
+从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。Electron `app.getPath('appData')/NetConsole-V2-Operator` 只是 operator authority；业务 DataRoot 必须由启动调用方显式提供 `NETCONSOLE_DATA_ROOT`，两者不是同一路径。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。`legacy` 分派和 `/api/v1` 仍有源码消费者，不能由协议版本推断产品代际。
 
 ## 产品边界
 

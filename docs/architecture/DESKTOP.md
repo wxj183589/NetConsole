@@ -1,6 +1,6 @@
 # Electron Desktop 基础架构
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 以下通用窗口、API 和 IPC 约束按实际挂载的入口适用。共享壳层的能力不代表 V2 已完成业务验收。
+Electron `app.getPath('appData')/NetConsole-V2-Operator` 是 V2 的 operator authority，不是业务 DataRoot；业务根由启动调用方显式提供 `NETCONSOLE_DATA_ROOT`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。以下通用窗口、API 和 IPC 约束按实际挂载的入口适用。共享壳层的能力不代表 V2 已完成业务验收。
 
 ## 全局任务中心
 
@@ -83,7 +83,7 @@ flowchart TD
 
 1. Electron 启动受管 Python，并要求后端直接绑定 `127.0.0.1:0`；Python 在持有监听 socket 后通过 stdout 结构化事件回报实际端口，避免“预选后释放”的抢占窗口。
 2. 每次启动生成新的高熵、URL-safe 临时令牌。
-3. 使用可执行文件和参数数组启动 `netconsole.backend.electron_runtime`，固定 `shell: false`、`windowsHide: true`、`127.0.0.1` 和端口 `0`。
+3. 开发态使用可执行文件和参数数组启动 `netconsole.backend.electron_runtime`；打包 Product 则使用 `--electron-backend` 启动包内冻结的 V2 Backend。两条路径都固定 `shell: false`、`windowsHide: true`、`127.0.0.1` 和端口 `0`，不得把开发态模块名当作 Product 打包入口。
 4. 令牌只通过已持有子进程的 stdin 首行 JSON 传递；不进入参数、环境变量、URL 或配置。
 5. Electron 先校验受管子进程管道返回的 `127.0.0.1:<port>`，再使用临时请求头轮询真实 `/api/health`，成功后才加载正式 Vue 页面。
 6. stdout 只消费受管启动/退出协议；生产仅将结构化 lifecycle 事件提升为 INFO，其余 stdout 保持 DEBUG。stderr 先移除令牌和常见敏感字段，再按受控警告/错误事件写入 Electron 日志。
