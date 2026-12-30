@@ -7,8 +7,10 @@ atomic owner admission.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
+from json import dumps
 from typing import Protocol
 
 from netconsole.repositories.v2_parent_child_journal import ParentJournalConflict
@@ -302,6 +304,12 @@ class TracksideOpticalParentService:
         # of their dependent FIT-AP work while keeping the remaining order.
         children = self._repository.read_parent_children(site, parent.parent_task_id)
         children = sorted(children, key=lambda item: item.identity.child_kind != TracksideOpticalChildKind.AC_RESOURCES)
+        selected_aps: dict[tuple[int, str], list[int]] = {}
+        for child in children:
+            identity = child.identity
+            if (identity.child_kind == TracksideOpticalChildKind.FIT_AP_OPTICAL
+                    and identity.target_id == identity.scope_target_id and identity.resource_id is not None):
+                selected_aps.setdefault((identity.resource_id, identity.address_role), []).append(identity.target_id)
         failures: list[tuple[str, Exception]] = []
         for child in children:
             if stopping():
@@ -327,11 +335,19 @@ class TracksideOpticalParentService:
 
             def admit(source_id: int, generation_id: int, *, exact_child=child) -> ParentChildAdmission:
                 nonlocal current
+                identity = exact_child.identity
+                indirect_ac = kind is TracksideOpticalChildKind.AC_RESOURCES and identity.scope_target_id != identity.target_id
                 expected_revision = current.revision
-                result = self._repository.admit_parent_child_attempt(
-                    site, current.parent_task_id, exact_child.child_ref,
-                    expected_revision=expected_revision, source_id=source_id, generation_id=generation_id,
-                )
+                # Keep the live relationship check and Tasks admission within the site gate.
+                with site.transaction_guard() if indirect_ac else nullcontext():
+                    if indirect_ac and not _has_selected_ap_on_ac(
+                        site, identity.target_id, selected_aps.get((identity.target_id, identity.address_role), ()),
+                    ):
+                        raise PermissionError("no selected FIT-AP still belongs to the frozen AC")
+                    result = self._repository.admit_parent_child_attempt(
+                        site, current.parent_task_id, exact_child.child_ref,
+                        expected_revision=expected_revision, source_id=source_id, generation_id=generation_id,
+                    )
                 admitted.append(result)
                 if result.child_ref != exact_child.child_ref or result.parent_revision != expected_revision + 1:
                     raise ValueError("atomic child admission returned a different identity or revision")
@@ -606,6 +622,16 @@ def _journal_with_revision(parent, revision: int):
     if type(revision) is not int or revision != parent.revision + 1:
         raise ValueError("parent journal revision must advance exactly once")
     return replace(parent, revision=revision, aggregate_state="RUNNING")
+
+
+def _has_selected_ap_on_ac(site, ac_id: int, ap_ids: list[int] | tuple[int, ...]) -> bool:
+    with closing(site._open("static")) as db:
+        return db.execute(
+            """SELECT 1 FROM fit_ap_ac AS relation
+               JOIN devices AS ap ON ap.device_id=relation.fit_ap_id AND ap.kind='fit_ap' AND ap.retired=0
+               WHERE relation.ac_id=? AND relation.fit_ap_id IN (SELECT value FROM json_each(?))
+               LIMIT 1""", (ac_id, dumps(ap_ids)),
+        ).fetchone() is not None
 
 
 def _ac_current_matches_attempt(site, identity, attempt) -> bool:

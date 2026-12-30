@@ -413,7 +413,7 @@ class _DependencyRepository:
             _Child(
                 "0" * 64,
                 SimpleNamespace(child_kind="FIT_AP_OPTICAL", scope_target_id=21, target_id=21,
-                                resource_id=None, address_id=22, address_role="PRIMARY"),
+                                resource_id=30, address_id=22, address_role="PRIMARY"),
                 "PENDING",
             ),
             _Child(
@@ -500,6 +500,7 @@ class _DependencyParent:
 def test_parent_starts_ac_before_fit_ap_and_requires_exact_ac_current(
     monkeypatch, current_changes, ac_outcome, expected_fit_dispatch,
 ):
+    from netconsole.backend import v2_product_trackside_optical_parent
     from netconsole.repositories import v2_persistent_collection_tasks, v2_persistent_fit_ap_resources
 
     scope = SimpleNamespace(
@@ -508,6 +509,10 @@ def test_parent_starts_ac_before_fit_ap_and_requires_exact_ac_current(
     repository = _DependencyRepository(scope)
     ac_adapter = _OperationAdapter("AC_FIT_AP_RESOURCES", 30, 31, outcome=ac_outcome)
     fit_adapter = _OperationAdapter("FIT_AP_OPTICAL", 21, 22)
+    monkeypatch.setattr(
+        v2_product_trackside_optical_parent, "_has_selected_ap_on_ac",
+        lambda site, ac_id, ap_ids: (ac_id, ap_ids) == (30, [21]),
+    )
     monkeypatch.setattr(
         v2_persistent_fit_ap_resources, "read_fit_ap_resource_current",
         lambda site, *, ac_id, address_id: {
