@@ -85,7 +85,7 @@ class CollectionScheduler:
         self._jobs: dict[str, _Job] = {}
         self._active_devices: set[str] = set()
         self._parked_devices: dict[str, tuple[object,int,tuple[str,...]]] = {}
-        self._active_exclusive = False
+        self._exclusive_device: str | None = None
         self._reserved_bytes = 0
         self._ticket = 0
         self._served = 0
@@ -189,13 +189,12 @@ class CollectionScheduler:
         if any(keys.intersection(parked[2]) for parked in self._parked_devices.values()):
             return ScheduleAdmission.DRAIN_UNCONFIRMED
         parked = self._parked_idle_locked()
-        # A parked native owner makes global-exclusive tickets ineligible;
-        # preserve _pick's existing policy that unrelated shared devices
-        # can still use the proven free slot without bypassing eligible work.
+        # A parked shared owner makes global-exclusive tickets ineligible.
+        # Unrelated shared devices can use a free slot without bypassing eligible work.
         queued_eligible = any(not queue[0].exclusive or not self._parked_devices for queue in self._queues.values() if queue)
         if (job_id in self._jobs
                 or any(keys.intersection((job.device_key,*job.dependency_keys)) for job in self._jobs.values())
-                or queued_eligible or self._active_exclusive
+                or queued_eligible or self._exclusive_device is not None
                 or (exclusive and (self._active_devices or self._parked_devices))
                 or len(self._active_devices)+len(parked)>=self.max_active
                 or len(self._jobs)+len(parked)>=self.max_queue
@@ -315,6 +314,8 @@ class CollectionScheduler:
             if prior is None or prior[0] is not owner:
                 return False
             self._parked_devices.pop(device_key)
+            if self._exclusive_device == device_key and device_key not in self._active_devices:
+                self._exclusive_device = None
             self._condition.notify_all()
             return True
 
@@ -362,10 +363,10 @@ class CollectionScheduler:
         now = monotonic()
         candidates = [queue[0] for device, queue in self._queues.items() if device not in self._active_devices and queue]
         if self._parked_devices:
-            # An uncertain native owner prohibits a global-exclusive job,
-            # but must not starve a proven independent shared device.
+            # A parked owner prohibits any new global-exclusive job.
             candidates = [job for job in candidates if not job.exclusive]
-        if not candidates or self._active_exclusive or len(self._active_devices) + len(self._parked_idle_locked()) >= self.max_active:
+        if (not candidates or self._exclusive_device is not None
+                or len(self._active_devices) + len(self._parked_idle_locked()) >= self.max_active):
             return None
         def score(job: _Job) -> tuple[float, float, int]:
             age_bonus = min(100.0, (now - job.submitted_at) / self.aging_seconds * 25.0)
@@ -391,7 +392,8 @@ class CollectionScheduler:
                 queue = self._queues.pop(job.device_key)
                 queue.popleft()
                 self._active_devices.add(job.device_key)
-                self._active_exclusive = job.exclusive
+                if job.exclusive:
+                    self._exclusive_device = job.device_key
                 self._served += 1
                 self._last_served[job.device_key] = self._served
             failure = None
@@ -412,8 +414,9 @@ class CollectionScheduler:
             finally:
                 with self._condition:
                     self._active_devices.discard(job.device_key)
-                    if job.exclusive:
-                        self._active_exclusive = False
+                    # An unconfirmed native exit still owns the original exclusive barrier.
+                    if job.exclusive and job.device_key not in self._parked_devices:
+                        self._exclusive_device = None
                     self._jobs.pop(job.job_id, None)
                     self._reserved_bytes -= job.estimated_bytes
                     self._condition.notify_all()
