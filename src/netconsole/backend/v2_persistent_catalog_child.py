@@ -1393,50 +1393,6 @@ def serve_from_parent(
                         raise PermissionError("runtime Static identity conflicts with current owner")
                     runtime_admission = runtime
                     live_catalog = runtime.live_static_enrollment
-                    # Advertise only operations provisioned in the selected site.
-                    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
-                    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
-                    from netconsole.repositories.v2_persistent_switch_lldp import _qualify as qualify_switch_lldp
-                    from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as qualify_optical
-                    for operation, domain, qualify, coordinator in (
-                        ("FIT_AP_OPTICAL", "dynamic", qualify_optical, ProductRuntimeOpticalCoordinator),
-                        ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
-                    ):
-                        try:
-                            with runtime.hold_site() as (native_site, _, __), native_site.transaction_guard(), closing(native_site._open(domain)) as db:
-                                qualify(db, native_site.site_id)
-                            runtime_finite_owners[operation] = coordinator(
-                                runtime, operation, budget=ResourceBudget(), sample=lambda: ResourceSample(disk_usage(receipt.root).free),
-                            )
-                        except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
-                            # No capability is announced for an unprovisioned operation.
-                            pass
-                    from netconsole.backend.v2_product_runtime_ac_resources import (
-                        ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource,
-                    )
-                    try:
-                        with runtime.hold_site() as (native_site, _, __):
-                            qualify_runtime_ac_resource(native_site)
-                        runtime_finite_owners["AC_FIT_AP_RESOURCES"] = ProductRuntimeAcResourceCoordinator(
-                            runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(),
-                            sample=lambda: ResourceSample(disk_usage(receipt.root).free),
-                        )
-                    except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
-                        # Both Dynamic and History schemas are required.
-                        pass
-                    from netconsole.backend.v2_product_runtime_switch_ports import (
-                        ProductRuntimeSwitchPortCoordinator, qualify_runtime_switch_port,
-                    )
-                    try:
-                        with runtime.hold_site() as (native_site, _, __):
-                            qualify_runtime_switch_port(native_site)
-                        runtime_finite_owners["SWITCH_PORT_INVENTORY"] = ProductRuntimeSwitchPortCoordinator(
-                            runtime, "SWITCH_PORT_INVENTORY", budget=ResourceBudget(),
-                            sample=lambda: ResourceSample(disk_usage(receipt.root).free),
-                        )
-                    except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
-                        # Both Dynamic and History schemas are required.
-                        pass
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Missing native guard or unconfirmed storage is a real
                     # prerequisite, never silently authorize a different site.
@@ -1485,6 +1441,51 @@ def serve_from_parent(
                     pass
 
         if runtime_admission is not None:
+            # Advertise only operations provisioned in the selected site.
+            from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+            from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+            from netconsole.repositories.v2_persistent_switch_lldp import _qualify as qualify_switch_lldp
+            from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as qualify_optical
+            for operation, domain, qualify, coordinator in (
+                ("FIT_AP_OPTICAL", "dynamic", qualify_optical, ProductRuntimeOpticalCoordinator),
+                ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
+            ):
+                try:
+                    with runtime_admission.hold_site() as (native_site, _, __), native_site.transaction_guard(), closing(native_site._open(domain)) as db:
+                        qualify(db, native_site.site_id)
+                    runtime_finite_owners[operation] = coordinator(
+                        runtime_admission, operation, budget=ResourceBudget(), sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    # No capability is announced for an unprovisioned operation.
+                    pass
+            from netconsole.backend.v2_product_runtime_ac_resources import (
+                ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource,
+            )
+            try:
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    qualify_runtime_ac_resource(native_site)
+                runtime_finite_owners["AC_FIT_AP_RESOURCES"] = ProductRuntimeAcResourceCoordinator(
+                    runtime_admission, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                # Both Dynamic and History schemas are required.
+                pass
+            from netconsole.backend.v2_product_runtime_switch_ports import (
+                ProductRuntimeSwitchPortCoordinator, qualify_runtime_switch_port,
+            )
+            try:
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    qualify_runtime_switch_port(native_site)
+                runtime_finite_owners["SWITCH_PORT_INVENTORY"] = ProductRuntimeSwitchPortCoordinator(
+                    runtime_admission, "SWITCH_PORT_INVENTORY", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                # Both Dynamic and History schemas are required.
+                pass
+
             from netconsole.backend.v2_product_runtime_config_snapshot import ProductRuntimeConfigSnapshotCoordinator
             from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
             try:
