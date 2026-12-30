@@ -221,6 +221,47 @@ it('merges the bounded native sources for one vehicle window and keeps source st
   wrapper.unmount()
 })
 
+it('reads AP connection Raw without requiring a native History raw reference', async () => {
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '1'))
+  requests.rounds.mockResolvedValue({
+    site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81', device_id: '21', address_id: '23',
+    role: 'PRIMARY', admitted_from: '2026-12-22T00:00:00.000Z', admitted_before: '2026-12-23T00:00:00.000Z',
+    items: [], next_cursor: null,
+  })
+  requests.apEvents.mockResolvedValue({
+    items: [{ raw_session_id: '301', raw_stream_id: '302', sequence: '1', received_ns: '1797897601000000000',
+      reported_event_type: 'APMGR_AP_ONLINE', event_kind: 'AP_ONLINE', evidence_state: 'PARSED', task_id: '303',
+      task_session_id: '304', device_id: '21', address_id: '23', current_catalog_role: 'PRIMARY', raw_sha256: 'a'.repeat(64),
+      segment_receipt_sha256: 'b'.repeat(64), raw_locator: 'syslog/run-305-session-301-stream-302/306.raw', raw_bytes: 12,
+      origin: 'NATIVE_CAPTURE', source_id: '307', generation_id: '308', run_id: '305', segment_id: '306',
+      ap_name: 'AP-1', peer_mac: null, interface_name: null, source_ip: '192.0.2.2', source_port: 514, transport: 'TCP',
+      reported_time_text: null, device_time_with_offset: null, ap_reported_state: 'RUN', historical_role: null,
+      reporter_role_evidence: undefined, reporter_vehicle_location: undefined, reported_switch_vehicle: undefined,
+      reported_switch_position: undefined,
+    }], next_cursor: null,
+  })
+  requests.apRaw.mockResolvedValue(new TextEncoder().encode('AP raw evidence'))
+  const wrapper = mountTimeline(false)
+
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ALL_SOURCES')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const apRow = wrapper.findAll('[data-testid="vehicle-history-row"]')
+      .find(row => row.text().includes('Raw aaaaaaaaaaaa'))
+    expect(apRow).toBeDefined()
+    await apRow!.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    await flushPromises()
+
+    expect(requests.apRaw).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('pre').text()).toBe('AP raw evidence')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('keeps successful source pages and exposes a retry cursor after one source fails', async () => {
   let heartbeatAvailable = false
   requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
