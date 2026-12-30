@@ -1,3 +1,5 @@
+from contextlib import contextmanager, nullcontext
+from sqlite3 import connect
 from types import SimpleNamespace
 from threading import Event
 
@@ -20,6 +22,21 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+_SWITCH_SCOPE = SimpleNamespace(targets=(SimpleNamespace(device_id="21", kind="switch", organization_id=None),))
+_SWITCH_IDENTITY = SimpleNamespace(child_kind="SWITCH_LLDP", target_id=21)
+
+
+@contextmanager
+def _hold_switch_site():
+    def open_static(domain):
+        assert domain == "static"
+        db = connect(":memory:")
+        db.execute("CREATE TABLE devices(device_id INTEGER, kind TEXT, retired INTEGER, org_id INTEGER)")
+        db.execute("INSERT INTO devices VALUES (21, 'switch', 0, NULL)")
+        return db
+
+    yield SimpleNamespace(transaction_guard=nullcontext, _open=open_static), None, None
 
 
 class _Owner:
@@ -46,7 +63,7 @@ class _Owner:
 class _Coordinator:
     def __init__(self, operation):
         self.operation = operation
-        self._admission = object()
+        self._admission = SimpleNamespace(hold_site=_hold_switch_site)
         self.owner = _Owner(operation)
         self.prepared = None
         self.provided = None
@@ -96,8 +113,8 @@ def test_prepare_keeps_atomic_admission_and_exact_owner_identity():
     adapter = CatalogSwitchParentChildAdapter(service)
     calls = []
     prepared = adapter.prepare_parent_child_target(
-        parent_task_id=9, child_ref="c" * 64, scope=object(),
-        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        parent_task_id=9, child_ref="c" * 64, scope=_SWITCH_SCOPE,
+        identity=_SWITCH_IDENTITY, request_id="a" * 32,
         admit=lambda source, generation: calls.append((source, generation)) or _Admission(),
     )
     assert calls == [(3, 4)]
@@ -109,8 +126,8 @@ def test_dispatch_uses_exact_saved_credential_and_original_switch_owner(monkeypa
     service = _Service()
     adapter = CatalogSwitchParentChildAdapter(service)
     prepared = adapter.prepare_parent_child_target(
-        parent_task_id=9, child_ref="c" * 64, scope=object(),
-        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        parent_task_id=9, child_ref="c" * 64, scope=_SWITCH_SCOPE,
+        identity=_SWITCH_IDENTITY, request_id="a" * 32,
         admit=lambda source, generation: _Admission(),
     )
 
@@ -144,8 +161,8 @@ def test_cancel_requires_exact_prepared_task_and_confirms_native_drain():
     service = _Service()
     adapter = CatalogSwitchParentChildAdapter(service)
     adapter.prepare_parent_child_target(
-        parent_task_id=9, child_ref="c" * 64, scope=object(),
-        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        parent_task_id=9, child_ref="c" * 64, scope=_SWITCH_SCOPE,
+        identity=_SWITCH_IDENTITY, request_id="a" * 32,
         admit=lambda source, generation: _Admission(),
     )
     assert adapter.cancel_parent_child(101, 102) is True
@@ -195,8 +212,8 @@ def test_parent_adapter_prunes_only_terminal_bindings_at_bounded_capacity():
             active_key = key
 
     prepared = adapter.prepare_parent_child_target(
-        parent_task_id=9, child_ref="c" * 64, scope=object(),
-        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="e" * 32,
+        parent_task_id=9, child_ref="c" * 64, scope=_SWITCH_SCOPE,
+        identity=_SWITCH_IDENTITY, request_id="e" * 32,
         admit=lambda source, generation: _Admission(),
     )
     assert prepared.child_ref == "c" * 64
@@ -220,7 +237,7 @@ def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary,
     scope = SimpleNamespace(
         site_id=str(f.site.site_id), address_role="BACKUP",
         targets=(SimpleNamespace(
-            device_id=str(device), kind="switch",
+            device_id=str(device), kind="switch", organization_id=None,
             ready=True,
             addresses=(SimpleNamespace(address_id=str(address), role="BACKUP", address="192.0.2.199"),),
         ),),
@@ -725,7 +742,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     scope = SimpleNamespace(
         site_id=str(f.site.site_id), address_role="PRIMARY",
         targets=(SimpleNamespace(
-            device_id=str(device), kind="switch",
+            device_id=str(device), kind="switch", organization_id=None,
             ready=True,
             addresses=(SimpleNamespace(address_id=str(address), role="PRIMARY", address="192.0.2.198"),),
         ),),
