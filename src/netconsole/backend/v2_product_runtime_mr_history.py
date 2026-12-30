@@ -147,7 +147,11 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
                                      item.device_id,item.address_id,item.role)
         with site.transaction_guard():
             if ac:
-                _, exact = read_exact_ac_mesh_task(site, target_identity, item.task_id, item.session_id)
+                address, exact = read_exact_ac_mesh_task(
+                    site, target_identity, item.task_id, item.session_id, allow_closed_address=True,
+                )
+                if address != expected["address"]:
+                    raise ValueError("AC Mesh-Link Raw address differs from its registered address")
             else:
                 _, exact = read_exact_mr_mesh_task(site, target_identity, item.task_id, item.session_id,
                                                   operation=item.operation, allow_retired=allow_retired or raw_only)

@@ -15,6 +15,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+from netconsole.repositories.v2_persistent_management_address import change_management_address
 
 
 @pytest.fixture
@@ -154,3 +155,22 @@ def test_duplicate_machine_import_repairs_ac_resource_current_and_rejects_same_t
     assert conflict[6] == "[]", conflict
     with pytest.raises(ValueError, match="FIT-AP resource Current differs"):
         transfer.import_machine_return(receiver, package, source_id=source, generation_id=generation)
+
+    line = receiver.register_organization("Receiver line", "line")
+    receiver.register_site_profile("Receiver test site", line)
+    receiver.set_syslog_settings()
+    change_management_address(receiver, target, role="PRIMARY", expected_address_id=address_id,
+                              expected_address="192.0.2.23", replacement_address="192.0.2.24", allow_period_schema=True)
+    with closing(receiver._open("dynamic", writable=True)) as db, db:
+        db.execute("DELETE FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?", (target, address_id))
+    with closing(receiver._open("history")) as history:
+        task_id, session_id = history.execute(
+            "SELECT task_id,session_id FROM fit_ap_resource_facts WHERE ac_id=? AND address_id=?", (target, address_id),
+        ).fetchone()
+    transfer._ensure_completed_fit_ap_resource_current(
+        receiver, task_id=task_id, session_id=session_id, target=target, address_id=address_id, source_id=source,
+        generation_id=generation, stamp=original[4], evidence=original[5], resources=json.loads(original[6]),
+    )
+    with closing(receiver._open("dynamic")) as db, closing(receiver._open("history")) as history:
+        assert db.execute(current_sql, (target, address_id)).fetchone() is None
+        assert history.execute("SELECT address_id FROM fit_ap_resource_facts WHERE ac_id=?", (target,)).fetchall() == [(address_id,)]

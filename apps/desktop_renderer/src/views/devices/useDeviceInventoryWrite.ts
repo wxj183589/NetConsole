@@ -8,7 +8,7 @@ import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady,inventoryFitApControllerReplaceReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
-import { inventoryBackupAddressChangeReady, inventoryDeviceReplacementReady, inventoryPrimaryAddressChangeReady } from './deviceInventoryIdentity'
+import { inventoryBackupAddressChangeReady, inventoryDeviceReplacementReady, inventoryPrimaryAddressChangeReady, supportsManagementAddressChange } from './deviceInventoryIdentity'
 
 type Permission = 'create' | 'update' | 'retire'
 const disabled = () => ({ create: false, update: false, retire: false })
@@ -33,7 +33,7 @@ export function canonicalManagementAddress(input: string): string {
 }
 
 export function activeManagementAddress(detail: InventoryDetail, role: ManagementAddressRole) {
-  if (!['switch', 'mr'].includes(detail.device.kind) || detail.device.retired
+  if (!supportsManagementAddressChange(detail.device.kind) || detail.device.retired
     || detail.addresses.has_more !== false || detail.addresses.next_cursor !== null) return
   const matches = detail.addresses.items.filter(item => item.role === role)
   const address = matches[0]

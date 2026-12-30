@@ -3448,6 +3448,8 @@ def _ensure_completed_fit_ap_resource_current(
     )
 
     with closing(site._open("static")) as db:
+        if management_address_is_closed(db, address_id):
+            return
         enrolled = db.execute(
             "SELECT 1 FROM devices d JOIN management_addresses a USING(device_id) "
             "WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?",

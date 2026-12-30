@@ -217,6 +217,35 @@ it('replays the closed address from the retired switch product archive', async (
   }
 })
 
+it('opens AC resource and Mesh-Link history at the closed management address', async () => {
+  const closedId = '9007199254740994'
+  const original = await m.detail(site, device)
+  m.detail.mockResolvedValue({ ...original, device: { ...row, kind: 'ac' } })
+  m.ready.mockResolvedValue({ ...scope, model: 'netconsole-v2-integer', schema_version: 1,
+    profile: 'persistent-readonly', status: 'ready', enrolled_history_read: true })
+  m.taskRequest.mockResolvedValueOnce({ ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device,
+    items: [{ address_id: closedId, role: 'BACKUP', address: '192.0.2.10', opened_at_ns: null,
+      closed_at_ns: '1797990123456789014' }], next_cursor: null })
+  m.history.mockImplementation(async target => ({ ...scope, operation: target.operation, device_id: device,
+    address_id: closedId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null }))
+
+  const wrapper = await render(site)
+  try {
+    const history = wrapper.get('.closed-address-history')
+    await history.get('[data-testid="switch-address-history-toggle"]').trigger('click'); await flushPromises()
+    await history.get('[data-testid="switch-closed-address-' + closedId + '"]').trigger('click')
+    const reads = history.findAll('button').filter(item => item.text() === '读取 Tasks / History')
+    expect(reads).toHaveLength(2)
+    for (const [index, operation] of ['AC_FIT_AP_RESOURCES', 'AC_MESH_LINK'].entries()) {
+      await reads[index]!.trigger('click'); await flushPromises()
+      expect(m.history).toHaveBeenLastCalledWith({ siteId: site, launchId: launch,
+        deviceId: device, addressId: closedId, role: 'BACKUP', operation }, { limit: 20 })
+    }
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('reads older LLDP tasks and verified Raw in the archive with no live collection owner', async () => {
   m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null })

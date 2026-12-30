@@ -31,6 +31,7 @@ from netconsole.repositories.v2_fit_ap_optical_batch_origins import admit_optica
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
 class OpticalBatchScopeChanged(PermissionError):
@@ -715,8 +716,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 # Do not require a management address if its binding exists.
                 return controller_id, bindings[0][0], None
             addresses = db.execute(
-                """SELECT address_id,role FROM management_addresses WHERE device_id=?
-                   ORDER BY CASE role WHEN 'PRIMARY' THEN 0 ELSE 1 END,address_id LIMIT 3""",
+                "SELECT a.address_id,a.role FROM management_addresses a WHERE a.device_id=?"
+                + active_management_address_filter(db)
+                + " ORDER BY CASE a.role WHEN 'PRIMARY' THEN 0 ELSE 1 END,a.address_id LIMIT 3",
                 (controller_id,),
             ).fetchall()
             if not addresses or len(addresses) > 2 or len({role for _,role in addresses}) != len(addresses):

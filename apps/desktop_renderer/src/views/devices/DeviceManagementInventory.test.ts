@@ -2245,7 +2245,7 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it.each(['switch', 'mr'])('changes the selected %s primary only after confirmation and exact independent readback', async kind => {
+  it.each(['switch', 'mr', 'ac'])('changes the selected %s primary only after confirmation and exact independent readback', async kind => {
     const { original, successor } = primaryAddressFixture()
     m.detail.mockResolvedValue({ ...original, device: { ...original.device, kind } })
     const wrapper = await openPrimaryAddressChange()

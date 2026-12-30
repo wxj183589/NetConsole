@@ -14,7 +14,7 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { useDeviceInventory } from './useDeviceInventory'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
-import { identity, scopedDeviceArchiveRoute } from './deviceInventoryIdentity'
+import { identity, scopedDeviceArchiveRoute, supportsManagementAddressChange } from './deviceInventoryIdentity'
 import { useRouter } from 'vue-router'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
@@ -473,7 +473,7 @@ async function saveRaw(item: ArchiveHistoryItem) {
                 <dt>{{ address.role === 'PRIMARY' ? '主管理' : '备用' }}</dt><dd>{{ address.address }}</dd>
               </template></dl>
               <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
-              <SwitchManagementAddressHistory v-if="enrolledHistoryRead && ['switch', 'mr'].includes(detail.device.kind) && !detailError"
+              <SwitchManagementAddressHistory v-if="enrolledHistoryRead && supportsManagementAddressChange(detail.device.kind) && !detailError"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :device-id="identity(detail.device.device_id)"
                 :device-kind="detail.device.kind" />
             </section>

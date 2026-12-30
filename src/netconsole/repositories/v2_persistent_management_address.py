@@ -76,7 +76,7 @@ class ClosedManagementAddress:
 
 
 MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE = 20
-MANAGEMENT_ADDRESS_CHANGE_KINDS = frozenset({"switch", "mr"})
+MANAGEMENT_ADDRESS_CHANGE_KINDS = ("switch", "mr", "ac")
 
 
 def read_closed_management_addresses(
@@ -132,12 +132,13 @@ def read_current_management_address_successor(
         if not management_address_period_schema_present(db):
             return None
         rows = db.execute(
-            """SELECT a.address_id FROM management_address_periods old
+            f"""SELECT a.address_id FROM management_address_periods old
                JOIN management_addresses p ON p.address_id=old.address_id
                JOIN management_addresses a ON a.address_id=old.successor_address_id
                JOIN management_address_periods new ON new.address_id=a.address_id
                JOIN devices d ON d.device_id=a.device_id
-               WHERE d.device_id=? AND d.kind IN ('switch','mr') AND d.retired=0 AND p.device_id=d.device_id
+               WHERE d.device_id=? AND d.kind IN ({','.join('?' for _ in MANAGEMENT_ADDRESS_CHANGE_KINDS)})
+                 AND d.retired=0 AND p.device_id=d.device_id
                  AND p.address_id=? AND p.role=? AND p.address=? AND a.role=p.role AND a.address=?
                  AND old.closed_at_ns=new.opened_at_ns AND new.closed_at_ns IS NULL
                  AND NOT EXISTS (
@@ -146,7 +147,7 @@ def read_current_management_address_successor(
                      WHERE candidate.device_id=d.device_id AND candidate.role=a.role
                        AND candidate.address_id<>a.address_id AND period.closed_at_ns IS NULL
                  )""",
-            (device_id, expected_address_id, role, expected_address, replacement_address),
+            (device_id, *MANAGEMENT_ADDRESS_CHANGE_KINDS, expected_address_id, role, expected_address, replacement_address),
         ).fetchall()
         return require_id(rows[0][0]) if len(rows) == 1 else None
 

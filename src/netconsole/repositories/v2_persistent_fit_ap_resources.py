@@ -16,6 +16,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -56,13 +57,13 @@ def _qualify(
 
 
 def _require_target(
-    static: sqlite3.Connection, ac_id: int, address_id: int, *, include_retired: bool = False,
+    static: sqlite3.Connection, ac_id: int, address_id: int, *, historical: bool = False,
 ) -> None:
     if static.execute(
         """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
            WHERE d.device_id=? AND d.kind='ac' AND (d.retired=0 OR ?) AND a.address_id=?""",
-        (require_id(ac_id), int(include_retired), require_id(address_id)),
-    ).fetchone() is None:
+        (require_id(ac_id), int(historical), require_id(address_id)),
+    ).fetchone() is None or (not historical and management_address_is_closed(static, address_id)):
         raise LookupError("AC resource target is not enrolled")
 
 
@@ -388,7 +389,7 @@ def read_fit_ap_resource_snapshot_event_page(
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
-        _require_target(static, ac_id, address_id, include_retired=True)
+        _require_target(static, ac_id, address_id, historical=True)
         with closing(site._open("history")) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
