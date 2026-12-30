@@ -358,6 +358,23 @@ def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_su
     assert calls == ["receipt"]
 
 
+def test_vehicle_ap_continuation_bounds_non_ap_syslog_scan(monkeypatch):
+    from netconsole.backend import v2_cross_source_vehicle_quality as composite
+
+    reads = []
+
+    def ordinary_syslog_page(*args, limit, **kwargs):
+        reads.append(limit)
+        return [None] * limit, [], (1, 1, 1, sum(reads))
+
+    monkeypatch.setattr(composite, "_MAX_EVENTS_PER_SOURCE", 3)
+    monkeypatch.setattr(composite, "_read_syslog_vehicle_page", ordinary_syslog_page)
+    with pytest.raises(ValueError, match="continuation exceeds bounded server read"):
+        composite._syslog_events_page(None, None, None, assignment={}, start_ns=0, before_ns=10,
+                                      source="AC_FIT_AP", source_cursor=None, limit=2)
+    assert reads == [2, 1]
+
+
 def _assert_cross_source_syslog_window(client, headers, export_scope, run_ids, originals, previous, current):
     from contextlib import closing
     from io import BytesIO
@@ -382,6 +399,22 @@ def _assert_cross_source_syslog_window(client, headers, export_scope, run_ids, o
         assert report["stats"]["AC_FIT_AP"]["count"] == expected_ap_count
         assert {event["raw_reference"]["run_id"] for event in report["events"]} == {str(run)}
         replay[run] = report["events"]
+        page_scope = scope | selected | window | {"limit": 1}
+        cursor = None
+        paged = []
+        for _ in report["events"]:
+            request = page_scope if cursor is None else page_scope | {"after": cursor, "include_stats": False}
+            result = client.get(path, params=request, headers=headers)
+            assert result.status_code == 200, result.text
+            page = result.json()
+            assert page["stats_complete"] is (cursor is None)
+            assert len(page["events"]) == 1
+            paged.extend(page["events"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert cursor is None
+        assert paged == report["events"]
     indexed = {(str(row["session_id"]), str(row["raw_stream_id"]), str(row["sequence"])): row for row in originals}
     for events in replay.values():
         for event in events:

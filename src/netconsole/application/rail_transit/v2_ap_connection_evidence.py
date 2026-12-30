@@ -104,7 +104,7 @@ def resolve_verified_wmesh_switch_position(site, item: dict, *, vehicle: dict, a
     if item["origin"] != "NATIVE_CAPTURE":
         return {"status": "UNKNOWN", "reason": "NATIVE_SWITCH_PROVENANCE_UNAVAILABLE"}
     timestamp = reported_wmesh_switch_time_ns(item)
-    if not timestamp:
+    if timestamp is None:
         return {"status": "UNKNOWN", "reason": "DEVICE_TIME_UNAVAILABLE"}
     if vehicle["status"] == "AMBIGUOUS":
         return {"status": "AMBIGUOUS", "reason": "VEHICLE_ADDRESS_ASSIGNMENT_AMBIGUOUS"}

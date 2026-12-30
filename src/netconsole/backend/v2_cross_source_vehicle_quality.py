@@ -255,60 +255,73 @@ def _online_events(site, *, launch_id: str, vehicle_id: int, assignment_id: int,
         cursor = (int(page["next_cursor"]["admitted_ns"]), require_id(int(page["next_cursor"]["task_id"])))
 
 
+def _read_syslog_vehicle_page(runtime, site, root, *, assignment: dict, start_ns: int, before_ns: int,
+                              after, limit: int):
+    rows, more, origins, radio, originals, collections = read_held_enrolled_syslog_page(
+        runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
+        received_from_ns=start_ns, received_before_ns=before_ns, after=after, limit=limit,
+        include_origins=True, include_radio_events=True, include_original_payloads=True,
+        include_collection_evidence=True,
+    )
+    events: list[dict[str, Any]] = []
+    ap_events: list[dict[str, Any]] = []
+    ap_page = []
+    for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
+        ref = {
+            "kind": "SYSLOG", "task_id": str(bound.task_id), "task_session_id": str(bound.session_id),
+            "collection_id": str(row[0]), "raw_stream_id": str(row[1]), "sequence": str(row[2]),
+            "run_id": str(row[3]), "segment_id": str(row[4]), "origin": origin,
+            "source_id": str(original[1][0]), "generation_id": str(original[1][1]),
+            "raw_sha256": row[10], "receipt_sha256": row[11], "raw_locator": bound.raw_locator,
+        }
+        details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
+                   "parse_state": row[12], "mapping_state": row[20], "event_type": getattr(event, "event_type", None),
+                   "reported_time_text": row[16]}
+        syslog_event = _event(
+            source="SYSLOG", timestamp_ns=row[8], event_id=f"syslog:{row[0]}:{row[1]}:{row[2]}",
+            event_type=str(getattr(event, "event_type", None) or row[12]).lower(),
+            state=str(getattr(event, "state", None) or row[12]), details=details,
+            raw_reference=ref,
+        )
+        events.append(syslog_event)
+        projected = project_verified_syslog_ap_connection(
+            site_id=site.site_id, row=row, event=event, origin=origin,
+            original=original, bound=bound, current_role=assignment["role"],
+        )
+        if projected is not None:
+            ap_page.append((projected, row, syslog_event))
+    if ap_page:
+        attach_ap_connection_positions(site, [(projected, row) for projected, row, _ in ap_page], assignment=assignment)
+    for projected, row, syslog_event in ap_page:
+        if "position_evidence" in projected:
+            syslog_event["details"]["position_evidence"] = projected["position_evidence"]
+        ap_events.append(_event(
+            source="AC_FIT_AP", timestamp_ns=row[8],
+            event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
+            event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
+            state=str(projected.get("evidence_state") or "UNKNOWN"),
+            details=projected, raw_reference=syslog_event["raw_reference"],
+        ))
+    if more and not rows:
+        raise ValueError("Syslog vehicle quality continuation is empty")
+    next_raw = (rows[-1][8], rows[-1][0], rows[-1][1], rows[-1][2]) if more else None
+    return events, ap_events, next_raw
+
+
 def _syslog_events(runtime, site, root, *, assignment: dict, start_ns: int,
                    before_ns: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     events: list[dict[str, Any]] = []
     ap_events: list[dict[str, Any]] = []
     after = None
     while True:
-        rows, more, origins, radio, originals, collections = read_held_enrolled_syslog_page(
-            runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
-            received_from_ns=start_ns, received_before_ns=before_ns, after=after, limit=_AP_EVENT_PAGE_LIMIT,
-            include_origins=True, include_radio_events=True, include_original_payloads=True,
-            include_collection_evidence=True,
+        syslog_page, ap_page, after = _read_syslog_vehicle_page(
+            runtime, site, root, assignment=assignment, start_ns=start_ns, before_ns=before_ns,
+            after=after, limit=_AP_EVENT_PAGE_LIMIT,
         )
-        ap_page = []
-        for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
-            ref = {
-                "kind": "SYSLOG", "task_id": str(bound.task_id), "task_session_id": str(bound.session_id),
-                "collection_id": str(row[0]), "raw_stream_id": str(row[1]), "sequence": str(row[2]),
-                "run_id": str(row[3]), "segment_id": str(row[4]), "origin": origin,
-                "source_id": str(original[1][0]), "generation_id": str(original[1][1]),
-                "raw_sha256": row[10], "receipt_sha256": row[11], "raw_locator": bound.raw_locator,
-            }
-            details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
-                       "parse_state": row[12], "mapping_state": row[20], "event_type": getattr(event, "event_type", None),
-                       "reported_time_text": row[16]}
-            syslog_event = _event(
-                source="SYSLOG", timestamp_ns=row[8], event_id=f"syslog:{row[0]}:{row[1]}:{row[2]}",
-                event_type=str(getattr(event, "event_type", None) or row[12]).lower(),
-                state=str(getattr(event, "state", None) or row[12]), details=details,
-                raw_reference=ref,
-            )
-            events.append(syslog_event)
-            projected = project_verified_syslog_ap_connection(
-                site_id=site.site_id, row=row, event=event, origin=origin,
-                original=original, bound=bound, current_role=assignment["role"],
-            )
-            if projected is not None:
-                ap_page.append((projected, row, syslog_event))
-        if ap_page:
-            attach_ap_connection_positions(site, [(projected, row) for projected, row, _ in ap_page], assignment=assignment)
-        for projected, row, syslog_event in ap_page:
-            if "position_evidence" in projected:
-                syslog_event["details"]["position_evidence"] = projected["position_evidence"]
-            ap_events.append(_event(
-                source="AC_FIT_AP", timestamp_ns=row[8],
-                event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
-                event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
-                state=str(projected.get("evidence_state") or "UNKNOWN"),
-                details=projected, raw_reference=syslog_event["raw_reference"],
-            ))
-        if not more:
+        events.extend(syslog_page)
+        ap_events.extend(ap_page)
+        if after is None:
             return events, ap_events
-        if not rows:
-            raise ValueError("Syslog vehicle quality continuation is empty")
-        after = (rows[-1][8], rows[-1][0], rows[-1][1], rows[-1][2])
         if len(events) >= _MAX_EVENTS_PER_SOURCE:
             raise ValueError("Syslog vehicle quality source exceeds bounded server read")
 
@@ -533,56 +546,28 @@ def _online_events_page(site, *, launch_id: str, vehicle_id: int, assignment_id:
     return events, bool(page["next_cursor"])
 
 
-def _syslog_events_page(runtime, site, root, *, device_id: int, address_id: int,
-                        start_ns: int, before_ns: int, current_role: str, source: str,
-                        source_cursor: dict[str, Any] | None, limit: int) -> tuple[list[dict[str, Any]], bool]:
+def _syslog_events_page(runtime, site, root, *, assignment: dict, start_ns: int, before_ns: int,
+                        source: str, source_cursor: dict[str, Any] | None,
+                        limit: int) -> tuple[list[dict[str, Any]], bool]:
+    if start_ns >= before_ns:
+        return [], False
     after = None if source_cursor is None else (
         int(source_cursor["timestamp_ns"]), require_id(int(source_cursor["collection_id"])),
         require_id(int(source_cursor["stream_id"])), require_id(int(source_cursor["sequence"])),
     )
     events: list[dict[str, Any]] = []
-    while len(events) < limit:
-        rows, more, origins, radio, originals, collections = read_held_enrolled_syslog_page(
-            runtime, site, root, device_id=device_id, address_id=address_id,
-            received_from_ns=start_ns, received_before_ns=before_ns, after=after,
-            limit=min(_MAX_PAGE, limit - len(events)), include_origins=True,
-            include_radio_events=True, include_original_payloads=True, include_collection_evidence=True,
+    remaining = _MAX_EVENTS_PER_SOURCE
+    while remaining:
+        syslog_page, ap_page, after = _read_syslog_vehicle_page(
+            runtime, site, root, assignment=assignment, start_ns=start_ns, before_ns=before_ns,
+            after=after, limit=min(_AP_EVENT_PAGE_LIMIT, limit - len(events), remaining),
         )
-        for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
-            ref = {"kind": "SYSLOG", "task_id": str(bound.task_id), "collection_id": str(row[0]),
-                   "sequence": str(row[2]), "receipt_sha256": row[10], "raw_locator": bound.raw_locator}
-            details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
-                       "parse_state": row[12], "mapping_state": row[20],
-                       "event_type": getattr(event, "event_type", None), "reported_time_text": row[16]}
-            if source == "SYSLOG":
-                events.append(_with_stream_cursor(_event(
-                    source="SYSLOG", timestamp_ns=row[8], event_id=f"syslog:{row[0]}:{row[1]}:{row[2]}",
-                    event_type=str(getattr(event, "event_type", None) or row[12]).lower(),
-                    state=str(getattr(event, "state", None) or row[12]), details=details,
-                    raw_reference=ref,
-                )))
-            else:
-                projected = project_verified_syslog_ap_connection(
-                    site_id=site.site_id, row=row, event=event, origin=origin,
-                    original=original, bound=bound, current_role=current_role,
-                )
-                if projected is not None:
-                    events.append(_with_stream_cursor(_event(
-                        source="AC_FIT_AP", timestamp_ns=row[8], event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
-                        event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
-                        state=str(projected.get("evidence_state") or "UNKNOWN"), details=projected,
-                        raw_reference={"kind": "SYSLOG", "task_id": projected["task_id"],
-                                       "collection_id": projected["raw_session_id"],
-                                       "sequence": projected["sequence"], "receipt_sha256": projected["raw_sha256"]},
-                    )))
-        if len(events) >= limit:
-            return events, more or len(rows) >= limit
-        if not more:
-            return events, False
-        if not rows:
-            raise ValueError("Syslog vehicle quality continuation is empty")
-        after = (rows[-1][8], rows[-1][0], rows[-1][1], rows[-1][2])
-    return events, True
+        remaining -= len(syslog_page)
+        selected = syslog_page if source == "SYSLOG" else ap_page
+        events.extend(_with_stream_cursor(event) for event in selected)
+        if after is None or len(events) == limit:
+            return events, after is not None
+    raise ValueError("Syslog vehicle quality continuation exceeds bounded server read")
 
 
 def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, before: str,
@@ -724,16 +709,15 @@ def _read_bounded_page(runtime, *, vehicle_id: int, assignment_id: int, start: s
                     start=start, before=before, identity=identity,
                     source_cursor=source_cursors.get("ONLINE_MR"), limit=page_limit,
                 ))
-            start_ns, before_ns = _ns_from_utc(start), _ns_from_utc(before)
+            start_ns = _ns_from_utc(max(start, assignment["effective_from"]))
+            before_ns = _ns_from_utc(min(before, assignment["effective_until"] or before))
             add("SYSLOG", "SYSLOG", lambda: _syslog_events_page(
-                runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
-                start_ns=start_ns, before_ns=before_ns, current_role=assignment["role"], source="SYSLOG",
-                source_cursor=source_cursors.get("SYSLOG"), limit=page_limit,
+                runtime, site, root, assignment=assignment, start_ns=start_ns, before_ns=before_ns,
+                source="SYSLOG", source_cursor=source_cursors.get("SYSLOG"), limit=page_limit,
             ))
             add("AC_FIT_AP", "AC_FIT_AP", lambda: _syslog_events_page(
-                runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
-                start_ns=start_ns, before_ns=before_ns, current_role=assignment["role"], source="AC_FIT_AP",
-                source_cursor=source_cursors.get("AC_FIT_AP"), limit=page_limit,
+                runtime, site, root, assignment=assignment, start_ns=start_ns, before_ns=before_ns,
+                source="AC_FIT_AP", source_cursor=source_cursors.get("AC_FIT_AP"), limit=page_limit,
             ))
         finally:
             if identity is not None:
@@ -829,7 +813,7 @@ def prepare_cross_source_snapshot(runtime, snapshot_path, *, vehicle_id: int, as
                       "received_from": start, "received_before": before},
         "window": {"received_from": start, "received_before": before,
                    "frozen_at": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")},
-        "source_status": statuses, "stats": stats, "rows": events,
+        "source_status": statuses, "stats": stats, "rows": [_public_event(event) for event in events],
     }, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(payload) > 16 * 1024 * 1024:
         raise ValueError("cross-source vehicle quality report exceeds 16 MiB")
