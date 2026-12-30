@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, View } from '@element-plus/icons-vue'
 
+import TracksideParentProgress from './TracksideParentProgress.vue'
 import PersistentTaskHistory from './PersistentTaskHistory.vue'
 import { taskHistoryOperations } from '../../api/v2PersistentTaskHistory'
 import NcStatusTag from '../../components/NcStatusTag.vue'
@@ -960,6 +961,9 @@ function residentProgressLabel(task: TaskItem): string {
               </tr></tbody>
             </table>
           </template>
+          <TracksideParentProgress v-if="v2Scope && v2ScopeMatches() && (!v2HistoryCopyReadonly || (v2PriorLaunchCloseProofMissing && v2PriorTracksideParent != null))"
+            :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId"
+            :initial-id="v2PriorTracksideParent == null ? undefined : String(v2PriorTracksideParent)" />
           <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
             :key="String(v2Scope.siteId)+':'+v2Scope.launchId+':'+v2HistoryCopyReadonly+':'+v2PriorLaunchCloseProofMissing" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="v2HistoryCopyReadonly" :closed-raw-replay="v2PriorLaunchCloseProofMissing" />
           <section v-if="!v2HistoryCopyReadonly && v2ScopeMatches() && isFeatureEnabled('module.mesh_analysis')"

@@ -306,6 +306,36 @@ describe('JobCenterView V2 product integration', () => {
   }
   const priorLaunchNotice = '[data-testid="v2-task-prior-launch-notice"]'
 
+  it('reads exact parent counts without a child session and rejects cross-site or inconsistent summaries', async () => {
+    const id='9007199254740995'
+    mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
+    mocks.getOpticalParentCurrent.mockResolvedValue({status:'drain_unconfirmed',parent_task_id:id})
+    const counts={total:2,finished:1,observed:0,raw_only:1,pending:0,running:0,failed:0,cancelled:0,drain_unconfirmed:1}
+    const batch={counts,by_operation:{SWITCH_LLDP:counts},cancel_requested:true}
+    const record={site_id:41,launch_id:scope.launchId,task:{task_id:id,session_id:null,operation:'FIT_AP_OPTICAL_PARENT',
+      state:'RUNNING',business_status:'DRAIN_UNCONFIRMED',batch}}
+    mocks.apiRequest.mockResolvedValueOnce(record).mockResolvedValueOnce({...record,site_id:42})
+      .mockResolvedValueOnce({...record,task:{...record.task,batch:{...batch,by_operation:{}}}})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':AlertStub,'el-skeleton':true,RouterLink:true}}})
+    try {
+      await flushPromises()
+      const form=wrapper.get('details form')
+      expect((form.get('input').element as HTMLInputElement).value).toBe(id)
+      await form.trigger('submit')
+      await flushPromises()
+      expect(mocks.apiRequest.mock.lastCall?.[0]).toBe('/api/v2/integer/tasks/'+id+'?site_id=41&requested_launch_id='+scope.launchId)
+      expect(wrapper.get('details').text()).toContain('排空未确认')
+      expect(wrapper.get('details').text()).toContain('仅 Raw')
+      expect(wrapper.get('details').text()).not.toContain('成功')
+      for(let i=0;i<2;i++){
+        await form.trigger('submit')
+        await flushPromises()
+        expect(wrapper.get('details').text()).toContain('无法核验')
+        expect(wrapper.find('details table').exists()).toBe(false)
+      }
+    } finally { wrapper.unmount() }
+  })
+
   it('explains read-only task summaries when the matching launch has no prior shutdown proof', async () => {
     mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
     mocks.getOpticalParentCurrent.mockResolvedValue({ status: 'drain_unconfirmed', parent_task_id: '9007199254740995' })
