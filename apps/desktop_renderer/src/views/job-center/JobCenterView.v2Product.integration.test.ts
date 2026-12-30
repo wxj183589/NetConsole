@@ -1548,6 +1548,48 @@ it('downloads only receipted probes from an interrupted Quick Ping task', async 
   }
 })
 
+it('replays deadline Raw with the original Quick Ping launch and generation', async () => {
+  const wrapper = mount(PersistentTaskHistory, { props: scope })
+  const captureLaunch = 'c'.repeat(32)
+  const digest = 'a'.repeat(64)
+  const row = { session_id: 29, task_id: 28, operation: 'QUICK_PING', state: 'FAILED',
+    source_id: 31, generation_id: 32, device_id: 11, address_id: 22, role: 'PRIMARY', device_name: '历史设备',
+    current_address: '192.0.2.9', admitted_at_ns: 100, completed_at_ns: 200, outcome: 'FAILED', fact_count: null,
+    raw_receipt_sha256: null, quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+    quick_ping_deadline_capture_launch_id: captureLaunch }
+  const result = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId,
+    task_id: row.task_id, session_id: row.session_id, prior_launch_id: captureLaunch, source_id: 31, generation_id: 32,
+    evidence: 'ENROLLED_TASKS_RAW_DEADLINE_RECONCILED', reason: 'QUICK_PING_NATIVE_DEADLINE',
+    target: { device_id: 11, address_id: 22, role: 'PRIMARY', approved_address: '192.0.2.9' }, facts: [],
+    raw_receipts: [{ sequence: 0, received_at: '2026-12-21T00:00:00Z', receipt_sha256: digest }] }
+  mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+    items: [row], next_cursor: null, unknown_time_count: 0 })
+    .mockResolvedValueOnce({ ...result, generation_id: 33 }).mockResolvedValueOnce(result)
+  mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'cancelled' })
+  try {
+    await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click')
+    await flushPromises()
+    const read = '[data-testid="v2-quick-ping-raw-receipts"]'
+    const save = '[data-testid="v2-quick-ping-raw-0"]'
+    await wrapper.get(read).trigger('click')
+    await flushPromises()
+    expect(wrapper.find(save).exists()).toBe(false)
+    await wrapper.get(read).trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    await wrapper.get(save).trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/quick-ping/history/28/raw',
+      query: { site_id: scope.siteId, launch_id: scope.launchId, session_id: '29', probe_sequence: '0',
+        receipt_sha256: digest, prior_launch_id: captureLaunch },
+      suggestedName: 'NetConsole-V2-Quick-Ping-28-probe-1.raw',
+    })
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('rejects malformed Quick Ping Raw receipts before exposing probe downloads',async()=>{
   const wrapper=mount(PersistentTaskHistory,{props:scope})
   const row={session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'PRIMARY',

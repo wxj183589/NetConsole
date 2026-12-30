@@ -31,6 +31,7 @@ export interface PersistedTaskRow {
   quick_ping_capture_launch_id?: string | null
   quick_ping_source_id?: IntegerWireId | null
   quick_ping_generation_id?: IntegerWireId | null
+  quick_ping_deadline_capture_launch_id?: string
   quick_ping_interrupted_raw?: {
     capture_launch_id: string
     probes: { sequence: number; receipt_sha256: string }[]
@@ -115,6 +116,13 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null ||
       row.quick_ping_capture_launch_id != null || row.quick_ping_source_id != null || row.quick_ping_generation_id != null)
       throw Error('任务证据类型不匹配')
+    if (row.quick_ping_deadline_capture_launch_id !== undefined && (
+      row.operation !== 'QUICK_PING' || row.state !== 'FAILED' || row.outcome !== 'FAILED'
+      || row.fact_count !== null || row.completed_at_ns === null
+      || !integerQuickPingIdText(row.source_id) || !integerQuickPingIdText(row.generation_id)
+      || !integerQuickPingIdText(row.device_id) || !integerQuickPingIdText(row.address_id) || row.role === null
+      || typeof row.quick_ping_deadline_capture_launch_id !== 'string' || !/^[a-f0-9]{32}$/.test(row.quick_ping_deadline_capture_launch_id)
+    )) throw Error('Quick Ping 超时任务证据无效')
     if (row.quick_ping_interrupted_raw !== undefined) {
       const evidence = row.quick_ping_interrupted_raw
       if (row.operation !== 'QUICK_PING' || row.state !== 'CANCELLED' || row.outcome !== 'CANCELLED' ||

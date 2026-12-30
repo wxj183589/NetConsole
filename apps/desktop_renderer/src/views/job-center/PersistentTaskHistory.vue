@@ -4,7 +4,7 @@ import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime
 import { apiErrorDetail, apiRequest } from '../../api/client'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
-import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTarget, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingDeadlineReceipts, quickPingHistoryTarget, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { validateQuickPingHistoryFacts } from '../devices/v2QuickPingHistoryChart'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 import { readNativeConfigContent, type NativeConfigContent } from '../../api/v2ConfigSnapshot'
@@ -279,9 +279,10 @@ async function openAcConnection(row: PersistedTaskRow) {
 }
 async function loadQuickPingRawReceipts(row:PersistedTaskRow){
   const scope=getRuntimeConfig().integerPersistentReadOnly,task=integerQuickPingIdText(row.task_id),session=integerQuickPingIdText(row.session_id)
-  const captureLaunch=row.quick_ping_capture_launch_id
+  const deadline = row.quick_ping_deadline_capture_launch_id
+  const captureLaunch = deadline ?? row.quick_ping_capture_launch_id
   if(props.copyReadonly||loading.value||loadingQuickPingRaw.value||!rows.value.includes(row)||row.operation!=='QUICK_PING'
-    ||row.quick_ping_fact_evidence!=='COMMITTED_HISTORY'||!captureLaunch||!task||!session||scope?.siteId!==props.siteId||scope.launchId!==props.launchId)return
+    ||(!deadline&&row.quick_ping_fact_evidence!=='COMMITTED_HISTORY')||!captureLaunch||!task||!session||scope?.siteId!==props.siteId||scope.launchId!==props.launchId)return
   const version=generation;loadingQuickPingRaw.value=session;rawNotice.value=''
   try{
     const priorLaunchId=captureLaunch===props.launchId?undefined:captureLaunch
@@ -290,10 +291,19 @@ async function loadQuickPingRawReceipts(row:PersistedTaskRow){
     const historyTarget=quickPingHistoryTarget(result.target)
     if(generation!==version||!quickPingScopeMatches(result,props.siteId,props.launchId)
       ||integerQuickPingIdText(result.task_id)!==task||integerQuickPingIdText(result.session_id)!==session
-      ||result.prior_launch_id!==priorLaunchId||result.source_id!==row.quick_ping_source_id
-      ||result.generation_id!==row.quick_ping_generation_id||!historyTarget
-      ||historyTarget.deviceId!==String(row.device_id)||historyTarget.addressId!==String(row.address_id)||historyTarget.role!==row.role
-       ||!validateQuickPingHistoryFacts(facts)||facts.length!==3
+      ||result.prior_launch_id!==priorLaunchId||result.source_id!==(deadline ? row.source_id : row.quick_ping_source_id)
+      ||result.generation_id!==(deadline ? row.generation_id : row.quick_ping_generation_id)||!historyTarget
+      ||historyTarget.deviceId!==String(row.device_id)||historyTarget.addressId!==String(row.address_id)||historyTarget.role!==row.role)
+      throw new Error('Quick Ping Raw 收据范围无效')
+    if (deadline) {
+      const receipts = quickPingDeadlineReceipts(result)
+      if (!receipts?.length || receipts.some((receipt,index)=>receipt.sequence!==index)) throw new Error('Quick Ping 超时 Raw 收据无效')
+      quickPingRawReceipts.value={...quickPingRawReceipts.value,[session]:receipts.map(receipt=>({
+        sequence:receipt.sequence,digest:receipt.receipt_sha256,...(priorLaunchId?{priorLaunchId}:{})
+      }))}
+      return
+    }
+    if(result.reason!==undefined||!validateQuickPingHistoryFacts(facts)||facts.length!==3
        ||facts.some(fact=>typeof fact.raw_receipt_sha256!=='string'||!/^[a-f0-9]{64}$/.test(fact.raw_receipt_sha256)))throw new Error('Quick Ping Raw 收据范围无效')
     quickPingRawReceipts.value={...quickPingRawReceipts.value,[session]:facts.map(fact=>({
       sequence:Number(fact.probe_sequence),digest:fact.raw_receipt_sha256!,...(priorLaunchId?{priorLaunchId}:{})
@@ -382,7 +392,7 @@ onDeactivated(leave)
             :disabled="loading||priorBatchLoading===row" :loading="priorBatchLoading===row" @click="openPriorBatch(row)">查看跨启动批次</el-button>
           <el-button v-if="canReadAcConnection(row)" data-testid="v2-task-ac-connection-raw" :disabled="loading||acConnectionLoading===row"
             :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接与切换回显</el-button>
-          <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{taskRawSaveLabel(row)}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&(row.quick_ping_fact_evidence==='COMMITTED_HISTORY'||row.quick_ping_interrupted_raw)"><el-button v-if="!availableQuickPingRawReceipts(row)" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in availableQuickPingRawReceipts(row)||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
+          <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{taskRawSaveLabel(row)}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&(row.quick_ping_fact_evidence==='COMMITTED_HISTORY'||row.quick_ping_interrupted_raw||row.quick_ping_deadline_capture_launch_id)"><el-button v-if="!availableQuickPingRawReceipts(row)" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in availableQuickPingRawReceipts(row)||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
