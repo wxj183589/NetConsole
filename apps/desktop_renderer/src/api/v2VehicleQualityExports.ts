@@ -6,6 +6,7 @@ import type { TaskItem } from '../types/task'
 interface ExportScope { siteId: string; launchId: string }
 type NativeExportStatus = 'ADMITTED' | 'RUNNING' | 'CANCEL_REQUESTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
 type Download = NonNullable<TaskItem['artifact_download']>
+export type NativeVehicleQualityReportKind = 'QUICK_PING' | 'HEARTBEAT' | 'CROSS_SOURCE'
 export interface NativeVehicleQualityExport {
   site_id: string
   launch_id: string
@@ -18,7 +19,7 @@ export interface NativeVehicleQualityExportRecord extends NativeVehicleQualityEx
   selection: {
     vehicle_id: string
     assignment_id: string
-    kind: 'QUICK_PING' | 'HEARTBEAT'
+    kind: NativeVehicleQualityReportKind
     received_from: string
     received_before: string
   }
@@ -67,7 +68,7 @@ function verifiedHistoryRecord(scope: ExportScope, record: NativeVehicleQualityE
   const selection = record.selection
   if (!selection || typeof selection.vehicle_id !== 'string' || !validIntegerId(selection.vehicle_id)
     || typeof selection.assignment_id !== 'string' || !validIntegerId(selection.assignment_id)
-    || (selection.kind !== 'QUICK_PING' && selection.kind !== 'HEARTBEAT')) {
+    || !(['QUICK_PING', 'HEARTBEAT', 'CROSS_SOURCE'] as const).includes(selection.kind)) {
     throw new Error('车辆探测报告范围无效')
   }
   const from = canonicalUtcMillis(selection.received_from)
@@ -90,7 +91,7 @@ export function vehicleQualityExportBindingId(scope: ExportScope, taskId: string
 }
 
 export async function submitNativeVehicleQualityExport(scope: ExportScope, assignment: RailBaseData['vehicle_assignments'][number],
-  kind: 'QUICK_PING' | 'HEARTBEAT', from: Date, before: Date) {
+  kind: NativeVehicleQualityReportKind, from: Date, before: Date) {
   const result = await apiRequest<NativeVehicleQualityExport>(path(scope), { method: 'POST', coalesce: false, body: JSON.stringify({
     request_key: crypto.randomUUID().replaceAll('-', ''),
     vehicle_id: String(assignment.vehicle_id), assignment_id: String(assignment.assignment_id),

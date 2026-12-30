@@ -13,15 +13,17 @@ import {
 import { retryArtifactSave, submitExportAfterDestinationSelected, useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
+import { getCrossSourceVehicleQuality, type CrossSourceVehicleQualityPage } from '../../api/v2CrossSourceVehicleQuality'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
 const dayMillis = 86_400_000
 const end = Date.now()
 const range = ref<[Date, Date] | null>([new Date(end - dayMillis), new Date(end)])
-const kind = ref<'QUICK_PING' | 'HEARTBEAT'>('QUICK_PING')
+const kind = ref<'QUICK_PING' | 'HEARTBEAT' | 'CROSS_SOURCE'>('QUICK_PING')
 const assignmentId = ref('')
 const catalog = shallowRef<RailBaseData | null>(null)
 const page = shallowRef<NativeVehicleHistoryPage | null>(null)
+const compositePage = shallowRef<CrossSourceVehicleQualityPage | null>(null)
 const pageNumber = ref(0)
 const report = shallowRef<ReturnType<ReturnType<typeof qualityWindow>['finish']>>()
 const scanned = ref(0)
@@ -55,6 +57,12 @@ const historyStatus: Record<NativeVehicleQualityExport['status'], string> = {
 
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const assignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
+const compositeSummaryRows = computed(() => compositePage.value
+  ? Object.entries(compositePage.value.stats).map(([source, row]) => ({
+    source, ...row, status: compositePage.value?.source_status[source]?.state ?? row.status,
+  })) : [])
+const compositeEventRows = computed(() => compositePage.value
+  ? compositePage.value.events.map(event => ({ ...event, raw: event.raw_reference ? '可追溯' : '—' })) : [])
 const ambiguous = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'AMBIGUOUS').length ?? 0)
 const unassigned = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'UNASSIGNED').length ?? 0)
 const sources = [
@@ -150,6 +158,7 @@ function resetPage(): void {
   pageRequest?.abort()
   pageRequest = undefined
   page.value = null
+  compositePage.value = null
   report.value = undefined
   scanned.value = 0
   pageNumber.value = 0
@@ -217,6 +226,29 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
     return
   }
   const { from, before } = selection
+  if (kind.value === 'CROSS_SOURCE') {
+    if (cursor || first) return
+    const request = new AbortController()
+    pageRequest = request
+    loadingPage.value = true
+    error.value = ''
+    try {
+      const result = await getCrossSourceVehicleQuality({
+        siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
+        assignmentId: String(target.assignment_id), receivedFrom: from.toISOString(),
+        receivedBefore: before.toISOString(), limit: 32,
+      }, request.signal)
+      if (!request.signal.aborted) compositePage.value = result
+    } catch (cause) {
+      if (!request.signal.aborted) error.value = cause instanceof Error ? cause.message : '跨来源车辆通信质量读取失败。'
+    } finally {
+      if (pageRequest === request) {
+        pageRequest = undefined
+        loadingPage.value = false
+      }
+    }
+    return
+  }
   const scan = !cursor && !first
   if (scan) resetPage()
   else closeRaw()
@@ -251,6 +283,35 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
     pageNumber.value = cursor ? pageNumber.value + 1 : 1
   } catch (cause) {
     if (!request.signal.aborted) error.value = cause instanceof Error ? cause.message : '车辆探测证据读取失败。'
+  } finally {
+    if (pageRequest === request) {
+      pageRequest = undefined
+      loadingPage.value = false
+    }
+  }
+}
+
+async function loadCompositePage(after?: string): Promise<void> {
+  const target = assignment.value
+  const selection = target && receiveWindow(target)
+  if (!target || !selection || 'error' in selection || loadingPage.value) return
+  const request = new AbortController()
+  pageRequest = request
+  loadingPage.value = true
+  error.value = ''
+  try {
+    const result = await getCrossSourceVehicleQuality({
+      siteId: props.siteId, launchId: props.launchId, vehicleId: String(target.vehicle_id),
+      assignmentId: String(target.assignment_id), receivedFrom: selection.from.toISOString(),
+      receivedBefore: selection.before.toISOString(), limit: 32, cursor: after,
+    }, request.signal)
+    if (!request.signal.aborted) {
+      compositePage.value = after && compositePage.value
+        ? { ...result, events: [...compositePage.value.events, ...result.events] }
+        : result
+    }
+  } catch (cause) {
+    if (!request.signal.aborted) error.value = cause instanceof Error ? cause.message : '跨来源车辆通信质量翻页失败。'
   } finally {
     if (pageRequest === request) {
       pageRequest = undefined
@@ -370,6 +431,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
       <el-select v-model="kind" aria-label="探测类型">
         <el-option label="Quick Ping" value="QUICK_PING" />
         <el-option label="Heartbeat" value="HEARTBEAT" />
+        <el-option label="综合车辆通信质量" value="CROSS_SOURCE" />
       </el-select>
       <el-date-picker v-model="range" type="datetimerange" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点（不含）" />
       <el-button native-type="submit" type="primary" :loading="loadingPage" :disabled="!assignment">查询</el-button>
@@ -390,7 +452,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           任务 {{ task.task_id }} · {{ historyStatus[task.status] }}
           <el-button v-if="task.artifact_download" :disabled="exportSaving" @click="saveHistoryExport(task)">另存原报告</el-button>
           <p>车辆 #{{ task.selection.vehicle_id }} · 地址分配 #{{ task.selection.assignment_id }} ·
-            {{ task.selection.kind === 'QUICK_PING' ? 'Quick Ping' : 'Heartbeat' }}</p>
+            {{ task.selection.kind === 'QUICK_PING' ? 'Quick Ping' : task.selection.kind === 'HEARTBEAT' ? 'Heartbeat' : '综合车辆通信质量' }}</p>
           <p>请求接收时间 UTC {{ task.selection.received_from }} 至 {{ task.selection.received_before }}（不含结束）</p>
           <template v-if="task.artifact_evidence">
             <p v-if="task.artifact_evidence.received_from !== task.selection.received_from
@@ -444,6 +506,33 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
       <nav class="pages" aria-label="车辆质量历史分页">
         <el-button v-if="pageNumber > 1" :disabled="loadingPage" @click="loadPage(undefined, true)">返回第一页</el-button>
         <el-button v-if="page.next_cursor" :loading="loadingPage" @click="loadPage(page.next_cursor)">下一页</el-button>
+      </nav>
+    </template>
+    <template v-if="compositePage">
+      <p class="scope">跨来源时间窗口 UTC {{ compositePage.received_from }} 至 {{ compositePage.received_before }}（不含结束）</p>
+      <p>服务端按完整时间范围统计；页面只加载当前有界时间轴页。各来源保留独立分母，不生成综合评分。</p>
+      <el-alert v-for="(status, source) in compositePage.source_status" :key="source"
+        v-show="status.state === 'UNAVAILABLE'" :title="source + '：不可用' + (status.reason ? ' · ' + status.reason : '')"
+        type="warning" :closable="false" />
+      <NcDataTable table-id="vehicle-cross-source-quality-summary" route-key="vehicle-history"
+        :data="compositeSummaryRows" :columns="[
+          { key: 'source', label: '来源', width: 130 }, { key: 'status', label: '状态', width: 110 },
+          { key: 'count', label: '事件数', width: 90 }, { key: 'valid_observations', label: '有效观测', width: 100 },
+          { key: 'replies', label: '回复', width: 80 }, { key: 'no_replies', label: '未回复', width: 90 },
+          { key: 'unknown', label: '未知', width: 80 }, { key: 'coverage_minutes', label: '覆盖分钟', width: 100 },
+          { key: 'rtt_avg_ms', label: '平均 RTT', width: 100 }, { key: 'rtt_p95_ms', label: 'P95 RTT', width: 100 },
+        ]" row-key="source" compact />
+      <NcDataTable v-if="compositeEventRows.length" table-id="vehicle-cross-source-quality-events" route-key="vehicle-history"
+        :data="compositeEventRows" :columns="[
+          { key: 'timestamp', label: '事件时间 UTC', minWidth: 210 }, { key: 'source', label: '来源', width: 130 },
+          { key: 'event_type', label: '事件类型', minWidth: 170 }, { key: 'state', label: '状态', width: 120 },
+          { key: 'outcome', label: '结果', width: 110 }, { key: 'rtt_ms', label: 'RTT', width: 90 },
+          { key: 'raw', label: '原始证据', width: 100 },
+        ]" row-key="event_id" compact />
+      <p v-else>所选窗口没有已核证跨来源事件。</p>
+      <nav class="pages" aria-label="跨来源车辆通信质量分页">
+        <el-button v-if="compositePage.next_cursor" :loading="loadingPage"
+          @click="loadCompositePage(compositePage.next_cursor)">下一页</el-button>
       </nav>
     </template>
   </section>
