@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import traceback
+from contextlib import closing
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -302,7 +303,7 @@ def _list_source_files(db_path: Path, source_file_ids: tuple[int, ...] = ()) -> 
         placeholders = ",".join("?" for _ in source_file_ids)
         clauses.append(f"id IN ({placeholders})")
         values.extend(source_file_ids)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             f"""

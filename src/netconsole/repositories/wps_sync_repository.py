@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
@@ -521,9 +522,9 @@ class WpsSyncRepository:
             if not path.is_file():
                 continue
             try:
-                with sqlite3.connect(
+                with closing(sqlite3.connect(
                     f"file:{Path(path).as_posix()}?mode=ro", uri=True
-                ) as connection:
+                )) as connection:
                     columns = {
                         str(row[1])
                         for row in connection.execute(
