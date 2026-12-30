@@ -1,6 +1,7 @@
 """Exercise exact Syslog stop alongside independent probes in a Windows writer."""
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from threading import Thread
+from time import perf_counter
 
 import pytest
 
@@ -38,6 +40,7 @@ def _serve(operator, renderer, resources, boundary):
         v2_persistent_heartbeat_desktop as heartbeat,
         v2_persistent_quick_ping_native as quick_ping,
     )
+    from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
     from netconsole.backend.v2_product_switch_cycle import SwitchCollectionCycle
     from test_v2_product_runtime_heartbeat import _Child, _STAMP
 
@@ -75,8 +78,19 @@ def _serve(operator, renderer, resources, boundary):
 
     prepare = SwitchCollectionCycle._prepare
     dispatch = SwitchCollectionCycle._dispatch
+    create_file = resident_plan._create_file
+
+    def pause_before_first_round(*_args, **_kwargs):
+        _park_until_exit(gate / "switch-boundary")
+
+    def pause_before_revoke_stage(root, path, stack, forbidden):
+        if path.name.startswith("unattended-resident-plan-"):
+            _park_until_exit(gate / "before-revoke-stage")
+        return create_file(root, path, stack, forbidden)
 
     def pause_before_admission(cycle, operation, device_id, address_id, expected_target, origin):
+        if boundary == "no-admissions":
+            _park_until_exit(gate / "switch-boundary")
         wait_for_stop(origin)
         return prepare(cycle, operation, device_id, address_id, expected_target, origin)
 
@@ -92,11 +106,16 @@ def _serve(operator, renderer, resources, boundary):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(quick_ping, "_spawn_desktop", lambda host, *_: Probe(host))
         patch.setattr(heartbeat, "run_fping_v5_json", fping)
-        if boundary == "before-admission":
+        if boundary == "zero-rounds":
+            patch.setattr(SwitchCollectionCycle, "run_round", pause_before_first_round)
+        elif boundary == "before-revoke-stage":
+            patch.setattr(resident_plan, "_create_file", pause_before_revoke_stage)
+        elif boundary in {"before-admission", "no-admissions"}:
             patch.setattr(SwitchCollectionCycle, "_prepare", pause_before_admission)
         elif boundary:
             patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
-        return _serve_fixed_trackside(operator, renderer, resources, first=bool(boundary), switch_kind=_LLDP)
+        first = boundary not in {None, "before-revoke-stage"}
+        return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=_LLDP)
 
 
 @contextmanager
@@ -176,9 +195,14 @@ def _seed(control, source):
     pytest.param("during-drain", "syslog-facts", id="missing-syslog-facts"),
     pytest.param("during-drain", "switch-raw", id="damaged-switch-raw"),
     pytest.param("unfinished", None, id="unfinished"),
+    pytest.param("zero-rounds", None, id="zero-rounds"),
+    pytest.param("no-admissions", None, id="no-admissions"),
+    pytest.param("during-drain", "multiple-segments", id="multiple-segments"),
+    pytest.param("during-drain", "first-segment", id="damaged-first-segment"),
+    pytest.param("during-drain", "revoke-interrupted", id="interrupted-before-revoke-stage"),
 ])
 def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
-    control_temp, route_runtime, boundary, missing_evidence,  # noqa: F811
+    control_temp, route_runtime, boundary, missing_evidence, record_property,  # noqa: F811
 ):
     source, _ = route_runtime
     site_id = str(source.site_id)
@@ -242,7 +266,13 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert child.wait(timeout=15) == 0
         assert events.get(timeout=5) == {"event": "closed"}
 
-    abrupt = boundary in {"during-drain", "unfinished"}
+    no_switch_members = boundary in {"zero-rounds", "no-admissions"}
+    abrupt = no_switch_members or boundary in {"during-drain", "unfinished"}
+    rounds_started = int(boundary != "zero-rounds")
+    multi_segment = missing_evidence in {"multiple-segments", "first-segment"}
+    interrupted_revoke = missing_evidence == "revoke-interrupted"
+    must_block = boundary == "unfinished" or missing_evidence in {"syslog-marker", "syslog-facts", "switch-raw", "first-segment"}
+    payloads = tuple(_PAYLOAD + f" {n}".encode() for n in range(65)) if multi_segment else (_PAYLOAD,)
     with _running(operator, renderer, env, resources, boundary) as (child, events, first):
         code, saved = query(first, "PUT", _GROUND + "/plan", {"plan": plan, "expected_revision": None,
                                                             "syslog_revision": revision})
@@ -250,16 +280,17 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         code, started = query(first, "POST", _GROUND + "/start", plan | {"syslog_revision": revision})
         assert code == 202, started
         _await((control_temp / "switch-boundary").is_file)
-        first_switch, = tasks(_LLDP)
-        assert first_switch[2] == "COMPLETED"
+        original_lldp = tasks(_LLDP)
+        assert [task[2] for task in original_lldp] == ([] if no_switch_members else ["COMPLETED"])
         admitted = tasks(_PORTS)
-        assert [task[2] for task in admitted] == ([] if boundary == "before-admission" else ["ADMITTED"])
+        assert [task[2] for task in admitted] == ([] if no_switch_members or boundary == "before-admission" else ["ADMITTED"])
         assert query(first, "POST", _API + "/heartbeat/start", heartbeat)[0] == 202
         _await((control_temp / "heartbeat-running").is_file)
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            sender.sendto(_PAYLOAD, (config.address, config.port))
-        _await(lambda: query(first, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            for payload in payloads:
+                sender.sendto(payload, (config.address, config.port))
+        _await(lambda: query(first, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == len(payloads))
         active = journal()[-1]
         cycle_id = active["switch_cycle_id"]
         run = str(active["switch_syslog_run_id"])
@@ -272,10 +303,10 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert query(first, "GET", _API + "/heartbeat/status")[1]["state"] == "RUNNING"
         assert query(first, "POST", _API + "/heartbeat/stop")[0] == 200
         (control_temp / "release-switch").touch()
-        if abrupt:
+        if abrupt and not no_switch_members:
             _await((control_temp / "switch-dispatched").is_file)
             assert query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"]
-        else:
+        elif not no_switch_members:
             _await(lambda: not query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"])
         final_ports = admitted if boundary == "unfinished" else [(*row[:2], "COMPLETED") for row in admitted]
         assert tasks(_PORTS) == final_ports
@@ -287,9 +318,17 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
                                  {"generation": started["cycle"]["generation"]})[0] == 200)
             close(child, events)
 
-    assert_synthetic_syslog_raw_hashes(site, (_PAYLOAD,))
+    assert_synthetic_syslog_raw_hashes(site, payloads)
+    syslog_run = site / "raw" / "syslog" / f"run-{run}-session-{run}-stream-{run}"
+    close_marker = syslog_run / "run.closed"
+    if multi_segment:
+        segment_count = int(json.loads(close_marker.read_bytes())["segments"])
+        assert segment_count >= 2
+        record_property("syslog_segment_count", segment_count)
     if missing_evidence == "syslog-marker":
-        (site / "raw" / "syslog" / f"run-{run}-session-{run}-stream-{run}" / "run.closed").unlink()
+        close_marker.unlink()
+    elif missing_evidence == "first-segment":
+        (syslog_run / "1.raw").unlink()
     elif missing_evidence == "syslog-facts":
         with closing(sqlite3.connect(site / "history.sqlite3")) as db, db:
             assert db.execute("DELETE FROM syslog_facts WHERE run_id=?", (int(run),)).rowcount == 1
@@ -298,39 +337,90 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         raw_path.write_bytes(b"damaged synthetic switch evidence")
     original_evidence = persisted_evidence()
     if abrupt:
-        assert cycle_progress(first["launch_id"], cycle_id) == [(1, 0, None)]
+        assert cycle_progress(first["launch_id"], cycle_id) == [(rounds_started, 0, None)]
         assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
         listener.bind((config.address, config.port))
 
-    with _running(operator, renderer, env, resources, None) as (child, events, cold):
+    def assert_revoked(stop_result):
+        stop_code, stop = stop_result
+        assert (stop_code, stop["state"]) == (200, "DRAINED"), stop
+        (started, completed, closed_at), = cycle_progress(first["launch_id"], cycle_id)
+        assert (started, completed) == (rounds_started, 0) and closed_at is not None
+        assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+
+    cold_mode = "before-revoke-stage" if interrupted_revoke else None
+    with _running(operator, renderer, env, resources, cold_mode) as (child, events, cold):
         assert cold["launch_id"] != first["launch_id"]
         code, ready = query(cold, "GET", _API + "/ready")
         assert code == 200 and ready["metadata_edit_enabled"] and not ready.get("launch_fallback_reason"), ready
         assert ready["collection_finite_budget"]["dispatched_slots"] == 0
-        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
         assert persisted_evidence() == original_evidence
         if abrupt:
             assert (control / f"product-native-launch-{first['launch_id']}-retired.json").is_file()
             assert not (control / f"product-native-launch-{first['launch_id']}-closed.proof").exists()
-            stop_code, stop = query(cold, "POST", _GROUND + "/stop")
-            if missing_evidence or boundary == "unfinished":
-                assert (stop_code, stop["state"]) == (202, "DRAIN_PENDING"), stop
-                assert cycle_progress(first["launch_id"], cycle_id) == [(1, 0, None)]
-                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
-            else:
-                assert (stop_code, stop["state"]) == (200, "DRAINED"), stop
+            if interrupted_revoke:
+                failures = Queue()
+
+                def request_stop():
+                    try:
+                        failures.put(query(cold, "POST", _GROUND + "/stop"))
+                    except ConnectionError as exc:
+                        failures.put(exc)
+
+                stop_thread = Thread(target=request_stop, daemon=True)
+                stop_thread.start()
+                _await((control_temp / "before-revoke-stage").is_file)
+                child.kill()
+                assert child.wait(timeout=10) != 0
+                stop_thread.join(timeout=5)
+                assert isinstance(failures.get(timeout=1), ConnectionError)
                 (started, completed, closed_at), = cycle_progress(first["launch_id"], cycle_id)
                 assert (started, completed) == (1, 0) and closed_at is not None
-                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
-        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
+                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
+            elif must_block:
+                stop_code, stop = query(cold, "POST", _GROUND + "/stop")
+                assert (stop_code, stop["state"]) == (202, "DRAIN_PENDING"), stop
+                assert cycle_progress(first["launch_id"], cycle_id) == [(rounds_started, 0, None)]
+                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
+            else:
+                request_start = perf_counter()
+                stop_result = query(cold, "POST", _GROUND + "/stop")
+                if multi_segment:
+                    record_property("cold_stop_http_ms", round((perf_counter() - request_start) * 1000, 1))
+                assert_revoked(stop_result)
         assert persisted_evidence() == original_evidence
-        close(child, events)
+        if not interrupted_revoke:
+            close(child, events)
     first_recovery_journal, first_recovery_cycle = journal(), cycle_progress(first["launch_id"], cycle_id)
+    if interrupted_revoke:
+        interrupted_launch_id = cold["launch_id"]
+        proof_path, = control.glob("resident-switch-syslog-retired-*.proof")
+        proof_bytes = proof_path.read_bytes()
+        proof = json.loads(proof_bytes)
+        stop_record = first_recovery_journal[-1]
+        stop_bytes = json.dumps(stop_record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        assert (proof["owner_launch_id"], proof["stop_sha256"]) == (first["launch_id"], sha256(stop_bytes).hexdigest())
+        assert all(proof[key] == active[key] for key in ("site_id", "source_id", "generation_id"))
 
     with _running(operator, renderer, env, resources, None) as (child, events, cold):
-        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
+        if interrupted_revoke:
+            assert (control / f"product-native-launch-{interrupted_launch_id}-retired.json").is_file()
+            assert not (control / f"product-native-launch-{interrupted_launch_id}-closed.proof").exists()
+            assert_revoked(query(cold, "POST", _GROUND + "/stop"))
+            assert journal()[:-1] == first_recovery_journal
+            assert proof_path.read_bytes() == proof_bytes
+        else:
+            assert journal() == first_recovery_journal
         assert persisted_evidence() == original_evidence
-        assert journal() == first_recovery_journal
         assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
         close(child, events)
+
+    if interrupted_revoke:
+        revoked_journal = journal()
+        with _running(operator, renderer, env, resources, None) as (child, events, cold):
+            assert_revoked(query(cold, "POST", _GROUND + "/stop"))
+            assert journal() == revoked_journal
+            assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
+            assert persisted_evidence() == original_evidence
+            close(child, events)
