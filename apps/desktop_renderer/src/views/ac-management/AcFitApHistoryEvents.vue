@@ -6,12 +6,14 @@ import {
 } from '../../api/v2AcFitApHistoryEvents'
 import { connectionHistoryMac, getAcFitApConnectionHistoryPage, type AcFitApConnectionObservation } from '../../api/v2AcFitApConnectionHistory'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
+import AcFitApClosedHistoryEnd from './AcFitApClosedHistoryEnd.vue'
 
 const props = defineProps<{
   siteId: string | number
   launchId: string
   acId: string | number
   addressId: string | number
+  closedAtNs?: string
 }>()
 
 const inventoryCommand = 'display wlan ap all'
@@ -35,9 +37,11 @@ const connectionObservation = ref<AcFitApConnectionObservation>()
 const rawLoading = ref(false)
 const rawError = ref('')
 const days = ref(1)
-const fromNs = ref<number>()
-const beforeNs = ref<number>()
+const closedHistoryEnd = ref<string>()
+const fromNs = ref<number | string>()
+const beforeNs = ref<number | string>()
 const loadedDays = ref<number>()
+const loadedClosedEnd = ref<string>()
 let controller: AbortController | undefined
 let rawController: AbortController | undefined
 let requestVersion = 0
@@ -60,7 +64,9 @@ async function load(next = false) {
   const previousPage = page.value
   const previousFromNs = fromNs.value
   const previousBeforeNs = beforeNs.value
+  const closedEnd = closedHistoryEnd.value ?? props.closedAtNs
   const sameWindowRefresh = !next && previousPages.length > 0 && loadedDays.value === days.value
+    && loadedClosedEnd.value === closedEnd
   controller?.abort()
   controller = new AbortController()
   const activeController = controller
@@ -73,8 +79,14 @@ async function load(next = false) {
       if (!sameWindowRefresh) clearRaw()
       pages.value = []
       page.value = undefined
-      beforeNs.value = Date.now()
-      fromNs.value = beforeNs.value - days.value * dayMs
+      if (closedEnd === undefined) {
+        beforeNs.value = Date.now()
+        fromNs.value = beforeNs.value - days.value * dayMs
+      } else {
+        const start = BigInt(closedEnd) - BigInt(days.value * dayMs) * 1_000_000n
+        beforeNs.value = closedEnd
+        fromNs.value = String(start > 0n ? start : 0n)
+      }
     }
     if (fromNs.value === undefined || beforeNs.value === undefined) return
     const result = await getAcFitApHistoryEventPage({
@@ -87,6 +99,7 @@ async function load(next = false) {
     pages.value.push(result)
     page.value = result
     loadedDays.value = days.value
+    loadedClosedEnd.value = closedEnd
     if (!next) clearRaw()
   } catch (cause) {
     if (version === requestVersion && !activeController.signal.aborted) {
@@ -96,7 +109,7 @@ async function load(next = false) {
         fromNs.value = previousFromNs
         beforeNs.value = previousBeforeNs
       }
-      error.value = 'AC FIT-AP 状态历史读取失败。请确认当前 AC 管理地址和采集数据。'
+      error.value = 'AC FIT-AP 状态历史读取失败。请确认所选 AC 管理地址和采集数据。'
       ElMessage.error(error.value)
     }
   } finally {
@@ -173,8 +186,11 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
   clearRaw()
   const request = rawController = new AbortController()
   const fromNs = event.observed_at_ns
-  const taskId = BigInt(event.task_id)
-  const after = taskId > 1n ? { observed_at_ns: fromNs, task_id: String(taskId - 1n) } : undefined
+  const previousId = BigInt(event.task_id) - 1n
+  const after = previousId > 0n ? {
+    observed_at_ns: fromNs,
+    task_id: previousId > BigInt(Number.MAX_SAFE_INTEGER) ? String(previousId) : Number(previousId),
+  } : undefined
   rawLoading.value = true
   try {
     const result = await getAcFitApConnectionHistoryPage(
@@ -198,12 +214,16 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
   }
 }
 
-watch(days, () => {
+watch([days, closedHistoryEnd], () => {
   if (visible.value) void load()
 })
 
 watch(visible, value => {
-  if (!value) clearRaw()
+  if (value) return
+  controller?.abort()
+  requestVersion++
+  loading.value = false
+  clearRaw()
 })
 
 watch(() => [props.siteId, props.launchId, props.acId, props.addressId], () => {
@@ -229,6 +249,7 @@ onBeforeUnmount(() => {
 <template>
   <el-button data-testid="ac-fit-ap-history-events-open" @click="open">查询 AC/FIT-AP 历史</el-button>
   <el-dialog v-model="visible" title="AC/FIT-AP 历史" width="min(960px, 92vw)">
+    <AcFitApClosedHistoryEnd v-if="visible && closedAtNs" v-model="closedHistoryEnd" :closed-at-ns="closedAtNs" />
     <label v-if="visible" class="history-range">
       观测范围
       <select v-model.number="days">
