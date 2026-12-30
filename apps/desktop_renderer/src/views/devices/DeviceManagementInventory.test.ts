@@ -2182,7 +2182,7 @@ describe('mature inventory write authorization', () => {
     await clickText(wrapper, '登记替换设备'); await flushPromises()
     expect(m.replaceDevice).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
       name: device.name, kind: 'switch', org_id: 2, primary_address: device.primary_address,
-      backup_address: device.backup_address, expected_primary_address_id: 3,
+      backup_address: device.backup_address, expected_primary_address_id: 3, expected_backup_address_id: 4,
     })
     const readback = { includeReplacements: true, signal: expect.any(AbortSignal) }
     expect(m.detail).toHaveBeenCalledWith('8', highId, readback)
@@ -2193,6 +2193,35 @@ describe('mature inventory write authorization', () => {
       expect(m.success).not.toHaveBeenCalled()
       expect(m.warning).toHaveBeenCalledWith('登记结果或设备读回未确认，请刷新核对。')
     }
+    wrapper.unmount()
+  })
+
+  it('registers a replacement for a retired backup-only device without inventing a primary address', async () => {
+    m.replaceDevice.mockReset()
+    const retired = { ...device, primary_address: null, retired: true }
+    const newId = '9007199254740994'
+    const oldAddressId = '9007199254741011'
+    const backup = { address_id: oldAddressId, role: 'BACKUP', address: retired.backup_address }
+    const detail = await m.detail('8', highId)
+    const original = { ...detail, device: retired, addresses: { ...detail.addresses, items: [backup] },
+      replacements: { predecessor_id: null, successor_id: newId } }
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_replacement_enabled: true })
+    m.list.mockResolvedValue({ ...page([], null), items: [retired] })
+    m.detail.mockImplementation(async (_site, id) => id === highId ? original : {
+      ...original, device: { ...retired, device_id: newId, retired: false },
+      addresses: { ...detail.addresses, items: [{ ...backup, address_id: '9007199254741012' }] },
+      replacements: { predecessor_id: highId, successor_id: null },
+    })
+    m.replaceDevice.mockResolvedValue({ site_id: 8, launch_id: launch, old_device_id: highId, device_id: newId })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '登记替换设备'); await flushPromises()
+    expect(m.replaceDevice).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
+      name: device.name, kind: 'switch', org_id: 2, primary_address: null, backup_address: retired.backup_address,
+      expected_primary_address_id: null, expected_backup_address_id: oldAddressId,
+    })
+    expect(m.confirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('备用管理地址') }))
+    expect(m.success).toHaveBeenCalledWith('替换设备已登记，新设备 ID ' + newId)
     wrapper.unmount()
   })
 

@@ -467,13 +467,15 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const addresses = previous.addresses.items
       const primary = addresses.find(item => item.role === 'PRIMARY')
       const backup = addresses.find(item => item.role === 'BACKUP')
+      const endpoint = primary ?? backup
       const old = previous.device
-      if (identity(old.device_id) !== oldId || !old.retired || old.kind === 'fit_ap' || !primary
-        || previous.addresses.has_more || previous.addresses.next_cursor !== null || addresses.length !== (backup ? 2 : 1)) {
-        throw new Error('登记替换需要已退役档案及明确的主备地址，请核对设备详情。')
+      if (identity(old.device_id) !== oldId || !old.retired || old.kind === 'fit_ap' || !endpoint
+        || previous.addresses.has_more || previous.addresses.next_cursor !== null
+        || addresses.length !== (primary && backup ? 2 : 1)) {
+        throw new Error('登记替换需要已退役档案及明确的管理地址，请核对设备详情。')
       }
       if (!await confirm({ type: 'WARNING', title: '登记替换设备',
-        message: '为「' + old.name + '」（原设备 ID ' + oldId + '，主管理地址 ' + primary.address + '）登记新设备？',
+        message: `为「${old.name}」（原设备 ID ${oldId}，${primary ? '主管理' : '备用管理'}地址 ${endpoint.address}）登记新设备？`,
         detail: '新设备沿用上述安装资料，获得全新设备及地址 ID。旧设备保留历史；请为新设备重新配置所需的采集任务和连接。',
         confirmText: '确认登记新设备' })) return
       if (!active(site, launch, stamp)) return
@@ -482,8 +484,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       }
       dispatched = true
       const receipt = await registerDeviceReplacement(site, launch, oldId, {
-        name: old.name, kind: old.kind, org_id: old.org_id, primary_address: primary.address,
-        backup_address: backup?.address ?? null, expected_primary_address_id: primary.address_id,
+        name: old.name, kind: old.kind, org_id: old.org_id, primary_address: primary?.address ?? null,
+        backup_address: backup?.address ?? null, expected_primary_address_id: primary?.address_id ?? null,
+        ...(backup && { expected_backup_address_id: backup.address_id }),
       })
       if (!active(site, launch, stamp)) return
       verifyBinding(receipt, site, launch)

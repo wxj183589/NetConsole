@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { changeDeviceBackupAddress, changeDevicePrimaryAddress } from './v2DeviceInventory'
+import { changeDeviceBackupAddress, changeDevicePrimaryAddress, registerDeviceReplacement } from './v2DeviceInventory'
 
 import {
   checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
@@ -111,6 +111,21 @@ describe('V2 integer catalog API', () => {
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
       '/api/v2/integer/catalog/devices/' + device + '/change-backup-address?site_id=' + site + '&requested_launch_id=' + launch,
       expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }),
+    )
+  })
+
+  it('posts the exact backup address identity for a backup-only replacement', async () => {
+    const launch = 'a'.repeat(32), site = '41', device = '9007199254740994'
+    const payload = { name: 'switch', kind: 'switch', org_id: 7, primary_address: null, backup_address: '192.0.2.1',
+      expected_primary_address_id: null, expected_backup_address_id: '9007199254740995' }
+    const response = { site_id: 41, launch_id: launch, old_device_id: device, device_id: '9007199254740996' }
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(response)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(registerDeviceReplacement(site, launch, device, payload)).resolves.toEqual(response)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      `/api/v2/integer/catalog/devices/${device}/replace?site_id=${site}&requested_launch_id=${launch}`,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(payload) }),
     )
   })
 

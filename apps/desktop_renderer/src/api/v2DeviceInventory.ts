@@ -106,7 +106,8 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
 
 export function registerDeviceReplacement(siteId: string, launchId: string, retiredDeviceId: string, payload: {
   name: string; kind: string; org_id: IntegerWireId | null
-  primary_address: string; backup_address: string | null; expected_primary_address_id: IntegerWireId
+  primary_address: string | null; backup_address: string | null
+  expected_primary_address_id: IntegerWireId | null; expected_backup_address_id?: IntegerWireId
 }) {
   const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
   return apiRequest<{ site_id: IntegerWireId; launch_id: string; old_device_id: IntegerWireId; device_id: IntegerWireId }>(

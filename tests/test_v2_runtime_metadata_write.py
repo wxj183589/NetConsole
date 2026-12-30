@@ -226,6 +226,102 @@ def test_enrolled_product_replaces_device_with_same_installation_identity(admitt
         assert new_detail["addresses"]["items"][0]["address_id"] == new_address["address_id"]
 
 
+def test_backup_only_replacement_preserves_original_history_and_resolves_new_target(admitted, monkeypatch):
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, finish_collection_task, read_collection_history_task,
+    )
+    from netconsole.repositories.v2_persistent_management_address import change_management_address
+
+    owner = admitted.owner
+    address, previous_ip = "192.0.2.22", "192.0.2.23"
+    values = {"name": "Backup-only switch", "kind": "switch", "org_id": admitted.line,
+              "primary_address": None, "backup_address": address}
+    with owner.metadata_writer().open(runtime=owner) as session:
+        device = session.mutate(lambda site: site.save_device(**(values | {"backup_address": previous_ip})))
+    with owner.hold_site() as (site, _, _), closing(site._open("static")) as db:
+        closed_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (device,)).fetchone()
+    with owner.metadata_writer().open(runtime=owner) as session:
+        old_address = session.mutate(lambda site, **options: change_management_address(
+            site, device, role="BACKUP", expected_address_id=closed_address, expected_address=previous_ip,
+            replacement_address=address, **options,
+        ), management_address_periods=True)
+
+    monkeypatch.setattr(local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, 1)
+    target = owner.allocate_target(device, old_address, "SWITCH_LLDP")
+    with owner.hold_site() as (site, _, _):
+        history = admit_collection_task(
+            site, operation="SWITCH_LLDP", session_id=None, source_id=target.source_id,
+            generation_id=target.generation_id, device_id=device, address_id=old_address,
+            role="BACKUP", admitted_at_ns=10,
+        )
+        finish_collection_task(site, history, outcome="CANCELLED")
+
+    headers = {"x-netconsole-session": "a" * 32}
+    path = f"/api/v2/integer/catalog/devices/{device}"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    payload = values | {"org_id": str(admitted.line), "expected_primary_address_id": None,
+                        "expected_backup_address_id": old_address}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.delete(path, params={"site_id": "8"}, headers=headers).status_code == 200
+        for invalid_id in (1, closed_address):
+            invalid = payload | {"expected_backup_address_id": invalid_id}
+            assert client.post(path + "/replace", params=scope, headers=headers, json=invalid).status_code == 409
+        assert client.post(path + "/replace", params=scope | {"site_id": "9"}, headers=headers, json=payload).status_code == 409
+        changed = client.post(path + "/replace", params=scope, headers=headers, json=payload)
+        assert changed.status_code == 200, changed.text
+        successor = int(changed.json()["device_id"])
+        assert successor != device
+
+    cold = admitted.admission()
+    scope["requested_launch_id"] = cold.launch_id
+    detail_scope = {"site_id": "8", "inventory": "true", "include_replacements": "true"}
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token="a" * 32, launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        prior = client.get(path, params=detail_scope, headers=headers).json()
+        new_path = f"/api/v2/integer/catalog/devices/{successor}"
+        current = client.get(new_path, params=detail_scope, headers=headers).json()
+        assert prior["device"]["retired"] and not current["device"]["retired"]
+        assert int(prior["replacements"]["successor_id"]) == successor
+        assert int(current["replacements"]["predecessor_id"]) == device
+        prior_endpoint, = prior["addresses"]["items"]
+        endpoint, = current["addresses"]["items"]
+        assert (int(prior_endpoint["address_id"]), prior_endpoint["role"], prior_endpoint["address"]) == (old_address, "BACKUP", address)
+        new_address = int(endpoint["address_id"])
+        assert new_address != old_address
+        assert (endpoint["role"], endpoint["address"]) == ("BACKUP", address)
+        target_path = "/api/v2/integer/quick-ping/target"
+        selection = {"site_id": "8", "launch_id": cold.launch_id, "device_id": str(successor), "address_id": str(new_address)}
+        assert client.get(target_path, params=selection | {"address_id": str(old_address)}, headers=headers).status_code == 403
+        assert client.get(target_path, params=selection | {"device_id": str(device), "address_id": str(old_address)},
+                          headers=headers).status_code == 403
+        assert client.get(target_path, params=selection | {"site_id": "9"}, headers=headers).status_code == 409
+        result = client.get(target_path, params=selection, headers=headers)
+        assert result.status_code == 200, result.text
+        assert (result.json()["role"], result.json()["address"]) == ("BACKUP", address)
+        history_path = "/api/v2/integer/tasks/history"
+        query = scope | {"operation": "SWITCH_LLDP", "device_id": str(device), "address_id": str(old_address), "role": "BACKUP"}
+        result = client.get(history_path, params=query, headers=headers)
+        assert result.status_code == 200, result.text
+        item, = result.json()["items"]
+        assert (int(item["device_id"]), int(item["address_id"]), int(item["task_id"]), item["outcome"]) == (
+            device, old_address, history.task_id, "CANCELLED",
+        )
+        assert client.get(history_path, params=query | {"device_id": str(successor), "address_id": str(new_address)},
+                          headers=headers).json()["items"] == []
+
+    with cold.hold_site() as (site, _, _):
+        item = read_collection_history_task(site, history.task_id)
+        assert (item.device_id, item.address_id, item.role, item.outcome) == (device, old_address, "BACKUP", "CANCELLED")
+    target = cold.allocate_target(successor, new_address, "SWITCH_LLDP")
+    assert (target.device_id, target.address_id, target.role, target.address) == (successor, new_address, "BACKUP", address)
+
+
 def test_device_replacement_survives_concurrent_retry_and_static_restore(admitted):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, Event

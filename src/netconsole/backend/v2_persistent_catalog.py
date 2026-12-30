@@ -2624,16 +2624,22 @@ def open_v2_persistent_catalog(
                 if (requested_launch_id != launch_id or
                         sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
                     raise HTTPException(409, "device replacement requires the exact active scope", headers=_NO_STORE)
-                if (type(payload) is not dict or set(payload) != {
+                expected_fields = {
                     "name", "kind", "org_id", "primary_address", "backup_address", "expected_primary_address_id",
-                }):
+                }
+                if (type(payload) is not dict or set(payload) not in
+                        (expected_fields, expected_fields | {"expected_backup_address_id"})):
                     raise HTTPException(422, "exact replacement device and management identity required", headers=_NO_STORE)
                 try:
                     original_id = require_id(_optional_id(device_id))
-                    expected_address = decode_id(payload["expected_primary_address_id"])
+                    primary = payload["expected_primary_address_id"]
+                    backup = payload.get("expected_backup_address_id")
+                    primary_id = None if primary is None else decode_id(primary)
+                    backup_id = None if backup is None else decode_id(backup)
+                    values = _device_write_values(payload)
                     replacement_id = mutate(writer, lambda site: register_device_replacement(
-                        site, original_id, expected_primary_address_id=expected_address,
-                        **_device_write_values(payload),
+                        site, original_id, expected_primary_address_id=primary_id,
+                        expected_backup_address_id=backup_id, **values,
                     ), device_replacement=True)
                 except DeviceEditConflict as exc:
                     raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
