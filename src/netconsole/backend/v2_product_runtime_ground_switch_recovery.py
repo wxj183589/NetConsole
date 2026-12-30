@@ -47,6 +47,12 @@ def _pin_dispatch_raw_pair(runtime, site, root, held, admission):
     return tuple(pair)
 
 
+def _hold_empty_dispatch_raw(runtime, site, root, held, admission):
+    pair = _pin_dispatch_raw_pair(runtime, site, root, held, admission)
+    if any(root.api.snapshot_length(handle, 0) != 0 for handle, _ in pair):
+        raise PermissionError("Ground switch dispatch has retained Raw evidence")
+
+
 def _recover_sealed_dispatch_raw(runtime, site, root, control, held, origin):
     raw, receipt = _pin_dispatch_raw_pair(runtime, site, root, held, origin.admission)
     raw_length = root.api.snapshot_length(raw[0], 4 * 1024 * 1024)
