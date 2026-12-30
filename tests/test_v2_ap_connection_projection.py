@@ -2,12 +2,33 @@ from hashlib import sha256
 
 import pytest
 
-from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
+from netconsole.application.rail_transit.v2_ap_connection_evidence import (
+    describe_wmesh_switch_position, project_verified_syslog_ap_connection,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
     SyslogRadioEvent,
     classify_verified_syslog_radio_event,
 )
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"event_kind": None}, "SWITCH_UNCONFIRMED"),
+    ({"device_time_with_offset": None}, "DEVICE_TIME_UNAVAILABLE"),
+    ({"peer_radio_mac": None}, "PEER_RADIO_UNAVAILABLE"),
+    ({"peer_radio_mac": "0100-0000-0003"}, "PEER_RADIO_UNAVAILABLE"),
+    ({"reporter_vehicle_location": {"status": "UNLOCATED"}}, "REPORTER_VEHICLE_UNCONFIRMED"),
+    ({}, "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"),
+])
+def test_switch_position_depends_on_event_time_evidence(changes, reason):
+    item = {
+        "event_kind": "ACTIVE_LINK_SWITCH",
+        "device_time_with_offset": "2026-12-30T12:00:00+08:00",
+        "peer_mac": "0200-0000-0003",
+        "peer_radio_mac": "0200-0000-00a3",
+        "reporter_vehicle_location": {"status": "MATCHED", "vehicle_id": 7},
+    }
+    assert describe_wmesh_switch_position(item | changes) == {"status": "UNKNOWN", "reason": reason}
 
 
 def _evidence():

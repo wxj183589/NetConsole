@@ -722,6 +722,10 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             with reopened.hold_site() as (source_site,_root,_held),reopened.hold_local_source(source_site) as local_identity:
                 assert item["source_catalog_name"]==local_identity.name
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
+            if item["event_kind"] == "ACTIVE_LINK_SWITCH":
+                assert item["reported_switch_position"] == {"status": "UNKNOWN", "reason": "DEVICE_TIME_UNAVAILABLE"}
+            else:
+                assert "reported_switch_position" not in item
             assert item["historical_role"] is None and item["current_catalog_role"]=="BACKUP"
             assert item["reporter_role_evidence"]=="BACKUP"
             if additive:

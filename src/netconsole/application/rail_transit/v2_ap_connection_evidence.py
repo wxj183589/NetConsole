@@ -33,6 +33,23 @@ def _wire_source(value):
     return encode_id(require_id(value))
 
 
+def describe_wmesh_switch_position(item: dict) -> dict[str, str]:
+    """Explain which evidence is missing for a location at the reported switch."""
+    if item["event_kind"] != "ACTIVE_LINK_SWITCH":
+        reason = "SWITCH_UNCONFIRMED"
+    elif item["device_time_with_offset"] is None:
+        reason = "DEVICE_TIME_UNAVAILABLE"
+    elif (radio := normalize_mac_key(item["peer_radio_mac"])) in (None, "000000000000") or int(radio[:2], 16) & 1:
+        reason = "PEER_RADIO_UNAVAILABLE"
+    elif item.get("reporter_vehicle_location", {}).get("status") != "MATCHED":
+        reason = "REPORTER_VEHICLE_UNCONFIRMED"
+    else:
+        # The AC writer supplies Radio/BBSSID observations for individual captures.
+        # There is no verified effective period or event-time vehicle attribution.
+        reason = "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"
+    return {"status": "UNKNOWN", "reason": reason}
+
+
 def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRadioEvent,
         origin:str,original:tuple,bound:CollectionHistoryItem,current_role:str)->dict|None:
     """Project one explicit reported connection event from verified evidence.
