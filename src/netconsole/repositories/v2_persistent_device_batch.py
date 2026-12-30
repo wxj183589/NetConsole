@@ -112,8 +112,11 @@ def move_device_organizations(site, targets, destination, *, allow_organization_
             if conflict:
                 raise BatchScopeChanged("batch destination device identity conflict")
         db.executemany("UPDATE devices SET org_id=? WHERE device_id=?",[(target,i) for i in changed])
-        record_device_organization_periods(site, db, device_ids=tuple(changed),
-                                           allow_schema=allow_organization_period_schema)
+        periods_changed = record_device_organization_periods(
+            site, db, device_ids=tuple(changed), allow_schema=allow_organization_period_schema,
+        )
+        if changed and not periods_changed:
+            site._export_complete_static_snapshot(connection=db)
         after=_read_devices(db,targets)
         if any(after.get(r[0])!=(r[1],r[2],target,r[4],r[5],0) for r in targets):raise BatchScopeChanged("batch organization readback mismatch")
         return changed
