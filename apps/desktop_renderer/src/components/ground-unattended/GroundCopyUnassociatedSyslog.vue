@@ -70,7 +70,6 @@ function format(value: string) {
 }
 function originLabel(origin: UnassociatedSyslogFact['origin'], verified = false) {
   switch (origin) {
-    case 'LEGACY_WMESH_CONVERSION': return verified ? 'V1 历史转换已核对' : 'V1 历史转换'
     case 'MACHINE_RETURN': return verified ? '其他电脑回传已核对' : '其他电脑回传'
     case 'NATIVE_CAPTURE': return verified ? '本机原生已核对' : '本机原生采集'
     default: return '已保存事实'

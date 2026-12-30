@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import re
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from ipaddress import ip_address
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
-from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
 from netconsole.services.local_network_services.syslog_facts_parser import (
     PARSER,
@@ -24,8 +24,6 @@ from netconsole.services.local_network_services.v2_syslog_radio_event import (
 
 ORIGIN = "LEGACY_WMESH_CONVERSION"
 _KIND = "netconsole-v2-legacy-wmesh-import-segment"
-_APPROVAL_KIND = "netconsole-v2-legacy-wmesh-history-approval"
-_MAX_APPROVAL = 2048
 _MAX_RAW = 1024 * 1024
 _MAX_RECEIPT = 64 * 1024
 _MAX_RECORDS = 64
@@ -104,56 +102,6 @@ class LegacyWmeshImportReadback:
     radio_events: tuple[SyslogRadioEvent, ...]
     payloads: tuple[bytes, ...]
     origin: str = ORIGIN
-
-
-def legacy_wmesh_approval_name(site_id: int, run_id: int) -> str:
-    return f"legacy-wmesh-site-{require_id(site_id)}-run-{require_id(run_id)}.proof"
-
-
-def encode_legacy_wmesh_control_approval(location, grant: LegacyWmeshHistoryGrant) -> bytes:
-    """Prepare the exact proof for a separate operator-controlled publication."""
-    from netconsole.storage.v2_catalog_operator_receipt import (
-        TrustedCatalogReceiptLocation,
-    )
-    if type(location) is not TrustedCatalogReceiptLocation or type(grant) is not LegacyWmeshHistoryGrant:
-        raise ValueError("separately pinned CONTROL and legacy WMESH grant required")
-    fields = asdict(grant)
-    fields.update(target_site=encode_id(grant.target_site), run_id=encode_id(grant.run_id))
-    return _json({"kind": _APPROVAL_KIND, "schema": 1, "control_volume_id": location.volume_id,
-                  "control_file_id": location.file_id, "grant": fields})
-
-
-def read_legacy_wmesh_control_approval(control, location, held, *, site_id, run_id, history_id, raw_layer_id):
-    """Read only the fixed independently approved proof; absence permits native proof checks."""
-    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
-        raise PermissionError("legacy WMESH approval CONTROL identity changed")
-    path = location.directory / legacy_wmesh_approval_name(site_id, run_id)
-    try:
-        handle, file_id = _pin_raw_object(control, path, held)
-    except FileNotFoundError as error:
-        if getattr(error, "winerror", None) not in (None, 2):
-            raise
-        return None
-    body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX_APPROVAL))
-    value = json.loads(body)
-    if type(value) is not dict or type(value.get("grant")) is not dict:
-        raise ValueError("invalid legacy WMESH CONTROL approval")
-    fields = value["grant"].copy()
-    for key in ("target_site", "run_id"):
-        fields[key] = decode_id(fields.get(key))
-    try:
-        grant = LegacyWmeshHistoryGrant(**fields)
-    except TypeError as exc:
-        raise ValueError("invalid legacy WMESH approval fields") from exc
-    if (encode_legacy_wmesh_control_approval(location, grant) != body
-            or (grant.target_site, grant.run_id, grant.history_file_id, grant.raw_layer_id)
-            != (site_id, run_id, history_id, raw_layer_id)
-            or file_id == control.file_id or (control.volume_id == grant.volume_id and file_id in {
-                grant.root_file_id, grant.history_file_id, grant.raw_layer_id,
-                grant.run_directory_id, grant.raw_file_id, grant.receipt_file_id,
-            })):
-        raise PermissionError("legacy WMESH approval differs from the selected site or pinned stores")
-    return grant
 
 
 def _verify(raw, receipt, source_site, target_site, run_id, digest) -> LegacyWmeshImportReadback:

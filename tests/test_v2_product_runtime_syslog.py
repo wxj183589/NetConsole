@@ -4619,6 +4619,7 @@ def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_
 def test_selected_unassociated_export_keeps_source_and_saved_state_independent(monkeypatch,tmp_path,enrolled):
     """One real IP changes from unmapped to ambiguous; old immutable facts are never remapped."""
     import sqlite3,base64
+    from contextlib import closing
     from hashlib import sha256
     from netconsole.backend import v2_product_runtime_syslog_history as replay, v2_wmesh_event_export as exporter
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
@@ -4670,8 +4671,41 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
     base={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"source_ip":"127.0.0.3",
           "from_at":utc(low//1_000_000),"before_at":utc(high//1_000_000+1),"format":"json"}
     endpoint="/api/v2/integer/history-index/syslog-unassociated-export"
+    # Populate the same TEST History with the shape of older archive Facts.
+    # The archived rows have no native collection index and share the first
+    # native receive timestamp and source. Verify the seek on that timestamp.
+    archived_run = 1001
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        captured = db.execute("SELECT * FROM syslog_facts WHERE source_ip=? AND mapping_state='UNMAPPED' "
+                              "ORDER BY received_ns,session_id,raw_stream_id,sequence", ("127.0.0.3",)).fetchall()
+        assert len(captured) == 2
+        archived = [(archived_run, archived_run, i, archived_run, 1, *captured[0][5:11], "e"*64,
+                     *captured[0][12:16], "archived WMESH", *captured[0][17:]) for i in (1, 2)]
+        db.executemany("INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", archived)
     with catalog.open_v2_persistent_catalog(cold.enrollment,session_token=token,launch_id=cold.launch_id,
             runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
+        history_query = {key: base[key] for key in ("site_id", "requested_launch_id", "source_ip")}
+        history_query.update(mapping_state="UNMAPPED", limit=1, received_from_ns=str(low), received_before_ns=str(high+1))
+        history_endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
+        first = client.get(history_endpoint, params=history_query, headers=headers)
+        assert first.status_code == 200, first.text
+        page = first.json()
+        assert page["has_more"] and page["items"][0]["origin"] == "NATIVE_CAPTURE"
+        cursor = {f"after_{key}": value for key, value in page["next_cursor"].items()}
+        continued = client.get(history_endpoint, params=history_query | cursor, headers=headers)
+        assert continued.status_code == 200, continued.text
+        tail = continued.json()
+        assert len(tail["items"]) == 1 and not tail["has_more"] and tail["next_cursor"] is None
+        assert tail["items"][0]["origin"] == "NATIVE_CAPTURE"
+        assert tail["items"][0]["sequence"] != page["items"][0]["sequence"]
+        excluded_cursor = {"after_received_ns": str(captured[0][8]), "after_session_id": archived_run,
+                           "after_raw_stream_id": archived_run, "after_sequence": 1}
+        assert client.get(history_endpoint, params=history_query | excluded_cursor, headers=headers).status_code == 403
+        whole_site_query = {key: base[key] for key in ("site_id", "requested_launch_id", "from_at", "before_at")}
+        whole_site = client.get("/api/v2/integer/unattended/history/export", headers=headers,
+                                params=whole_site_query | {"operation": "SYSLOG"})
+        assert whole_site.status_code == 200, whole_site.text
+        assert whole_site.json()["summary"]["facts"] == 6
         for expected,payloads in samples.items():
             params=base|{"mapping_state":expected}
             response=client.get(endpoint,params=params,headers=headers)
