@@ -948,6 +948,31 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                                         withheld.rename(proof)
                                     else:
                                         proof.write_bytes(saved)
+                        interim, = (proof.name.removeprefix("product-native-launch-").removesuffix("-consumed.proof")
+                                   for proof in control.glob("*-consumed.proof") if old_launch not in proof.name)
+                        (control_temp / "park-consumed").unlink()
+                        with start("park-consumed") as (rotating, _, _, _):
+                            consumed_launches = {
+                                proof.name.removeprefix("product-native-launch-").removesuffix("-consumed.proof")
+                                for proof in control.glob("*-consumed.proof")
+                            }
+                            assert {old_launch, interim} < consumed_launches and len(consumed_launches) == 3
+                            bridge, = consumed_launches - {old_launch, interim}
+                            rotating.kill()
+                            assert rotating.wait(timeout=15) != 0
+                        bridge_proof = control / f"product-native-launch-{bridge}-handoff.proof"
+                        bridge_evidence = json.loads(bridge_proof.read_bytes())
+                        assert bridge_evidence["previous"]["launch_id"] == interim
+                        assert bridge_evidence["origin"]["launch_id"] == old_launch
+                        interim_proof = control / f"product-native-launch-{interim}-handoff.proof"
+                        saved = interim_proof.read_bytes()
+                        wrong = json.loads(saved)
+                        wrong["previous"]["file_id"] = "e" * 32
+                        interim_proof.write_bytes(launch._canonical(wrong))
+                        assert_read_only_start()
+                        assert not (control / f"product-native-launch-{bridge}-retired.json").exists()
+                        assert len(list(control.glob("*-consumed.proof"))) == 3
+                        interim_proof.write_bytes(saved)
                     restart_ids = []
                     for _ in range(2):
                         with start() as (successor, events, _, next_announcement):
@@ -1000,7 +1025,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert path.read_bytes() == writer_proof
                 assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
                 recovered = case in {"abrupt-writer", "abrupt-writer-edited", "abrupt-writer-rotation"}
-                expected_consumed = 4 if case == "abrupt-writer-rotation" else 3 if recovered else 1
+                expected_consumed = 5 if rotating_writer else 3 if recovered else 1
                 assert len(list(control.glob("*-consumed.proof"))) == expected_consumed
                 expected_closed = 1 if rotating_writer else 2 if recovered else 0
                 assert len(list(control.glob("*-closed.proof"))) == expected_closed

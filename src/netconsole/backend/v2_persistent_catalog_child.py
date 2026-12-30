@@ -1407,6 +1407,7 @@ def serve_from_parent(
 
             anchor_options = ({"verified_primary_anchor": verified_primary_anchor}
                               if verified_primary_anchor is not None else {})
+            intermediate_writer_launch_ids = ()
             if valid_native_session:
                 try:
                     launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
@@ -1417,7 +1418,7 @@ def serve_from_parent(
                         )
                         prior_launch_close_proof_missing = False
                         if handoff is not None:
-                            launch, recovered_writer_launch_id = handoff
+                            launch, recovered_writer_launch_id, intermediate_writer_launch_ids = handoff
                             additive_handoff = True
                     if launch is None:
                         try:
@@ -1433,6 +1434,7 @@ def serve_from_parent(
                     request["launch_id"] = launch
                     runtime_admission = ProductRuntimeAdmission(
                         additive_runtime_selection, receipt, launch,
+                        intermediate_writer_launch_ids=intermediate_writer_launch_ids,
                         recovered_writer_launch_id=recovered_writer_launch_id, **anchor_options,
                     )
                     live_catalog = runtime_admission.live_static_enrollment

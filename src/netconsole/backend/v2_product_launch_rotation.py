@@ -360,7 +360,27 @@ def _verified_writer(control, receipt, site, held, raw, ticket_id, expected, for
     forbidden.add(consumed_id)
     verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
                          consumed_id=consumed_id, forbidden=forbidden)
-    return previous
+    return record, previous
+
+
+def _verified_handoff_writers(selection, control, receipt, site, held, raw, ticket_id, direct, origin, forbidden):
+    from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
+
+    scope = direct
+    interim = []
+    while True:
+        record, previous = _verified_writer(control, receipt, site, held, raw, ticket_id, scope, forbidden)
+        if scope == origin:
+            return previous, tuple(interim)
+        handoff = _handoff(control, receipt, held, record, ticket_id)
+        if handoff is None or handoff[2] or handoff[0]["origin"] != origin or handoff[1] in forbidden:
+            raise PermissionError("additive predecessor handoff chain differs")
+        forbidden.add(handoff[1])
+        verify_site_static_ancestor(selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256)
+        interim.append(scope["launch_id"])
+        scope = handoff[0]["previous"]
+        archive = control.canonical_root / f"product-native-launch-{scope['launch_id']}-retired.json"
+        raw, ticket_id = _read(control, archive, held)
 
 
 def _validate_interrupted_site(selection, receipt, control, held, site, previous, old, forbidden):
@@ -434,8 +454,8 @@ def _rotate_additive_writer(selection, receipt, control, writer_lifetime, *, ver
                 except (FileExistsError, FileNotFoundError):
                     return None
                 direct = _launch_scope(current_record, current_id)
-                # Before readiness the interim writer never served requests.
-                # Retain the original Task owner's proven launch identity.
+                # A pending handoff may already have started a resident round.
+                # Keep the original owner and prove each intervening writer.
                 origin = direct if handoff is None or handoff[2] else handoff[0]["origin"]
             else:
                 proof, _, completed = handoff
@@ -457,10 +477,9 @@ def _rotate_additive_writer(selection, receipt, control, writer_lifetime, *, ver
                 fresh = candidate_record["launch_id"]
                 for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof", "handoff-ready.proof"):
                     _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
-            previous = _verified_writer(control, receipt, site, held, old_raw, old_id, direct, forbidden)
-            if origin != direct:
-                origin_raw, origin_id = _read(control, profile / f"product-native-launch-{origin['launch_id']}-retired.json", held)
-                previous = _verified_writer(control, receipt, site, held, origin_raw, origin_id, origin, forbidden)
+            previous, interim = _verified_handoff_writers(
+                selection, control, receipt, site, held, old_raw, old_id, direct, origin, forbidden,
+            )
             _validate_interrupted_site(selection, receipt, control, held, site, previous, origin["launch_id"], forbidden)
             verify_anchor()
             if candidate is None:
@@ -489,7 +508,7 @@ def _rotate_additive_writer(selection, receipt, control, writer_lifetime, *, ver
             # evidence and current enrollment. Intent age is irrelevant here.
             native._consume_held_launch(control, receipt, candidate_record, held, writer_lifetime,
                                         verified_recovery=True)
-            return fresh, origin["launch_id"]
+            return fresh, origin["launch_id"], interim
 
 
 def claim_additive_writer_handoff(selection, receipt, writer_lifetime, *, verified_primary_anchor=None):
@@ -564,7 +583,8 @@ def rotate_interrupted_product_native_launch(selection, receipt, writer_lifetime
         )
         if result is None:
             raise PermissionError("additive launch has no interrupted handoff")
-        return result
+        launch_id, origin, _ = result
+        return launch_id, origin
     return _rotate_product_native_launch(
         selection, receipt, verified_primary_anchor=verified_primary_anchor, writer_lifetime=writer_lifetime,
     )
