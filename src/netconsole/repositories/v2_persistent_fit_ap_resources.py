@@ -16,6 +16,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import fit_ap_controller_history_schema_present
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
@@ -368,9 +369,9 @@ def fit_ap_resource_fact_exists(site: _ReadOnlySite, *, task_id: int) -> bool:
 
 
 def read_fit_ap_resource_snapshot_event_page(
-    site: _ReadOnlySite, *, ac_id: int, address_id: int,
+    site: _ReadOnlySite, *, ac_id: int, address_id: int | None,
     from_ns: int, before_ns: int, after: tuple[int, int] | None = None, limit: int = 100,
-    include_predecessor: bool = True,
+    include_predecessor: bool = True, assignment: tuple[int, int] | None = None,
 ) -> tuple[dict | None, list[dict], bool]:
     """Read complete AC resource Facts and their exact committed Raw receipts.
 
@@ -382,20 +383,59 @@ def read_fit_ap_resource_snapshot_event_page(
             or type(from_ns) is not int or type(before_ns) is not int or not 0 <= from_ns < before_ns
             or before_ns - from_ns > 31 * 86400 * 10**9):
         raise ValueError("invalid AC resource History page scope")
-    ac_id, address_id = map(require_id, (ac_id, address_id))
+    ac_id = require_id(ac_id)
+    if assignment is None:
+        require_id(address_id)
+    elif address_id is not None or include_predecessor:
+        raise ValueError("FIT-AP assignment history requires its own AC snapshot scope")
     if after is not None and (type(after) is not tuple or len(after) != 2 or any(type(value) is not int or value < 0 for value in after)):
         raise ValueError("invalid AC resource History cursor")
     with _ac_transaction_guard(site), closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
-        _require_target(static, ac_id, address_id, historical=True)
+        if assignment is None:
+            _require_target(static, ac_id, address_id, historical=True)
+        else:
+            ap_id, period = assignment
+            require_id(ap_id)
+            if type(period) is not int or period < 0:
+                raise ValueError("invalid FIT-AP assignment period")
+            bounds = None
+            if fit_ap_controller_history_schema_present(static):
+                bounds = static.execute(
+                    """SELECT t.effective_from_ns, following.effective_from_ns
+                       FROM fit_ap_controller_transitions t
+                       JOIN devices ap ON ap.device_id=t.fit_ap_id AND ap.kind='fit_ap'
+                       JOIN devices ac ON ac.device_id=t.ac_id AND ac.kind='ac'
+                       LEFT JOIN fit_ap_controller_transitions following
+                         ON following.fit_ap_id=t.fit_ap_id AND following.assignment_period=t.assignment_period+1
+                       WHERE t.fit_ap_id=? AND t.assignment_period=? AND t.ac_id=?""",
+                    (ap_id, period, ac_id),
+                ).fetchone()
+                if bounds is None:
+                    # A pre-existing assignment may only have a witnessed end.
+                    bounds = static.execute(
+                        """SELECT 0, effective_from_ns FROM fit_ap_controller_transitions
+                           WHERE fit_ap_id=? AND assignment_period-1=? AND previous_ac_id=?""",
+                        (ap_id, period, ac_id),
+                    ).fetchone()
+            if bounds is None:
+                raise LookupError("FIT-AP assignment history target is unavailable")
+            from_ns = max(from_ns, bounds[0])
+            if bounds[1] is not None:
+                before_ns = min(before_ns, bounds[1])
+            if from_ns >= before_ns:
+                return None, [], False
         with closing(site._open("history")) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
             _verify_collection_schema(db, "history")
-            scope = (site.site_id, ac_id, address_id, from_ns, before_ns)
+            address_clause = " AND f.address_id=?" if assignment is None else ""
+            scope = (site.site_id, ac_id, from_ns, before_ns)
+            if assignment is None:
+                scope += (address_id,)
             cursor_clause = "" if after is None else "AND (f.observed_at_ns>? OR (f.observed_at_ns=? AND f.task_id>?)) "
             cursor_values = () if after is None else (after[0], after[0], after[1])
             raw_rows = db.execute(
@@ -404,8 +444,8 @@ def read_fit_ap_resource_snapshot_event_page(
                           c.receipt_file_id,c.raw_locator,c.fact_count,c.outcome,c.operation,c.device_id,
                           c.address_id,c.source_id,c.generation_id,c.observed_at_ns
                    FROM fit_ap_resource_facts AS f JOIN collection_history_index AS c ON c.task_id=f.task_id
-                   WHERE f.site_id=? AND f.ac_id=? AND f.address_id=?
-                     AND f.observed_at_ns>=? AND f.observed_at_ns<? """ + cursor_clause +
+                   WHERE f.site_id=? AND f.ac_id=?
+                     AND f.observed_at_ns>=? AND f.observed_at_ns<?""" + address_clause + " " + cursor_clause +
                 """ AND c.operation='AC_FIT_AP_RESOURCES' AND c.outcome='OBSERVED'
                     AND c.device_id=f.ac_id AND c.address_id=f.address_id AND c.source_id=f.source_id
                     AND c.generation_id=f.generation_id AND c.observed_at_ns=f.observed_at_ns
@@ -437,6 +477,9 @@ def read_fit_ap_resource_snapshot_event_page(
                 if prior is not None:
                     predecessor = _event_snapshot(prior)
             snapshots = [_event_snapshot(row) for row in selected]
+            if assignment is not None:
+                for endpoint in {snapshot["address_id"] for snapshot in snapshots}:
+                    _require_target(static, ac_id, endpoint, historical=True)
     if not site.active():
         raise PermissionError("AC resource History lease ended during query")
     return predecessor, snapshots, has_more

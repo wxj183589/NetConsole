@@ -11,6 +11,14 @@ export interface AcFitApConnectionHistoryTarget {
   apMac: string
 }
 
+export interface FitApAssignmentConnectionHistoryTarget {
+  siteId: string
+  launchId: string
+  acId: string
+  fitApId: string
+  assignmentPeriod: string
+}
+
 export interface AcFitApConnectionObservation {
   task_id: string
   session_id: string
@@ -21,6 +29,19 @@ export interface AcFitApConnectionObservation {
   fit_ap_id?: IntegerWireId
   fit_ap_assignment_period?: IntegerWireId
   record: { ap_name: string; apid: string; state: string; ip: string | null; device_time: string } | null
+}
+
+export interface FitApAssignmentConnectionObservation extends AcFitApConnectionObservation {
+  fit_ap_id: IntegerWireId
+  fit_ap_assignment_period: string
+  ap_mac: string
+  ac_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+  raw_sha256: string
 }
 
 export interface AcFitApConnectionHistoryCursor { observed_at_ns: string; task_id: IntegerWireId }
@@ -39,6 +60,22 @@ export interface AcFitApConnectionHistoryPage {
   next_cursor: AcFitApConnectionHistoryCursor | null
 }
 
+export interface FitApAssignmentConnectionHistoryPage {
+  model: 'netconsole-v2-fit-ap-assignment-connection-history'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  ac_id: IntegerWireId
+  fit_ap_id: IntegerWireId
+  fit_ap_assignment_period: string
+  from_ns: string
+  before_ns: string
+  observations: FitApAssignmentConnectionObservation[]
+  time_basis: 'VERIFIED_AC_OBSERVATION_NS_BEFORE_EXCLUSIVE'
+  scanned_snapshots: number
+  next_cursor: AcFitApConnectionHistoryCursor | null
+}
+
 const HISTORY_PAGE_LIMIT = 16
 const MAX_HISTORY_NS = 9223372036854775807n
 const HISTORY_REASON = /^[A-Z][A-Z0-9_]{2,127}$/
@@ -49,7 +86,9 @@ export function hasAcFitApConnectionRaw(
 ): row is typeof row & { raw_receipt_sha256: string; fact_count: number } {
   const captureAllowsRaw = row.record ? row.reason === null
     : row.record === null && (row.reason === 'CONNECTION_RECORD_NOT_CAPTURED'
-      || row.reason === 'CONNECTION_RECORD_UNAVAILABLE' || row.reason === 'CONNECTION_RECORD_ABSENT')
+      || row.reason === 'CONNECTION_RECORD_UNAVAILABLE' || row.reason === 'CONNECTION_RECORD_ABSENT'
+      || (row.reason === 'CONNECTION_RECORD_IDENTITY_UNPROVEN' && integerQuickPingIdText(row.fit_ap_id) !== null
+        && validHistoryNs(row.fit_ap_assignment_period)))
   return captureAllowsRaw && typeof row.raw_receipt_sha256 === 'string' && SHA256.test(row.raw_receipt_sha256)
     && typeof row.fact_count === 'number' && Number.isSafeInteger(row.fact_count) && row.fact_count > 0
 }
@@ -73,7 +112,7 @@ function compareHistoryCursor(left: AcFitApConnectionHistoryCursor, right: AcFit
   return leftTask === rightTask ? 0 : leftTask < rightTask ? -1 : 1
 }
 
-function validConnectionObservation(value: unknown, from: bigint, before: bigint): value is AcFitApConnectionObservation {
+function validConnectionObservation(value: unknown, from: bigint, before: bigint, assignment = false): value is AcFitApConnectionObservation {
   if (!value || typeof value !== 'object') return false
   const row = value as Partial<AcFitApConnectionObservation>
   if (typeof row.task_id !== 'string' || !validIntegerId(row.task_id)
@@ -82,6 +121,7 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     || !(row.reason === null || typeof row.reason === 'string' && HISTORY_REASON.test(row.reason))) return false
   const record = row.record
   if (record === null) {
+    if (assignment) return row.reason !== null && hasAcFitApConnectionRaw(row)
     return row.fit_ap_id === undefined && row.fit_ap_assignment_period === undefined && row.reason !== null && (
       row.raw_receipt_sha256 === null && row.fact_count === null || hasAcFitApConnectionRaw(row)
     )
@@ -93,7 +133,7 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     && (record.ip === null || typeof record.ip === 'string')
     && typeof record.device_time === 'string' && hasAcFitApConnectionRaw(row)
     && (row.fit_ap_id === undefined || integerQuickPingIdText(row.fit_ap_id) !== null)
-    && (row.fit_ap_assignment_period === undefined || (integerQuickPingIdText(row.fit_ap_id) !== null
+    && (assignment || row.fit_ap_assignment_period === undefined || (integerQuickPingIdText(row.fit_ap_id) !== null
       && integerQuickPingIdText(row.fit_ap_assignment_period) !== null))
 }
 
@@ -150,6 +190,66 @@ export async function getAcFitApConnectionHistoryPage(
   }
   if (page.next_cursor !== null && (!previous || compareHistoryCursor(page.next_cursor, previous) !== 0)) {
     throw new Error('AC connection history cursor is invalid')
+  }
+  return page
+}
+
+export async function getFitApAssignmentConnectionHistoryPage(
+  target: FitApAssignmentConnectionHistoryTarget,
+  range: { fromNs: string; beforeNs: string; after?: AcFitApConnectionHistoryCursor | null; signal: AbortSignal },
+): Promise<FitApAssignmentConnectionHistoryPage> {
+  if (![target.siteId, target.acId, target.fitApId].every(validIntegerId)
+    || !/^[a-f0-9]{32}$/.test(target.launchId) || !validHistoryNs(target.assignmentPeriod)
+    || !validHistoryNs(range.fromNs) || !validHistoryNs(range.beforeNs)) {
+    throw new Error('FIT-AP assignment connection history scope is invalid')
+  }
+  const from = BigInt(range.fromNs)
+  const before = BigInt(range.beforeNs)
+  const cursorInWindow = (cursor: unknown): cursor is AcFitApConnectionHistoryCursor => validHistoryCursor(cursor)
+    && BigInt(cursor.observed_at_ns) >= from && BigInt(cursor.observed_at_ns) < before
+  if (from >= before || before - from > 31n * 86400n * 1_000_000_000n
+    || (range.after && !cursorInWindow(range.after))) {
+    throw new Error('FIT-AP assignment connection history window or cursor is invalid')
+  }
+  const params = new URLSearchParams({
+    site_id: target.siteId, requested_launch_id: target.launchId, ac_id: target.acId,
+    fit_ap_id: target.fitApId, assignment_period: target.assignmentPeriod,
+    from_ns: range.fromNs, before_ns: range.beforeNs, limit: String(HISTORY_PAGE_LIMIT),
+  })
+  if (range.after) {
+    params.set('after_ns', range.after.observed_at_ns)
+    params.set('after_task_id', String(range.after.task_id))
+  }
+  const page = await apiRequest<FitApAssignmentConnectionHistoryPage>(
+    '/api/v2/integer/catalog/ac-fit-ap-resources/assignment-connection-history?' + params,
+    { signal: range.signal, coalesce: false },
+  )
+  if (page.model !== 'netconsole-v2-fit-ap-assignment-connection-history' || page.schema_version !== 1
+    || integerQuickPingIdText(page.site_id) !== target.siteId || page.launch_id !== target.launchId
+    || integerQuickPingIdText(page.ac_id) !== target.acId || integerQuickPingIdText(page.fit_ap_id) !== target.fitApId
+    || page.fit_ap_assignment_period !== target.assignmentPeriod || page.from_ns !== range.fromNs
+    || page.before_ns !== range.beforeNs || page.time_basis !== 'VERIFIED_AC_OBSERVATION_NS_BEFORE_EXCLUSIVE'
+    || !Number.isSafeInteger(page.scanned_snapshots) || page.scanned_snapshots < 0 || page.scanned_snapshots > HISTORY_PAGE_LIMIT
+    || !Array.isArray(page.observations) || page.observations.length > page.scanned_snapshots
+    || (page.next_cursor !== null && (!cursorInWindow(page.next_cursor) || page.scanned_snapshots !== HISTORY_PAGE_LIMIT))) {
+    throw new Error('FIT-AP assignment connection history scope is invalid')
+  }
+  let previous = range.after ?? null
+  for (const row of page.observations) {
+    if (!validConnectionObservation(row, from, before, true) || (previous && compareHistoryCursor(row, previous) <= 0)
+      || integerQuickPingIdText(row.fit_ap_id) !== target.fitApId || row.fit_ap_assignment_period !== target.assignmentPeriod
+      || integerQuickPingIdText(row.ac_id) !== target.acId || integerQuickPingIdText(row.address_id) === null
+      || integerQuickPingIdText(row.source_id) === null || integerQuickPingIdText(row.generation_id) === null
+      || typeof row.address !== 'string' || !row.address || row.address.length > 253 || row.address.includes('%')
+      || !['PRIMARY', 'BACKUP'].includes(row.role) || typeof row.ap_mac !== 'string' || connectionHistoryMac(row.ap_mac) !== row.ap_mac
+      || typeof row.raw_sha256 !== 'string' || !SHA256.test(row.raw_sha256)) {
+      throw new Error('FIT-AP assignment connection history contains invalid evidence')
+    }
+    previous = row
+  }
+  if (page.next_cursor !== null && ((previous && compareHistoryCursor(page.next_cursor, previous) < 0)
+    || (range.after && compareHistoryCursor(page.next_cursor, range.after) <= 0))) {
+    throw new Error('FIT-AP assignment connection history cursor is invalid')
   }
   return page
 }

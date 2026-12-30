@@ -1,20 +1,27 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  getAcFitApConnectionHistoryPage, hasAcFitApConnectionRaw, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
-  type AcFitApConnectionObservation,
+  getAcFitApConnectionHistoryPage, getFitApAssignmentConnectionHistoryPage, hasAcFitApConnectionRaw,
+  type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget, type AcFitApConnectionObservation,
+  type FitApAssignmentConnectionHistoryPage, type FitApAssignmentConnectionHistoryTarget, type FitApAssignmentConnectionObservation,
 } from '../../api/v2AcFitApConnectionHistory'
 import { readPersistedCollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import AcFitApClosedHistoryEnd from './AcFitApClosedHistoryEnd.vue'
 
-const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName?: string; acName: string; closedAtNs?: string }>()
+const props = defineProps<{
+  target: AcFitApConnectionHistoryTarget | FitApAssignmentConnectionHistoryTarget
+  apName?: string
+  acName: string
+  closedAtNs?: string
+}>()
 const emit = defineEmits<{ close: [] }>()
 
 const visible = ref(true)
-const page = ref<AcFitApConnectionHistoryPage>()
+const page = ref<AcFitApConnectionHistoryPage | FitApAssignmentConnectionHistoryPage>()
 const observations = computed(() => page.value?.observations ?? [])
+const currentEndNs = String(BigInt(Date.now()) * 1_000_000n)
 const loading = ref(false)
 const error = ref('')
 const days = ref(1)
@@ -38,6 +45,10 @@ const reasons: Record<string, string> = {
 
 function observationTime(value: string) {
   return new Date(Number(BigInt(value) / 1_000_000n)).toLocaleString()
+}
+
+function hasCapturedEndpoint(row: AcFitApConnectionObservation): row is FitApAssignmentConnectionObservation {
+  return 'address' in row
 }
 
 function canSaveRaw(row: AcFitApConnectionObservation): row is AcFitApConnectionObservation & { raw_receipt_sha256: string } {
@@ -94,7 +105,7 @@ async function load(next = false) {
   const active = request = new AbortController()
   if (!next) {
     resetSave()
-    beforeNs = closedHistoryEnd.value ?? props.closedAtNs ?? String(BigInt(Date.now()) * 1_000_000n)
+    beforeNs = closedHistoryEnd.value ?? props.closedAtNs ?? currentEndNs
     page.value = undefined
     pageNumber.value = 0
   }
@@ -103,9 +114,12 @@ async function load(next = false) {
   loading.value = true
   error.value = ''
   try {
-    const result = await getAcFitApConnectionHistoryPage(props.target, {
+    const range = {
       fromNs, beforeNs, after: next ? page.value?.next_cursor : undefined, signal: active.signal,
-    })
+    }
+    const target = props.target
+    const result = await ('fitApId' in target
+      ? getFitApAssignmentConnectionHistoryPage(target, range) : getAcFitApConnectionHistoryPage(target, range))
     if (!active.signal.aborted) {
       if (next) resetSave()
       error.value = ''
@@ -135,9 +149,15 @@ onBeforeUnmount(() => {
 
 <template>
   <el-dialog v-model="visible" title="FIT-AP 连接记录历史" width="min(960px, 92vw)">
-    <p><template v-if="apName">{{ apName }} · </template>{{ target.apMac }}</p>
-    <p>{{ acName }} · {{ target.role === 'PRIMARY' ? '主管理' : '备用' }} {{ target.address }}</p>
-    <AcFitApClosedHistoryEnd v-if="closedAtNs" v-model="closedHistoryEnd" :closed-at-ns="closedAtNs" />
+    <template v-if="'fitApId' in target">
+      <p>FIT-AP #{{ target.fitApId }} · {{ acName }} #{{ target.acId }} · 归属期 {{ target.assignmentPeriod }}</p>
+    </template>
+    <template v-else>
+      <p><template v-if="apName">{{ apName }} · </template>{{ target.apMac }}</p>
+      <p>{{ acName }} · {{ target.role === 'PRIMARY' ? '主管理' : '备用' }} {{ target.address }}</p>
+    </template>
+    <AcFitApClosedHistoryEnd v-if="closedAtNs || 'fitApId' in target" v-model="closedHistoryEnd"
+      :closed-at-ns="closedAtNs ?? currentEndNs" />
     <label>
       采集时间
       <select v-model.number="days">
@@ -151,10 +171,11 @@ onBeforeUnmount(() => {
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <div v-if="page" class="connection-history-table" data-testid="ac-fit-ap-connection-history">
       <table v-if="observations.length">
-        <thead><tr><th>采集时间</th><th>当次 AP / APID</th><th>连接记录状态</th><th>记录 IP</th><th>设备记录时间</th><th>任务 / 会话</th><th>证据</th></tr></thead>
+        <thead><tr><th>采集时间</th><th v-if="'fitApId' in target">当次 AC 地址</th><th>当次 AP / APID</th><th>连接记录状态</th><th>记录 IP</th><th>设备记录时间</th><th>任务 / 会话</th><th>证据</th></tr></thead>
         <tbody>
           <tr v-for="row in observations" :key="`${row.observed_at_ns}:${row.task_id}`">
             <td>{{ observationTime(row.observed_at_ns) }}</td>
+            <td v-if="hasCapturedEndpoint(row)">{{ row.role === 'PRIMARY' ? '主管理' : '备用' }} {{ row.address }} #{{ row.address_id }}</td>
             <template v-if="row.record">
               <td>
                 {{ row.record.ap_name }} / {{ row.record.apid }}<template v-if="row.fit_ap_id !== undefined"> · FIT-AP ID {{ row.fit_ap_id }}</template>
@@ -171,6 +192,7 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
+      <p v-else-if="'fitApId' in target">本页暂无符合该归属期的已核实记录。</p>
       <p v-else>该采集时间范围无完整 AC 资源历史。</p>
       <div class="history-pagination">
         <span>第 {{ pageNumber }} 页（每页最多 16 条）</span>
