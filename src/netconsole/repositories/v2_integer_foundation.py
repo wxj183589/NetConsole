@@ -20,11 +20,12 @@ from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
-    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
+    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, PLAN_GENERATION_SNAPSHOT_SCHEMA,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
+from netconsole.core.v2_unattended_plan_contract import PLAN_GENERATION_TABLE
 from netconsole.repositories.v2_persistent_device_organization_periods import (
     DEVICE_ORGANIZATION_PERIOD_PROJECTIONS, create_device_organization_period_schema,
     device_organization_period_schema_present, record_device_organization_periods,
@@ -46,6 +47,7 @@ from netconsole.repositories.v2_persistent_management_address import (
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
     DEDICATED_PLAN_TABLE, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_DEDICATED_PROJECTION,
+    _STATIC_UNATTENDED_GENERATION_PROJECTION, _plan_generation_schema_present,
     _STATIC_UNATTENDED_SWITCH_PROJECTION, _ac_plan_schema_present, _dedicated_plan_schema_present, _switch_plan_schema_present,
 )
 
@@ -2135,9 +2137,14 @@ class IntegerSite:
             has_dedicated_plan = _dedicated_plan_schema_present(db)
             if has_dedicated_plan:
                 projections += _STATIC_UNATTENDED_DEDICATED_PROJECTION
-            if has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan or has_mac_periods:
+            has_plan_generation = _plan_generation_schema_present(db)
+            if has_plan_generation:
+                projections += _STATIC_UNATTENDED_GENERATION_PROJECTION
+            if (has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan
+                    or has_mac_periods or has_plan_generation):
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if has_mac_periods
+                schema = (PLAN_GENERATION_SNAPSHOT_SCHEMA if has_plan_generation
+                          else FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if has_mac_periods
                           else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
                           else FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
                           else DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
@@ -3140,7 +3147,8 @@ def _build_integer_site(
                     _create_unattended_plan_schema(connection, include_mesh="unattended_plan_mesh_targets" in snapshot.records,
                                                    include_ac="unattended_plan_ac_targets" in snapshot.records,
                                                    include_switch="unattended_plan_switch_targets" in snapshot.records,
-                                                   include_dedicated=DEDICATED_PLAN_TABLE in snapshot.records)
+                                                   include_dedicated=DEDICATED_PLAN_TABLE in snapshot.records,
+                                                   include_generation=PLAN_GENERATION_TABLE in snapshot.records)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
@@ -3149,6 +3157,7 @@ def _build_integer_site(
                     + _STATIC_UNATTENDED_AC_PROJECTION
                     + _STATIC_UNATTENDED_SWITCH_PROJECTION
                     + _STATIC_UNATTENDED_DEDICATED_PROJECTION
+                    + _STATIC_UNATTENDED_GENERATION_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS

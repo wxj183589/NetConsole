@@ -380,7 +380,7 @@ class PersistentCatalogWriteSession:
     def mutate(
         self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False,
         unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, unattended_dedicated_plan=False,
-        device_engineering=False,
+        unattended_plan_generation=False, device_engineering=False,
         device_replacement=False, recover_replacement=False, fit_ap_segment_periods=False, management_address_periods=False,
         fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False,
         fit_ap_controller_history=False, fit_ap_mac_periods=False,
@@ -388,12 +388,14 @@ class PersistentCatalogWriteSession:
         """Run one DB transaction and publish its generation under one native gate."""
         if (not callable(operation) or any(type(flag) is not bool for flag in (
                 device_metadata, managed_transfer, organization_retirement, unattended_plan, unattended_ac_plan,
-                unattended_switch_plan, unattended_dedicated_plan, device_engineering, device_replacement, recover_replacement,
+                unattended_switch_plan, unattended_dedicated_plan, unattended_plan_generation,
+                device_engineering, device_replacement, recover_replacement,
                 fit_ap_segment_periods,
                 management_address_periods, fit_ap_point_metadata, vehicle_operating_scope, device_organization_periods,
                 fit_ap_controller_history, fit_ap_mac_periods,
         ))
-                or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan) and not unattended_plan
+                or (unattended_ac_plan or unattended_switch_plan or unattended_dedicated_plan
+                    or unattended_plan_generation) and not unattended_plan
                 or recover_replacement and not device_replacement or fit_ap_mac_periods and device_replacement):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
@@ -424,6 +426,8 @@ class PersistentCatalogWriteSession:
                 metadata_before = self._metadata_extension_present()
                 retire_before = self._organization_retirement_present()
                 plan_before = self._unattended_plan_state()
+                if unattended_plan_generation and plan_before[1] is None:
+                    raise ValueError("saved unattended plan changed; refresh before deleting")
                 engineering_before = self._engineering_extension_present()
                 with closing(self.site._open("static")) as db:
                     replacement_before = replacement_schema_present(db)
@@ -440,6 +444,7 @@ class PersistentCatalogWriteSession:
                         (unattended_ac_plan and plan_before[0], plan_before[2], "unattended-ac-plan"),
                         (unattended_switch_plan and plan_before[0], plan_before[3], "unattended-switch-plan"),
                         (unattended_dedicated_plan and plan_before[0], plan_before[4], "unattended-dedicated-plan"),
+                        (unattended_plan_generation, plan_before[5], "unattended-plan-generation"),
                         (device_engineering, engineering_before, "device-engineering"),
                         (organization_retirement, retire_before, "organization-retirement"),
                         (device_metadata, metadata_before, "device-metadata"),
@@ -558,6 +563,13 @@ class PersistentCatalogWriteSession:
                         raise PermissionError("unapproved saved unattended switch schema change")
                     if plan_before[4] != plan_after[4] and (not plan_after[4] or not unattended_dedicated_plan):
                         raise PermissionError("unapproved saved unattended dedicated schema change")
+                    if unattended_plan_generation:
+                        if (plan_after[1] is not None or not plan_after[5] or plan_after[6] != plan_before[6] + 1
+                                or plan_after[2:5] != plan_before[2:5]
+                                or type(result) is not int or result != plan_after[6]):
+                            raise PermissionError("unapproved saved unattended plan deletion")
+                    elif plan_before[5:] != plan_after[5:] or plan_before[1] is not None and plan_after[1] is None:
+                        raise PermissionError("unapproved saved unattended plan generation change or deletion")
                     if not engineering_before and self._engineering_extension_present() and not device_engineering:
                         raise PermissionError("unapproved Static device engineering extension publication")
                     with closing(self.site._open("static")) as db:
@@ -632,14 +644,17 @@ class PersistentCatalogWriteSession:
 
     def _unattended_plan_state(self):
         from netconsole.repositories.v2_persistent_unattended_plan import (
-            _ac_plan_schema_present, _dedicated_plan_schema_present, _read_plan, _switch_plan_schema_present,
+            _ac_plan_schema_present, _dedicated_plan_schema_present, _plan_generation_schema_present,
+            _read_plan, _read_plan_generation, _switch_plan_schema_present,
             _unattended_schema_present,
         )
         with closing(self.site._open("static")) as db:
             db.execute("BEGIN")
             present=_unattended_schema_present(db)
             return (present, _read_plan(db,self.site.site_id,present=present),
-                    _ac_plan_schema_present(db), _switch_plan_schema_present(db), _dedicated_plan_schema_present(db))
+                    _ac_plan_schema_present(db), _switch_plan_schema_present(db), _dedicated_plan_schema_present(db),
+                    _plan_generation_schema_present(db), _read_plan_generation(db, self.site.site_id))
+
     def _engineering_extension_present(self):
         from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL,_verify_exact_table
         with closing(self.site._open("static")) as db:

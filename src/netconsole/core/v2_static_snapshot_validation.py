@@ -16,7 +16,7 @@ from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD, AC_MESH_TARGET_LIMIT, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE,
-    DEDICATED_TARGET_LIMIT, OPERATIONS,
+    DEDICATED_TARGET_LIMIT, OPERATIONS, PLAN_GENERATION_TABLE,
     OPTICAL_PLAN_FIELD, OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, SWITCH_PLAN_FIELD, dedicated_plan_targets,
     validate_unattended_ac_target, validate_unattended_plan, validate_unattended_switch_targets,
 )
@@ -50,6 +50,8 @@ DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA = 22
 FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA = 23
 DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA = 24
 FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA = 25
+PLAN_GENERATION_SNAPSHOT_SCHEMA = 27
+_PLAN_GENERATION_FIELDS = ("site_id", "generation")
 FIT_AP_CONTROLLER_TRANSITION_FIELDS = (
     "transition_id", "fit_ap_id", "assignment_period", "previous_ac_id", "ac_id", "effective_from_ns",
 )
@@ -116,6 +118,7 @@ _TABLE_ID_FIELD = {
     "fit_ap_assignment_periods": "fit_ap_id",
     "device_replacements": "old_device_id",
     "organization_retirements": "org_id",
+    PLAN_GENERATION_TABLE: "site_id",
     "unattended_plan_options": "site_id",
     "unattended_plan_mesh_targets": "position",
     "unattended_plan_ac_targets": "position",
@@ -242,6 +245,8 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
         }
     if table == "device_replacements":
         return {key: _id(row[key], f"{table}.{key}") for key in _DEVICE_REPLACEMENT_TABLE_FIELDS[table]}
+    if table == PLAN_GENERATION_TABLE:
+        return {field: _id(row[field], f"{table}.{field}") for field in _PLAN_GENERATION_FIELDS}
     if table == "unattended_plan_options":
         enabled,period=row["syslog_enabled"],row["period_seconds"]
         if type(enabled) is not bool or period is not None and (type(period) is not int or not 1<=period<=3600):
@@ -458,7 +463,7 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 def _parse_records(
     records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
     device_organization_periods: bool = False, fit_ap_controller_history: bool = False,
-    dedicated_plan: bool = False, fit_ap_mac_periods: bool = False,
+    dedicated_plan: bool = False, fit_ap_mac_periods: bool = False, plan_generation: bool = False,
 ) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
@@ -578,6 +583,10 @@ def _parse_records(
         if "unattended_plan_options" not in tables:
             raise ValueError("dedicated unattended targets require the saved plan extension")
         tables[DEDICATED_PLAN_TABLE] = DEDICATED_PLAN_FIELDS
+    if plan_generation:
+        if "unattended_plan_options" not in tables:
+            raise ValueError("unattended plan generation requires the saved plan extension")
+        tables[PLAN_GENERATION_TABLE] = _PLAN_GENERATION_FIELDS
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -906,13 +915,19 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         if len(settings) != 1 or settings[0]["site_id"] != site_id:
             raise ValueError("Syslog settings must contain exactly their own site identity")
 
+    if PLAN_GENERATION_TABLE in records:
+        generations = records[PLAN_GENERATION_TABLE]
+        if len(generations) != 1 or generations[0]["site_id"] != site_id or generations[0]["generation"] <= 1:
+            raise ValueError("saved unattended plan generation is inconsistent")
+
     if "unattended_plan_options" in records:
         options,targets=records["unattended_plan_options"],records["unattended_plan_targets"]
+        mesh_targets = records.get("unattended_plan_mesh_targets", ())
         ac_targets = records.get("unattended_plan_ac_targets", ())
         switch_targets = records.get("unattended_plan_switch_targets", ())
         dedicated_targets = dedicated_plan_targets(records.get(DEDICATED_PLAN_TABLE, ()))
         if not options:
-            if targets or ac_targets or switch_targets or dedicated_targets:
+            if targets or mesh_targets or ac_targets or switch_targets or dedicated_targets:
                 raise ValueError("unattended plan targets require saved options")
         elif len(options)!=1 or options[0]["site_id"]!=site_id:
             raise ValueError("unattended plan site scope differs")
@@ -928,7 +943,7 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
                     raise ValueError("unattended plan device/address binding differs")
                 group.append({"device_id":device,"address_id":target["address_id"]})
             mesh_devices=set()
-            for target in records.get("unattended_plan_mesh_targets",()):
+            for target in mesh_targets:
                 if target["position"]!=len(plan["mr_mesh_link"]):raise ValueError("unattended MR Mesh target positions are not continuous")
                 device,address=target["device_id"],addresses_by_id.get(target["address_id"])
                 if device not in devices or devices[device]["kind"]!="mr" or address is None or address["device_id"]!=device or device in mesh_devices:
@@ -1029,7 +1044,11 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     controller_history_schema = schema_value == FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA
     dedicated_plan_schema = schema_value == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
     mac_period_schema = schema_value == FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA
-    has_extended_schema = scope_schema or period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema
+    generation_schema = schema_value == PLAN_GENERATION_SNAPSHOT_SCHEMA
+    has_dedicated_or_later_schema = dedicated_plan_schema or mac_period_schema or generation_schema
+    has_controller_or_later_schema = controller_history_schema or has_dedicated_or_later_schema
+    has_period_or_later_schema = period_schema or has_controller_or_later_schema
+    has_extended_schema = scope_schema or has_period_or_later_schema
     fields = {"kind", "schema", "site_id", "records"}
     if has_extended_schema:
         fields.add("base_schema")
@@ -1055,14 +1074,16 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(
         root["records"], base_schema,
-        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema)
+        vehicle_operating_scope=scope_schema or (has_period_or_later_schema
                                                 and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys())),
-        device_organization_periods=period_schema or ((controller_history_schema or dedicated_plan_schema or mac_period_schema)
+        device_organization_periods=period_schema or (has_controller_or_later_schema
                                                       and "device_organization_periods" in root["records"]),
-        fit_ap_controller_history=controller_history_schema or ((dedicated_plan_schema or mac_period_schema)
+        fit_ap_controller_history=controller_history_schema or (has_dedicated_or_later_schema
                                                                 and "fit_ap_controller_transitions" in root["records"]),
-        dedicated_plan=dedicated_plan_schema or (mac_period_schema and DEDICATED_PLAN_TABLE in root["records"]),
-        fit_ap_mac_periods=mac_period_schema,
+        dedicated_plan=dedicated_plan_schema or ((mac_period_schema or generation_schema)
+                                                 and DEDICATED_PLAN_TABLE in root["records"]),
+        fit_ap_mac_periods=mac_period_schema or (generation_schema and "fit_ap_mac_periods" in root["records"]),
+        plan_generation=generation_schema,
     )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)

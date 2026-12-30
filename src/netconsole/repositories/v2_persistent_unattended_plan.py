@@ -2,10 +2,11 @@
 from contextlib import closing
 import re
 
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, DEDICATED_TARGET_LIMIT, OPERATIONS,
-    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
+    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, PLAN_GENERATION_TABLE, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
     validate_unattended_plan,
 )
 
@@ -61,6 +62,10 @@ _DEDICATED_TARGETS_DDL = """CREATE TABLE unattended_plan_dedicated_targets (
     CHECK((operation='FIT_AP_OPTICAL' AND ac_id IS NOT NULL AND ac_address_id IS NOT NULL AND ac_address IS NOT NULL)
        OR (operation='AC_MESH_LINK' AND ac_id IS NULL AND ac_address_id IS NULL AND ac_address IS NULL))
 ) STRICT, WITHOUT ROWID"""
+_GENERATION_DDL = """CREATE TABLE unattended_plan_generation (
+    site_id INTEGER PRIMARY KEY CHECK(site_id > 0),
+    generation INTEGER NOT NULL CHECK(generation > 1)
+) STRICT, WITHOUT ROWID"""
 _STATIC_UNATTENDED_PLAN_PROJECTIONS=(
     ("unattended_plan_options",("site_id","syslog_enabled","period_seconds"),(0,)),
     ("unattended_plan_targets",("operation","position","device_id","address_id"),(2,3)),
@@ -73,6 +78,7 @@ _STATIC_UNATTENDED_SWITCH_PROJECTION = ((
 _STATIC_UNATTENDED_DEDICATED_PROJECTION = ((
     DEDICATED_PLAN_TABLE, DEDICATED_PLAN_FIELDS, (2, 3, 4, 5),
 ),)
+_STATIC_UNATTENDED_GENERATION_PROJECTION = ((PLAN_GENERATION_TABLE, ("site_id", "generation"), (0, 1)),)
 
 
 def _ac_plan_schema_present(db):
@@ -87,12 +93,17 @@ def _dedicated_plan_schema_present(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (DEDICATED_PLAN_TABLE,)).fetchone() is not None
 
 
+def _plan_generation_schema_present(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (PLAN_GENERATION_TABLE,)).fetchone() is not None
+
+
 def _unattended_schema_present(db):
     from netconsole.repositories.v2_integer_foundation import _verify_exact_table
     names=dict(db.execute(
         "SELECT name,type FROM sqlite_schema WHERE name IN ('unattended_plan_options','unattended_plan_targets')"))
     if not names:
-        if _ac_plan_schema_present(db) or _switch_plan_schema_present(db) or _dedicated_plan_schema_present(db):
+        if any(check(db) for check in (_ac_plan_schema_present, _switch_plan_schema_present,
+                                       _dedicated_plan_schema_present, _plan_generation_schema_present)):
             raise ValueError("unattended endpoint targets require the base plan extension")
         return False
     if names!={"unattended_plan_options":"table","unattended_plan_targets":"table"}:
@@ -109,14 +120,18 @@ def _unattended_schema_present(db):
         _verify_exact_table(db, "unattended_plan_switch_targets", _SWITCH_TARGETS_DDL, "Static unattended switch plan targets")
     if _dedicated_plan_schema_present(db):
         _verify_exact_table(db, DEDICATED_PLAN_TABLE, _DEDICATED_TARGETS_DDL, "Static unattended dedicated plan targets")
+    if _plan_generation_schema_present(db):
+        _verify_exact_table(db, PLAN_GENERATION_TABLE, _GENERATION_DDL, "Static unattended plan generation")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("
                   "'unattended_plan_options','unattended_plan_targets','unattended_plan_mesh_targets',"
-                  "'unattended_plan_ac_targets','unattended_plan_switch_targets',?)", (DEDICATED_PLAN_TABLE,)).fetchone():
+                  "'unattended_plan_ac_targets','unattended_plan_switch_targets',?,?)",
+                  (DEDICATED_PLAN_TABLE, PLAN_GENERATION_TABLE)).fetchone():
         raise ValueError("unexpected unattended plan Static trigger")
     return True
 
 
-def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,include_switch=False,include_dedicated=False):
+def _create_unattended_plan_schema(db, *, include_mesh=True, include_ac=False, include_switch=False,
+                                   include_dedicated=False, include_generation=False):
     if _unattended_schema_present(db):
         raise ValueError("unattended plan extension already exists")
     db.execute(_OPTIONS_DDL)
@@ -125,12 +140,34 @@ def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,inclu
     if include_ac:db.execute(_AC_TARGETS_DDL)
     if include_switch:db.execute(_SWITCH_TARGETS_DDL)
     if include_dedicated:db.execute(_DEDICATED_TARGETS_DDL)
+    if include_generation:
+        db.execute(_GENERATION_DDL)
     _unattended_schema_present(db)
 
 
 def unattended_plan_schema_present(site):
     with closing(site._open("static")) as db:
         return _unattended_schema_present(db)
+
+
+def _read_plan_generation(db, site_id):
+    if not _plan_generation_schema_present(db):
+        return 1
+    rows = db.execute(f"SELECT site_id,generation FROM {PLAN_GENERATION_TABLE} LIMIT 2").fetchall()
+    if len(rows) != 1 or rows[0][0] != site_id or require_id(rows[0][1]) <= 1:
+        raise ValueError("saved unattended plan generation is inconsistent")
+    return rows[0][1]
+
+
+def read_unattended_plan_generation(site) -> int:
+    """Use the initial generation for existing sites until their first deletion."""
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        _unattended_schema_present(db)
+        generation = _read_plan_generation(db, site.site_id)
+    if callable(getattr(site, "active", None)) and not site.active():
+        raise PermissionError("saved unattended plan lease ended")
+    return generation
 
 
 def _validate_target_pairs(db,plan,*,active):
@@ -181,6 +218,7 @@ def _validate_target_pairs(db,plan,*,active):
 def _read_plan(db,site_id,*,present):
     if not present:
         return None
+    _read_plan_generation(db, site_id)
     options=db.execute("SELECT site_id,syslog_enabled,period_seconds FROM unattended_plan_options LIMIT 2").fetchall()
     rows=db.execute("SELECT operation,position,device_id,address_id FROM unattended_plan_targets ORDER BY operation,position LIMIT 129").fetchall()
     ac_rows = db.execute("SELECT position,device_id,address_id,role,address FROM unattended_plan_ac_targets "
@@ -192,10 +230,14 @@ def _read_plan(db,site_id,*,present):
         f"SELECT operation,position,{','.join(OPTICAL_TARGET_FIELDS)} FROM {DEDICATED_PLAN_TABLE} "
         "ORDER BY operation,position LIMIT ?", (DEDICATED_TARGET_LIMIT + 1,),
     ).fetchall() if _dedicated_plan_schema_present(db) else ()
+    mesh_present = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'",
+    ).fetchone() is not None
+    mesh_rows = db.execute("SELECT position,device_id,address_id FROM unattended_plan_mesh_targets ORDER BY position LIMIT 3").fetchall() if mesh_present else ()
     if len(dedicated_rows) > DEDICATED_TARGET_LIMIT:
         raise ValueError("saved unattended dedicated targets exceed the target limit")
     if not options:
-        if rows or ac_rows or switch_rows or dedicated_rows:
+        if rows or mesh_rows or ac_rows or switch_rows or dedicated_rows:
             raise ValueError("unattended plan targets have no stored options")
         return None
     if len(options)!=1 or options[0][0]!=site_id or options[0][1] not in (0,1) or len(rows)>128:
@@ -208,12 +250,12 @@ def _read_plan(db,site_id,*,present):
         if position!=len(items):
             raise ValueError("unattended target positions are not continuous")
         items.append({"device_id":device,"address_id":address})
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone():
-        mesh_rows=db.execute("SELECT position,device_id,address_id FROM unattended_plan_mesh_targets ORDER BY position LIMIT 3").fetchall()
-        if len(mesh_rows)>2:raise ValueError("unattended MR Mesh target limit exceeded")
-        for position,device,address in mesh_rows:
-            if position!=len(result["mr_mesh_link"]):raise ValueError("unattended MR Mesh target positions are not continuous")
-            result["mr_mesh_link"].append({"device_id":device,"address_id":address})
+    if len(mesh_rows) > 2:
+        raise ValueError("unattended MR Mesh target limit exceeded")
+    for position, device, address in mesh_rows:
+        if position != len(result["mr_mesh_link"]):
+            raise ValueError("unattended MR Mesh target positions are not continuous")
+        result["mr_mesh_link"].append({"device_id": device, "address_id": address})
     if ac_rows:
         selected = []
         for position, device, address_id, role, address in ac_rows:
@@ -319,3 +361,36 @@ def save_unattended_plan(site,plan,expected_digest):
         if isinstance(site, PersistentIntegerSite):
             site._export_complete_static_snapshot(connection=db)
     return plan
+
+
+def delete_unattended_plan(site, expected_digest, expected_generation) -> int:
+    """Delete the selected plan and consume its generation in one Static commit."""
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
+    if type(expected_digest) is not str or not re.fullmatch("[0-9a-f]{64}", expected_digest):
+        raise ValueError("invalid unattended plan revision")
+    expected_generation = require_id(expected_generation)
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        present = _unattended_schema_present(db)
+        prior = _read_plan(db, site.site_id, present=present)
+        current = _read_plan_generation(db, site.site_id)
+        if prior is None or plan_digest(prior) != expected_digest or current != expected_generation:
+            raise ValueError("saved unattended plan changed; refresh before deleting")
+        following = require_id(current + 1)
+        projections = (_STATIC_UNATTENDED_PLAN_PROJECTIONS + _STATIC_UNATTENDED_MESH_PROJECTION
+                       + _STATIC_UNATTENDED_AC_PROJECTION + _STATIC_UNATTENDED_SWITCH_PROJECTION
+                       + _STATIC_UNATTENDED_DEDICATED_PROJECTION)
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        for table, _, _ in reversed(projections):
+            if table in tables:
+                db.execute(f"DELETE FROM {table}")
+        if not _plan_generation_schema_present(db):
+            db.execute(_GENERATION_DDL)
+        db.execute(f"INSERT INTO {PLAN_GENERATION_TABLE} VALUES (?,?) "
+                   "ON CONFLICT(site_id) DO UPDATE SET generation=excluded.generation", (site.site_id, following))
+        if _read_plan(db, site.site_id, present=True) is not None or _read_plan_generation(db, site.site_id) != following:
+            raise ValueError("deleted unattended plan readback differs")
+        if isinstance(site, PersistentIntegerSite):
+            site._export_complete_static_snapshot(connection=db)
+    return following
