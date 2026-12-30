@@ -521,7 +521,8 @@ def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):
     ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"),
 ])
 @pytest.mark.parametrize("settlement_fault", [None, "before_commit", "after_commit"])
-def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch, operation, path_name, settlement_fault):  # noqa: F811
+@pytest.mark.parametrize("change", ["address", "vendor", "missing_vendor"])
+def test_switch_rejects_stale_prepared_target(ordinary, monkeypatch, operation, path_name, settlement_fault, change):  # noqa: F811
     from netconsole.backend import v2_product_runtime_ssh_drain as ssh_drain
     from netconsole.backend import v2_product_switch_ports_approval as fixed_ports
     from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
@@ -529,9 +530,9 @@ def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch,
 
     fixture = ordinary
     site = fixture.site
-    device = site.register_device("Switch with edited backup address", kind="switch")
+    device = site.register_device("Switch with stale prepared target", kind="switch")
     address = site.register_management_address(device, "BACKUP", "192.0.2.82")
-    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    metadata = write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
 
     @contextmanager
     def live_scope(enrollment, **kwargs):
@@ -542,7 +543,7 @@ def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch,
             view.closed.set()
 
     def unexpected_ssh(*args, **kwargs):
-        pytest.fail("stale address opened SSH")
+        pytest.fail("stale prepared target opened SSH")
 
     monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
     for module in (fixed, fixed_ports):
@@ -564,11 +565,15 @@ def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch,
         scope = owner.prepare(device, address, "a" * 32)
         owner.provide("a" * 32, scope, 22, "fixture", "synthetic")
         original = owner.exact_dispatch_owner(device, address, "a" * 32)._drain_admission()
-        with closing(site._open("static", writable=True)) as db, db:
-            if operation == "SWITCH_LLDP":
-                db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.83", address))
-            else:
-                db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (address,))
+        if change == "address":
+            with closing(site._open("static", writable=True)) as db, db:
+                if operation == "SWITCH_LLDP":
+                    db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.83", address))
+                else:
+                    db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (address,))
+        else:
+            metadata = write_device_metadata(site, device, vendor="ZTE" if change == "vendor" else None,
+                                             model=None, serial=None, expected_updated_at_ns=metadata.updated_at_ns)
         path = f"/api/v2/integer/catalog/{path_name}/collect"
         finish = ssh_drain.finish_collection_task
 
@@ -596,6 +601,9 @@ def test_switch_rejects_stale_prepared_management_address(ordinary, monkeypatch,
             original.session_id, device, address, "BACKUP", "FAILED",
         )
         assert history.raw_locator is None and history.raw_receipt_sha256 is None
+        if change == "missing_vendor":
+            write_device_metadata(site, device, vendor="H3C", model=None, serial=None,
+                                  expected_updated_at_ns=metadata.updated_at_ns)
         assert client.post(path, params=params, headers=headers).status_code == 403
         owner.prepare(device, address, "c" * 32)
         next_admission = owner.exact_dispatch_owner(device, address, "c" * 32)._drain_admission()
