@@ -1286,10 +1286,14 @@ def test_completed_return_refuses_source_conflict_before_recovery(isolated, conf
         after = current
 
 
-def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(isolated):
+@pytest.mark.parametrize("condition", [
+    "RUNNING", "ADMITTED", "tasks-receipt", "tasks-count", "history-file-id", "history-missing",
+    "facts-content", "raw-content", "receipt-content",
+])
+def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(isolated, condition):
     from threading import Event
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
 
     (isolated / "host").mkdir()
     site = foundation.initialize_integer_site(isolated / "host", 515)
@@ -1315,11 +1319,44 @@ def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(iso
     receipt_path = raw_path.with_suffix(".receipt")
     raw_path.unlink()
     receipt_path.unlink()
+    prior_state = "ADMITTED" if condition == "ADMITTED" else "RUNNING"
     with closing(site._open("tasks", writable=True)) as db, db:
-        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (task_id,))
+        db.execute("UPDATE tasks SET state=? WHERE task_id=?", (prior_state, task_id))
+    with pytest.raises(ValueError, match="nonterminal collection Tasks row contains terminal evidence"):
+        read_collection_task(view, task_id)
     with closing(site._open("history")) as db:
         assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id=?", (task_id,)).fetchone() == (1,)
         assert db.execute("SELECT outcome FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == ("OBSERVED",)
+
+    invalid_witness = {
+        "tasks-receipt": ("tasks", "UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?", "0" * 64),
+        "tasks-count": ("tasks", "UPDATE collection_admissions SET fact_count=? WHERE task_id=?", 2),
+        "history-file-id": ("history", "UPDATE collection_history_index SET raw_file_id=? WHERE task_id=?", "0" * 32),
+        "facts-content": ("history", "UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?", "[]"),
+    }.get(condition)
+    if invalid_witness is not None:
+        domain, sql, replacement = invalid_witness
+        with closing(site._open(domain, writable=True)) as db, db:
+            assert db.execute(sql, (replacement, task_id)).rowcount == 1
+    elif condition == "history-missing":
+        with closing(site._open("history", writable=True)) as db, db:
+            assert db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task_id,)).rowcount == 1
+    elif condition == "raw-content":
+        raw_path.write_bytes(b"different payload")
+    elif condition == "receipt-content":
+        receipt_path.write_bytes(b"different receipt")
+    if condition not in {"ADMITTED", "RUNNING"}:
+        def snapshot():
+            return {path.relative_to(site.directory): path.read_bytes()
+                    for path in site.directory.rglob("*") if path.is_file()}
+
+        before = snapshot()
+        package_before = package.read_bytes()
+        with pytest.raises(ValueError, match="evidence differs|Facts differ"):
+            import_machine_return(site, package, source_id=source, generation_id=generation)
+        assert snapshot() == before
+        assert package.read_bytes() == package_before
+        return
 
     duplicate = import_machine_return(site, package, source_id=source, generation_id=generation)
     assert not duplicate.imported and duplicate.task_bindings == first.task_bindings
@@ -2441,19 +2478,18 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     from netconsole.application.rail_transit import v2_machine_transfer as transfer,v2_persistent_mr_mesh_link as mesh
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
     from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
     sender,slot,raw,receipt,_events,confirmed=native_mr
     projection=confirmed()
     assert mesh.project_mr_mesh(projection)==2
     source=slot.target.source.source_id;generation=slot.target.source.generation_id
-    # The native projection publishes immutable data before the task owner
-    # advances its consumed dispatch to the terminal state.
-    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task,transition_collection_task
     sender_view=_ReadOnlySite(sender.directory,sender.site_id,Event())
-    admission=bind_existing_collection_task(sender_view,task_id=slot.task_id,session_id=slot.session_id,operation="MR_MESH_LINK",
-                  source_id=source,generation_id=generation,device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
-    transition_collection_task(sender_view,admission,expected="DISPATCH_CLAIMED",state="COMPLETED")
+    terminal = read_collection_task(sender_view, slot.task_id)
+    assert (terminal.session_id, terminal.operation, terminal.state, terminal.outcome, terminal.fact_count,
+            terminal.raw_receipt_sha256) == (
+        slot.session_id, "MR_MESH_LINK", "COMPLETED", "OBSERVED", 2, sha256(receipt.read_bytes()).hexdigest(),
+    )
     operation=frozenset({"MR_MESH_LINK"})
     with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
         def native_read(item):
@@ -2651,8 +2687,6 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
     projection=_capture(slot,host_session)
     assert mesh.publish_ac_mesh(projection,stop=Event())==1
     source=slot.target.source.source_id;generation=slot.target.source.generation_id
-    # The native projection publishes immutable data before the task owner
-    # advances its consumed dispatch to the terminal state.
     from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task,transition_collection_task
     sender_view=_ReadOnlySite(sender.directory,sender.site_id,Event())
     admission=bind_existing_collection_task(sender_view,task_id=slot.task_id,session_id=slot.session_id,operation="AC_MESH_LINK",
@@ -2869,12 +2903,17 @@ def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,mon
     generation=slot.target.source.generation_id
     remote_device=slot.target.device_id if operation=="MR_MESH_LINK" else slot.target.ac_id
     sender_view=_ReadOnlySite(sender.directory,sender.site_id,Event())
-    admission=bind_existing_collection_task(
-        sender_view,task_id=slot.task_id,session_id=slot.session_id,operation=operation,
-        source_id=source,generation_id=generation,device_id=remote_device,
-        address_id=slot.target.address_id,role=slot.target.role,
+    if operation == "AC_MESH_LINK":
+        admission=bind_existing_collection_task(
+            sender_view,task_id=slot.task_id,session_id=slot.session_id,operation=operation,
+            source_id=source,generation_id=generation,device_id=remote_device,
+            address_id=slot.target.address_id,role=slot.target.role,
+        )
+        transition_collection_task(sender_view,admission,expected="DISPATCH_CLAIMED",state="COMPLETED")
+    terminal = read_collection_task(sender_view, slot.task_id)
+    assert (terminal.session_id, terminal.operation, terminal.state, terminal.outcome, terminal.raw_receipt_sha256) == (
+        slot.session_id, operation, "COMPLETED", "OBSERVED", sha256(receipt.read_bytes()).hexdigest(),
     )
-    transition_collection_task(sender_view,admission,expected="DISPATCH_CLAIMED",state="COMPLETED")
     with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
         def native_read(item):
             with ExitStack() as held:

@@ -2981,6 +2981,50 @@ def _restore_completed_collection_raw_pair(host, *, package_id, fact, payload, t
     return True
 
 
+def _recover_split_terminal_return(host, package_id, fact, payload, expected):
+    """Repair only a ledger-bound task whose full observed completion survived."""
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        CollectionAdmission, _require_committed_admission, _tasks_history_transaction,
+        _transition_collection_task_in_transaction, read_collection_history_task,
+    )
+
+    sql = (
+        "SELECT t.state,c.outcome,c.fact_count,c.completed_at_ns,c.raw_receipt_sha256,"
+        "c.raw_file_id,c.receipt_file_id,c.raw_locator,c.error_code "
+        "FROM collection_admissions c JOIN tasks t USING(task_id) WHERE c.task_id=?"
+    )
+    params = (expected.task_id,)
+    with closing(host._open("tasks")) as db:
+        row = db.execute(sql, params).fetchone()
+    if row is None or row[0] not in {"ADMITTED", "RUNNING"} or all(value is None for value in row[1:]):
+        return False
+    admission = CollectionAdmission(
+        expected.site_id, expected.task_id, expected.session_id, expected.operation,
+        expected.source_id, expected.generation_id, expected.device_id, expected.address_id, expected.role,
+    )
+    terminal = (
+        expected.outcome, expected.fact_count, expected.observed_at_ns, expected.raw_receipt_sha256,
+        expected.raw_file_id, expected.receipt_file_id, expected.raw_locator, None,
+    )
+    with _tasks_history_transaction(host) as db:
+        _require_committed_admission(db, admission)
+        persisted = db.execute(sql, params).fetchone()
+        if persisted is None or persisted[0] not in {row[0], "COMPLETED"} or persisted[1:] != terminal:
+            raise ValueError("machine transfer completed Tasks terminal evidence differs; no replay")
+        if read_collection_history_task(host, expected.task_id) != expected:
+            raise ValueError("machine transfer completed History terminal evidence differs; no replay")
+        _verify_completed_return_facts(host, fact, payload, expected, rebuild_missing=False)
+        if not _restore_completed_collection_raw_pair(
+            host, package_id=package_id, fact=fact, payload=payload, task=expected.task_id,
+            session=expected.session_id, target=expected.device_id, address_id=expected.address_id,
+            source_id=expected.source_id, generation_id=expected.generation_id,
+        ):
+            raise ValueError("machine transfer completed Raw evidence differs; no replay")
+        if persisted[0] != "COMPLETED":
+            _transition_collection_task_in_transaction(db, admission, persisted[0], "COMPLETED")
+    return True
+
+
 def _restore_completed_collection_task_state(host, status, item):
     """Advance one exact OBSERVED History task to its terminal Tasks state."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
@@ -3245,7 +3289,8 @@ def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,se
     return (bound,rows,payload,receipt,*projected[1:]) if include_radio_events else (bound,rows,payload,receipt)
 
 
-def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
+def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id,
+                            completed_ledger=False):
     remote, task, session = record
     if _positive(remote, "checkpoint remote task") != fact["remote_task_id"]:
         raise ValueError("machine transfer checkpoint task differs")
@@ -3275,6 +3320,15 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         return
     locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
     stamp = fact.get("terminal_at_ns", fact["observed_at_ns"])
+    repaired_split_terminal = False
+    if completed_ledger:
+        receipt_sha = sha256(expected_receipt).hexdigest()
+        expected = CollectionHistoryItem(
+            task, session, site.site_id, fact["operation"], source_id, generation_id, target, address_id,
+            fact["role"], stamp, "OBSERVED", len(fact["items"]), receipt_sha,
+            sha256(locator.encode()).hexdigest()[:32], sha256(receipt_sha.encode()).hexdigest()[:32], locator,
+        )
+        repaired_split_terminal = _recover_split_terminal_return(host, package_id, fact, payload, expected)
     item, actual_payload, receipt = _read_completed_collection_raw_evidence(
         host,
         package_id=package_id,
@@ -3315,18 +3369,8 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         len(fact["items"]),item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,locator,source_id,generation_id,
     ):
         raise ValueError("machine transfer completed Tasks and History identities differ; no replay")
-    # Verify the immutable structured table for operation types which have one.
-    table, device_column, field, _, _ = _RETURN_OPERATIONS[fact["operation"]]
-    if fact["operation"]=="MR_MESH_LINK":
-        rows=_mr_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
-        _ensure_completed_mr_mesh_history(host, rows)
-    if fact["operation"]=="AC_MESH_LINK":
-        rows=_ac_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
-        _ensure_completed_ac_mesh_history(host, rows)
-    if fact["operation"] == "HEARTBEAT":
-        expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
-                                       source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
-        _ensure_completed_heartbeat_fact(host, expected)
+    if not repaired_split_terminal:
+        _verify_completed_return_facts(host, fact, payload, item, rebuild_missing=True)
     if can_restore_current and fact["operation"] == "SWITCH_LLDP":
         _ensure_completed_lldp_current(
             site, target=target, address_id=address_id, source_id=source_id,
@@ -3339,32 +3383,59 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
             receipt_sha=item.raw_receipt_sha256,
         )
+    if can_restore_current and fact["operation"] == "SWITCH_PORT_INVENTORY":
+        _ensure_completed_switch_port_current(
+            site, task_id=task, session_id=session, target=target, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
+            evidence=fact["raw_sha256"], ports=fact["items"],
+        )
+    elif can_restore_current and fact["operation"] == "AC_FIT_AP_RESOURCES":
+        _ensure_completed_fit_ap_resource_current(
+            site, task_id=task, session_id=session, target=target, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
+            evidence=fact["raw_sha256"], resources=fact["items"],
+        )
+
+
+def _verify_completed_return_facts(host, fact, payload, item, *, rebuild_missing):
+    operation = fact["operation"]
+    scope = dict(session=item.session_id, target=item.device_id, address_id=item.address_id,
+                 source_id=item.source_id, generation_id=item.generation_id, receipt_sha=item.raw_receipt_sha256)
+    if operation == "MR_MESH_LINK":
+        rows = _mr_mesh_host_rows(host, fact, payload, **scope)
+        _ensure_completed_mr_mesh_history(host, rows, rebuild_missing=rebuild_missing)
+    elif operation == "AC_MESH_LINK":
+        rows = _ac_mesh_host_rows(host, fact, payload, **scope)
+        _ensure_completed_ac_mesh_history(host, rows, rebuild_missing=rebuild_missing)
+    elif operation == "HEARTBEAT":
+        expected = _host_heartbeat_row(host, fact, payload, **scope)
+        if rebuild_missing:
+            _ensure_completed_heartbeat_fact(host, expected)
+        else:
+            from netconsole.repositories.v2_persistent_heartbeat_facts import read_heartbeat_recovery_fact
+
+            if read_heartbeat_recovery_fact(host, *expected[:2]) != expected:
+                raise ValueError("returned Heartbeat saved Facts differ")
+    table, device_column, field, _, _ = _RETURN_OPERATIONS[operation]
     if table is not None:
-        if fact["operation"] == "SWITCH_PORT_INVENTORY":
+        if operation == "SWITCH_PORT_INVENTORY":
             from netconsole.repositories.v2_persistent_switch_ports import _ports_json
+
             expected = _ports_json(fact["items"])
         else:
             from netconsole.repositories.v2_persistent_fit_ap_resources import _resources_json
+
             expected = _resources_json(fact["items"])
         with closing(host._open("history")) as db:
             found = db.execute(
                 f"SELECT session_id,site_id,{device_column},address_id,source_id,generation_id,observed_at_ns,evidence,{field} "
-                f"FROM {table} WHERE task_id=?", (task,),
+                f"FROM {table} WHERE task_id=?", (item.task_id,),
             ).fetchone()
-        if found != (session,site.site_id,target,address_id,source_id,generation_id,fact["observed_at_ns"],fact["raw_sha256"],expected):
+        if found != (
+            item.session_id, item.site_id, item.device_id, item.address_id, item.source_id,
+            item.generation_id, fact["observed_at_ns"], fact["raw_sha256"], expected,
+        ):
             raise ValueError("machine transfer completed immutable Facts differ; no replay")
-        if can_restore_current and fact["operation"] == "SWITCH_PORT_INVENTORY":
-            _ensure_completed_switch_port_current(
-                site, task_id=task, session_id=session, target=target, address_id=address_id,
-                source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
-                evidence=fact["raw_sha256"], ports=fact["items"],
-            )
-        elif can_restore_current and fact["operation"] == "AC_FIT_AP_RESOURCES":
-            _ensure_completed_fit_ap_resource_current(
-                site, task_id=task, session_id=session, target=target, address_id=address_id,
-                source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
-                evidence=fact["raw_sha256"], resources=fact["items"],
-            )
 
 
 def _ensure_completed_lldp_current(
@@ -3421,7 +3492,7 @@ def _ensure_completed_lldp_current(
             raise ValueError("machine transfer completed LLDP Current readback differs; no replay")
 
 
-def _ensure_completed_mr_mesh_history(host, rows):
+def _ensure_completed_mr_mesh_history(host, rows, *, rebuild_missing=True):
     """Rebuild only a wholly missing MR History response from verified evidence."""
     from netconsole.repositories.v2_persistent_mr_mesh_link import (
         _READ, _qualify, publish_mr_mesh_observations, read_mr_mesh_observations,
@@ -3430,13 +3501,13 @@ def _ensure_completed_mr_mesh_history(host, rows):
     with closing(host._open("history")) as db:
         _qualify(db, host.site_id)
         existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-    if existing != rows:
+    if existing != rows and rebuild_missing:
         if publish_mr_mesh_observations(host, rows) != len(rows):
             raise ValueError("MR Mesh-Link History recovery count differs")
     read_mr_mesh_observations(host, rows)
 
 
-def _ensure_completed_ac_mesh_history(host, rows):
+def _ensure_completed_ac_mesh_history(host, rows, *, rebuild_missing=True):
     """Rebuild only a wholly missing AC Mesh History response from verified evidence."""
     from netconsole.repositories.v2_persistent_ac_mesh_link import (
         _READ, _qualify, publish_ac_mesh_observations, read_ac_mesh_observations,
@@ -3445,7 +3516,7 @@ def _ensure_completed_ac_mesh_history(host, rows):
     with closing(host._open("history")) as db:
         _qualify(db, host.site_id)
         existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-    if existing != rows:
+    if existing != rows and rebuild_missing:
         if publish_ac_mesh_observations(host, rows) != len(rows):
             raise ValueError("AC Mesh-Link History recovery count differs")
     read_ac_mesh_observations(host, rows)
@@ -3856,7 +3927,8 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
     bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True,
         superseded_remotes=superseded_remotes,completed_observation_times=observed)
     for fact,record in zip(facts,records):
-        _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
+        _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,
+                                source_id=source_id,generation_id=generation_id,completed_ledger=True)
     return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))
 
 
