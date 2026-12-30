@@ -132,6 +132,7 @@ def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, 
 
 def read_vehicle_device_address_assignments(
     site, *, device_id: int, address_id: int, role: str, first_received_utc: str, last_received_utc: str,
+    include_address_period: bool = False,
 ):
     """Read assignments overlapping the observation times on one exact History page."""
     with closing(site._open("static")) as db:
@@ -151,9 +152,18 @@ def read_vehicle_device_address_assignments(
                  AND a.effective_from <= ? AND (a.effective_until IS NULL OR a.effective_until > ?)""",
             (device_id, address_id, role, last_received_utc, first_received_utc),
         ).fetchall()
+        period_fields = {}
+        if include_address_period:
+            binding = db.execute(
+                "SELECT device_id,role FROM management_addresses WHERE address_id=?", (address_id,),
+            ).fetchone()
+            period_fields["address_period"] = (
+                read_management_address_period(db, address_id) if binding == (device_id, role) else None
+            )
     return tuple({
         "vehicle_id": row[0], "fleet_code": row[1], "device_id": row[2], "address_id": row[3],
         "role": row[4], "effective_from": row[5], "effective_until": row[6],
+        **period_fields,
     } for row in rows)
 
 def add_vehicle_device_address_assignment(

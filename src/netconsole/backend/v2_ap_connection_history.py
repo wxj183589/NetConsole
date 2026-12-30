@@ -12,6 +12,7 @@ from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import (
     describe_wmesh_switch_position, project_verified_syslog_ap_connection,
+    reported_wmesh_switch_time_ns, resolve_reported_switch_vehicle,
 )
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
@@ -51,6 +52,11 @@ def _cursor(row):
     }
 
 
+def _utc_millis(epoch_ns: int) -> str:
+    moment = _EPOCH + timedelta(milliseconds=epoch_ns // 1_000_000)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _attach_reporter_vehicle_locations(site, reporter_items):
     reporter_roles = read_verified_native_syslog_reporter_roles(site, tuple(row for _, row in reporter_items))
     by_endpoint = {}
@@ -59,19 +65,23 @@ def _attach_reporter_vehicle_locations(site, reporter_items):
         if role is None:
             continue
         item["reporter_role_evidence"] = role
-        # Static validity boundaries are whole milliseconds; truncate the original receipt clock.
-        received = _EPOCH + timedelta(milliseconds=row[8] // 1_000_000)
-        received_utc = received.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        by_endpoint.setdefault((row[18], row[19], role), []).append((item, received_utc))
+        reported_ns = reported_wmesh_switch_time_ns(item)
+        by_endpoint.setdefault((row[18], row[19], role), []).append((item, row[8], reported_ns))
     for (device_id, address_id, role), events in by_endpoint.items():
         endpoint = dict(device_id=device_id, address_id=address_id, role=role)
+        first = min(received if reported is None else reported for _, received, reported in events)
         assignments = read_vehicle_device_address_assignments(
-            site, **endpoint, first_received_utc=events[0][1], last_received_utc=events[-1][1],
+            site, **endpoint, first_received_utc=_utc_millis(first), last_received_utc=_utc_millis(events[-1][1]),
+            include_address_period=any(reported is not None for _, _, reported in events),
         )
-        for item, received_utc in events:
+        for item, received_ns, reported_ns in events:
             item["reporter_vehicle_location"] = resolve_vehicle_history_location(
-                assignments, **endpoint, received_at=received_utc,
+                assignments, **endpoint, received_at=_utc_millis(received_ns),
             )
+            if reported_ns is not None:
+                item["reported_switch_vehicle"] = resolve_reported_switch_vehicle(
+                    assignments, reported_ns=reported_ns, received_ns=received_ns,
+                )
 
 
 def install_ap_connection_history(app, runtime, *, lease_active):
@@ -175,6 +185,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     item["source_catalog_name"] = label
                     item["source_catalog_name_state"] = "CURRENT_STATIC_REGISTRATION" if label is not None else "UNAVAILABLE"
                     if raw_selection is None and item["reported_event_type"] == "MESH_ACTIVELINK_SWITCH":
+                        item.setdefault("reported_switch_vehicle", {"status": "UNKNOWN"})
                         item["reported_switch_position"] = describe_wmesh_switch_position(item)
                 if more and not rows:
                     raise ValueError("empty AP History continuation")

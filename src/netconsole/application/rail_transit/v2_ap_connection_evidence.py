@@ -10,6 +10,7 @@ from hashlib import sha256
 import re
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.v2_history_index_scope import history_epoch_millis, history_epoch_nanos
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
 from netconsole.services.local_network_services.v2_syslog_radio_event import APMGR_TRANSITIONS, SyslogRadioEvent
@@ -33,6 +34,42 @@ def _wire_source(value):
     return encode_id(require_id(value))
 
 
+def reported_wmesh_switch_time_ns(item: dict) -> int | None:
+    if item["event_kind"] != "ACTIVE_LINK_SWITCH":
+        return None
+    try:
+        reported = history_epoch_nanos(item["device_time_with_offset"])
+    except (ValueError, OverflowError):
+        return None
+    # The raw receiver time bounds a candidate device clock. It does not certify it.
+    return reported if reported is not None and 0 <= reported <= int(item["received_ns"]) else None
+
+
+def resolve_reported_switch_vehicle(assignments, *, reported_ns: int, received_ns: int) -> dict:
+    """Require one assignment and address period to cover both observations."""
+    matches = []
+    for assignment in assignments:
+        start = history_epoch_millis(assignment["effective_from"]) * 1_000_000
+        finish = assignment["effective_until"]
+        end = None if finish is None else history_epoch_millis(finish) * 1_000_000
+        if start <= received_ns and (end is None or reported_ns < end):
+            matches.append((assignment, start, end))
+    if len(matches) != 1:
+        return {"status": "UNKNOWN"}
+    assignment, start, end = matches[0]
+    opened, closed = assignment["address_period"] or (None, None)
+    code = assignment["fleet_code"]
+    if (not start <= reported_ns <= received_ns or (end is not None and received_ns >= end)
+            or opened is None or reported_ns < opened or (closed is not None and received_ns >= closed)
+            or type(code) is not str or not code.strip()):
+        return {"status": "UNKNOWN"}
+    return {
+        "status": "MATCHED", "vehicle_id": encode_id(require_id(assignment["vehicle_id"])),
+        "fleet_code": code, "effective_from": assignment["effective_from"],
+        "effective_until": assignment["effective_until"],
+    }
+
+
 def describe_wmesh_switch_position(item: dict) -> dict[str, str]:
     """Explain which evidence is missing for a location at the reported switch."""
     if item["event_kind"] != "ACTIVE_LINK_SWITCH":
@@ -43,9 +80,9 @@ def describe_wmesh_switch_position(item: dict) -> dict[str, str]:
         reason = "PEER_RADIO_UNAVAILABLE"
     elif item.get("reporter_vehicle_location", {}).get("status") != "MATCHED":
         reason = "REPORTER_VEHICLE_UNCONFIRMED"
+    elif item.get("reported_switch_vehicle", {}).get("status") == "MATCHED":
+        reason = "PEER_RADIO_PERIOD_UNAVAILABLE"
     else:
-        # The AC writer supplies Radio/BBSSID observations for individual captures.
-        # There is no verified effective period or event-time vehicle attribution.
         reason = "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"
     return {"status": "UNKNOWN", "reason": reason}
 
