@@ -1131,6 +1131,34 @@
       "notes": "H3C 官方命令参考 6W101；频段只从命令原文括号提取，不推断。"
     },
     {
+      "id": "ac_display_wlan_ap_statistics_switch_over_record",
+      "module": "FIT-AP 资源采集",
+      "device_scope": "无线 AC",
+      "vendor": "H3C/Comware",
+      "protocol": "CLI",
+      "category": "无线 AC 管理",
+      "command_template": "display wlan ap statistics switch-over-record",
+      "parameters": [],
+      "pre_commands": ["screen-length disable"],
+      "purpose": "采集 AP 主备切换时间、原因、结果和隧道中断原因。",
+      "output_log": "AC 资源采集原始回显",
+      "parser": "src/netconsole/parsers/h3c/ac/wlan_ap_switch_over_record_parser.py",
+      "consumer": "AC/FIT-AP 资源、任务中心历史证据",
+      "risk_level": "read_only",
+      "interactive_input": false,
+      "is_cli": true,
+      "source_locations": [
+        "src/netconsole/application/rail_transit/v2_persistent_fit_ap_resources.py",
+        "src/netconsole/parsers/h3c/ac/wlan_ap_switch_over_record_parser.py",
+        "apps/desktop_renderer/src/views/job-center/PersistentTaskHistory.vue"
+      ],
+      "zte_adaptation_status": "not_applicable",
+      "comware_command": "display wlan ap statistics switch-over-record",
+      "zte_command": "",
+      "parser_status": "H3C 已实现；解析不完整时保留不完整标记，不生成未经核验的当前事实",
+      "notes": "AC/FIT-AP 资源采集的可选只读命令，必须随原始回显和任务/会话证据保存。"
+    },
+    {
       "id": "ac_display_wlan_ap_unauthenticated",
       "module": "FIT-AP 资源采集",
       "device_scope": "无线 AC",

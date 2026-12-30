@@ -19,6 +19,33 @@ TEXT_SUFFIXES = {".py"}
 SKIP_PATH_PARTS = {"build", "__pycache__"}
 DEFERRED_PROFILE_MIGRATION_COMMANDS: set[tuple[str, str]] = set()
 EXPECTED_NON_COMMAND_LITERALS = {
+    # W232: these are parser regex/template fragments or explanatory text,
+    # not independently dispatched device commands. Keep the exclusions
+    # path-specific so a future real command literal is still audited.
+    (
+        "src/netconsole/application/rail_transit/v2_persistent_ac_resources.py",
+        "display version diagnostic",
+    ),
+    (
+        "src/netconsole/backend/v2_product_runtime_mr_history.py",
+        "display ar5drv",
+    ),
+    (
+        "src/netconsole/repositories/v2_persistent_collection_tasks.py",
+        "display bound",
+    ),
+    (
+        "src/netconsole/repositories/v2_persistent_collection_tasks.py",
+        "display ar5drv",
+    ),
+    (
+        "src/netconsole/services/online_mr/v2_native_channel_busy_projection.py",
+        "display ar5drv",
+    ),
+    (
+        "src/netconsole/services/online_mr/v2_native_mr_radio_statistics.py",
+        "display ar5drv",
+    ),
     (
         "src/netconsole/services/rail_transit/mesh_analysis_query_service.py",
         "display gaps are propagated as null",
