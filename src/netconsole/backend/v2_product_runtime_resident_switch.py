@@ -128,12 +128,12 @@ def _require_resident_switch_ac_completed(site, origin, owner, activation_sha256
         verify_ac_resource_readback(site, item, payload)
 
 
-def require_resident_switch_terminal(runtime, site, root, held, owner):
+def require_resident_switch_terminal(runtime, site, root, held, owner, *, require_original_evidence=False):
     """Require an exact sealed cycle and terminal evidence for dispatched members of its last round."""
     origin = _require_switch_cycle(site, owner)
     if origin.closed_at_ns is None:
         raise PermissionError("resident switch cycle has not confirmed its drain")
-    _require_terminal_round(runtime, site, root, held, origin)
+    _require_terminal_round(runtime, site, root, held, origin, require_original_evidence=require_original_evidence)
 
 
 def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, settle_interrupted=True):

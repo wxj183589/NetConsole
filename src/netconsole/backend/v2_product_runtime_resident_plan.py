@@ -236,13 +236,16 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
     return record
 
 
-def _read_history(runtime, control, *, held) -> list[dict]:
+def _read_history(runtime, control, *, held, recovering_stage=None) -> list[dict]:
     site_id = runtime.enrollment.site_id
     directory = runtime._selection.location.directory
     prefix = f"{_PREFIX}-{site_id}-"
     paths = sorted(path for path in directory.iterdir() if path.name.startswith(prefix))
-    if any(path.name.startswith(_stage_prefix(site_id)) for path in paths):
+    stages = [path for path in paths if path.name.startswith(_stage_prefix(site_id))]
+    if stages != ([] if recovering_stage is None else [recovering_stage]):
         raise PermissionError("resident plan publication has an incomplete staged event")
+    if recovering_stage is not None:
+        paths.remove(recovering_stage)
     expected_metadata = _site_metadata(runtime)
     records = []
     previous = "0" * 64
@@ -491,9 +494,12 @@ def _switch_syslog_retirement_path(control, stop):
     return control.canonical_root / f"resident-switch-syslog-retired-{sha256(_canonical(stop)).hexdigest()}.proof"
 
 
-def _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held, pending, owner, stop):
+def _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held, pending, owner, stop,
+                                          *, require_existing_close=False):
     from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
-    from netconsole.backend.v2_product_runtime_resident_switch import seal_retired_resident_switch_cycle
+    from netconsole.backend.v2_product_runtime_resident_switch import (
+        require_resident_switch_terminal, seal_retired_resident_switch_cycle,
+    )
     from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
     run_id = owner.get(_SWITCH_SYSLOG_RUN_ID)
@@ -509,7 +515,7 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
         "history_file_id": pins.history_file_id, "raw_layer_id": pins.raw_layer_id,
     }
     forbidden = _claim_syslog_forbidden(runtime, control)
-    if runtime.is_recovered_writer(owner["launch_id"]) and not lexists(path):
+    if not require_existing_close and runtime.is_recovered_writer(owner["launch_id"]) and not lexists(path):
         # Preserve the verified retirement across another exit before journal publication.
         stage = path.with_suffix(f".stage-{token_hex(12)}")
         _write_proof(control, stage, proof, forbidden)
@@ -518,7 +524,60 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
     if file_id in forbidden or control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096)) != _canonical(proof):
         raise PermissionError("retired Switch and Syslog writer proof differs from the original stop")
     require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, verify_archive=True)
-    seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner, settle_interrupted=False)
+    if require_existing_close:
+        require_resident_switch_terminal(runtime, site, root, data_held, owner, require_original_evidence=True)
+    else:
+        seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner, settle_interrupted=False)
+
+
+def recover_staged_switch_syslog_revocation(runtime) -> None:
+    """Publish a retired writer's verified revocation after an interrupted rename."""
+    from netconsole.backend.v2_product_launch_rotation import _move_ticket, _rename_ticket
+
+    location = runtime._selection.location
+    prefix = _stage_prefix(runtime.enrollment.site_id)
+    with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
+          _protected_profile(location.directory) as control, ExitStack() as held):
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("resident plan CONTROL identity changed")
+        stages = [path for path in location.directory.iterdir() if path.name.startswith(prefix)]
+        if not stages:
+            return
+        if len(stages) != 1 or re.fullmatch(r"[0-9a-f]{24}\.json", stages[0].name[len(prefix):]) is None:
+            raise PermissionError("resident plan staged revocation identity is unconfirmed")
+        stage, = stages
+        records = _read_history(runtime, control, held=held, recovering_stage=stage)
+        if len(records) < 3 or [record["action"] for record in records[-3:]] not in (
+            ["START_PENDING", "ACTIVE", "STOP_REQUESTED"], ["RECOVERY_CLAIM", "ACTIVE", "STOP_REQUESTED"],
+        ):
+            raise PermissionError("resident plan staged revocation lacks its exact stopped owner")
+        pending, owner, stop = records[-3:]
+        plan = owner["plan"]
+        if (not is_unattended_switch_syslog_plan(plan)
+                or any(plan.get(field) for field in (AC_PLAN_FIELD, "mr_mesh_link", OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD))):
+            raise PermissionError("resident plan staged revocation is outside Switch and Syslog recovery")
+        with _rename_ticket(control, stage) as (handle, staged_id):
+            if staged_id in _claim_syslog_forbidden(runtime, control):
+                raise PermissionError("resident plan staged event aliases an enrolled object")
+            raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _LIMIT))
+            event = _parse_event(raw, _site_metadata(runtime), sequence=stop["sequence"] + 1,
+                                 previous_sha256=sha256(_canonical(stop)).hexdigest())
+            if (event["action"] != "REVOKED" or event["created_at_ns"] < stop["created_at_ns"]
+                    or event["launch_id"] in {runtime.launch_id, owner["launch_id"]}
+                    or not runtime.is_recovered_writer(event["launch_id"])):
+                raise PermissionError("resident plan staged revocation lacks its exact retired writer")
+            _verify_transitions([*records, event])
+            with runtime.hold_local_source(site) as source:
+                if (source.source_id, source.generation_id) != (stop["source_id"], stop["generation_id"]):
+                    raise PermissionError("resident plan local source generation changed")
+                _require_retired_switch_syslog_drained(
+                    runtime, site, root, data_held, control, held, pending, owner, stop, require_existing_close=True,
+                )
+                final = location.directory / _filename(site.site_id, event["sequence"])
+                _move_ticket(handle, final)
+        reader, final_id = _pin_raw_object(control, final, held)
+        if final_id != staged_id or control.api.read_snapshot(reader, control.api.snapshot_length(reader, _LIMIT)) != raw:
+            raise PermissionError("resident plan recovered revocation readback differs")
 
 
 def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):

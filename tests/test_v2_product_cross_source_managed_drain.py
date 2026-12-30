@@ -79,6 +79,7 @@ def _serve(operator, renderer, resources, boundary):
     prepare = SwitchCollectionCycle._prepare
     dispatch = SwitchCollectionCycle._dispatch
     create_file = resident_plan._create_file
+    rename_no_replace = resident_plan._rename_no_replace
 
     def pause_before_first_round(*_args, **_kwargs):
         _park_until_exit(gate / "switch-boundary")
@@ -87,6 +88,11 @@ def _serve(operator, renderer, resources, boundary):
         if path.name.startswith("unattended-resident-plan-"):
             _park_until_exit(gate / "before-revoke-stage")
         return create_file(root, path, stack, forbidden)
+
+    def pause_before_revoke_publication(stage, final):
+        if stage.name.startswith("unattended-resident-plan-"):
+            _park_until_exit(gate / "before-revoke-publication")
+        return rename_no_replace(stage, final)
 
     def pause_before_admission(cycle, operation, device_id, address_id, expected_target, origin):
         if boundary == "no-admissions" or (boundary == "single-admission" and origin.position == 2):
@@ -110,11 +116,13 @@ def _serve(operator, renderer, resources, boundary):
             patch.setattr(SwitchCollectionCycle, "run_round", pause_before_first_round)
         elif boundary == "before-revoke-stage":
             patch.setattr(resident_plan, "_create_file", pause_before_revoke_stage)
+        elif boundary == "before-revoke-publication":
+            patch.setattr(resident_plan, "_rename_no_replace", pause_before_revoke_publication)
         elif boundary in {"before-admission", "no-admissions", "single-admission"}:
             patch.setattr(SwitchCollectionCycle, "_prepare", pause_before_admission)
         elif boundary:
             patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
-        first = boundary not in {None, "before-revoke-stage"}
+        first = boundary not in {None, "before-revoke-stage", "before-revoke-publication"}
         return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=_LLDP)
 
 
@@ -200,6 +208,13 @@ def _seed(control, source):
     pytest.param("during-drain", "multiple-segments", id="multiple-segments"),
     pytest.param("during-drain", "first-segment", id="damaged-first-segment"),
     pytest.param("during-drain", "revoke-interrupted", id="interrupted-before-revoke-stage"),
+    pytest.param("during-drain", "revoke-stage-complete", id="interrupted-after-revoke-stage"),
+    pytest.param("during-drain", "revoke-stage-duplicate", id="duplicate-revoke-stage"),
+    pytest.param("during-drain", "revoke-stage-truncated", id="truncated-revoke-stage"),
+    pytest.param("during-drain", "revoke-stage-writer", id="unproven-revoke-stage-writer"),
+    pytest.param("during-drain", "revoke-stage-scope", id="wrong-revoke-stage-source"),
+    pytest.param("during-drain", "revoke-stage-conflict", id="revoke-stage-final-conflict"),
+    pytest.param("during-drain", "revoke-stage-no-close", id="revoke-stage-without-closed-cycle"),
     pytest.param("single-admission", None, id="single-admission"),
     pytest.param("single-admission", "dispatch-origin", id="missing-only-dispatch-origin"),
     pytest.param("unfinished", "dispatch-origin", id="missing-tail-dispatch-origin"),
@@ -267,7 +282,8 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
                              WHERE launch_id=? AND cycle_id=?""", launch_id, cycle_id)
 
     def journal():
-        return [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+        return [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))
+                if ".stage-" not in path.name]
 
     def close(child, events):
         child.stdin.close()
@@ -279,7 +295,9 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
     abrupt = no_switch_members or blocked_before_second or boundary in {"during-drain", "unfinished"}
     rounds_started = int(boundary != "zero-rounds")
     multi_segment = missing_evidence in {"multiple-segments", "first-segment"}
-    interrupted_revoke = missing_evidence == "revoke-interrupted"
+    staged_revoke = (missing_evidence or "").startswith("revoke-stage-")
+    reject_stage = staged_revoke and missing_evidence != "revoke-stage-complete"
+    interrupted_revoke = staged_revoke or missing_evidence == "revoke-interrupted"
     must_block = boundary == "unfinished" or missing_evidence in {
         "syslog-marker", "syslog-facts", "switch-raw", "first-segment", "dispatch-origin", "dispatch-token",
     } or (missing_evidence == "legacy-members" and (no_switch_members or blocked_before_second))
@@ -385,7 +403,7 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert (started, completed) == (rounds_started, 0) and closed_at is not None
         assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
 
-    cold_mode = "before-revoke-stage" if interrupted_revoke else None
+    cold_mode = "before-revoke-publication" if staged_revoke else "before-revoke-stage" if interrupted_revoke else None
     with _running(operator, renderer, env, resources, cold_mode) as (child, events, cold):
         assert cold["launch_id"] != first["launch_id"]
         code, ready = query(cold, "GET", _API + "/ready")
@@ -406,7 +424,7 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
 
                 stop_thread = Thread(target=request_stop, daemon=True)
                 stop_thread.start()
-                _await((control_temp / "before-revoke-stage").is_file)
+                _await((control_temp / cold_mode).is_file)
                 child.kill()
                 assert child.wait(timeout=10) != 0
                 stop_thread.join(timeout=5)
@@ -414,6 +432,13 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
                 (started, completed, closed_at), = cycle_progress(first["launch_id"], cycle_id)
                 assert (started, completed) == (1, 0) and closed_at is not None
                 assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
+                if staged_revoke:
+                    stage_path, = control.glob("unattended-resident-plan-*.stage-*.json")
+                    stage_identity = stage_path.stat()
+                    staged_bytes = stage_path.read_bytes()
+                    staged_event = json.loads(staged_bytes)
+                    assert (staged_event["action"], staged_event["launch_id"]) == ("REVOKED", cold["launch_id"])
+                    final_path = control / f"unattended-resident-plan-{site_id}-{staged_event['sequence']:020d}.json"
             elif must_block:
                 stop_code, stop = query(cold, "POST", _GROUND + "/stop")
                 assert (stop_code, stop["state"]) == (202, "DRAIN_PENDING"), stop
@@ -439,6 +464,42 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
         assert (proof["owner_launch_id"], proof["stop_sha256"]) == (first["launch_id"], sha256(stop_bytes).hexdigest())
         assert all(proof[key] == active[key] for key in ("site_id", "source_id", "generation_id"))
 
+    if reject_stage:
+        if missing_evidence == "revoke-stage-duplicate":
+            duplicate = stage_path.with_name(f"{stage_path.name.split('.stage-')[0]}.stage-{'0' * 24}.json")
+            assert duplicate != stage_path
+            duplicate.write_bytes(staged_bytes)
+        elif missing_evidence == "revoke-stage-truncated":
+            stage_path.write_bytes(staged_bytes[:len(staged_bytes) // 2])
+        elif missing_evidence in {"revoke-stage-writer", "revoke-stage-scope"}:
+            changes = {"launch_id": "f" * 32} if missing_evidence == "revoke-stage-writer" else {
+                "source_id": staged_event["source_id"] + 1,
+            }
+            stage_path.write_text(json.dumps(staged_event | changes, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=False), encoding="utf-8")
+        elif missing_evidence == "revoke-stage-conflict":
+            final_path.write_bytes(staged_bytes)
+        elif missing_evidence == "revoke-stage-no-close":
+            with closing(sqlite3.connect(site / "tasks.sqlite3")) as db, db:
+                assert db.execute(
+                    "UPDATE ground_switch_cycle_origins SET closed_at_ns=NULL WHERE launch_id=? AND cycle_id=?",
+                    (first["launch_id"], cycle_id),
+                ).rowcount == 1
+        expected_database_evidence = persisted_evidence()
+        expected_control_files = {path: path.read_bytes() for path in control.glob("unattended-resident-plan-*.json")}
+        first_recovery_cycle = cycle_progress(first["launch_id"], cycle_id)
+        for _ in range(2):
+            with _running(operator, renderer, env, resources, None) as (child, events, cold):
+                code, stop = query(cold, "POST", _GROUND + "/stop")
+                assert (code, stop["state"]) == (202, "DRAIN_PENDING"), stop
+                control_files = {path: path.read_bytes() for path in control.glob("unattended-resident-plan-*.json")}
+                assert control_files == expected_control_files
+                assert proof_path.read_bytes() == proof_bytes
+                assert persisted_evidence() == expected_database_evidence
+                assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
+                close(child, events)
+        return
+
     with _running(operator, renderer, env, resources, None) as (child, events, cold):
         if interrupted_revoke:
             assert (control / f"product-native-launch-{interrupted_launch_id}-retired.json").is_file()
@@ -446,6 +507,11 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
             assert_revoked(query(cold, "POST", _GROUND + "/stop"))
             assert journal()[:-1] == first_recovery_journal
             assert proof_path.read_bytes() == proof_bytes
+            if staged_revoke:
+                assert not stage_path.exists()
+                assert final_path.read_bytes() == staged_bytes
+                final_identity = final_path.stat()
+                assert (final_identity.st_dev, final_identity.st_ino) == (stage_identity.st_dev, stage_identity.st_ino)
         else:
             assert journal() == first_recovery_journal
         assert persisted_evidence() == original_evidence
