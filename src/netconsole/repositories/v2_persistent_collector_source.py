@@ -120,6 +120,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         from netconsole.repositories.v2_parent_child_journal import _resident_optical_round_schema
         from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
         from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
+        from netconsole.repositories.v2_resident_probe_execution import resident_probe_execution_schema
         from netconsole.repositories.v2_switch_runtime_origins import switch_runtime_origin_schema_ready
         try:
             if "product_export_tasks" in tables and _check_product_export_tasks_schema(db):
@@ -152,6 +153,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ground_switch_ac_round_batches")
             if _resident_optical_round_schema(db):
                 expected.update({"resident_optical_cycles", "resident_optical_rounds"})
+            if resident_probe_execution_schema(db):
+                expected.add("resident_probe_executions")
         except ValueError as exc:
             raise ValueError("collector source registration found unexpected optional native schema") from exc
     if domain == "static":

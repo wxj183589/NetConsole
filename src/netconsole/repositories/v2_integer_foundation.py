@@ -1584,6 +1584,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "ground_switch_round_members": "SELECT 1 FROM ground_switch_round_members LIMIT 1",
         "ground_switch_ac_round_batches": "SELECT 1 FROM ground_switch_ac_round_batches LIMIT 1",
+        "resident_probe_executions": "SELECT 1 FROM resident_probe_executions LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
