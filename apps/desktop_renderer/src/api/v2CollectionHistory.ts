@@ -229,6 +229,56 @@ export async function readPersistedCollectionTaskStatus(
   }
 }
 
+const PARENT_TASK_COUNTS = ['total', 'finished', 'pending', 'running', 'observed', 'raw_only', 'failed', 'cancelled', 'drain_unconfirmed'] as const
+const PARENT_BUSINESS_STATUSES = ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'] as const
+type ParentTaskCounts = Record<typeof PARENT_TASK_COUNTS[number], number>
+
+export interface PersistedParentTaskProgress {
+  task_id: string
+  operation: 'FIT_AP_OPTICAL_PARENT'
+  state: string
+  business_status: typeof PARENT_BUSINESS_STATUSES[number] | null
+  created_at_ns: string
+  batch: { cancel_requested: boolean; counts: ParentTaskCounts; by_operation: Record<string, ParentTaskCounts> }
+}
+
+function validParentTaskCounts(value: ParentTaskCounts): boolean {
+  return !!value && PARENT_TASK_COUNTS.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0)
+    && value.finished + value.pending + value.running + value.drain_unconfirmed === value.total
+    && value.observed + value.raw_only + value.failed + value.cancelled === value.finished
+}
+
+export async function readPersistedParentTaskProgress(
+  scope: { siteId: string; launchId: string }, taskId: string, signal: AbortSignal,
+): Promise<PersistedParentTaskProgress> {
+  if (!validIntegerId(taskId) || !validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)) {
+    throw new Error('父任务身份无效')
+  }
+  type ParentTaskWire = Omit<PersistedParentTaskProgress, 'task_id' | 'created_at_ns'> & {
+    task_id: IntegerWireId; created_at_ns: IntegerWireId; session_id: null; completed_at_ns: null
+  }
+  const params = new URLSearchParams({ site_id: scope.siteId, requested_launch_id: scope.launchId })
+  const response = await apiRequest<{ site_id: IntegerWireId; launch_id: string; task: ParentTaskWire }>(
+    '/api/v2/integer/tasks/' + taskId + '?' + params, { signal, coalesce: false },
+  )
+  signal.throwIfAborted()
+  const task = response?.task
+  const batch = task?.batch
+  if (!task || decodeWireId(response.site_id, '父任务 site_id') !== scope.siteId || response.launch_id !== scope.launchId
+    || decodeWireId(task.task_id, '父任务 task_id') !== taskId || task.session_id !== null || task.completed_at_ns !== null
+    || task.operation !== 'FIT_AP_OPTICAL_PARENT' || typeof task.state !== 'string' || !task.state
+    || (task.business_status !== null && !PARENT_BUSINESS_STATUSES.includes(task.business_status))
+    || !batch || typeof batch.cancel_requested !== 'boolean' || !validParentTaskCounts(batch.counts)
+    || !batch.by_operation || typeof batch.by_operation !== 'object' || Array.isArray(batch.by_operation)
+    || Object.entries(batch.by_operation).some(([operation, counts]) => !/^[A-Z_]+$/.test(operation) || !validParentTaskCounts(counts))
+    || PARENT_TASK_COUNTS.some(key => Object.values(batch.by_operation).reduce((sum, counts) => sum + counts[key], 0) !== batch.counts[key])
+    || (batch.counts.drain_unconfirmed > 0) !== (task.business_status === 'DRAIN_UNCONFIRMED')) {
+    throw new Error('父任务范围或进度证据未确认')
+  }
+  return { task_id: taskId, operation: task.operation, state: task.state, business_status: task.business_status,
+    created_at_ns: decodeWireId(task.created_at_ns, '父任务 created_at_ns'), batch }
+}
+
 export async function getV2CollectionHistoryRaw(
   scope: { siteId: string; launchId: string }, taskId: string, signal?: AbortSignal,
 ): Promise<Uint8Array> {

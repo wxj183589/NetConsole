@@ -1,0 +1,221 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
+import type { IntegerSavedUnattendedPlanResponse, ResidentPlanExecution } from '../../api/v2IntegerUnattended'
+import { formatTaskDateTime } from '../../utils/dateTime'
+import ResidentPlanManager from './ResidentPlanManager.vue'
+
+const mocks = vi.hoisted(() => ({ apiRequest: vi.fn(), confirm: vi.fn(), downloadBackendResource: vi.fn() }))
+vi.mock('../../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/client')>(), apiRequest: mocks.apiRequest,
+}))
+vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm }) }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.downloadBackendResource }))
+
+const launchId = 'a'.repeat(32)
+const originLaunch = 'b'.repeat(32)
+const siteId = '733'
+const scope = { siteId, launchId }
+const revision = 'c'.repeat(64)
+const receipt = 'd'.repeat(64)
+const syslogRevision = 'e'.repeat(64)
+const taskId = '9007199254740993'
+const sessionId = '9007199254740994'
+const generation = '9007199254740995'
+const stamp = '1798614000000000000'
+const planPath = '/api/v2/integer/unattended/plan?site_id=733&launch_id=' + launchId
+const planBody = (token: string) => JSON.stringify({ expected_revision: revision, action_token: token })
+const Button = { props: ['loading', 'disabled'], template: '<button :disabled="disabled"><slot /></button>' }
+const view = () => mount(ResidentPlanManager, { props: { scope, refreshKey: 0 }, global: { stubs: { 'el-button': Button } } })
+
+let saved: IntegerSavedUnattendedPlanResponse
+let execution: ResidentPlanExecution
+let executionReads: Mock<(url: URL, request: unknown) => unknown>
+let planChanges: Mock<(path: string, request: unknown) => unknown>
+let taskRead: Mock<(url: URL, request: unknown) => unknown>
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  saved = {
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: Number(siteId), launch_id: launchId,
+    schema_ready: true, revision,
+    plan: { quick_ping_targets: [], heartbeat_targets: [], syslog: true, period_seconds: null },
+    management: {
+      state: 'ACTIVE', plan_generation: generation, action_token: 'active-exact',
+      can_pause: true, can_resume: false, can_delete: false,
+      execution: { last_execution_round: 3, last_execution_time_ns: stamp, next_eligible_time_ns: stamp,
+        last_execution_results: [{ owner: 'switch_collection', status: 'COMPLETED' }], members: [] },
+    },
+  }
+  execution = {
+    execution_key: '1/SYSLOG/18', plan_generation: generation, activation_sequence: '1', origin_launch_id: originLaunch,
+    source: 'SYSLOG', round_number: null, run_id: '17', parent_task_id: null, state: 'PARTIAL',
+    started_at_ns: null, completed_at_ns: stamp, failure_reason: 'ORIGINAL_OUTCOME',
+    tasks: [{
+      task_id: taskId, session_id: sessionId, run_id: '17', operation: 'SYSLOG', state: 'COMPLETED', outcome: 'OBSERVED',
+      started_at_ns: null, completed_at_ns: stamp, failure_reason: null, history: { fact_count: 4, raw_receipt_sha256: receipt },
+    }],
+  }
+  executionReads = vi.fn((url: URL) => ({
+    site_id: siteId, launch_id: launchId, plan_generation: url.searchParams.get('plan_generation'),
+    items: [execution], next_cursor: null, unindexed_sources: [],
+  }))
+  planChanges = vi.fn(() => saved)
+  taskRead = vi.fn(() => ({ site_id: siteId, launch_id: launchId, task: { ...execution.tasks[0], fact_count: 4 } }))
+  mocks.apiRequest.mockImplementation(async (path, request) => {
+    const url = new URL(path, 'http://test.invalid')
+    if (url.pathname.endsWith('/plan/executions')) return executionReads(url, request)
+    if (url.pathname.endsWith('/syslog/config')) return {
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: Number(siteId), launch_id: launchId,
+      saved_listener: { revision: syslogRevision },
+    }
+    if (url.pathname.includes('/api/v2/integer/tasks/')) return taskRead(url, request)
+    return request.method ? planChanges(path, request) : saved
+  })
+})
+
+describe('Product Resident Plan management', () => {
+  it('waits for confirmed drain and uses the current action token on retry', async () => {
+    planChanges.mockImplementationOnce(() => ({ ...saved, management: {
+      ...saved.management, state: 'PAUSE_PENDING', action_token: 'drain-exact',
+    } })).mockImplementationOnce(() => ({ ...saved, management: {
+      ...saved.management, state: 'PAUSED', action_token: 'paused-exact', can_pause: false, can_resume: true, can_delete: true,
+    } }))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('下次可执行')
+      expect(wrapper.text()).toContain(formatTaskDateTime(new Date('2026-12-30T07:00:00Z')))
+      expect(wrapper.text()).toContain('交换机采集 · 成功')
+      expect(wrapper.find('[data-testid="resident-plan-delete"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="resident-plan-pause"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('等待排空')
+      expect(wrapper.find('[data-testid="resident-plan-delete"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="resident-plan-pause"]').text()).toBe('继续确认排空')
+      await wrapper.get('[data-testid="resident-plan-pause"]').trigger('click')
+      await flushPromises()
+      expect(planChanges).toHaveBeenNthCalledWith(1, planPath.replace('/plan?', '/plan/pause?'), expect.objectContaining({ method: 'POST', body: planBody('active-exact') }))
+      expect(planChanges).toHaveBeenNthCalledWith(2, planPath.replace('/plan?', '/plan/pause?'), expect.objectContaining({ method: 'POST', body: planBody('drain-exact') }))
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('已暂停')
+    } finally { wrapper.unmount() }
+  })
+
+  it('shows exact native member timing without inventing an aggregate recent round', async () => {
+    saved.management!.execution = {
+      last_execution_round: null, last_execution_time_ns: null, next_eligible_time_ns: null, last_execution_results: [],
+      members: [{ owner: 'mr_mesh_link', target: { device_id: '14', address_id: '15', role: 'PRIMARY', address: '192.0.2.8' },
+        last_execution_round: 4, last_execution_time_ns: stamp, next_eligible_time_ns: stamp, last: { outcome: 'RAW_ONLY' } }],
+    }
+    const wrapper = view()
+    try {
+      await flushPromises()
+      const member = wrapper.get('table[aria-label="常驻计划目标执行状态"] tbody tr')
+      expect(member.text()).toContain('MR Mesh · 192.0.2.8')
+      expect(member.findAll('td')[1]?.text()).toBe('4')
+      expect(member.text()).toContain('仅原始数据')
+    } finally { wrapper.unmount() }
+  })
+
+  it('confirms deletion and leaves prior execution history available', async () => {
+    saved.management = { ...saved.management!, state: 'PAUSED', can_pause: false, can_resume: true, can_delete: true }
+    planChanges.mockResolvedValue({ ...saved, revision: null, plan: null, management: {
+      state: 'ABSENT', plan_generation: null, action_token: null, can_pause: false, can_resume: false, can_delete: false,
+    } })
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-delete"]').trigger('click')
+      await flushPromises()
+      expect(planChanges).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="resident-plan-current-history"]').setValue(true)
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-delete"]').trigger('click')
+      await flushPromises()
+      expect(planChanges).toHaveBeenCalledExactlyOnceWith(planPath, expect.objectContaining({ method: 'DELETE', body: planBody('active-exact') }))
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('暂无计划')
+      expect(wrapper.text()).toContain('部分成功')
+      expect(wrapper.text()).toContain('ORIGINAL_OUTCOME')
+      expect(executionReads.mock.calls.at(-1)?.[0].searchParams.has('plan_generation')).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('resumes the exact paused plan with the reviewed Syslog configuration', async () => {
+    saved.management = { ...saved.management!, state: 'PAUSED', can_pause: false, can_resume: true, can_delete: true }
+    planChanges.mockResolvedValue({ ...saved, management: { ...saved.management, state: 'ACTIVE', can_pause: true, can_resume: false, can_delete: false } })
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-resume"]').trigger('click')
+      await flushPromises()
+      expect(planChanges).toHaveBeenCalledExactlyOnceWith(planPath.replace('/plan?', '/plan/resume?'), expect.objectContaining({
+        method: 'POST', body: JSON.stringify({ expected_revision: revision, action_token: 'active-exact', syslog_revision: syslogRevision }),
+      }))
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('运行中')
+    } finally { wrapper.unmount() }
+  })
+
+  it('follows server cursors and reads and saves exact task evidence', async () => {
+    executionReads.mockImplementation((url: URL) => ({
+      site_id: siteId, launch_id: launchId, plan_generation: url.searchParams.get('plan_generation'),
+      items: [execution], next_cursor: url.searchParams.has('cursor') ? null : 'opaque+cursor/2', unindexed_sources: ['QUICK_PING'],
+    }))
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-next"]').trigger('click')
+      await flushPromises()
+      expect(executionReads.mock.calls.at(-1)?.[0].searchParams.get('cursor')).toBe('opaque+cursor/2')
+      expect(wrapper.get('[data-testid="resident-plan-previous"]').attributes('disabled')).toBeUndefined()
+      await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
+      await flushPromises()
+      expect(taskRead.mock.calls[0]?.[0].searchParams.get('requested_launch_id')).toBe(launchId)
+      expect(wrapper.text()).toContain('已完成')
+      await wrapper.get('[data-testid="resident-plan-task-raw"]').trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/tasks/history/' + taskId + '/raw',
+        query: { site_id: siteId, requested_launch_id: launchId, session_id: sessionId, receipt_sha256: receipt },
+        suggestedName: 'NetConsole-V2-Task-' + taskId + '.raw',
+      })
+      expect(wrapper.text()).toContain('已校验并保存 Raw。')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps parent execution state and partial business result distinct', async () => {
+    execution.parent_task_id = '30'
+    const counts = { total: 2, finished: 2, pending: 0, running: 0, observed: 1, raw_only: 0, failed: 1, cancelled: 0, drain_unconfirmed: 0 }
+    taskRead.mockImplementation(() => ({ site_id: siteId, launch_id: launchId, task: {
+      task_id: 30, session_id: null, completed_at_ns: null, operation: 'FIT_AP_OPTICAL_PARENT',
+      state: 'FAILED', business_status: 'PARTIAL_SUCCESS', created_at_ns: stamp,
+      batch: { cancel_requested: false, counts, by_operation: { FIT_AP_OPTICAL: counts } },
+    } }))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-parent-detail"]').trigger('click')
+      await flushPromises()
+      expect(taskRead.mock.calls[0]?.[0].pathname).toBe('/api/v2/integer/tasks/30')
+      const summary = wrapper.get('[data-testid="resident-plan-parent-result"]').text()
+      expect(summary).toContain('失败')
+      expect(summary).toContain('部分成功')
+      expect(summary).toContain('已结算 2/2')
+    } finally { wrapper.unmount() }
+  })
+
+  it('rejects a conflicting task Session returned by the detail reader', async () => {
+    taskRead.mockImplementation(() => ({
+      site_id: siteId, launch_id: launchId, task: { ...execution.tasks[0], session_id: '22', fact_count: 4 },
+    }))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('原任务身份不匹配')
+      expect(wrapper.text()).not.toContain('已完成 · 完成时间')
+    } finally { wrapper.unmount() }
+  })
+})
