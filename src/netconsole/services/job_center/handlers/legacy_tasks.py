@@ -41,8 +41,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_overview_history_snapshot(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "device_mutation":
-        return _device_mutation(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
         return _network_profile_store(params, progress_callback, should_cancel)
     raise ValueError(f"不支持的后台任务类型：{job.task_type}")
@@ -646,41 +644,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _device_mutation(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.models.device import Device
-    from netconsole.repositories.device_repository import DeviceRepository
-
-    repository = DeviceRepository(Database(Path(str(params.get("db_path") or ""))))
-    action = str(params.get("action") or "")
-    if action == "create":
-        device = repository.create(Device.from_mapping(dict(params.get("device") or {})))
-        return {"action": action, "device": device.to_record()}
-    if action == "update":
-        device = repository.update(Device.from_mapping(dict(params.get("device") or {})))
-        return {"action": action, "device": device.to_record()}
-    if action == "delete":
-        deleted: list[dict[str, object | None]] = []
-        failed_items: list[dict[str, object]] = []
-        for value in params.get("device_ids") or []:
-            try:
-                device = repository.get(int(value))
-                repository.delete(int(value))
-                deleted.append(device.to_record())
-            except Exception as exc:
-                failed_items.append({"device_id": int(value), "error": str(exc)})
-        return {
-            "action": action,
-            "devices": deleted,
-            "total": len(deleted) + len(failed_items),
-            "deleted": len(deleted),
-            "failed": len(failed_items),
-            "failed_items": failed_items,
-            "count": len(deleted),
-        }
-    raise ValueError("不支持的设备写入操作")
 
 
 def _network_profile_store(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

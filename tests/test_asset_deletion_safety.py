@@ -271,12 +271,12 @@ def test_ac_unlink_preserves_current_and_optical_history(tmp_path):
     assert DeviceRepository(Database(db)).get_by_uuid("mr-temp")
 
 
-def test_legacy_job_cannot_bypass_repository_deletion_policy(tmp_path):
-    from netconsole.services.job_center.handlers.legacy_tasks import _device_mutation
+def test_native_device_job_cannot_bypass_repository_deletion_policy(tmp_path):
+    from netconsole.services.device_mutation_job import run_device_mutation
 
     paths, db, relations, service, request = setup(tmp_path)
     device = DeviceRepository(Database(db)).get_by_uuid("mr-temp")
-    result = _device_mutation(
+    result = run_device_mutation(
         {"db_path": str(db), "action": "delete", "device_ids": [device.id]}, None, None
     )
     assert result["deleted"] == 0 and result["failed"] == 1
