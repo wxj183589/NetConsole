@@ -6,8 +6,8 @@ from netconsole.backend.v2_product_ac_resource_batch import AcResourceBatchTarge
 from netconsole.backend.v2_product_quick_ping_batch import QuickPingBatchTarget, parse_quick_ping_batch
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_MESH_PLAN_FIELD, AC_MESH_WIRE_FIELD, AC_PLAN_FIELD, OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS,
-    OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, validate_unattended_ac_mesh_targets,
+    AC_MESH_PLAN_FIELD, AC_MESH_TARGET_LIMIT, AC_MESH_WIRE_FIELD, AC_PLAN_FIELD, OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS,
+    OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, is_combined_dedicated_plan, validate_unattended_ac_mesh_targets,
     SWITCH_PLAN_FIELD, plan_digest, validate_unattended_ac_target, validate_unattended_optical_targets,
     validate_unattended_switch_targets,
 )
@@ -36,7 +36,7 @@ def endpoint_plan_wire(target):
 
 
 def parse_unattended_ac_mesh_targets(raw):
-    if type(raw) is not list or len(raw) > 2:
+    if type(raw) is not list or len(raw) > AC_MESH_TARGET_LIMIT:
         raise ValueError("select at most two exact AC Mesh-Link endpoints")
     return tuple(validate_unattended_ac_mesh_targets([
         ac_plan_target(row) for row in parse_unattended_ac_targets(raw)
@@ -145,10 +145,10 @@ def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     if len(mesh)>2 or len({target.device_id for target in mesh})!=len(mesh):raise ValueError("select at most two distinct MR Mesh devices")
     syslog, period = payload["syslog"], payload["period_seconds"]
     finite = bool(quick_ping or heartbeat or mesh or ac or switches)
-    if optical and (period is None or finite or syslog):
-        raise ValueError("trackside FIT-AP optical targets require a dedicated periodic plan")
-    if mesh_ac and (type(period) is not int or period < 5 or finite or optical or syslog):
-        raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
+    if optical and period is None:
+        raise ValueError("trackside FIT-AP optical targets require a periodic plan")
+    if mesh_ac and (type(period) is not int or period < 5):
+        raise ValueError("AC Mesh-Link requires a periodic plan of at least five seconds")
     if type(syslog) is not bool or not (finite or optical or mesh_ac or syslog):
         raise ValueError("at least one saved source required")
     if period is not None and (type(period) is not int or not (5 if mesh else 1) <= period <= 3600
@@ -161,6 +161,22 @@ def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     if switches and period is None:
         raise ValueError("switch collection plans require a finite round period")
     return SavedUnattendedPlan(quick_ping, heartbeat, mesh, syslog, period, ac, switches, optical, mesh_ac)
+
+
+def require_distinct_mixed_plan_resources(plan):
+    if not is_combined_dedicated_plan(plan):
+        return
+    devices = {field: {row["device_id"] for row in plan.get(field, ())} for field in (
+        "quick_ping", "heartbeat", "mr_mesh_link", OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
+    )}
+    controllers = {row["ac_id"] for row in plan.get(OPTICAL_PLAN_FIELD, ())}
+    foreground = devices["quick_ping"] | devices["heartbeat"] | devices[SWITCH_PLAN_FIELD] | devices[AC_PLAN_FIELD]
+    mr = devices["mr_mesh_link"]
+    ac_mesh = devices[AC_MESH_PLAN_FIELD]
+    optical = devices[OPTICAL_PLAN_FIELD] | controllers
+    if (mr & (foreground | ac_mesh | optical) or ac_mesh & (foreground | optical)
+            or controllers & devices[AC_PLAN_FIELD]):
+        raise ValueError("unattended plan selects a device shared by competing collection owners")
 
 
 def parse_saved_unattended_write(payload: object) -> tuple[SavedUnattendedPlan, str | None, str | None]:

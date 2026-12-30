@@ -23,6 +23,14 @@ _OPTIONAL_SOURCES = {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_ME
 SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
 
+def is_combined_dedicated_plan(plan):
+    optical = bool(plan.get(OPTICAL_PLAN_FIELD))
+    ac_mesh = bool(plan.get(AC_MESH_PLAN_FIELD))
+    return (optical or ac_mesh) and ((optical and ac_mesh) or any(plan.get(field) for field in (
+        "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD, "syslog_enabled",
+    )))
+
+
 def is_unattended_switch_ac_plan(plan):
     return (plan.get("period_seconds") is not None and bool(plan.get(SWITCH_PLAN_FIELD) and plan.get(AC_PLAN_FIELD))
             and not any(plan.get(field) for field in ("quick_ping", "heartbeat", "mr_mesh_link")))
@@ -185,14 +193,14 @@ def validate_unattended_plan(plan):
     probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"] or ac_targets or switch_targets)
     optical_targets = validate_unattended_optical_targets(plan.get(OPTICAL_PLAN_FIELD, []))
     if optical_targets:
-        if period is None or probes or enabled:
-            raise ValueError("trackside FIT-AP optical targets require a dedicated periodic plan")
+        if period is None:
+            raise ValueError("trackside FIT-AP optical targets require a periodic plan")
         result[OPTICAL_PLAN_FIELD] = optical_targets
         probes = True
     mesh_ac_targets = validate_unattended_ac_mesh_targets(plan.get(AC_MESH_PLAN_FIELD, []))
     if mesh_ac_targets:
-        if type(period) is not int or period < 5 or probes or enabled:
-            raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
+        if type(period) is not int or period < 5:
+            raise ValueError("AC Mesh-Link requires a periodic plan of at least five seconds")
         result[AC_MESH_PLAN_FIELD] = mesh_ac_targets
         probes = True
     if not (probes or enabled):
