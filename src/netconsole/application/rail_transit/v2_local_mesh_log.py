@@ -22,7 +22,7 @@ from netconsole.parsers.mesh_log_parser import (
     parse_log_timestamp_line,
     parse_mesh_link_table,
 )
-from netconsole.services.mesh_log_analysis_service import (
+from netconsole.services.rail_transit.mesh_log_analysis import (
     analyze_active_events,
     build_summary,
     merge_and_deduplicate,
