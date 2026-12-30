@@ -25,7 +25,8 @@ from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_ro
 
 DEVICE_REPLACEMENT = "device-replacement"
 FIT_AP_MAC_PERIOD = "fit-ap-mac-period"
-_OPERATIONS = (DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD)
+MANAGEMENT_ADDRESS_ROLE_SWAP = "management-address-role-swap"
+_OPERATIONS = (DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD, MANAGEMENT_ADDRESS_ROLE_SWAP)
 _LIMIT = 24 * 1024
 _DOMAINS = ("static", "dynamic", "tasks", "history")
 _NATIVE_DATA = {"directory", "marker", "guard", "raw", *_DOMAINS}

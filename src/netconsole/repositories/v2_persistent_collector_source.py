@@ -28,6 +28,7 @@ from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
 from netconsole.repositories.v2_persistent_management_address import (
     active_management_address_filter, management_address_is_closed, management_address_period_schema_present,
+    management_address_role_swap_schema_present,
 )
 
 _SOURCE_TABLES = ("sources", "source_generations", "source_device_bindings", "light_pack_receipts", "light_pack_devices")
@@ -173,6 +174,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
             expected.add("fit_ap_segment_assignment_periods")
         if management_address_period_schema_present(db):
             expected.add("management_address_periods")
+        if management_address_role_swap_schema_present(db):
+            expected.add("management_address_role_swaps")
         if fit_ap_point_metadata_schema(db):
             expected.add("fit_ap_point_metadata")
         if vehicle_operating_scope_schema_present(db):

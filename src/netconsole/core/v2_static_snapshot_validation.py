@@ -6,13 +6,14 @@ reads a path, or applies any of the validated relationships.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 import json
 
 from netconsole.core.v2_fit_ap_mac_period import FIT_AP_MAC_PERIOD_FIELDS, FitApMacPeriod
 from netconsole.core.v2_fit_ap_point_metadata import validate_fit_ap_point_fields
-from netconsole.core.v2_history_index_scope import history_utc_millis
+from netconsole.core.v2_history_index_scope import history_epoch_millis, history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD, AC_MESH_TARGET_LIMIT, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE,
@@ -51,6 +52,9 @@ FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA = 23
 DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA = 24
 FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA = 25
 PLAN_GENERATION_SNAPSHOT_SCHEMA = 27
+MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA = 28
+MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE = "management_address_role_swaps"
+MANAGEMENT_ADDRESS_ROLE_SWAP_FIELDS = ("changed_at_ns", "device_id", "primary_address_id", "backup_address_id")
 _PLAN_GENERATION_FIELDS = ("site_id", "generation")
 FIT_AP_CONTROLLER_TRANSITION_FIELDS = (
     "transition_id", "fit_ap_id", "assignment_period", "previous_ac_id", "ac_id", "effective_from_ns",
@@ -114,6 +118,7 @@ _TABLE_ID_FIELD = {
     "device_organization_periods": "period_id",
     "fit_ap_point_metadata": "fit_ap_id",
     "management_address_periods": "address_id",
+    MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE: "changed_at_ns",
     "fit_ap_segment_assignment_periods": "period_id",
     "fit_ap_assignment_periods": "fit_ap_id",
     "device_replacements": "old_device_id",
@@ -243,6 +248,8 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             key: None if row[key] is None and key != "address_id" else _id(row[key], f"{table}.{key}")
             for key in _MANAGEMENT_ADDRESS_PERIOD_FIELDS[table]
         }
+    if table == MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE:
+        return {key: _id(row[key], f"{table}.{key}") for key in MANAGEMENT_ADDRESS_ROLE_SWAP_FIELDS}
     if table == "device_replacements":
         return {key: _id(row[key], f"{table}.{key}") for key in _DEVICE_REPLACEMENT_TABLE_FIELDS[table]}
     if table == PLAN_GENERATION_TABLE:
@@ -464,6 +471,7 @@ def _parse_records(
     records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
     device_organization_periods: bool = False, fit_ap_controller_history: bool = False,
     dedicated_plan: bool = False, fit_ap_mac_periods: bool = False, plan_generation: bool = False,
+    management_address_role_swaps: bool = False,
 ) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
@@ -587,6 +595,8 @@ def _parse_records(
         if "unattended_plan_options" not in tables:
             raise ValueError("unattended plan generation requires the saved plan extension")
         tables[PLAN_GENERATION_TABLE] = _PLAN_GENERATION_FIELDS
+    if management_address_role_swaps:
+        tables[MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE] = MANAGEMENT_ADDRESS_ROLE_SWAP_FIELDS
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -707,10 +717,66 @@ def _validate_device_organization_periods(periods, devices, organizations):
                 raise ValueError("device organization period differs from current station placement")
 
 
-def _validate_management_address_periods(periods, address_rows) -> None:
+def _validate_management_address_role_swaps(swaps, addresses, periods, devices):
+    if not swaps:
+        raise ValueError("management address role swap history requires a recorded swap")
+    roles = {}
+    timeline = {}
+    affected_devices = set()
+    for event in reversed(swaps):
+        device, stamp = event["device_id"], event["changed_at_ns"]
+        primary, backup = event["primary_address_id"], event["backup_address_id"]
+        if (primary == backup or devices.get(device, {}).get("kind") not in {"switch", "ac", "mr", "other"}
+                or addresses.get(primary, {}).get("address") == addresses.get(backup, {}).get("address")):
+            raise ValueError("management address swap requires two addresses of one supported device")
+        affected_devices.add(device)
+        for address, before, after in ((primary, "PRIMARY", "BACKUP"), (backup, "BACKUP", "PRIMARY")):
+            row = addresses.get(address, {})
+            period = periods.get(address, {})
+            opened, closed = period.get("opened_at_ns"), period.get("closed_at_ns")
+            if (row.get("device_id") != device or roles.get(address, row.get("role")) != after
+                    or opened is not None and opened >= stamp or closed is not None and closed <= stamp):
+                raise ValueError("management address swap conflicts with the exact role or address lifetime")
+            timeline.setdefault(address, []).append((stamp, before))
+            roles[address] = before
+    active_counts = {}
+    for address_id, row in addresses.items():
+        if row["device_id"] in affected_devices and periods.get(address_id, {}).get("closed_at_ns") is None:
+            key = (row["device_id"], row["role"])
+            active_counts[key] = active_counts.get(key, 0) + 1
+    if any(active_counts.get((device, role)) != 1 for device in affected_devices for role in _ADDRESS_ROLES):
+        raise ValueError("swapped management address roles require one active address for each role")
+    for events in timeline.values():
+        events.reverse()
+    return timeline
+
+
+def _association_role_at(addresses, role_timeline, address_id, stamp_ns):
+    events = role_timeline.get(address_id, ())
+    following = bisect_right(events, stamp_ns, key=lambda entry: entry[0])
+    return events[following][1] if following < len(events) else addresses[address_id]["role"]
+
+
+def _vehicle_assignment_role_matches(assignment, addresses, role_timeline):
+    address_id = assignment["address_id"]
+    events = role_timeline.get(address_id, ())
+    if not events:
+        return addresses[address_id]["role"] == assignment["role"]
+    # Static role events retain nanoseconds. The MR assignment wire format is
+    # millisecond-only, so a boundary millisecond can hold both exact roles.
+    start = history_epoch_millis(assignment["effective_from"]) * 1_000_000 + 999_999
+    if _association_role_at(addresses, role_timeline, address_id, start) != assignment["role"]:
+        return False
+    following = bisect_right(events, start, key=lambda entry: entry[0])
+    if following == len(events):
+        return True
+    end = assignment["effective_until"]
+    return end is not None and history_epoch_millis(end) <= (events[following][0] + 999_999) // 1_000_000
+
+
+def _validate_management_address_periods(periods, addresses, role_timeline) -> None:
     if not periods:
         raise ValueError("management address periods require a recorded change")
-    addresses = {row["address_id"]: (row["device_id"], row["role"]) for row in address_rows}
     by_id = {row["address_id"]: row for row in periods}
     pairs = set()
     opened_ids = set()
@@ -718,10 +784,10 @@ def _validate_management_address_periods(periods, address_rows) -> None:
     closed_ids = set()
     for row in periods:
         address_id = row["address_id"]
-        pair = addresses.get(address_id)
-        if pair is None:
+        address = addresses.get(address_id)
+        if address is None:
             raise ValueError("management address period requires an existing address")
-        pairs.add(pair)
+        pairs.add((address["device_id"], address["role"]))
         opened, closed, successor = row["opened_at_ns"], row["closed_at_ns"], row["successor_address_id"]
         if opened is not None:
             opened_ids.add(address_id)
@@ -731,14 +797,16 @@ def _validate_management_address_periods(periods, address_rows) -> None:
             continue
         if (opened is not None and opened >= closed
                 or successor is None or successor <= address_id or successor in successors
-                or addresses.get(successor) != pair or successor not in by_id
+                or addresses.get(successor, {}).get("device_id") != address["device_id"] or successor not in by_id
+                or _association_role_at(addresses, role_timeline, successor, closed) != address["role"]
                 or by_id[successor]["opened_at_ns"] != closed):
             raise ValueError("closed management address period requires its exact successor")
         successors.add(successor)
         closed_ids.add(address_id)
     if successors != opened_ids:
         raise ValueError("management address start requires a preceding recorded change")
-    active_pairs = [pair for address_id, pair in addresses.items() if pair in pairs and address_id not in closed_ids]
+    active_pairs = [(row["device_id"], row["role"]) for address_id, row in addresses.items()
+                    if (row["device_id"], row["role"]) in pairs and address_id not in closed_ids]
     if set(active_pairs) != pairs or len(active_pairs) != len(pairs):
         raise ValueError("changed management address role requires one active address")
 
@@ -817,8 +885,13 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             raise ValueError("duplicate management address")
         address_keys.add(key)
 
+    addresses = {row["address_id"]: row for row in records["management_addresses"]}
+    periods = records.get("management_address_periods", ())
+    role_timeline = _validate_management_address_role_swaps(
+        records[MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE], addresses, {row["address_id"]: row for row in periods}, devices,
+    ) if MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE in records else {}
     if "management_address_periods" in records:
-        _validate_management_address_periods(records["management_address_periods"], records["management_addresses"])
+        _validate_management_address_periods(periods, addresses, role_timeline)
 
     port_keys: set[tuple[object, object]] = set()
     for row in records["ports"]:
@@ -996,14 +1069,14 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
 
     if "vehicle_device_address_assignments" in records:
         vehicles = {row["vehicle_id"] for row in records.get("vehicles", ())}
-        addresses = {row["address_id"]: row for row in records["management_addresses"]}
         assignments = records["vehicle_device_address_assignments"]
         previous_by_id = 0
         for assignment in assignments:
             address = addresses.get(assignment["address_id"])
             if (assignment["assignment_id"] <= previous_by_id or assignment["vehicle_id"] not in vehicles
                     or address is None or address["device_id"] != assignment["device_id"]
-                    or address["role"] != assignment["role"] or devices[assignment["device_id"]]["kind"] != "mr"):
+                    or not _vehicle_assignment_role_matches(assignment, addresses, role_timeline)
+                    or devices[assignment["device_id"]]["kind"] != "mr"):
                 raise ValueError("vehicle assignment must reference an exact V2 MR address and vehicle")
             previous_by_id = assignment["assignment_id"]
         ranges = sorted(assignments, key=lambda row: (row["device_id"], row["address_id"], row["role"], row["effective_from"]))
@@ -1045,7 +1118,9 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     dedicated_plan_schema = schema_value == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
     mac_period_schema = schema_value == FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA
     generation_schema = schema_value == PLAN_GENERATION_SNAPSHOT_SCHEMA
-    has_dedicated_or_later_schema = dedicated_plan_schema or mac_period_schema or generation_schema
+    role_swap_schema = schema_value == MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA
+    has_generation_or_later_schema = generation_schema or role_swap_schema
+    has_dedicated_or_later_schema = dedicated_plan_schema or mac_period_schema or has_generation_or_later_schema
     has_controller_or_later_schema = controller_history_schema or has_dedicated_or_later_schema
     has_period_or_later_schema = period_schema or has_controller_or_later_schema
     has_extended_schema = scope_schema or has_period_or_later_schema
@@ -1080,10 +1155,11 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
                                                       and "device_organization_periods" in root["records"]),
         fit_ap_controller_history=controller_history_schema or (has_dedicated_or_later_schema
                                                                 and "fit_ap_controller_transitions" in root["records"]),
-        dedicated_plan=dedicated_plan_schema or ((mac_period_schema or generation_schema)
+        dedicated_plan=dedicated_plan_schema or ((mac_period_schema or has_generation_or_later_schema)
                                                  and DEDICATED_PLAN_TABLE in root["records"]),
-        fit_ap_mac_periods=mac_period_schema or (generation_schema and "fit_ap_mac_periods" in root["records"]),
-        plan_generation=generation_schema,
+        fit_ap_mac_periods=mac_period_schema or (has_generation_or_later_schema and "fit_ap_mac_periods" in root["records"]),
+        plan_generation=generation_schema or (role_swap_schema and PLAN_GENERATION_TABLE in root["records"]),
+        management_address_role_swaps=role_swap_schema,
     )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)
