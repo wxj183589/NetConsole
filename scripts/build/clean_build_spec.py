@@ -1544,7 +1544,20 @@ def main() -> int:
     parser.add_argument(
         "--validate", action="store_true", help="validate existing dist output"
     )
+    parser.add_argument(
+        "--validate-v2-backend-archive", type=Path,
+        help="validate the frozen Backend archive in an existing Product bundle",
+    )
     args = parser.parse_args()
+
+    if args.validate_v2_backend_archive is not None:
+        if args.prepare or args.write_spec or args.validate:
+            parser.error("--validate-v2-backend-archive must be used alone")
+        try:
+            validate_v2_backend_archive(args.validate_v2_backend_archive)
+        except ArtifactInventoryError as exc:
+            parser.exit(1, f"{exc}\n")
+        return 0
 
     if args.prepare:
         prepare_runtime()

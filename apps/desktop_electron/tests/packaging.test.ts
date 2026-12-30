@@ -64,6 +64,16 @@ describe('Electron-only packaging', () => {
     expect(packager).not.toContain("'build.mjs'), []")
   })
 
+  it('revalidates the frozen Backend archive when reusing a prepared directory', () => {
+    const packager = readFileSync(resolve(appRoot, 'scripts', 'package-v2-product.mjs'), 'utf8')
+    const backendPackager = readFileSync(resolve(appRoot, 'scripts', 'package.mjs'), 'utf8')
+
+    expect(packager).toContain('verifyReusablePreparedBundle(options.preparedDir, expectedMetadata)')
+    expect(packager).toContain("'--validate-v2-backend-archive'")
+    expect(backendPackager).toContain("args[0] === '--validate-v2-backend-archive'")
+    expect(backendPackager).toContain("scripts.build.clean_build_spec")
+  })
+
   it('uses the independent V2 portable packaging entry', () => {
     expect(JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8')).scripts['package:portable'])
       .toBe('node scripts/package-v2-product.mjs --target portable')
