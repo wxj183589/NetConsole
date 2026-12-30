@@ -28,6 +28,7 @@ import { t } from '../../i18n/runtime'
 import { isV2ProductMode } from '../../router/v2ProductGuard'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
+import GroundNativeStartPlan from '../rail-transit/GroundNativeStartPlan.vue'
 
 const DeviceTaskCreateDialog = defineAsyncComponent(() => import('./DeviceTaskCreateDialog.vue'))
 const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskResultDialog.vue'))
@@ -114,6 +115,7 @@ const v2ResourceLabel = computed(() => ({
 const mib = (bytes: number | null | undefined) => bytes == null ? '未确认' : (bytes / 1024**2).toFixed(1) + ' MiB'
 
 const v2Loading = ref(false)
+const v2TaskCenterPending = ref(false)
 const v2Stopping = ref(false)
 const v2Confirming=ref(false)
 const v2StopRequested=ref(false)
@@ -254,6 +256,10 @@ const v2OwnerRows = computed(() => {
     drain: status.owners[owner].drain,
   }))
 })
+
+function refreshV2TaskCenter(): void {
+  void refreshV2Tasks()
+}
 
 const columns: NcTableColumn<TaskItem>[] = [
   { key: 'selection', label: '', type: 'selection', fixed: 'left', hideable: false },
@@ -845,7 +851,7 @@ function residentProgressLabel(task: TaskItem): string {
         <aside class="job-filters" aria-label="任务范围">
           <strong>当前授权范围</strong>
           <p>仅显示当前桌面已授权局点的真实采集状态。</p>
-          <p>定时计划和创建设备任务尚未接通。</p>
+          <p v-if="!v2NativeStatus?.aggregate_start_available && !v2TaskCenterPending">当前局点暂未开放新的 V2 采集任务。</p>
         </aside>
         <div class="content-card job-table-card">
           <div class="job-toolbar">
@@ -864,6 +870,20 @@ function residentProgressLabel(task: TaskItem): string {
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>
+          <section v-if="v2Scope && (v2NativeStatus?.aggregate_start_available || v2NativeStatus?.aggregate_request_pending || v2TaskCenterPending)"
+            aria-label="V2任务创建与周期计划" class="v2-task-center-entry">
+            <GroundNativeStartPlan
+              :scope="v2Scope"
+              :available="!!v2NativeStatus?.aggregate_start_available && !v2PriorLaunchCloseProofMissing && !v2TaskCenterPending"
+              :ac-resource-available="v2NativeStatus?.owners.ac_fit_ap_resources.configured === true"
+              :switch-lldp-available="v2NativeStatus?.switch_cycle_operations?.includes('SWITCH_LLDP') === true"
+              :switch-ports-available="v2NativeStatus?.switch_cycle_operations?.includes('SWITCH_PORT_INVENTORY') === true"
+              :fit-ap-optical-available="v2NativeStatus?.owners.fit_ap_optical.configured === true"
+              :ac-mesh-available="v2NativeStatus?.owners.ac_mesh_link.configured === true"
+              @pending="v2TaskCenterPending = $event"
+              @changed="refreshV2TaskCenter"
+            />
+          </section>
           <el-alert v-if="v2PriorLaunchCloseProofMissing" data-testid="v2-task-prior-launch-notice"
             :title="t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。')"
             :description="v2PriorTracksideParent === null
