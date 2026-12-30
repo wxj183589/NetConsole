@@ -15,6 +15,7 @@ import {
   isOpenableArtifactFileName,
   validateArtifactFileName,
   validateBackendDownloadRequest,
+  v2LocalMeshRawDownloadPath,
   v2LocalMeshReportDownloadPath,
   v2MrAcRawDownloadPath,
   v2VehicleQualityExportPath,
@@ -204,7 +205,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_syslog_fact_raw'||route==='v2_switch_optical_history_export')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_local_mesh_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_syslog_fact_raw'||route==='v2_switch_optical_history_export')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -239,6 +240,14 @@ export class BackendDownloadManager {
             || response.headers.get('x-content-sha256') !== request.expectedSha256
             || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== mime) {
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', 'MESH 分析报告长度、摘要或格式未核实。')
+          }
+        }
+        if (route === 'v2_local_mesh_raw') {
+          const mime = validateArtifactFileName(request.suggestedName) === '.gz' ? 'application/gzip' : 'application/octet-stream'
+          if (response.headers.get('cache-control') !== 'no-store' || !response.headers.has('content-length')
+            || response.headers.get('x-content-sha256') !== request.expectedSha256
+            || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== mime) {
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', 'MESH 原始日志长度、摘要或格式未核实。')
           }
         }
         if (route === 'v2_vehicle_quality_export' && (
@@ -615,6 +624,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (v2LocalMeshReportDownloadPath.test(apiPath)) return 'v2_local_mesh_report'
+  if (v2LocalMeshRawDownloadPath.test(apiPath)) return 'v2_local_mesh_raw'
   if (v2VehicleQualityExportPath.test(apiPath)) return 'v2_vehicle_quality_export'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'

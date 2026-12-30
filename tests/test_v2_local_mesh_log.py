@@ -212,7 +212,8 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
                            content=b"incorrect digest").status_code == 422
         first = client.get(history, params=scope | {"limit": 1}, headers=headers).json()
         assert len(first["items"]) == 1 and first["items"][0]["state"] == "RAW_ONLY"
-        failed_session = first["items"][0]["session_id"]
+        failed = first["items"][0]
+        failed_session = failed["session_id"]
         assert client.get(history, params=scope | {"before_task": first["next_before_task"]},
                           headers=headers).json()["items"][0]["task_id"] == saved["task_id"]
         transition = durable_mesh.LocalMeshLogHistory._transition
@@ -261,6 +262,25 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         blocked = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry, headers=headers, content=interrupted)
         assert blocked.status_code == (422 if interruption == "NO_RAW" else 503), blocked.text
         replay_path = history + f"/{saved['task_id']}"
+        raw_route = replay_path + "/raw"
+        raw_scope = scope | {"session_id": saved["session_id"], "origin_launch_id": saved["origin_launch_id"],
+                             "raw_sha256": saved["source"]["raw_sha256"]}
+        downloaded = client.get(raw_route, params=raw_scope, headers=headers)
+        assert downloaded.status_code == 200 and downloaded.content == raw
+        assert downloaded.headers["content-type"] == "application/gzip"
+        assert downloaded.headers["cache-control"] == "no-store"
+        assert downloaded.headers["content-length"] == str(len(raw))
+        assert downloaded.headers["x-content-sha256"] == sha256(raw).hexdigest()
+        for changes, expected in (({"site_id": "999"}, 409), ({"requested_launch_id": runtime.launch_id}, 409),
+                                  ({"session_id": failed_session}, 404), ({"origin_launch_id": "1" * 32}, 404),
+                                  ({"raw_sha256": "1" * 64}, 404), ({"session_id": "01"}, 400), ({"extra": "1"}, 400)):
+            assert client.get(raw_route, params=raw_scope | changes, headers=headers).status_code == expected
+        assert client.get(raw_route, params=raw_scope).status_code == 401
+        failed_scope = scope | {key: failed[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
+        failed_raw = client.get(history + f"/{failed['task_id']}/raw", params=failed_scope, headers=headers)
+        assert failed_raw.status_code == 200 and failed_raw.content == invalid
+        interrupted_scope = scope | {key: last[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
+        assert client.get(history + f"/{last['task_id']}/raw", params=interrupted_scope, headers=headers).status_code == 404
         assert client.get(replay_path, params=scope, headers=headers).json() == saved | {
             "site_id": scope["site_id"], "launch_id": cold.launch_id,
         }
@@ -275,9 +295,11 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         original_report = report_path.read_bytes()
         report_path.write_bytes(original_report[:-1] + b" ")
         assert client.get(report_route, params=scope, headers=headers).status_code == 503
+        assert client.get(raw_route, params=raw_scope, headers=headers).content == raw
         report_path.write_bytes(original_report)
         raw_path.write_bytes(raw[:-1] + bytes((raw[-1] ^ 1,)))
         assert client.get(replay_path, params=scope, headers=headers).status_code == 503
+        assert client.get(raw_route, params=raw_scope, headers=headers).status_code == 503
 
     interrupted_raw = raw_root / f"session-{interrupted_task['session_id']}" / "input.raw"
     # Exercise pre-retry databases through startup, settlement and the first new upload.
@@ -319,6 +341,12 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
         assert (settled["task_id"], settled["state"], settled["failure_code"]) == (
             interrupted_task["task_id"], "RAW_ONLY" if complete else "CANCELLED", "INTERRUPTED",
         )
+        assert settled["input_format"] == "gzip"
+        raw_query = scope | {key: settled[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
+        response = client.get(history + f"/{settled['task_id']}/raw", params=raw_query, headers=headers)
+        assert response.status_code == (200 if complete else 404)
+        if complete:
+            assert response.content == interrupted
     if not complete:
         if interruption == "PARTIAL_RAW":
             assert interrupted_raw.read_bytes() == interrupted[:8]

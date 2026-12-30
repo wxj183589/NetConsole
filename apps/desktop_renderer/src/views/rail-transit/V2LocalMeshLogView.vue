@@ -231,6 +231,32 @@ async function saveAnalysis() {
   }
 }
 
+async function saveRaw(item: LocalMeshHistoryItem) {
+  const binding = scope.value
+  const page = historyPage.value
+  if (!binding || !page?.items.includes(item) || busy.value || saving.value || readScope() !== binding
+    || (item.state !== 'COMPLETED' && item.state !== 'RAW_ONLY')) return
+  const current = () => readScope() === binding && historyPage.value === page
+  const extension = item.input_format === 'gzip' ? 'gz' : 'log'
+  saving.value = true
+  error.value = ''
+  try {
+    const saved = await downloadBackendResource({
+      apiPath: `/api/v2/integer/local-mesh-log/inspect/history/${item.task_id}/raw`,
+      query: { site_id: binding.siteId, requested_launch_id: binding.launchId, session_id: item.session_id,
+        origin_launch_id: item.origin_launch_id, raw_sha256: item.raw_sha256 },
+      suggestedName: `mesh-log-${item.task_id}.${extension}`,
+      filters: [{ name: extension === 'gz' ? 'Gzip 压缩日志' : '日志文件', extensions: [extension] }],
+      expectedSizeBytes: item.raw_size, expectedSha256: item.raw_sha256,
+    })
+    if (saved.status === 'failed' && current()) error.value = saved.error || '原始日志保存失败。'
+  } catch (cause) {
+    if (current()) error.value = cause instanceof Error ? cause.message : '原始日志保存失败。'
+  } finally {
+    saving.value = false
+  }
+}
+
 function scanSummary(scan: LocalMeshInspection['scan']) {
   const counts = [t('mesh_local.scan_complete', '已检查 {count} 个完整采样时间块').replace('{count}', String(scan.complete_clock_blocks))]
   if (scan.invalid_active_snapshots) counts.push(t('mesh_local.scan_invalid_active', '主链 LinkCnt=0，排除 {count} 个快照')
@@ -315,8 +341,12 @@ onBeforeUnmount(resetInspection)
         <tbody>
           <tr v-for="item in historyPage.items" :key="item.task_id">
             <td>{{ item.source_name }}</td><td>{{ item.task_id }}</td><td>{{ historyStatus(item) }}</td>
-            <td><button v-if="item.state === 'COMPLETED'" type="button" :disabled="busy || saving"
-              @click="readHistory(item)">回放分析</button></td>
+            <td>
+              <button v-if="item.state === 'COMPLETED'" type="button" :disabled="busy || saving"
+                @click="readHistory(item)">回放分析</button>
+              <button v-if="item.state === 'COMPLETED' || item.state === 'RAW_ONLY'" type="button" :disabled="busy || saving"
+                @click="saveRaw(item)">保存原始日志</button>
+            </td>
           </tr>
         </tbody>
       </table>

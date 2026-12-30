@@ -13,7 +13,7 @@ from typing import BinaryIO
 from fastapi import HTTPException
 
 from netconsole.application.rail_transit.v2_local_mesh_log import (
-    LocalMeshLogInspection, MAX_MESH_LOG_BYTES, MESH_REPORT_MAX_BYTES, _safe_source_name,
+    LocalMeshLogInspection, MESH_REPORT_MAX_BYTES, _safe_source_name,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_stopped_site_copy import _write_and_flush_new_file
@@ -232,7 +232,8 @@ class LocalMeshLogHistory:
         return row["state"]
 
     def _summary(self, row):
-        return {key: row[key] for key in ("origin_launch_id", "source_name", "raw_size", "raw_sha256", "report_id", "failure_code")} | {
+        return {key: row[key] for key in ("origin_launch_id", "source_name", "input_format", "raw_size", "raw_sha256",
+                                         "report_id", "failure_code")} | {
             "state": self._state(row), "task_id": str(row["task_id"]), "session_id": str(row["session_id"]),
         }
 
@@ -381,6 +382,23 @@ class LocalMeshLogHistory:
                 if row["state"] != "COMPLETED":
                     return self._summary(row) if task_id is not None else None
             return self._replay(site, root, held, row, check_active, copy_to)
+
+    def read_raw(self, *, task_id, session_id, origin_launch_id, raw_sha256, check_active, copy_to):
+        with self._runtime.hold_site() as (site, root, held):
+            with self._read(site) as (db, tasks):
+                if not _verify_schema(db):
+                    return None
+                row = db.execute(f"SELECT * FROM {_TABLE} WHERE task_id=? AND session_id=? AND origin_launch_id=? "
+                                 "AND raw_sha256=? AND state IN ('COMPLETED','RAW_ONLY')",
+                                 (task_id, session_id, origin_launch_id, raw_sha256)).fetchone()
+                if row is None:
+                    return None
+                self._check_binding(tasks, row)
+            directory, _ = self._directory(site, root, row, held)
+            _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"],
+                       check_active, copy_to)
+            mime = "application/gzip" if row["input_format"] == "gzip" else "application/octet-stream"
+            return mime, row["raw_size"], row["raw_sha256"]
 
     @contextmanager
     def _prior_writer_closed(self, row):

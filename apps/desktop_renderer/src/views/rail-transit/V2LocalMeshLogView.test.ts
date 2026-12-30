@@ -249,19 +249,32 @@ describe('V2 local MR log preview', () => {
 
   it('pages through saved analyses, opens a specific Task after restart, and saves through Electron', async () => {
     const completed = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
-      origin_launch_id: 'd'.repeat(32), raw_size: 4, raw_sha256: report.source.raw_sha256,
+      origin_launch_id: 'd'.repeat(32), input_format: 'text', raw_size: 4, raw_sha256: report.source.raw_sha256,
       state: 'COMPLETED', report_id: report.report_id }
     const failed = { ...completed, task_id: '9007199254741000', session_id: '16', source_name: 'invalid.gz',
-      state: 'RAW_ONLY', report_id: null }
-    mocks.history.mockResolvedValueOnce({ available: true, items: [failed], next_before_task: failed.task_id })
+      input_format: 'gzip', state: 'RAW_ONLY', report_id: null }
+    const pending = { ...failed, task_id: '9007199254741001', state: 'UNCONFIRMED' }
+    mocks.history.mockResolvedValueOnce({ available: true, items: [pending, failed], next_before_task: failed.task_id })
       .mockResolvedValueOnce({ available: true, items: [completed], next_before_task: null })
     mocks.replay.mockResolvedValueOnce({ ...report, task_id: completed.task_id, session_id: completed.session_id })
-    mocks.download.mockResolvedValueOnce({ status: 'saved' })
+    mocks.download.mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
     const wrapper = mount(V2LocalMeshLogView)
     await wrapper.get('[data-testid="mesh-analysis-history"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('已保留原始日志')
-    expect(wrapper.find('tbody button').exists()).toBe(false)
+    expect(wrapper.findAll('tbody tr')[0].find('button').exists()).toBe(false)
+    expect(wrapper.get('tbody button').text()).toBe('保存原始日志')
+    expect(mocks.download).not.toHaveBeenCalled()
+    await wrapper.get('tbody button').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: `/api/v2/integer/local-mesh-log/inspect/history/${failed.task_id}/raw`,
+      query: { site_id: '41', requested_launch_id: 'a'.repeat(32), session_id: failed.session_id,
+        origin_launch_id: failed.origin_launch_id, raw_sha256: failed.raw_sha256 },
+      suggestedName: `mesh-log-${failed.task_id}.gz`, filters: [{ name: 'Gzip 压缩日志', extensions: ['gz'] }],
+      expectedSha256: failed.raw_sha256, expectedSizeBytes: failed.raw_size,
+    })
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     await wrapper.findAll('section[aria-label="MESH 分析历史"] button').at(-1)!.trigger('click')
     await flushPromises()
     expect(mocks.history).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, expect.any(AbortSignal), failed.task_id)
