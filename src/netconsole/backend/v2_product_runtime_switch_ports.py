@@ -23,7 +23,7 @@ from netconsole.backend.v2_product_runtime_ssh_drain import (
 )
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, finish_collection_task,
     read_collection_task,
     read_collection_history, read_collection_history_task, read_collection_raw_evidence,
     validate_collection_history_tasks_binding, _read_completed_raw_binding, _require_raw_tasks_history_binding,
@@ -33,6 +33,7 @@ from netconsole.repositories.v2_persistent_switch_ports import (
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
+from netconsole.repositories.v2_switch_runtime_origins import admit_runtime_switch_task, bind_runtime_switch_raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,15 +459,16 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
                 target.device_id, target.address_id, target.role,
             )
+            standalone = None
             if admit_ground is not None:
                 if parent_child is not None:
                     raise ValueError("Ground switch dispatch requires its exact cycle owner")
                 admitted = admit_ground(site, target)
             elif parent_child is None:
-                admitted = admit_collection_task(
-                    site, operation=self.operation, session_id=None, source_id=target.source_id,
-                    generation_id=target.generation_id, device_id=target.device_id, address_id=target.address_id, role=target.role,
+                standalone = admit_runtime_switch_task(
+                    site, operation=self.operation, target=target, launch_id=runtime.launch_id, vendor=vendor,
                 )
+                admitted = standalone.admission
             else:
                 _, child_ref, admit, expected_role, expected_address = parent_child
                 parent_admission = admit(target.source_id, target.generation_id)
@@ -483,6 +485,8 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
                 directory, raw, receipt = provision_finite_raw(
                     root, site, held, operation_directory="switch_port_inventory", session_id=admitted.session_id,
                 )
+                if standalone is not None:
+                    bind_runtime_switch_raw(site, standalone, raw_file_id=raw, receipt_file_id=receipt)
                 capture = IntegerSwitchPortCapture(site.site_id,target.source_id,target.generation_id,
                     target.device_id,target.address_id,target.address,vendor)
                 slot = ApprovedSwitchPortSlot(p.reservation,capture,admitted.session_id,p.dynamic_file_id,

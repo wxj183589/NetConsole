@@ -118,6 +118,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         from netconsole.repositories.v2_parent_child_journal import _resident_optical_round_schema
         from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
         from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
+        from netconsole.repositories.v2_switch_runtime_origins import switch_runtime_origin_schema_ready
         try:
             if "product_export_tasks" in tables and _check_product_export_tasks_schema(db):
                 expected.add("product_export_tasks")
@@ -131,6 +132,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("fit_ap_optical_batch_origins")
             if optical_runtime_origin_schema_ready(db):
                 expected.add("fit_ap_optical_runtime_origins")
+            if switch_runtime_origin_schema_ready(db):
+                expected.add("switch_runtime_origins")
             if _mr_runtime_dispatch_origin_schema_ready(db):
                 expected.add("mr_runtime_dispatch_origins")
             if _mr_channel_busy_dispatch_radio_schema_ready(db):
