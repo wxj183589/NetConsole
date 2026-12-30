@@ -35,7 +35,7 @@ def read_unattended_live_summary(site, *, kind, device_id, address_id, role, sou
     args=(device_id,address_id,role,source_id,generation_id)
     source=f"FROM {table} INDEXED BY {index} WHERE device_id=? AND address_id=? AND role=? AND source_id=? AND generation_id=?"
     with site.transaction_guard(), closing(site._open("history")) as db:
-        _verify_index(db,selection)
+        _verify_index(db, selection.kind)
         # Keep actual SQLite work bounded as well as the returned facts in
         # case a heavily populated range contains a different local source.
         remaining=1000
