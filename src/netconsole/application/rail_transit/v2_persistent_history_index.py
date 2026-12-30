@@ -18,7 +18,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import read_complete
 from netconsole.repositories.v2_persistent_heartbeat_facts import read_committed_heartbeat_fact
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_history_index import read_history_index
-from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter, management_address_has_role
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 
@@ -89,11 +89,11 @@ def _require_enrolled_history_target(site, device_id, address_id, role, *, curre
         db.execute("BEGIN")
         active = active_management_address_filter(db) if current_only else ""
         found = db.execute(
-            "SELECT 1 FROM management_addresses a WHERE a.device_id=? AND a.address_id=? AND a.role=?" + active,
-            (device_id, address_id, role),
+            "SELECT role FROM management_addresses a WHERE a.device_id=? AND a.address_id=?" + active,
+            (device_id, address_id),
         ).fetchone()
-    if found is None:
-        raise PermissionError("selected History address is not registered for this enrolled device and role")
+        if found is None or (found[0] != role if current_only else not management_address_has_role(db, address_id, found[0], role)):
+            raise PermissionError("selected History address is not registered for this enrolled device and role")
 
 
 def read_enrolled_heartbeat_fact(site, root, held, *, run_id, sequence, source_id, generation_id,

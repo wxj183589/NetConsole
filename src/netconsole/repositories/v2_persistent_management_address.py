@@ -26,10 +26,69 @@ MANAGEMENT_ADDRESS_PERIODS_DDL = """CREATE TABLE management_address_periods (
 MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS = (
     ("management_address_periods", ("address_id", "opened_at_ns", "closed_at_ns", "successor_address_id"), (0, 1, 2, 3)),
 )
+MANAGEMENT_ADDRESS_ROLE_SWAPS_DDL = """CREATE TABLE management_address_role_swaps (
+    changed_at_ns INTEGER PRIMARY KEY CHECK(changed_at_ns > 0),
+    device_id INTEGER NOT NULL REFERENCES devices(device_id),
+    primary_address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    backup_address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    CHECK(primary_address_id <> backup_address_id)
+) STRICT"""
+MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS = (
+    ("management_address_role_swaps", ("changed_at_ns", "device_id", "primary_address_id", "backup_address_id"), (0, 1, 2, 3)),
+)
 
 
 class ManagementAddressPeriodSchemaRequired(ValueError):
     """First change requires the Native Catalog writer's exact Static backup."""
+
+
+class ManagementAddressRoleSwapSchemaRequired(ValueError):
+    """First role swap requires the Native Catalog writer's exact Static backup."""
+
+
+def management_address_role_swap_schema_present(db) -> bool:
+    from netconsole.repositories.v2_integer_foundation import _verify_exact_table
+
+    table = "management_address_role_swaps"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone() is None:
+        return False
+    _verify_exact_table(db, table, MANAGEMENT_ADDRESS_ROLE_SWAPS_DDL, "Static management address role swaps")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (table,)).fetchone():
+        raise ValueError("Static management address role swap schema contains unexpected indexes")
+    return True
+
+
+def management_address_role_at(db, address_id: int, current_role: str, stamp_ns: int) -> str:
+    """Resolve the role of an exact address at a historical instant."""
+    if not management_address_role_swap_schema_present(db):
+        return current_role
+    next_swap = db.execute(
+        """SELECT primary_address_id FROM management_address_role_swaps
+           WHERE changed_at_ns>? AND (primary_address_id=? OR backup_address_id=?)
+           ORDER BY changed_at_ns LIMIT 1""", (stamp_ns, address_id, address_id),
+    ).fetchone()
+    return current_role if next_swap is None else "PRIMARY" if next_swap[0] == address_id else "BACKUP"
+
+
+def management_address_has_role(db, address_id: int, current_role: str, role: str) -> bool:
+    """Allow an exact History filter for a role this stable address once held."""
+    if current_role == role:
+        return True
+    return role in {"PRIMARY", "BACKUP"} and management_address_role_swap_schema_present(db) and db.execute(
+        "SELECT 1 FROM management_address_role_swaps WHERE primary_address_id=? OR backup_address_id=? LIMIT 1",
+        (address_id, address_id),
+    ).fetchone() is not None
+
+
+def read_management_address_role_revision(db, device_id: int, address_id: int) -> int | None:
+    if not management_address_role_swap_schema_present(db):
+        return None
+    row = db.execute(
+        """SELECT changed_at_ns FROM management_address_role_swaps
+           WHERE device_id=? AND (primary_address_id=? OR backup_address_id=?)
+           ORDER BY changed_at_ns DESC LIMIT 1""", (device_id, address_id, address_id),
+    ).fetchone()
+    return require_id(row[0]) if row else None
 
 
 def management_address_period_schema_present(db) -> bool:
@@ -103,7 +162,7 @@ def read_closed_management_addresses(
         params.append(MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE + 1)
         rows = db.execute(
             """SELECT a.address_id,a.role,a.address,p.opened_at_ns,p.closed_at_ns,
-                      successor.device_id,successor.role,next_period.opened_at_ns
+                      successor.device_id,successor.role,next_period.opened_at_ns,successor.address_id
                FROM management_addresses a
                JOIN management_address_periods p ON p.address_id=a.address_id
                LEFT JOIN management_addresses successor ON successor.address_id=p.successor_address_id
@@ -111,13 +170,15 @@ def read_closed_management_addresses(
                WHERE a.device_id=? AND p.closed_at_ns IS NOT NULL""" + before +
             " ORDER BY a.address_id DESC LIMIT ?", params,
         ).fetchall()
-    entries = []
-    for address_id, role, ip, opened, closed, successor_device, successor_role, successor_opened in rows:
-        if (role not in {"PRIMARY", "BACKUP"} or not ip or _management_address(ip) != ip
-                or (successor_device, successor_role, successor_opened) != (device_id, role, closed)
-                or (opened is not None and require_id(opened) >= closed)):
-            raise ValueError("closed management address relation differs")
-        entries.append(ClosedManagementAddress(require_id(address_id), role, ip, opened, require_id(closed)))
+        entries = []
+        for address_id, role, ip, opened, closed, successor_device, successor_role, successor_opened, successor_id in rows:
+            role_at_close = management_address_role_at(db, address_id, role, closed)
+            if (role_at_close not in {"PRIMARY", "BACKUP"} or not ip or _management_address(ip) != ip
+                    or (successor_device, successor_opened) != (device_id, closed)
+                    or management_address_role_at(db, successor_id, successor_role, closed) != role_at_close
+                    or (opened is not None and require_id(opened) >= closed)):
+                raise ValueError("closed management address relation differs")
+            entries.append(ClosedManagementAddress(require_id(address_id), role_at_close, ip, opened, require_id(closed)))
     items = entries[:MANAGEMENT_ADDRESS_HISTORY_PAGE_SIZE]
     return items, items[-1].address_id if len(entries) > len(items) else None
 
@@ -241,13 +302,115 @@ def _require_drained_management_address_tasks(tasks, device_id: int, site_id: in
         raise DeviceEditConflict("management address change requires confirmed Quick Ping drain for this device")
 
 
+def _hold_drained_device_tasks(site, tasks, device_id, kind):
+    from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, _mr_online_session_schema_ready
+
+    tasks.execute("ATTACH DATABASE ? AS history_db", ((site.directory / "history.sqlite3").as_uri() + "?mode=ro",))
+    tasks.execute("BEGIN")
+    _require_drained_management_address_tasks(tasks, device_id, site.site_id)
+    if kind == "mr" and _mr_online_session_schema_ready(tasks) and tasks.execute(
+        "SELECT 1 FROM mr_online_sessions WHERE device_id=? AND state IN ('RUNNING','DRAIN_UNCONFIRMED') LIMIT 1",
+        (device_id,),
+    ).fetchone():
+        raise DeviceEditConflict("management address change requires confirmed Online MR session drain")
+
+
+@dataclass(frozen=True, slots=True)
+class ManagementAddressRoles:
+    revision: int | None
+    primary: tuple[int, str]
+    backup: tuple[int, str]
+
+
+def _address_roles(db, device_id):
+    from netconsole.repositories.v2_integer_foundation import DeviceEditConflict
+
+    device = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone()
+    if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS or device[1]:
+        raise DeviceEditConflict("management address role swap requires an active device with a supported kind")
+    active = active_management_address_filter(db)
+    rows = db.execute(
+        "SELECT role,address_id,address FROM management_addresses a WHERE device_id=?" + active + " ORDER BY role LIMIT 3",
+        (device_id,),
+    ).fetchall()
+    if [row[0] for row in rows] != ["BACKUP", "PRIMARY"] or rows[0][2] == rows[1][2]:
+        raise DeviceEditConflict("management address role swap requires one distinct active address in each role")
+    history = db.execute(
+        """SELECT changed_at_ns,primary_address_id,backup_address_id FROM management_address_role_swaps
+           WHERE device_id=? ORDER BY changed_at_ns DESC LIMIT 2""", (device_id,),
+    ).fetchall() if management_address_role_swap_schema_present(db) else []
+    return device[0], ManagementAddressRoles(history[0][0] if history else None, rows[1][1:], rows[0][1:]), history
+
+
+def read_management_address_roles(site, device_id, *, retry_of=None):
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        _, state, history = _address_roles(db, require_id(device_id))
+        if retry_of is None:
+            return state
+        if (history and state.primary == retry_of.backup and state.backup == retry_of.primary
+                and history[0][1:] == (retry_of.primary[0], retry_of.backup[0])
+                and (history[1][0] if len(history) == 2 else None) == retry_of.revision):
+            return state
+        return None
+
+
+def swap_management_address_roles(site, device_id, *, expected: ManagementAddressRoles,
+                                  allow_role_swap_schema=False, before_commit=None):
+    """Swap the two current roles while retaining their address IDs and IPs."""
+    from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, _management_address
+
+    device_id = require_id(device_id)
+    for address_id, ip in (expected.primary, expected.backup):
+        require_id(address_id)
+        if not ip or _management_address(ip) != ip:
+            raise ValueError("management address role swap requires canonical addresses")
+    with (
+        closing(site._open("tasks")) as tasks,
+        closing(site._open("history")),
+        closing(site._open("static", writable=True)) as db,
+        db,
+    ):
+        db.execute("BEGIN IMMEDIATE")
+        kind, state, _ = _address_roles(db, device_id)
+        if state != expected:
+            raise DeviceEditConflict("management address roles changed; refresh before swapping")
+        _hold_drained_device_tasks(site, tasks, device_id, kind)
+        if not management_address_role_swap_schema_present(db):
+            if not allow_role_swap_schema:
+                raise ManagementAddressRoleSwapSchemaRequired("first role swap requires an approved Static backup")
+            db.execute(MANAGEMENT_ADDRESS_ROLE_SWAPS_DDL)
+        changed = require_id(time_ns())
+        last_observed = tasks.execute(
+            "SELECT max(completed_at_ns) FROM collection_admissions WHERE device_id=?", (device_id,),
+        ).fetchone()[0]
+        if changed <= max(state.revision or 0, last_observed or 0):
+            raise DeviceEditConflict("role swap time must follow the prior role change and settled collections")
+        primary_id, backup_id = state.primary[0], state.backup[0]
+        db.execute(
+            "UPDATE management_addresses SET role=CASE address_id WHEN ? THEN 'BACKUP' ELSE 'PRIMARY' END "
+            "WHERE device_id=? AND address_id IN (?,?)", (primary_id, device_id, primary_id, backup_id),
+        )
+        db.execute("INSERT INTO management_address_role_swaps VALUES (?,?,?,?)", (changed, device_id, primary_id, backup_id))
+        if kind == "mr":
+            from netconsole.repositories.v2_persistent_rail_base_data import roll_vehicle_device_address_assignment
+
+            roll_vehicle_device_address_assignment(db, device_id, "PRIMARY", primary_id, primary_id, changed, new_role="BACKUP")
+            roll_vehicle_device_address_assignment(db, device_id, "BACKUP", backup_id, backup_id, changed, new_role="PRIMARY")
+        snapshot = site._export_complete_static_snapshot(connection=db)
+        preflight_static_snapshot(snapshot, expected_site_id=site.site_id)
+        if before_commit is not None:
+            before_commit(snapshot)
+        return ManagementAddressRoles(changed, state.backup, state.primary)
+
+
 def change_management_address(
     site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,
 ) -> int:
     """Write the Static change under the caller's exclusive Native Catalog guard."""
     from netconsole.repositories.v2_integer_foundation import (
-        DeviceEditConflict, _management_address, _mr_online_session_schema_ready, _validate_managed_device_addresses,
+        DeviceEditConflict, _management_address, _validate_managed_device_addresses,
     )
 
     device_id, expected_address_id = require_id(device_id), require_id(expected_address_id)
@@ -278,14 +441,7 @@ def change_management_address(
             raise DeviceEditConflict(f"expected exact sole active {role.lower()} management address")
         if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
             raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
-        tasks.execute("ATTACH DATABASE ? AS history_db", ((site.directory / "history.sqlite3").as_uri() + "?mode=ro",))
-        tasks.execute("BEGIN")
-        _require_drained_management_address_tasks(tasks, device_id, site.site_id)
-        if device[0] == "mr" and _mr_online_session_schema_ready(tasks) and tasks.execute(
-            "SELECT 1 FROM mr_online_sessions WHERE device_id=? AND state IN ('RUNNING','DRAIN_UNCONFIRMED') LIMIT 1",
-            (device_id,),
-        ).fetchone():
-            raise DeviceEditConflict("management address change requires confirmed Online MR session drain")
+        _hold_drained_device_tasks(site, tasks, device_id, device[0])
         if not active_filter:
             if not allow_period_schema:
                 raise ManagementAddressPeriodSchemaRequired("first management address change requires an approved Static backup")

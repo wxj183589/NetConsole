@@ -162,6 +162,75 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
 
 
+@pytest.mark.parametrize("include_facts", [True, False], ids=["with-facts", "static-only"])
+def test_completed_machine_return_keeps_exact_history_after_management_role_swap(isolated, include_facts):
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from netconsole.backend.v2_persistent_catalog_child import _machine_export_command, _machine_resources
+    from netconsole.repositories.v2_persistent_management_address import (
+        read_management_address_roles, swap_management_address_roles,
+    )
+
+    site = foundation.initialize_integer_site(isolated, 502)
+    line = site.register_organization("Line", "line")
+    site.register_site_profile("Imported switch site", line)
+    site.set_syslog_settings()
+    source = site.register_source("slave-role-swap")
+    generation = site.enroll_source_generation(source)
+    old_primary, old_backup = "192.0.2.91", "192.0.2.92"
+    resource = _resource(91, "Switch with two addresses", "switch", old_primary, ports=["Gi1/0/1"])
+    resource["backup_address"] = old_backup
+    payload = b"isolated switch reply"
+    items = [{"interface_name": "Gi1/0/1", "status": "up"}]
+    fact = _fact(9001, 91, "SWITCH_PORT_INVENTORY", old_primary, items, "raw/9001.bin", payload, 20)
+    package = isolated / "exchange" / "previous-slot.zip"
+    export_machine_return(package, site_id=502, source_id=source, generation_id=generation, base_revision=0, revision=1,
+                          resources=[resource], facts=[fact] if include_facts else [],
+                          raw={fact["raw_member"]: payload} if include_facts else {})
+
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    device = dict(first.device_bindings)[91]
+    before = read_management_address_roles(site, device)
+    assert _machine_resources(site)[0]["primary_address"] == old_primary
+    after = swap_management_address_roles(site, device, expected=before, allow_role_swap_schema=True)
+    assert after.primary == before.backup and after.backup == before.primary
+    destination = isolated / "child-export"
+    destination.mkdir()
+    output = StringIO()
+    assert _machine_export_command({"command": "export-machine-transfer", "request_id": "a" * 32,
+                                    "site_id": site.site_id, "launch_id": "b" * 32, "filename": "after-swap.zip"},
+                                   destination=SimpleNamespace(canonical_root=destination), site=site, site_id=site.site_id,
+                                   launch_id="b" * 32, source_id=source, generation_id=generation, output=output)
+    assert json.loads(output.getvalue())["status"] == "unsupported_static_extension"
+    assert list(destination.iterdir()) == []
+
+    if include_facts:
+        # A completed old package cannot recreate a removed projection after the role changes.
+        with closing(site._open("dynamic", writable=True)) as db:
+            assert db.execute("DELETE FROM switch_port_current WHERE device_id=?", (device,)).rowcount > 0
+            db.commit()
+
+    def durable_bytes():
+        return {path.relative_to(site.directory): path.read_bytes() for path in site.directory.rglob("*") if path.is_file()}
+
+    before_replay = durable_bytes()
+    replay = import_machine_return(site, package, source_id=source, generation_id=generation)
+    assert not replay.imported and replay.task_bindings == first.task_bindings
+    assert durable_bytes() == before_replay
+    assert read_management_address_roles(site, device) == after
+
+    # A fresh package still requires the current role for its selected endpoint.
+    stale_fact = _fact(9002, 91, "SWITCH_PORT_INVENTORY", old_primary, items, "raw/9002.bin", payload, after.revision + 1)
+    stale = isolated / "exchange" / "stale-new-slot.zip"
+    export_machine_return(stale, site_id=502, source_id=source, generation_id=generation, base_revision=1, revision=2,
+                          resources=[] if include_facts else [{**resource, "expected_revision": 1}],
+                          facts=[stale_fact] if include_facts else [], raw={stale_fact["raw_member"]: payload} if include_facts else {})
+    with pytest.raises(ValueError, match="address"):
+        import_machine_return(site, stale, source_id=source, generation_id=generation)
+    assert durable_bytes() == before_replay
+
+
 def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False, native_vendor="H3C"):
     """Provision isolated, deterministic completed evidence, not actual Windows capture."""
     from threading import Event

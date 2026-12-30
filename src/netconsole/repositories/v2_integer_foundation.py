@@ -20,7 +20,8 @@ from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
-    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, PLAN_GENERATION_SNAPSHOT_SCHEMA,
+    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA,
+    MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, PLAN_GENERATION_SNAPSHOT_SCHEMA,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
@@ -41,7 +42,9 @@ from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
     record_fit_ap_mac_device_retirement,
 )
 from netconsole.repositories.v2_persistent_management_address import (
-    MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, active_management_address_filter,
+    MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS,
+    MANAGEMENT_ADDRESS_ROLE_SWAPS_DDL, MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS, active_management_address_filter,
+    management_address_role_swap_schema_present,
     management_address_is_closed, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
@@ -1636,6 +1639,13 @@ def _require_unused_address_correction(
         address_ids,
     ).fetchone() is not None:
         raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+    if management_address_role_swap_schema_present(static):
+        ids = ",".join("?" for _ in address_ids)
+        if static.execute(
+            f"SELECT 1 FROM management_address_role_swaps WHERE primary_address_id IN ({ids}) "
+            f"OR backup_address_id IN ({ids}) LIMIT 1", (*address_ids, *address_ids),
+        ).fetchone() is not None:
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
     for table, column, ids in (
         ("source_device_bindings", "device_id", device_ids),
         ("unattended_plan_targets", "address_id", address_ids),
@@ -2141,10 +2151,14 @@ class IntegerSite:
             has_plan_generation = _plan_generation_schema_present(db)
             if has_plan_generation:
                 projections += _STATIC_UNATTENDED_GENERATION_PROJECTION
+            has_address_role_swaps = management_address_role_swap_schema_present(db)
+            if has_address_role_swaps:
+                projections += MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS
             if (has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan
-                    or has_mac_periods or has_plan_generation):
+                    or has_mac_periods or has_plan_generation or has_address_role_swaps):
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (PLAN_GENERATION_SNAPSHOT_SCHEMA if has_plan_generation
+                schema = (MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if has_address_role_swaps
+                          else PLAN_GENERATION_SNAPSHOT_SCHEMA if has_plan_generation
                           else FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if has_mac_periods
                           else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
                           else FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
@@ -2704,6 +2718,10 @@ class IntegerSite:
                 (device_id, role),
             ).fetchone() is not None:
                 raise DeviceEditConflict("management address role already has a recorded lifecycle")
+            if management_address_role_swap_schema_present(connection) and connection.execute(
+                "SELECT 1 FROM management_address_role_swaps WHERE device_id=? LIMIT 1", (device_id,),
+            ).fetchone() is not None:
+                raise DeviceEditConflict("management address role already has a recorded lifecycle")
             return require_id(connection.execute(
                 "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)", (device_id, role, canonical),
             ).lastrowid)
@@ -3130,6 +3148,8 @@ def _build_integer_site(
                     connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
                 if "management_address_periods" in snapshot.records:
                     connection.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+                if MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE in snapshot.records:
+                    connection.execute(MANAGEMENT_ADDRESS_ROLE_SWAPS_DDL)
                 if "fit_ap_point_metadata" in snapshot.records:
                     connection.execute(FIT_AP_POINT_METADATA_SCHEMAS[snapshot.base_schema])
                 if "device_engineering_attributes" in snapshot.records:
@@ -3168,6 +3188,7 @@ def _build_integer_site(
                     + FIT_AP_MAC_PERIOD_PROJECTIONS
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
+                    + MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS
                     + fit_ap_point_metadata_projections(snapshot.base_schema)
                     + VEHICLE_OPERATING_SCOPE_PROJECTIONS
                     + DEVICE_ORGANIZATION_PERIOD_PROJECTIONS

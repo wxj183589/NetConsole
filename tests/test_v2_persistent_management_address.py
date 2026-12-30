@@ -4,7 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
 from hashlib import sha256
+import http.client
 import json
+import os
+from pathlib import Path
+import sqlite3
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -17,9 +21,10 @@ from netconsole.application.rail_transit.v2_integer_trackside_switch import (
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
+from netconsole.backend import v2_product_static_publication as publication
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.core.v2_static_snapshot_validation import (
-    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, preflight_static_snapshot,
+    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
 from netconsole.repositories import v2_persistent_management_address as addresses
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog, ManagementAddressCatalogEntry
@@ -44,9 +49,283 @@ from netconsole.repositories.v2_persistent_switch_ports import (
 from netconsole.repositories.v2_persistent_syslog_facts import _map_approved_static
 from netconsole.repositories.v2_persistent_trackside_ap import _approved_addresses
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target, resolve_runtime_target
+from test_v2_product_quick_ping_native_control import control_temp  # noqa: F401
 from test_v2_runtime_metadata_write import admitted as runtime_fixture
 
 admitted = runtime_fixture
+
+
+def _role_swap_request(state):
+    return {f"expected_{field}": None if state[field] is None else str(state[field])
+            for field in ("primary_address_id", "primary_address", "backup_address_id", "backup_address", "role_revision")}
+
+
+@pytest.fixture
+def role_swap_native_writes(monkeypatch):
+    monkeypatch.setattr(publication, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(publication, "_rename_no_replace", Path.rename)
+
+
+def test_role_swap_is_versioned_drained_atomic_and_survives_snapshot_reopen(admitted, monkeypatch, tmp_path, role_swap_native_writes):
+    from netconsole.backend import v2_product_local_source
+    from netconsole.repositories.v2_persistent_rail_base_data import (
+        add_vehicle_device_address_assignment, read_vehicle_device_address_assignments,
+    )
+
+    owner = admitted.owner
+    original_primary, original_backup = "192.0.2.70", "192.0.2.71"
+    stamp = 1_800_000_000_000_000_001
+
+    def prepare(site):
+        from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
+
+        vehicle = site.register_vehicle("Train role swap")
+        device = site.register_device("Train MR", kind="mr")
+        primary = site.register_management_address(device, "PRIMARY", original_primary)
+        backup = site.register_management_address(device, "BACKUP", original_backup)
+        with closing(site._open("static", writable=True)) as db, db:
+            _create_vehicle_assignment_schema(db)
+        for address_id, role, ip in ((primary, "PRIMARY", original_primary), (backup, "BACKUP", original_backup)):
+            add_vehicle_device_address_assignment(
+                site, vehicle_id=vehicle, device_id=device, address_id=address_id, role=role,
+                expected_address=ip, effective_from="2026-12-01T00:00:00.000Z",
+            )
+        return vehicle, device, primary, backup
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        vehicle, device, primary, backup = session.mutate(prepare)
+    monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    owner.register_local_source(admitted.device, 1)
+    target = owner.allocate_target(device, primary, "MR_MESH_LINK")
+    with owner.hold_site() as (site, _, __):
+        task = admit_collection_task(site, operation="MR_MESH_LINK", session_id=None, device_id=device,
+                                     source_id=target.source_id, generation_id=target.generation_id,
+                                     address_id=primary, role="PRIMARY", admitted_at_ns=stamp - 2)
+        transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    base = f"/api/v2/integer/catalog/devices/{device}"
+    role_path, swap_path = f"{base}/management-address-roles", f"{base}/swap-management-address-roles"
+    def existing_data():
+        return (admitted.receipt_path.read_bytes(), *(path.read_bytes() for path in sorted(admitted.site.directory.glob("*.sqlite3"))))
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        roles = client.get(role_path, params=scope, headers=headers)
+        assert roles.status_code == 200, roles.text
+        initial = roles.json()
+        assert initial["role_revision"] is None
+        payload = _role_swap_request(initial)
+        before = existing_data()
+        blocked = client.post(swap_path, params=scope, headers=headers, json=payload)
+        assert blocked.status_code == 409 and "drain" in blocked.json()["detail"], blocked.text
+        assert existing_data() == before
+
+        with owner.hold_site() as (site, _, __):
+            finish_collection_task(site, task, outcome="FAILED", error_code="FIXTURE", observed_at_ns=stamp - 1)
+        before = existing_data()
+        stale = client.post(swap_path, params=scope, headers=headers,
+                            json=payload | {"expected_primary_address": "192.0.2.80"})
+        assert stale.status_code == 409 and existing_data() == before, stale.text
+        monkeypatch.setattr(addresses, "time_ns", lambda: stamp)
+        with closing(sqlite3.connect(admitted.site.directory / "static.sqlite3", timeout=0)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            locked = client.post(swap_path, params=scope, headers=headers, json=payload)
+            assert locked.status_code == 409, locked.text
+        assert existing_data() == before
+
+        fault = addresses.preflight_static_snapshot
+        def fail_before_commit(*args, **kwargs):
+            fault(*args, **kwargs)
+            raise sqlite3.OperationalError("injected rollback after role and assignment writes")
+
+        monkeypatch.setattr(addresses, "preflight_static_snapshot", fail_before_commit)
+        assert client.post(swap_path, params=scope, headers=headers, json=payload).status_code == 409
+        assert existing_data() == before
+        monkeypatch.setattr(addresses, "preflight_static_snapshot", fault)
+
+        swapped = client.post(swap_path, params=scope, headers=headers, json=payload)
+        assert swapped.status_code == 200, swapped.text
+        result = swapped.json()
+        assert (result["primary_address_id"], result["primary_address"], result["backup_address_id"], result["backup_address"]) == (
+            backup, original_backup, primary, original_primary,
+        )
+        assert result["role_revision"] == str(stamp)
+        assert client.post(swap_path, params=scope, headers=headers, json=payload).json() == result
+        assert client.get(role_path, params=scope, headers=headers).json() == result
+
+    cold = admitted.admission()
+    with cold.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+                          (device,)).fetchall() == [(primary, "BACKUP", original_primary), (backup, "PRIMARY", original_backup)]
+        assert addresses.management_address_role_at(db, primary, "BACKUP", stamp - 1) == "PRIMARY"
+        assert addresses.management_address_role_at(db, primary, "BACKUP", stamp) == "BACKUP"
+        old = read_vehicle_device_address_assignments(site, device_id=device, address_id=primary, role="PRIMARY",
+                                                     first_received_utc="2027-01-14T00:00:00.000Z",
+                                                     last_received_utc="2027-01-14T00:00:00.000Z")
+        new = read_vehicle_device_address_assignments(site, device_id=device, address_id=primary, role="BACKUP",
+                                                     first_received_utc="2027-01-16T00:00:00.000Z",
+                                                     last_received_utc="2027-01-16T00:00:00.000Z")
+        assert len(old) == len(new) == 1 and old[0]["vehicle_id"] == new[0]["vehicle_id"] == vehicle
+        assert old[0]["effective_until"] == "2027-01-15T08:00:00.001Z"
+        assert new[0]["effective_from"] == "2027-01-15T08:00:00.000Z"
+        for role, expected in (("PRIMARY", old), ("BACKUP", new)):
+            assert read_vehicle_device_address_assignments(
+                site, device_id=device, address_id=primary, role=role,
+                first_received_utc="2027-01-15T08:00:00.000Z", last_received_utc="2027-01-15T08:00:00.000Z",
+            ) == expected
+        assert read_collection_history(site, operation="MR_MESH_LINK", device_id=device,
+                                       address_id=primary, role="PRIMARY")[0].task_id == task.task_id
+    snapshot = writer._static_snapshot(PersistentIntegerSite(admitted.root, 8))
+    restore_root = tmp_path / "role-swap-static"
+    restore_root.mkdir()
+    restored = initialize_integer_site_from_snapshot(restore_root, 8, snapshot)
+    assert writer._static_snapshot(restored) == snapshot
+    assert cold.preview_target(device, primary).role == "BACKUP"
+    assert cold.preview_target(device, backup).role == "PRIMARY"
+
+
+def test_role_swap_after_address_cutover_exports_both_timelines_and_rejects_aba(admitted, monkeypatch, tmp_path, role_swap_native_writes):
+    from netconsole.repositories import v2_persistent_device_organization_periods as placement
+
+    owner = admitted.owner
+    old_ip, backup_ip, new_ip = "192.0.2.70", "192.0.2.71", "192.0.2.72"
+    stamp = 1_767_225_600_000_000_010
+    with owner.metadata_writer().open(runtime=owner) as session:
+        station = session.mutate(lambda site: site.register_organization("Switch role swap station", "station", admitted.line))
+    monkeypatch.setattr(placement, "time_ns", lambda: stamp - 1)
+
+    headers = {"x-netconsole-session": "a" * 32}
+    site_scope = {"site_id": "8"}
+    scope = site_scope | {"requested_launch_id": owner.launch_id}
+    devices = "/api/v2/integer/catalog/devices"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        created = client.post(devices, params=site_scope, headers=headers, json={
+            "name": "Switch role swap", "kind": "switch", "org_id": str(station),
+            "primary_address": old_ip, "backup_address": backup_ip,
+        })
+        assert created.status_code == 200, created.text
+        base = f"{devices}/{created.json()['device_id']}"
+        role_path, swap_path = f"{base}/management-address-roles", f"{base}/swap-management-address-roles"
+        registered = client.get(role_path, params=scope, headers=headers)
+        assert registered.status_code == 200, registered.text
+        old_id = registered.json()["primary_address_id"]
+        backup_id = registered.json()["backup_address_id"]
+        monkeypatch.setattr(addresses, "time_ns", lambda: stamp)
+        changed = client.post(f"{base}/change-primary-address", params=scope, headers=headers, json={
+            "expected_primary_address_id": str(old_id), "expected_primary_address": old_ip,
+            "replacement_primary_address": new_ip,
+        })
+        assert changed.status_code == 200, changed.text
+        new_id = changed.json()["address_id"]
+        before_swap = client.get(role_path, params=scope, headers=headers)
+        assert before_swap.status_code == 200, before_swap.text
+        first_request = _role_swap_request(before_swap.json())
+        assert first_request["expected_primary_address_id"] == str(new_id)
+
+        monkeypatch.setattr(addresses, "time_ns", lambda: stamp + 1)
+        first = client.post(swap_path, params=scope, headers=headers, json=first_request)
+        assert first.status_code == 200, first.text
+        assert first.json()["backup_address_id"] == new_id
+        closed = client.get(f"{base}/management-address-history", params=scope, headers=headers)
+        assert closed.status_code == 200, closed.text
+        item, = closed.json()["items"]
+        assert (int(item["address_id"]), item["role"], item["address"]) == (old_id, "PRIMARY", old_ip)
+        location_path = "/api/v2/integer/history-index/location-addresses"
+        location_scope = scope | {"kind": "STATION", "location_id": str(station), "role": "PRIMARY", "limit": "1"}
+
+        def read_location(*, instant=None, after=None):
+            params = location_scope.copy()
+            if instant is not None:
+                params["at"] = f"2026-01-01T00:00:00.{instant:09}Z"
+            if after is not None:
+                params["after_id"] = str(after)
+            return client.get(location_path, params=params, headers=headers)
+
+        for instant, current in ((10, new_id), (11, backup_id), (12, backup_id), (None, backup_id)):
+            page = read_location(instant=instant)
+            assert page.status_code == 200, page.text
+            cursor = page.json()["next_cursor"]
+            assert cursor == old_id and page.json()["has_more"] is True
+            archived, = page.json()["items"]
+            assert (archived["address_id"], archived["role"], archived["address_closed"]) == (old_id, "PRIMARY", True)
+            next_page = read_location(instant=instant, after=cursor)
+            assert next_page.status_code == 200, next_page.text
+            selected, = next_page.json()["items"]
+            assert (selected["address_id"], selected["role"], selected["address_closed"]) == (current, "PRIMARY", False)
+            assert next_page.json()["next_cursor"] is None
+            out_of_scope = backup_id if current == new_id else new_id
+            assert read_location(instant=instant, after=out_of_scope).status_code == 400
+
+        monkeypatch.setattr(addresses, "time_ns", lambda: stamp + 2)
+        second = client.post(swap_path, params=scope, headers=headers, json=_role_swap_request(first.json()))
+        assert second.status_code == 200, second.text
+        assert second.json()["primary_address_id"] == new_id
+        assert second.json()["role_revision"] == str(stamp + 2)
+        receipt = admitted.receipt_path.read_bytes()
+        stale = client.post(swap_path, params=scope, headers=headers, json=first_request)
+        assert stale.status_code == 409 and admitted.receipt_path.read_bytes() == receipt, stale.text
+
+        exported = client.get("/api/v2/integer/static-snapshot", params={"site_id": "8"}, headers=headers)
+        assert exported.status_code == 200, exported.text
+        parsed = preflight_static_snapshot(exported.content, expected_site_id=8)
+        assert parsed.schema == MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA
+        assert [row["changed_at_ns"] for row in parsed.records["management_address_role_swaps"]] == [stamp + 1, stamp + 2]
+        assert {row["address_id"] for row in parsed.records["management_address_periods"]} == {old_id, new_id}
+
+    restored_root = tmp_path / "role-swap-after-cutover"
+    restored_root.mkdir()
+    restored = initialize_integer_site_from_snapshot(restored_root, 8, exported.content)
+    assert writer._static_snapshot(restored) == exported.content
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native protected Windows startup and exclusive guards")
+def test_role_swap_recovers_committed_pair_after_managed_backend_crash(control_temp):  # noqa: F811
+    from test_v2_device_replacement_publication_recovery import _DEVICES, _call, _close, _native_publication_product, recovery
+
+    start, arm, receipt, selection = _native_publication_product(
+        control_temp, operation=recovery.MANAGEMENT_ADDRESS_ROLE_SWAP,
+    )
+    with start("before-marker") as (child, announced, _):
+        assert announced["event"] == "listening", announced
+        values = {"name": "Pair", "kind": "switch", "org_id": 1,
+                  "primary_address": "192.0.2.20", "backup_address": "192.0.2.21"}
+        status, created = _call(announced, "POST", f"{_DEVICES}?site_id=1", values)
+        assert status == 200, created
+        base = f"{_DEVICES}/{created['device_id']}"
+        roles_path = f"{base}/management-address-roles?site_id=1"
+        swap_path = f"{base}/swap-management-address-roles?site_id=1"
+        status, previous = _call(announced, "GET", roles_path, launch=True)
+        assert status == 200, previous
+        old_receipt = receipt()
+        arm.touch()
+        with pytest.raises((http.client.RemoteDisconnected, ConnectionResetError)):
+            _call(announced, "POST", swap_path, _role_swap_request(previous), launch=True)
+        assert child.wait(timeout=10) == 73
+
+    proof = recovery.pending_publication_path(selection.location.directory, recovery.MANAGEMENT_ADDRESS_ROLE_SWAP)
+    assert proof.is_file() and receipt() == old_receipt
+    with start("current") as (child, announced, events):
+        assert announced["event"] == "listening", announced
+        assert not proof.exists()
+        status, current = _call(announced, "GET", roles_path, launch=True)
+        assert status == 200, current
+        assert current["primary_address_id"] == previous["backup_address_id"]
+        assert current["backup_address_id"] == previous["primary_address_id"]
+        assert current["primary_address"] == previous["backup_address"]
+        assert current["backup_address"] == previous["primary_address"]
+        assert current["role_revision"] is not None
+        accepted = receipt()
+        assert accepted.static_snapshot_sha256 != old_receipt.static_snapshot_sha256
+        assert _call(announced, "POST", swap_path, _role_swap_request(previous), launch=True) == (200, current)
+        assert receipt() == accepted
+        _close(child, events)
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
@@ -122,7 +401,8 @@ def test_native_ac_address_change_keeps_fit_ap_and_historical_address(admitted, 
         assert (int(closed["address_id"]), closed["role"], closed["address"]) == (old_id, role, old_ip)
 
 
-def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, monkeypatch):
+@pytest.mark.parametrize("swap_roles", [False, True])
+def test_ac_mesh_raw_and_facts_remain_readable_after_address_change(admitted, monkeypatch, swap_roles, role_swap_native_writes):
     from dataclasses import asdict
 
     from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import C08_MESH_V9, parse_native_ac_mesh_rows
@@ -135,6 +415,8 @@ def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, m
 
     def register(site):
         ac = site.register_device("Controller", kind="ac")
+        if swap_roles:
+            site.register_management_address(ac, "PRIMARY", "192.0.2.71")
         return ac, site.register_management_address(ac, "BACKUP", old_ip)
 
     with owner.metadata_writer().open(runtime=owner) as session:
@@ -144,6 +426,7 @@ def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, m
     monkeypatch.setattr(v2_product_local_source, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     owner.register_local_source(admitted.device, 1)
     allocated = owner.allocate_target(ac, address, "AC_MESH_LINK")
+    preview = owner.preview_target(ac, address)
     key = SourceDeviceKey(allocated.source_id, allocated.generation_id, allocated.local_device_id)
     target = IntegerAcMeshTarget(8, key, ac, address, "BACKUP")
     stamp = 1_800_000_000_000_000_000
@@ -183,9 +466,16 @@ def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, m
         owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        changed = client.post(f"/api/v2/integer/catalog/devices/{ac}/change-backup-address", params=scope,
-                              headers=headers, json={"expected_backup_address_id": str(address),
-                              "expected_backup_address": old_ip, "replacement_backup_address": "192.0.2.72"})
+        base = f"/api/v2/integer/catalog/devices/{ac}"
+        if swap_roles:
+            original = client.get(f"{base}/management-address-roles", params=scope, headers=headers)
+            assert original.status_code == 200, original.text
+            changed = client.post(f"{base}/swap-management-address-roles", params=scope, headers=headers,
+                                  json=_role_swap_request(original.json()))
+        else:
+            changed = client.post(f"{base}/change-backup-address", params=scope,
+                                  headers=headers, json={"expected_backup_address_id": str(address),
+                                  "expected_backup_address": old_ip, "replacement_backup_address": "192.0.2.72"})
         assert changed.status_code == 200, changed.text
 
     cold = admitted.admission()
@@ -203,8 +493,15 @@ def test_ac_mesh_raw_and_facts_remain_readable_on_the_closed_address(admitted, m
         evidence = client.get(path + "/raw", params=params, headers=headers)
         assert evidence.status_code == 200, evidence.text
         assert evidence.content == raw
-        replacement = params | {"address_id": str(changed.json()["address_id"])}
-        assert client.get(path, params=replacement, headers=headers).status_code == 403
+        if swap_roles:
+            with pytest.raises(PermissionError, match="reserved exact endpoint"):
+                cold.allocate_target(ac, address, "AC_MESH_LINK", expected_target=preview)
+            new = cold.allocate_target(ac, address, "AC_MESH_LINK", expected_target=cold.preview_target(ac, address))
+            assert (new.address_id, new.role, new.address) == (address, "PRIMARY", old_ip)
+            assert client.get(path, params=params | {"role": "PRIMARY"}, headers=headers).status_code == 403
+        else:
+            replacement = params | {"address_id": str(changed.json()["address_id"])}
+            assert client.get(path, params=replacement, headers=headers).status_code == 403
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
