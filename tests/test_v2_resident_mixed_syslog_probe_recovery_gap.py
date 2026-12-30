@@ -36,7 +36,7 @@ pytest_plugins = ("test_v2_product_runtime_heartbeat",)
 
 
 @pytest.fixture
-def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
+def probe_site(monkeypatch, tmp_path, enrolled):
     original, directory, _, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
     )
@@ -51,10 +51,6 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
                         pair._publish_approved_empty_pair(*args, **kwargs,
                                                           write_and_flush=lambda path, data: path.write_bytes(data)))
     _use_synthetic_resident_plan_files(monkeypatch)
-    pause_for_role_swap = getattr(request, "param", False)
-    if pause_for_role_swap:
-        with original.metadata_writer().open(runtime=original) as writer:
-            writer.mutate(lambda site: site.register_management_address(44, "BACKUP", "192.0.2.5"))
     dispatched = []
 
     class QuickChild:
@@ -132,6 +128,27 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
         return SimpleNamespace(addresses=addresses, current=current, quick_ping=quick_ping,
                                heartbeat=heartbeat, raw_hashes=raw_hashes)
 
+    def probe_origins():
+        with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+            return db.execute(
+                """SELECT operation,task_id,session_id,launch_id,activation_sequence,activation_sha256,round_number
+                   FROM resident_probe_executions ORDER BY task_id""",
+            ).fetchall()
+
+    return SimpleNamespace(original=original, open_product=open_product, dispatched=dispatched,
+                           probe_tasks=probe_tasks, probe_evidence=probe_evidence, probe_origins=probe_origins,
+                           directory=directory)
+
+
+@pytest.fixture
+def mixed_probe_site(probe_site, request):
+    original, directory, open_product, dispatched = (probe_site.original, probe_site.directory,
+                                                    probe_site.open_product, probe_site.dispatched)
+    probe_tasks, probe_evidence = probe_site.probe_tasks, probe_site.probe_evidence
+    pause_for_role_swap = getattr(request, "param", False)
+    if pause_for_role_swap:
+        with original.metadata_writer().open(runtime=original) as writer:
+            writer.mutate(lambda site: site.register_management_address(44, "BACKUP", "192.0.2.5"))
     selected = {"device_id": "11", "address_id": "22"}
     plan = {"quick_ping_targets": [selected], "heartbeat_targets": [
         {"device_id": "33", "address_id": "23"}, {"device_id": "44", "address_id": "24"},
@@ -159,7 +176,8 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
         _wait(lambda: call("GET", "unattended/status").json()["cycle"], lambda cycle: cycle["rounds_completed"] == 1)
         if pause_for_role_swap:
             yield SimpleNamespace(original=original, active=active, call=call, probe_tasks=probe_tasks,
-                                  probe_evidence=probe_evidence, dispatched=dispatched)
+                                  probe_evidence=probe_evidence, probe_origins=probe_site.probe_origins,
+                                  dispatched=dispatched)
             _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
             return
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
@@ -168,6 +186,9 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
     initial_tasks = probe_tasks()
     assert len(initial_dispatch) == 3
     assert len([row for row in initial_tasks if row[3] == "COMPLETED"]) == 3, initial_tasks
+    origins = probe_site.probe_origins()
+    assert {(row[0], row[1], row[2]) for row in origins} == {row[:3] for row in initial_tasks}
+    assert {row[3:] for row in origins} == {(active.launch_id, active.sequence, active.record_sha256, 1)}
     original_evidence = probe_evidence()
     assert {(row[0], row[1]) for row in original_evidence.current if row[4] == "REPLY"} == {(33, 23), (44, 24)}
     assert len(original_evidence.quick_ping) == 3 and len(original_evidence.heartbeat) == 2
@@ -258,6 +279,7 @@ def test_paused_resident_plan_requires_fresh_review_after_role_swap(mixed_probe_
     assert runtime.read_resident_plan_intent(include_revoked=True).action == "REVOKED"
     old_review = action(paused) | {"syslog_revision": fixture.active.syslog_revision}
     old_tasks = fixture.probe_tasks()
+    old_origins = fixture.probe_origins()
     old_evidence = fixture.probe_evidence()
     old_dispatch = tuple(fixture.dispatched)
     params = {"site_id": str(runtime.enrollment.site_id), "requested_launch_id": runtime.launch_id}
@@ -321,6 +343,14 @@ def test_paused_resident_plan_requires_fresh_review_after_role_swap(mixed_probe_
     )
     assert sorted((row[0], row[3]) for row in new_tasks) == sorted(completed + closed_slots)
     assert len({row[1] for row in all_tasks}) == len({row[2] for row in all_tasks}) == len(all_tasks)
+    origins = fixture.probe_origins()
+    assert origins[:len(old_origins)] == old_origins
+    new_origins = origins[len(old_origins):]
+    assert [row[:3] for row in new_origins] == [row[:3] for row in new_tasks]
+    activation = runtime.read_resident_plan_intent()
+    assert {row[3:] for row in new_origins} == {
+        (activation.launch_id, activation.sequence, activation.record_sha256, 1),
+    }
     assert sorted(fixture.dispatched[len(old_dispatch):]) == sorted(old_dispatch)
     evidence = fixture.probe_evidence()
     assert set(old_evidence.quick_ping).issubset(evidence.quick_ping)
@@ -424,6 +454,17 @@ def test_complete_mixed_probe_history_allows_cold_resume(mixed_probe_site, launc
         _wait(lambda: call("GET", "unattended/status").json()["cycle"], lambda cycle: cycle["rounds_completed"] == 1)
         assert len(fixture.dispatched) == len(fixture.initial_dispatch) * 2
         assert len(fixture.probe_tasks()) == len(fixture.initial_tasks) * 2
+        executions = call("GET", "unattended/plan/executions")
+        assert executions.status_code == 200, executions.text
+        assert executions.json()["unindexed_sources"] == []
+        probes = [item for item in executions.json()["items"] if item["source"] in {"QUICK_PING", "HEARTBEAT"}]
+        assert {(item["origin_launch_id"], item["activation_sequence"], item["round_number"]) for item in probes} == {
+            (fixture.active.launch_id, str(fixture.active.sequence), 1),
+            (active.launch_id, str(active.sequence), 1),
+        }
+        prior = {(task["operation"], int(task["task_id"]), int(task["session_id"]))
+                 for item in probes if item["origin_launch_id"] == original.launch_id for task in item["tasks"]}
+        assert prior == {row[:3] for row in fixture.initial_tasks}
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
     evidence = fixture.verify_raw_and_facts(renewed=True)
     assert len(evidence.quick_ping) == 6 and len(evidence.heartbeat) == 4
@@ -496,3 +537,74 @@ def test_unactivated_mixed_claim_cannot_hide_previous_probe_history(mixed_probe_
     ), (operation, task, session, observed.action, observed.launch_id,
         len(fixture.dispatched) - len(fixture.initial_dispatch), len(fixture.probe_tasks()) - len(fixture.initial_tasks))
     fixture.verify_raw_and_facts()
+
+
+@pytest.mark.parametrize("operation,single,rounds", [
+    pytest.param("QUICK_PING", False, 2, id="quick-ping-renewal"),
+    pytest.param("HEARTBEAT", False, 1, id="heartbeat-batch"),
+    pytest.param("HEARTBEAT", True, 1, id="heartbeat-single-owner"),
+])
+def test_pure_resident_probe_routes_bind_only_active_rounds(probe_site, operation, single, rounds):
+    owner, target = probe_site.original, {"device_id": "11", "address_id": "22"}
+    selected = {"quick_ping_targets": [target] if operation == "QUICK_PING" else [],
+                "heartbeat_targets": [target] if operation == "HEARTBEAT" else [],
+                "syslog": False, "period_seconds": 1 if rounds > 1 else 3600}
+    with probe_site.open_product(owner) as (app, call):
+        assert call("POST", "runtime/local-source", json=target).status_code == 200
+        if operation == "QUICK_PING":
+            manual = call("POST", "quick-ping/batch/start", json={"targets": [target]})
+            assert manual.status_code == 200 and manual.json()["status"] == "completed", manual.text
+        else:
+            manual = call("POST", "heartbeat/start", json=target)
+            assert manual.status_code == 202, manual.text
+            _wait(lambda: call("GET", "heartbeat/status").json(), lambda state: state["drained"])
+        manual_tasks = {row[:3] for row in probe_site.probe_tasks()}
+        assert manual_tasks
+
+        saved = call("PUT", "unattended/plan", json={"plan": selected, "expected_revision": None, "syslog_revision": None})
+        assert saved.status_code == 200, saved.text
+        if single:
+            # This wire form shares the direct Heartbeat owner and exact-run drain.
+            selected = {key: value for key, value in selected.items() if key != "heartbeat_targets"}
+            selected["heartbeat_target"] = target
+        started = call("POST", "unattended/start", json=selected | {"syslog_revision": None})
+        assert started.status_code == 202, started.text
+        active = owner.read_resident_plan_intent()
+        assert active.action == "ACTIVE"
+        _wait(lambda: call("GET", "unattended/status").json()["cycle"],
+              lambda cycle: cycle["rounds_completed"] >= rounds or cycle["state"] == "FAILED")
+        cycle = call("GET", "unattended/status").json()["cycle"]
+        assert cycle["rounds_completed"] >= rounds and cycle["fault"] is None, cycle
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    origins = probe_site.probe_origins()
+    assert {row[0] for row in origins} == {operation}
+    assert {row[3:6] for row in origins} == {(active.launch_id, active.sequence, active.record_sha256)}
+    assert {row[6] for row in origins if row[6] <= rounds} == set(range(1, rounds + 1))
+    assert {row[:3] for row in origins}.isdisjoint(manual_tasks)
+    assert {row[:3] for row in origins} == {row[:3] for row in probe_site.probe_tasks()} - manual_tasks
+
+
+def test_pending_probe_activation_does_not_dispatch(probe_site, monkeypatch):
+    owner, target = probe_site.original, {"device_id": "11", "address_id": "22"}
+    append = owner.append_resident_plan_event
+
+    def interrupt_before_active(action, **kwargs):
+        if action == "ACTIVE":
+            raise OSError("fixture interruption before ACTIVE publication")
+        return append(action, **kwargs)
+
+    monkeypatch.setattr(owner, "append_resident_plan_event", interrupt_before_active)
+    plan = {"quick_ping_targets": [target], "heartbeat_targets": [], "syslog": False, "period_seconds": 1}
+    with probe_site.open_product(owner) as (app, call):
+        assert call("POST", "runtime/local-source", json=target).status_code == 200
+        saved = call("PUT", "unattended/plan", json={"plan": plan, "expected_revision": None, "syslog_revision": None})
+        assert saved.status_code == 200, saved.text
+        started = call("POST", "unattended/start", json=plan | {"syslog_revision": None})
+        assert started.status_code == 202, started.text
+        assert owner.read_resident_plan_intent().action == "START_PENDING"
+        failed = _wait(lambda: call("GET", "unattended/status").json()["cycle"],
+                       lambda cycle: cycle["state"] == "FAILED")
+        assert (failed["fault"], failed["rounds_started"]) == ("RESIDENT_ADMISSION_UNCONFIRMED", 0)
+        assert probe_site.dispatched == probe_site.probe_tasks() == []
+        _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")

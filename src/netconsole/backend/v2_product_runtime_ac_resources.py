@@ -723,6 +723,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 scheduler, operation=self.operation, site_id=site_id, device_id=device_id,
                 lease_active=lambda: self.batch.lease_active() and not stop_requested(),
                 run=run, owner_token=owner, connection_hold_stop=owner._stop, exclusive=False,
+                native_ssh=True,
             )
         except CatalogCollectionNotStarted:
             owner.request_shutdown()

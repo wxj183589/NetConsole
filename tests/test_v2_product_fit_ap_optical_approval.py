@@ -190,7 +190,7 @@ def test_real_product_post_scope_raw_publish_live_read_and_one_use(protected_opt
         task_id = int(response.json()["task_id"])
         with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as db:
             assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("COMPLETED",)
-            assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("FIT_AP_OPTICAL",)
+            assert db.execute("SELECT operation,error_code FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("FIT_AP_OPTICAL", None)
         with closing(sqlite3.connect(f.site.directory / "history.sqlite3")) as db:
             assert db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (
                 "OBSERVED", f"fit_ap_optical/session-{f.slot.capture.session_id}/{f.slot.capture.sequence}.raw",
@@ -242,6 +242,63 @@ def test_optical_product_shutdown_during_reply_retains_raw_not_facts(protected_o
 
     with closing(f.site._open("dynamic")) as db:
         assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+    with closing(f.site._open("tasks")) as db:
+        assert db.execute("SELECT error_code FROM collection_admissions").fetchone() == (None,)
+
+
+@pytest.mark.parametrize(("payload", "disconnect", "error_code"), [
+    (b"GigabitEthernet1/0/2 incomplete\r\n", True, "FIT_AP_OPTICAL_SSH_DISCONNECTED"),
+    (b"% Unrecognized command.\r\n", False, "FIT_AP_OPTICAL_COMMAND_REJECTED"),
+    (b"No transceiver module is present.\r\n", False, None),
+])
+def test_optical_product_persists_only_known_raw_only_command_failures(
+    protected_optical, monkeypatch, payload, disconnect, error_code,
+):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+
+    f = protected_optical
+    request = f.slot.capture.target
+    interface = optical._fit_ap_optical_rows(f.payload)[0]["optical_interface_normalized"]
+    previous = (request.fit_ap_id, request.address_id, interface, request.ac_id,
+                request.target.source_id, request.target.generation_id, 100, -9.0, -5.0, "unknown", "unknown", "a" * 64)
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+    assert _publish_verified_fit_ap_optical(view, (previous,))
+
+    channel = SimpleNamespace(closed=False)
+    channel.transport = SimpleNamespace(is_active=lambda: not channel.closed)
+    f.session.remote_conn = channel
+    f.session.output = payload
+    f.session.on_read = lambda: setattr(channel, "closed", disconnect)
+
+    @contextmanager
+    def session(*_args, **_kwargs):
+        try:
+            yield f.session
+        finally:
+            channel.closed = True
+
+    monkeypatch.setattr(product, "open_native_fit_ap_ssh_session", session)
+    owner = product.ProductFitApOpticalOwner(
+        f.selection, f.receipt, _LAUNCH, credential_provider=lambda _: pytest.fail("unexpected credential request"),
+        budget=f.budget, sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1),
+    )
+    owner._retain_unconfirmed = True
+    with TestClient(f.app(owner)) as client:
+        reply = client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS)
+
+    assert reply.status_code == 200 and reply.json()["status"] == "raw_only", reply.text
+    assert reply.json()["count"] is None and channel.closed and len(f.calls) == 1
+    with closing(view._open("tasks")) as db:
+        assert db.execute(
+            "SELECT outcome,error_code,fact_count FROM collection_admissions WHERE task_id=?", (owner.last_task_id,),
+        ).fetchone() == ("RAW_ONLY", error_code, None)
+    with closing(view._open("dynamic")) as db:
+        assert db.execute("SELECT observed_at_ns,rx_dbm,evidence FROM fit_ap_optical_current").fetchall() == [
+            (100, -9.0, "a" * 64),
+        ]
+    item, raw, receipt = read_collection_raw_evidence(view, owner.last_task_id)
+    assert (item.outcome, item.fact_count, raw, receipt) == ("RAW_ONLY", None, payload, f.raw.with_suffix(".receipt").read_bytes())
 
 
 def test_optical_terminal_write_failure_keeps_previous_current_and_exact_raw(protected_optical, monkeypatch):

@@ -11,6 +11,8 @@
 | `3b357072d` 三项原生 GET 对照 | `fb0ec3222` |
 | `0688208c0` 交接文档及窗口取证脚本 | `66c392eb2` |
 
+GitHub `nc-v2@31c0fa82938c8de0a446943240f576d9e9718b3a` 回读确认上述六笔集成及独立 Backend Build ID 均为主线祖先。其后的 F192/C186 复验涉及常驻计划执行历史和任务中心显示。该组 61 项后端、206 项 Renderer 回归和类型检查通过，按组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 留证。[常驻计划契约](V2-Resident-Plan-Lifecycle.md)
+
 最终测试 SHA 为 `7d445584324dad9d3aaf95324c9a6dc8535212da`。第七笔修改既有 Node 构建测试，原断言把 `transformIndexHtml` 当字符串处理，新版本返回 `{ html, tags }`。修正后验证标题、HTML 标签与 JSON 清单的 Build ID 和构建时间、同次构建固定快照，以及新构建继续拒绝前后端来源元数据不一致。[构建契约](../../apps/desktop_renderer/vite.build-profile.node.mjs)
 
 ## 候选验证
@@ -27,6 +29,6 @@
 
 ## 构建身份和现场范围
 
-关于页以 Electron `getAppInfo` 返回的应用版本、运行平台和打包标记为应用事实。在正式随包运行时读取 Renderer 构建标签，校验格式后展示 Build ID、源码 SHA 和时间，标记应用版本偏差。缺少可信标签时显示未核验。在当前 Product Bridge 中，`getAppInfo` 无 Backend Build ID，关于页保留未核验状态。打包流程保存的 Backend 清单与通用 Backend Manager 日志有独立用途。正式 Product 前后端一致性需用当前实际启动的 Backend 身份与 Renderer 身份比对，列为独立事项。[Product Bridge](../../apps/desktop_electron/src/main/persistent-catalog-entry.ts) · [关于页](../../apps/desktop_renderer/src/views/system/NativeMaintenanceWorkspace.vue)
+关于页以 Electron `getAppInfo` 返回的应用版本、运行平台和打包标记为应用事实。在正式随包运行时读取 Renderer 构建标签，校验格式后展示 Build ID、源码 SHA 和时间，标记应用版本偏差。缺少可信标签时显示未核验。CW 集成基线的 Product Bridge 尚无 Backend Build ID。G034 `096b811b0` 已接入受管 Backend 的构建身份，以当前已认证就绪子进程提供的自身内嵌元数据为准。C185 `84d4066ac` 消费该字段并在源码模式、运行代次变化或证据缺失时显示未核验。组合候选 Renderer 257 PASS，类型和 Product Renderer 构建通过。同一源码 SHA 的正式制品运行、Windows 原生 About 和 GUI 仍待验。[Product Bridge](../../apps/desktop_electron/src/main/persistent-catalog-entry.ts) · [关于页](../../apps/desktop_renderer/src/views/system/NativeMaintenanceWorkspace.vue)
 
 当前范围为源码、合同测试和 Product Renderer 构建。安装包、VM、真实 Electron GUI、不同分辨率及 DPI、真实设备和数据均为 **NOT VERIFIED**；Windows 取证脚本已随来源迁入，现场取证继续使用隔离测试窗口。RC1 仍按独立产品验收推进。[窗口取证](../../scripts/maintenance/capture_product_window.py) · [采集引擎验收](V2-Collection-Engine-Acceptance.md)

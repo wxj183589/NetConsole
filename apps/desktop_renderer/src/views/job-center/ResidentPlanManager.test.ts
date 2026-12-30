@@ -34,6 +34,14 @@ let executionReads: Mock<(url: URL, request: unknown) => unknown>
 let planChanges: Mock<(path: string, request: unknown) => unknown>
 let taskRead: Mock<(url: URL, request: unknown) => unknown>
 
+function historyPage(url: URL, latest = execution) {
+  return {
+    site_id: url.searchParams.get('site_id'), launch_id: url.searchParams.get('launch_id'),
+    plan_generation: url.searchParams.get('plan_generation'), items: [execution], next_cursor: null, unindexed_sources: [],
+    ...(url.searchParams.has('include_latest') ? { latest_completed: latest } : {}),
+  }
+}
+
 beforeEach(() => {
   vi.resetAllMocks()
   saved = {
@@ -56,10 +64,7 @@ beforeEach(() => {
       started_at_ns: null, completed_at_ns: stamp, failure_reason: null, history: { fact_count: 4, raw_receipt_sha256: receipt },
     }],
   }
-  executionReads = vi.fn((url: URL) => ({
-    site_id: siteId, launch_id: launchId, plan_generation: url.searchParams.get('plan_generation'),
-    items: [execution], next_cursor: null, unindexed_sources: [],
-  }))
+  executionReads = vi.fn((url: URL) => historyPage(url))
   planChanges = vi.fn(() => saved)
   taskRead = vi.fn(() => ({ site_id: siteId, launch_id: launchId, task: { ...execution.tasks[0], fact_count: 4 } }))
   mocks.apiRequest.mockImplementation(async (path, request) => {
@@ -145,7 +150,10 @@ describe('Product Resident Plan management', () => {
       await flushPromises()
       expect(planChanges).toHaveBeenCalledExactlyOnceWith(planPath, expect.objectContaining({ method: 'DELETE', body: planBody(token) }))
       expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('暂无计划')
-      expect(wrapper.text()).toContain('部分成功')
+      const latest = wrapper.get('[data-testid="resident-plan-latest-completed"]')
+      expect(latest.text()).toContain('Quick Ping · 部分成功')
+      expect(latest.text()).toContain(generation)
+      expect(latest.text()).toContain(originLaunch)
       expect(wrapper.text()).toContain('ORIGINAL_OUTCOME')
       expect(executionReads.mock.calls.at(-1)?.[0].searchParams.has('plan_generation')).toBe(false)
       await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
@@ -178,17 +186,24 @@ describe('Product Resident Plan management', () => {
   })
 
   it('follows server cursors and reads and saves exact task evidence', async () => {
+    const verified = { ...execution, source: 'HEARTBEAT', state: 'CANCELLED' }
     executionReads.mockImplementation((url: URL) => ({
-      site_id: siteId, launch_id: launchId, plan_generation: url.searchParams.get('plan_generation'),
-      items: [execution], next_cursor: url.searchParams.has('cursor') ? null : 'opaque+cursor/2', unindexed_sources: ['QUICK_PING'],
+      ...historyPage(url, verified), next_cursor: url.searchParams.has('cursor') ? null : 'opaque+cursor/2',
+      unindexed_sources: ['QUICK_PING'],
     }))
     mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
     const wrapper = view()
     try {
       await flushPromises()
+      expect(executionReads.mock.calls[0]?.[0].searchParams.get('include_latest')).toBe('1')
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('运行中')
+      expect(wrapper.text()).toContain('下次可执行')
+      expect(wrapper.get('[data-testid="resident-plan-latest-completed"]').text()).toContain('Heartbeat · 取消')
       await wrapper.get('[data-testid="resident-plan-next"]').trigger('click')
       await flushPromises()
       expect(executionReads.mock.calls.at(-1)?.[0].searchParams.get('cursor')).toBe('opaque+cursor/2')
+      expect(executionReads.mock.calls.at(-1)?.[0].searchParams.has('include_latest')).toBe(false)
+      expect(wrapper.get('[data-testid="resident-plan-latest-completed"]').text()).toContain('Heartbeat · 取消')
       expect(wrapper.get('[data-testid="resident-plan-previous"]').attributes('disabled')).toBeUndefined()
       await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
       await flushPromises()
@@ -202,6 +217,61 @@ describe('Product Resident Plan management', () => {
         suggestedName: 'NetConsole-V2-Task-' + taskId + '.raw',
       })
       expect(wrapper.text()).toContain('已校验并保存 Raw。')
+      await wrapper.get('[data-testid="resident-plan-previous"]').trigger('click')
+      await flushPromises()
+      expect(executionReads.mock.calls.at(-1)?.[0].searchParams.has('include_latest')).toBe(false)
+      expect(wrapper.get('[data-testid="resident-plan-latest-completed"]').text()).toContain('Heartbeat · 取消')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['refresh', 'site', 'launch', 'pause', 'resume', 'delete', 'unmount'])('discards a pending latest read on %s', async change => {
+    let respond: (() => void) | undefined
+    const refreshed = { ...execution, source: 'HEARTBEAT', state: 'CANCELLED' }
+    if (change === 'resume' || change === 'delete') {
+      saved.management = { ...saved.management!, state: 'PAUSED', can_pause: false, can_resume: true, can_delete: true }
+    }
+    if (change === 'delete') {
+      mocks.confirm.mockResolvedValueOnce(true)
+      planChanges.mockResolvedValueOnce({ ...saved, revision: null, plan: null, management: {
+        state: 'ABSENT', plan_generation: null, action_token: null, can_pause: false, can_resume: false, can_delete: false,
+      } })
+    }
+    executionReads.mockImplementationOnce((url: URL) => new Promise(resolve => {
+      respond = () => resolve(historyPage(url))
+    })).mockImplementation((url: URL) => historyPage(url, refreshed))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      const pending = executionReads.mock.calls[0]?.[1] as { signal: AbortSignal }
+      if (change === 'site') {
+        await wrapper.setProps({ scope: { ...scope, siteId: '734' } })
+      } else if (change === 'launch') {
+        await wrapper.setProps({ scope: { ...scope, launchId: 'd'.repeat(32) } })
+      } else if (change === 'unmount') {
+        wrapper.unmount()
+      } else {
+        await wrapper.get('[data-testid="resident-plan-' + change + '"]').trigger('click')
+      }
+      expect(pending.signal.aborted).toBe(true)
+      respond!()
+      await flushPromises()
+      if (change !== 'unmount') {
+        expect(wrapper.get('[data-testid="resident-plan-latest-completed"]').text()).toContain('Heartbeat · 取消')
+      }
+    } finally {
+      if (change !== 'unmount') wrapper.unmount()
+    }
+  })
+
+  it('keeps ordinary execution history visible when the latest completion read fails', async () => {
+    executionReads.mockRejectedValueOnce(new Error('latest completion evidence unavailable'))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      expect(executionReads.mock.calls.map(([url]) => url.searchParams.get('include_latest'))).toEqual(['1', null])
+      expect(wrapper.text()).toContain('最近已完成结果读取失败')
+      expect(wrapper.find('[data-testid="resident-plan-latest-completed"]').exists()).toBe(false)
+      expect(wrapper.get('table[aria-label="常驻计划执行记录"]').text()).toContain('ORIGINAL_OUTCOME')
     } finally { wrapper.unmount() }
   })
 

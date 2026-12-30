@@ -17,7 +17,8 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap import (
-    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval, _MAX_OPTICAL_BYTES,
+    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, FitApOpticalCommandRejected, TrustedFitApTargetApproval,
+    _MAX_OPTICAL_BYTES,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
     ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred,
@@ -381,6 +382,7 @@ class ProductFitApOpticalOwner:
                     self._last_task_id = admission.task_id
                 self._used = True
                 drain_witness = None
+                ssh_disconnected = False
                 try:
                     with _reserve_persistent_v2_collector(
                         grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
@@ -403,6 +405,12 @@ class ProductFitApOpticalOwner:
                                     grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
                                     budget=self._budget, sample=self._sample, stop=self._stop,
                                 )
+                                # Read the actual channel before the host closes a healthy session.
+                                channel = getattr(session, "remote_conn", None)
+                                transport = getattr(channel, "transport", None)
+                                ssh_disconnected = getattr(channel, "closed", None) is True or (
+                                    transport is not None and transport.is_active() is False
+                                )
                         except HostFitApSshCloseUnconfirmed as exc:
                             self._close_unconfirmed = True
                             self._drain_probe=exc.take_exit_probe()
@@ -416,6 +424,11 @@ class ProductFitApOpticalOwner:
                         admission=admission,
                     )
                 except NativeFitApOpticalDeferred as deferred:
+                    error_code = None
+                    if isinstance(deferred.__cause__, FitApOpticalCommandRejected):
+                        error_code = "FIT_AP_OPTICAL_COMMAND_REJECTED"
+                    elif ssh_disconnected:
+                        error_code = "FIT_AP_OPTICAL_SSH_DISCONNECTED"
                     result = {
                         "status": "raw_only", "task_id": encode_id(admission.task_id),
                         "session_id": encode_id(deferred.projection.capture.session_id),
@@ -430,7 +443,7 @@ class ProductFitApOpticalOwner:
                             task_site, admission, outcome="RAW_ONLY", raw_receipt_sha256=deferred.projection.receipt_sha256,
                             raw_file_id=grant.slot.raw_file_id, receipt_file_id=grant.slot.receipt_file_id,
                             raw_locator=f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
-                            observed_at_ns=time_ns(),
+                            error_code=error_code, observed_at_ns=time_ns(),
                         )
                     self._readback = ExactFiniteCollectionReadback(
                         admission, index_ids, "RAW_ONLY", None, deferred.projection.receipt_sha256,
