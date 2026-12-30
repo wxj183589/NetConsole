@@ -433,7 +433,7 @@ def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):
                 """SELECT q.device_id,q.address_id FROM quick_ping_admissions q
                    JOIN sessions s USING(session_id) JOIN tasks t USING(task_id)
                    WHERE s.source_id=? AND s.generation_id=?
-                     AND t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED')""",
+                     AND t.state NOT IN ('COMPLETED','CANCELLED','PREPARATION_ABANDONED')""",
                 (owner["source_id"], owner["generation_id"]),
             )):
                 raise PermissionError("retired mixed Switch plan has an unfinished Quick Ping admission")
