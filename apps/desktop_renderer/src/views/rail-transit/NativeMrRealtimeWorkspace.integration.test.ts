@@ -5,7 +5,7 @@ import { setActiveSiteContext,setSiteContextMode,clearSiteContext } from '../../
 import { defineComponent,h } from 'vue'
 const m=vi.hoisted(()=>({api:vi.fn(),start:vi.fn(),download:vi.fn(),launch:'a'.repeat(32),scope:'8'}))
 vi.mock('../../platform/runtime',()=>({
-  getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link','mr-channel-busy'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
+  getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link','mr-channel-busy','mr-radio-statistics'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
   getPlatformStatus:()=>({state:'ready'}),getPlatformRuntimeStatus:()=>({state:'ready'}),getPlatformAdapter:()=>({startV2MeshCycle:m.start}),
   resolveApiUrl:(path:string)=>new URL(path,'http://localhost').href,
   downloadBackendResource:m.download,onPlatformRuntimeStatusChanged:()=>()=>{},
@@ -18,7 +18,10 @@ import OnlineMrRealtimeEntry from './OnlineMrRealtimeEntry.vue'
 const select=defineComponent({props:['modelValue','disabled'],emits:['update:modelValue'],template:'<select :disabled="disabled" :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'})
 const button=defineComponent({props:['disabled'],emits:['click'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'})
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks();vi.unstubAllGlobals()})
-it('binds Channel Busy to a selected Radio and its own history and exact stop',async()=>{
+it.each([
+  { operation: 'mr-channel-busy', historyOperation: 'MR_CHANNEL_BUSY', radioLabel: '周期 Channel Busy Radio' },
+  { operation: 'mr-radio-statistics', historyOperation: 'MR_RADIO_STATISTICS', radioLabel: '周期 MR 射频统计 Radio' },
+])('binds $operation to the selected Radio, history operation and exact stop', async ({ operation, historyOperation, radioLabel }) => {
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const binding={site_id:'8',launch_id:m.launch},cycleId='e'.repeat(32)
   const target={device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2',radio:2}
@@ -32,32 +35,39 @@ it('binds Channel Busy to a selected Radio and its own history and exact stop',a
     if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
     if(path.includes('/catalog/devices?')){expect(path).toContain('kind=mr');return {...binding,items:[device],has_more:false,next_cursor:null}}
     if(path.includes('/catalog/devices/21'))return {...binding,device,addresses:{items:[{address_id:23,role:'BACKUP',address:'192.0.2.2'}],has_more:false,next_cursor:null}}
-    if(path.includes('/mesh-cycle/mr-channel-busy/stop?')){
+    if(path.includes('/mesh-cycle/' + operation + '/stop?')){
       expect(path).toContain('cycle_id='+cycleId);expect(options.method).toBe('POST');state='stopped';return current()
     }
-    if(path.includes('/mesh-cycle/mr-channel-busy?'))return current()
+    if(path.includes('/mesh-cycle/' + operation + '?'))return current()
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return idle
     throw Error('unexpected '+path)
   })
-  const wrapper=mount(OnlineMrRealtimeEntry,{global:{stubs:{
+  const mountEntry=()=>mount(OnlineMrRealtimeEntry,{global:{stubs:{
     ElSelect:select,ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
     ElInput:true,ElInputNumber:true,ElButton:button,ElDatePicker:true,ElAlert:true
   }}})
+  let wrapper=mountEntry()
   try{
     await flushPromises()
-    await wrapper.get('[aria-label="设备类别"]').setValue('mr-channel-busy');await flushPromises()
+    await wrapper.get('[aria-label="设备类别"]').setValue(operation);await flushPromises()
     await wrapper.get('[aria-label="选择登记设备"]').setValue('21');await flushPromises()
     const start=wrapper.findAll('button').find(item=>item.text()==='启动周期采集')!
     expect(start.attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="mesh-cycle-add-target"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="周期 Channel Busy Radio"]').setValue('2')
+    await wrapper.get('[aria-label="' + radioLabel + '"]').setValue('2')
     await start.trigger('click');await flushPromises()
-    expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-channel-busy',target,periodSeconds:30})
+    expect(m.start).toHaveBeenCalledExactlyOnceWith({operation,target,periodSeconds:30})
     expect(wrapper.text()).toContain('192.0.2.2 · 备用 · Radio 2')
+    wrapper.unmount()
+    wrapper=mountEntry()
+    await flushPromises()
+    await wrapper.get('[aria-label="设备类别"]').setValue(operation);await flushPromises()
+    expect(wrapper.text()).toContain('192.0.2.2 · 备用 · Radio 2')
+    expect(m.start).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="verified-history"]').exists()).toBe(false)
     await wrapper.get('[data-testid="mesh-cycle-history-target"]').trigger('click')
     await wrapper.get('[data-testid="mesh-cycle-history-query"]').trigger('click');await flushPromises()
-    expect(wrapper.get('[data-testid="channel-busy-history"]').text()).toContain('MR_CHANNEL_BUSY 21 23 BACKUP')
+    expect(wrapper.get('[data-testid="channel-busy-history"]').text()).toContain(historyOperation + ' 21 23 BACKUP')
     await wrapper.findAll('button').find(item=>item.text()==='停止并排空')!.trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('已停止')
   }finally{wrapper.unmount()}

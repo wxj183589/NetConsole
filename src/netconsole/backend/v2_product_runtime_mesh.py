@@ -526,11 +526,11 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
     def reserve_cycles(self,entries):
         entries=tuple(entries)
         devices={require_id(device) for _,device in entries}
-        limit = 1 if self.operation == "MR_CHANNEL_BUSY" else 2
+        limit = 1 if self.operation in MR_RADIO_SCOPED_OPERATIONS else 2
         if not 1<=len(entries)<=limit or len(devices)!=len(entries) or len({token for token,_ in entries})!=len(entries):
             raise ValueError("distinct bounded Mesh-Link cycle devices required")
         with self._lock:
-            if self.operation not in {"AC_MESH_LINK","MR_MESH_LINK","MR_CHANNEL_BUSY"} or self._stopping or self._cycle_reservations:
+            if self.operation not in {"AC_MESH_LINK", "MR_MESH_LINK", *MR_RADIO_SCOPED_OPERATIONS} or self._stopping or self._cycle_reservations:
                 raise PermissionError("runtime Mesh-Link cycle already owned or unsupported")
             for device in devices:self._check_preparation(device)
             live={self._prepared[k].device_id for k in self._unresolved_preparations}
@@ -562,7 +562,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             elif radio is not None:
                 raise ValueError("radio selector is reserved for radio-scoped MR commands")
             reserved=set(self._cycle_reservations.values())
-            if device_id in reserved or (reserved and self.operation == "MR_CHANNEL_BUSY"):
+            if device_id in reserved or (reserved and self.operation in MR_RADIO_SCOPED_OPERATIONS):
                 raise PermissionError("runtime Mesh-Link cycle owns this device")
             if reserved:
                 live={self._prepared[key].device_id for key in self._unresolved_preparations if self._is_live(self._prepared[key])}
@@ -580,13 +580,13 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise PermissionError("Online MR rounds require the MR Mesh-Link owner")
             if resident_ac_round is not None and self.operation != "AC_MESH_LINK":
                 raise PermissionError("resident AC Mesh-Link rounds require the AC Mesh-Link owner")
-            if self.operation=="MR_CHANNEL_BUSY":
-                if type(radio) is not int or radio not in (1, 2, 3):
-                    raise ValueError("MR Channel Busy cycle requires an exact radio selector")
+            if self.operation in MR_RADIO_SCOPED_OPERATIONS:
+                if type(radio) is not int or radio not in SUPPORTED_AR5DRV_RADIOS:
+                    raise ValueError("MR cycle requires an exact radio selector")
                 scope = ProductRuntimeFiniteCoordinator.prepare(self, device_id, address_id, request_id, radio=radio)
             else:
                 if radio is not None:
-                    raise ValueError("radio selector is reserved for MR Channel Busy cycles")
+                    raise ValueError("radio selector requires a radio-scoped MR cycle")
                 scope = super().prepare(device_id,address_id,request_id,online_session=online_session,
                                         resident_ac_round=resident_ac_round)
             return scope,self._get(request_id,device_id,address_id).owner

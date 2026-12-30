@@ -1,4 +1,4 @@
-"""Periodic MR/AC Mesh-Link and MR Channel Busy observation over native finite owners."""
+"""Periodic Mesh-Link and radio-scoped MR observations over native finite owners."""
 from contextlib import ExitStack
 from dataclasses import dataclass, asdict
 from ipaddress import ip_address
@@ -26,8 +26,14 @@ from netconsole.repositories.v2_online_mr_sessions import (
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+from netconsole.services.online_mr.v2_native_mr_radio_statistics import (
+    MR_RADIO_SCOPED_OPERATIONS, MR_RADIO_STATISTICS, SUPPORTED_AR5DRV_RADIOS,
+)
 
-_OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK","mr-channel-busy":"MR_CHANNEL_BUSY"}
+_OPERATIONS = {
+    "mr-mesh-link": "MR_MESH_LINK", "ac-mesh-link": "AC_MESH_LINK",
+    "mr-channel-busy": "MR_CHANNEL_BUSY", "mr-radio-statistics": MR_RADIO_STATISTICS,
+}
 _MAX_ROUNDS=100000
 _NO_STORE={"Cache-Control":"no-store"}
 _ERRORS=(OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,DatabaseError,HTTPException)
@@ -46,9 +52,9 @@ class MeshCycleTarget:
     radio:int|None=None
 
 
-def parse_mesh_cycle_target(value, *, channel_busy=False):
+def parse_mesh_cycle_target(value, *, radio_scoped=False):
     keys = {"device_id", "address_id", "role", "address"}
-    if channel_busy:
+    if radio_scoped:
         keys.add("radio")
     if type(value) is not dict or value.keys() != keys:
         raise ValueError("exact native cycle target required")
@@ -58,8 +64,8 @@ def parse_mesh_cycle_target(value, *, channel_busy=False):
         require_id(int(value[key]))
     if value["role"] not in ("PRIMARY","BACKUP") or type(value["address"]) is not str or str(ip_address(value["address"]))!=value["address"]:
         raise ValueError("invalid native MR cycle address")
-    if "radio" in value and (type(value["radio"]) is not int or value["radio"] not in (1,2,3)):
-        raise ValueError("invalid MR Channel Busy radio")
+    if "radio" in value and (type(value["radio"]) is not int or value["radio"] not in SUPPORTED_AR5DRV_RADIOS):
+        raise ValueError("invalid MR cycle radio")
     return MeshCycleTarget(**value)
 
 
@@ -113,11 +119,11 @@ class ProductMeshCycle:
         kind="ac" if self.coordinator.operation=="AC_MESH_LINK" else "mr"
         if (current.kind,current.role,current.address)!=(kind,target.role,target.address):
             raise PermissionError("native cycle target changed")
-        if self.coordinator.operation=="MR_CHANNEL_BUSY":
-            if type(target.radio) is not int or target.radio not in (1,2,3):
-                raise PermissionError("MR Channel Busy cycle requires an exact radio selector")
+        if self.coordinator.operation in MR_RADIO_SCOPED_OPERATIONS:
+            if type(target.radio) is not int or target.radio not in SUPPORTED_AR5DRV_RADIOS:
+                raise PermissionError("MR cycle requires an exact radio selector")
         elif target.radio is not None:
-            raise PermissionError("radio selector is reserved for MR Channel Busy cycles")
+            raise PermissionError("radio selector requires a radio-scoped MR cycle")
         status=store.status(device,address)
         if (status["configured"],status["unreadable"],status["role"],status["address"])!=(True,False,target.role,target.address):
             raise PermissionError("native cycle saved credential unavailable")
@@ -485,7 +491,7 @@ class ProductMeshCycleGroup:
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
-                or (self.coordinator.operation=="MR_CHANNEL_BUSY" and len(targets)!=1)
+                or (self.coordinator.operation in MR_RADIO_SCOPED_OPERATIONS and len(targets)!=1)
                 or (persist_online_mr and self.coordinator.operation!="MR_MESH_LINK")):
             raise ValueError("select one or two distinct Mesh-Link devices")
         with self._lock:
@@ -629,8 +635,11 @@ def _online_session_summary(session, launch_id):
     return result
 
 
-def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None):
-    owners={"mr-mesh-link":mr,"ac-mesh-link":ac,"mr-channel-busy":channel_busy}
+def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None,radio_statistics=None):
+    owners = {
+        "mr-mesh-link": mr, "ac-mesh-link": ac,
+        "mr-channel-busy": channel_busy, "mr-radio-statistics": radio_statistics,
+    }
     for owner in owners.values():
         if owner is not None:
             owner.cycle=ProductMeshCycleGroup(owner,scheduler,site)
@@ -758,10 +767,10 @@ def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,
         owner=coordinators.get(operation)
         if owner is None or owner.cycle is None:raise PermissionError("Mesh-Link cycle unavailable")
         target=message[target_key]
-        if operation == "MR_CHANNEL_BUSY":
+        if operation in MR_RADIO_SCOPED_OPERATIONS:
             if target_key != "target":
-                raise ValueError("MR Channel Busy requires one cycle target")
-            target = parse_mesh_cycle_target(target, channel_busy=True)
+                raise ValueError("Radio-scoped MR collection requires one cycle target")
+            target = parse_mesh_cycle_target(target, radio_scoped=True)
         elif target_key=="targets":
             if type(target) is not list or not 1<=len(target)<=2:raise ValueError("invalid Mesh-Link cycle group")
             target=tuple(parse_mesh_cycle_target(t) for t in target)

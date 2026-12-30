@@ -162,6 +162,8 @@ it('accepts Mesh-Link cycle capability only alongside trusted integer runtime ow
   const runtime={apiBaseUrl:'http://127.0.0.1:43123',apiToken:'electron-test-token-abcdefghijklmnopqrstuvwxyz',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},
     v2MeshCycle:true as const,v2LocalSshConfiguration:true as const,v2RuntimeCollectionOperations:['mr-mesh-link' as const]}
   await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  const radioRuntime = { ...runtime, v2RuntimeCollectionOperations: ['mr-radio-statistics' as const] }
+  await expect(createElectronAdapter(bridge(radioRuntime)).getRuntimeConfig()).resolves.toEqual(radioRuntime)
   await expect(createElectronAdapter(bridge({...runtime,v2RuntimeCollectionOperations:['fit-ap' as const]})).getRuntimeConfig()).rejects.toThrow()
   await expect(createElectronAdapter(bridge({...runtime,v2LocalSshConfiguration:undefined})).getRuntimeConfig()).rejects.toThrow()
   await expect(createElectronAdapter(bridge({...runtime,integerPersistentReadOnly:undefined})).getRuntimeConfig()).rejects.toThrow()

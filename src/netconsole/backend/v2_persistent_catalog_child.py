@@ -2256,7 +2256,7 @@ def serve_from_parent(
                 **({"config_save_force_enabled": True} if config_save_force_owner is not None else {}),
                 **({"runtime_mesh_cycle": True} if local_ssh is not None and any(
                     getattr(runtime_finite_owners.get(operation),"cycle",None) is not None
-                    for operation in ("MR_MESH_LINK","AC_MESH_LINK","MR_CHANNEL_BUSY")
+                    for operation in ("MR_MESH_LINK", "AC_MESH_LINK", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS")
                 ) else {}),
                 **({"runtime_collection_operations": [
                     name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("MR_CHANNEL_BUSY", "mr-channel-busy"), ("MR_RADIO_STATISTICS", "mr-radio-statistics"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"), ("DEVICE_DIAGNOSTIC", "device-diagnostic"))
