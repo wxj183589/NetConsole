@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from functools import partial
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -25,7 +27,17 @@ from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
+from netconsole.repositories import v2_persistent_collection_tasks as collection
+from netconsole.repositories.v2_ground_switch_dispatch_origins import (
+    GroundSwitchDispatch,
+    admit_ground_switch_dispatch,
+    close_ground_switch_cycle,
+    complete_ground_switch_round,
+    create_ground_switch_cycle_origin,
+    read_ground_switch_cycle_origin,
+    read_ground_switch_dispatch_origins,
+    start_ground_switch_round,
+)
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collector_source import require_unused_peer_stores
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -309,6 +321,76 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
             db.execute("CREATE INDEX invalid_switch_origin_index ON ground_switch_dispatch_origins(address)")
         with pytest.raises(ValueError, match="origin schema has unexpected objects"):
             read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
+
+
+@pytest.mark.parametrize("release_reader", [True, False], ids=["short-reader", "reader-timeout"])
+def test_ground_switch_round_commit_with_overlapping_tasks_reader(ordinary, monkeypatch, release_reader):  # noqa: F811
+    f = ordinary
+    device = f.site.register_device("Ground switch", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.68")
+    with f.runtime.hold_site() as (site, _, __), f.runtime.hold_local_source(site) as source:
+        selection = {"device_id": device, "address_id": address, "role": "PRIMARY", "address": "192.0.2.68"}
+        exact = {"launch_id": f.runtime.launch_id, "cycle_id": "a" * 32}
+        origin = create_ground_switch_cycle_origin(
+            site, **exact, source_id=source.source_id, generation_id=source.generation_id,
+            targets=[selection | {"operation": _LLDP_OPERATION}],
+        )
+        open_round = start_ground_switch_round(site, origin)
+        target = SimpleNamespace(kind="switch", source_id=source.source_id, generation_id=source.generation_id, **selection)
+        dispatch = GroundSwitchDispatch(origin.cycle_id, 1, 1, "b" * 32)
+        admitted = admit_ground_switch_dispatch(site, launch_id=origin.launch_id, dispatch=dispatch,
+                                               operation=_LLDP_OPERATION, target=target, require_cycle_origin=True)
+        members = ((admitted.task_id, admitted.session_id),)
+        busy = Event()
+        commit = collection._commit_collection_transaction
+
+        class CommitObserver:
+            def __init__(self, db):
+                self.db = db
+
+            @property
+            def in_transaction(self):
+                return self.db.in_transaction
+
+            def execute(self, sql):
+                try:
+                    return self.db.execute(sql)
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        busy.set()
+                    raise
+
+        def trace_commit(db, view, scope, *, wait_for_readers):
+            return commit(CommitObserver(db), view, scope, wait_for_readers=wait_for_readers)
+
+        tasks_uri = (site.directory / "tasks.sqlite3").as_uri() + "?mode=ro"
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as worker:
+            patch.setattr(collection, "_commit_collection_transaction", trace_commit)
+            with closing(sqlite3.connect(tasks_uri, uri=True, isolation_level=None)) as reader:
+                reader.execute("BEGIN")
+                assert reader.execute("SELECT task_id FROM tasks").fetchall() == [(admitted.task_id,)]
+                closing_round = worker.submit(complete_ground_switch_round, site, open_round, members)
+                assert busy.wait(3), closing_round.exception(timeout=1)
+                if not release_reader:
+                    with pytest.raises(sqlite3.OperationalError) as blocked:
+                        closing_round.result(timeout=2)
+                    assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    assert reader.execute("SELECT rounds_completed FROM ground_switch_cycle_origins").fetchone() == (0,)
+            if release_reader:
+                completed = closing_round.result(timeout=2)
+            else:
+                assert read_ground_switch_cycle_origin(site, **exact) == open_round
+                with pytest.raises(PermissionError, match="round members differ"):
+                    complete_ground_switch_round(site, open_round, ())
+                completed = complete_ground_switch_round(site, open_round, members)
+        sealed = close_ground_switch_cycle(site, completed)
+        assert read_ground_switch_cycle_origin(site, **exact) == sealed
+        assert (sealed.rounds_started, sealed.rounds_completed) == (1, 1) and sealed.closed_at_ns is not None
+        retained, = read_ground_switch_dispatch_origins(site, **exact, round_number=1)
+        assert (retained.dispatch, retained.admission) == (dispatch, admitted)
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT task_id FROM tasks").fetchall() == [(admitted.task_id,)]
+            assert db.execute("SELECT session_id FROM sessions").fetchall() == [(admitted.session_id,)]
 
 
 def test_switch_admission_blocks_unfinished_same_source_device(ordinary):  # noqa: F811
