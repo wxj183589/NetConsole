@@ -871,7 +871,9 @@ def open_v2_persistent_catalog(
             install_closed_task_summaries(app, site, launch_id)
 
         if runtime_admission is not None:
+            from netconsole.backend.v2_product_resident_plan_execution_routes import install_resident_plan_execution_routes
             from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
+            install_resident_plan_execution_routes(app, runtime_admission, lease_active=site.active)
             install_runtime_mr_history(app, runtime_admission, lease_active=site.active)
 
         def fixed_syslog_evidence(*, task_id=None, after=0, before=None, limit=100, after_task_id=None):
