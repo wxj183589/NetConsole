@@ -11,6 +11,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import PatternFill
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_persistent_device_import as device_import
 
@@ -730,7 +731,7 @@ def test_native_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
     assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
 
 
-def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_without_overwrite(admitted):
+def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_without_overwrite(admitted, monkeypatch):
     import csv
     from io import StringIO
 
@@ -745,7 +746,11 @@ def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_wit
     output = BytesIO()
     workbook.save(output)
     workbook.close()
-    before = {p: p.read_bytes() for p in admitted.site.directory.glob('*.sqlite3') if p.name != 'static.sqlite3'}
+    stores = {p: p.read_bytes() for p in admitted.site.directory.glob('*.sqlite3')}
+    before = stores | {p: p.read_bytes() for p in (admitted.marker, admitted.receipt_path)}
+    assert len(stores) == 4
+    baseline = admitted.site._export_complete_static_snapshot()
+    static_receipt = owner.static_receipt
     path = '/api/v2/integer/catalog/devices/batch-create'
     with catalog.open_v2_persistent_catalog(
         owner.enrollment, session_token='a' * 32, launch_id=owner.launch_id,
@@ -757,7 +762,20 @@ def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_wit
         payload = {'text': loaded.json()['text'], 'destination': destination}
         preview = client.post(path + '/preview', params=scope, headers=headers, json=payload).json()
         assert preview['errors'] == []
-        created = client.post(path, params=scope, headers=headers, json=payload | {'preview_digest': preview['preview_digest']})
+        commit = payload | {'preview_digest': preview['preview_digest']}
+        for setting, limit in (
+            ('_STATIC_EXPORT_BYTES', len(baseline)),
+            ('_STATIC_EXPORT_LIMIT', sum(map(len, json.loads(baseline)['records'].values()))),
+        ):
+            with monkeypatch.context() as limits:
+                limits.setattr(foundation, setting, limit)
+                refused = client.post(path, params=scope, headers=headers, json=commit)
+                assert refused.status_code == 409, refused.text
+                assert [p.name for p, raw in before.items() if p.read_bytes() != raw] == [], refused.text
+                assert refused.json()['detail']['code'] == 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED', refused.text
+                assert refused.headers['cache-control'] == 'no-store'
+                assert admitted.admission().static_receipt == owner.static_receipt == static_receipt
+        created = client.post(path, params=scope, headers=headers, json=commit)
         assert created.status_code == 200, created.text
         receipts = created.json()['rows']
         assert [(row['primary_address'], row['backup_address']) for row in receipts] == [
@@ -780,13 +798,31 @@ def test_native_workbook_import_preserves_address_roles_and_rejects_reimport_wit
         assert rejected.status_code == 409 and rejected.json()['detail']['code'] == 'DEVICE_IMPORT_REJECTED'
         with owner.hold_site() as (site, _, __):
             assert (site.directory / 'static.sqlite3').read_bytes() == static_before_conflict
-    restarted = admitted.admission()
+    restarted = ProductRuntimeAdmission(admitted.selection, admitted.admission().static_receipt, 'b' * 32)
     with restarted.hold_site() as (site, _, __), closing(site._open('static')) as db:
+        targets = []
         for receipt in receipts:
-            assert db.execute('SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id',
-                              (receipt['device_id'],)).fetchall() == [
-                ('PRIMARY', receipt['primary_address']), ('BACKUP', receipt['backup_address'])]
-    assert all(p.read_bytes() == raw for p, raw in before.items())
+            addresses = db.execute('SELECT address_id,role,address FROM management_addresses '
+                                   'WHERE device_id=? ORDER BY address_id', (receipt['device_id'],)).fetchall()
+            assert [(role, address) for _, role, address in addresses] == [
+                ('PRIMARY', receipt['primary_address']), ('BACKUP', receipt['backup_address']),
+            ]
+            targets.extend((receipt['device_id'], *row) for row in addresses)
+        assert len({address_id for _, address_id, _, _ in targets}) == 4
+    assert all(p.read_bytes() == raw for p, raw in stores.items() if p.name != 'static.sqlite3')
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token='a' * 32, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        target_path = '/api/v2/integer/quick-ping/target'
+        target_scope = {'site_id': '8', 'launch_id': restarted.launch_id}
+        for device_id, address_id, role, ip in [*targets, (admitted.device, 1, 'PRIMARY', '192.0.2.1')]:
+            selection = target_scope | {'device_id': str(device_id), 'address_id': str(address_id)}
+            result = client.get(target_path, params=selection, headers=headers)
+            assert result.status_code == 200, result.text
+            assert (result.json()['role'], result.json()['address']) == (role, ip)
+        crossed = target_scope | {'device_id': str(receipts[0]['device_id']), 'address_id': str(targets[-1][1])}
+        assert client.get(target_path, params=crossed, headers=headers).status_code == 403
 
 
 def test_native_import_preview_atomic_create_and_duplicate_rejection(admitted):

@@ -197,6 +197,10 @@ async function submit(){
     confirmed.value={label:saved.label,rows}
     notice.value=`已独立读回 ${receipt.rows.length} 条设备导入结果。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
+    if(dispatched&&cause instanceof ApiRequestError&&cause.status===409&&cause.code==='STATIC_SNAPSHOT_CAPACITY_EXCEEDED'){
+      error.value='基础资料超过快照容量上限，整批未写入。'
+      return
+    }
     if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
       error.value='表格或局点资料变化，整批未写入，请重新预览。'
       if(snapshot.value===saved&&inputKey.value===saved.inputKey)

@@ -545,13 +545,17 @@ def create_device_import(site, text, destination, digest, match_strategy="SITE_P
         if errors or digest != actual:
             raise DeviceImportRejected(errors or [{"line": 0, "message": "预览范围变化，请重新预览"}])
         results = [{**row, "device_id": _write_device(db, row)} for row in rows]
-        created = tuple(result["device_id"] for row, result in zip(rows, results, strict=True) if row["device_id"] is None)
-        record_device_organization_periods(site, db, device_ids=created, allow_schema=allow_organization_period_schema)
         if changes_addresses:
             try:
                 _require_empty_address_evidence_layers(site.directory)
             except ValueError as exc:
                 raise DeviceImportRejected([{"line": 0, "message": str(exc)}]) from exc
+        created = tuple(result["device_id"] for row, result in zip(rows, results, strict=True) if row["device_id"] is None)
+        periods_changed = record_device_organization_periods(
+            site, db, device_ids=created, allow_schema=allow_organization_period_schema,
+        )
+        if not periods_changed:
+            site._export_complete_static_snapshot(connection=db)
         return results
 
 
