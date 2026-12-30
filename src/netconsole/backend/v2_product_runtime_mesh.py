@@ -33,7 +33,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac, read_exact_ac_mesh_task
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch
-from netconsole.repositories.v2_mr_runtime_dispatch_origins import record_mr_runtime_dispatch_origin
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import admit_mr_radio_cycle_round, record_mr_runtime_dispatch_origin
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
@@ -399,7 +399,7 @@ class ProductRuntimeFiniteCoordinator:
             self._prepared.popitem(last=False)
 
     def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None,
-                expected_target=None, resident_ac_round=None) -> dict:
+                expected_target=None, resident_ac_round=None, radio_cycle_round=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -425,6 +425,10 @@ class ProductRuntimeFiniteCoordinator:
                     options["resident_ac_round"] = resident_ac_round
             elif resident_ac_round is not None:
                 raise PermissionError("resident AC Mesh-Link round requires its native owner")
+            if radio_cycle_round is not None:
+                if self.operation != MR_RADIO_STATISTICS:
+                    raise PermissionError("MR radio cycle round requires its native owner")
+                options["radio_cycle_round"] = radio_cycle_round
             owner = self._make_owner(device_id, address_id, **options)
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
@@ -572,7 +576,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None,online_session=None,resident_ac_round=None):
+    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None,online_session=None,resident_ac_round=None,
+                      radio_cycle_round=None):
         with self._lock:
             if self._cycle_reservations.get(token)!=device_id:
                 raise PermissionError("runtime Mesh-Link cycle device ownership differs")
@@ -580,10 +585,14 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise PermissionError("Online MR rounds require the MR Mesh-Link owner")
             if resident_ac_round is not None and self.operation != "AC_MESH_LINK":
                 raise PermissionError("resident AC Mesh-Link rounds require the AC Mesh-Link owner")
+            if (radio_cycle_round is not None) != (self.operation == MR_RADIO_STATISTICS):
+                raise PermissionError("MR radio statistics requires its exact cycle round selection")
             if self.operation in MR_RADIO_SCOPED_OPERATIONS:
                 if type(radio) is not int or radio not in SUPPORTED_AR5DRV_RADIOS:
                     raise ValueError("MR cycle requires an exact radio selector")
-                scope = ProductRuntimeFiniteCoordinator.prepare(self, device_id, address_id, request_id, radio=radio)
+                scope = ProductRuntimeFiniteCoordinator.prepare(
+                    self, device_id, address_id, request_id, radio=radio, radio_cycle_round=radio_cycle_round,
+                )
             else:
                 if radio is not None:
                     raise ValueError("radio selector requires a radio-scoped MR cycle")
@@ -665,7 +674,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 )
 
     def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None,
-                    resident_ac_round=None):
+                    resident_ac_round=None, radio_cycle_round=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -691,6 +700,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
         if resident_ac_round is not None and (preview.role, preview.address) != resident_ac_round[1:]:
             raise PermissionError("resident AC Mesh-Link endpoint changed before allocation")
+        if radio_cycle_round is not None and (preview.role, preview.address) != radio_cycle_round[2:4]:
+            raise PermissionError("MR radio cycle endpoint changed before allocation")
         allocated = self._admission.allocate_target(device_id,address_id,self.operation)
         with self._admission.hold_site() as (site, root, held), self._admission.hold_local_source(site) as identity:
             selected = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id,
@@ -699,6 +710,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
             if resident_ac_round is not None and (selected.role, selected.address) != resident_ac_round[1:]:
                 raise PermissionError("resident AC Mesh-Link endpoint changed before admission")
+            if radio_cycle_round is not None and (selected.role, selected.address) != radio_cycle_round[2:4]:
+                raise PermissionError("MR radio cycle endpoint changed before admission")
             if not ac:
                 require_mr_device_dispatch_clear(
                     site, source_id=identity.source_id, generation_id=identity.generation_id, device_id=device_id,
@@ -714,6 +727,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                     site, target=target, launch_id=self._admission.launch_id, request_sha256=request_sha256,
                     scope_sha256=ac_mesh_runtime_scope_digest(self._admission, target, selected.address),
                     resident_round=(resident_ac_round[0], selected.address) if resident_ac_round is not None else None,
+                )
+            elif radio_cycle_round is not None:
+                cycle_id, round_number, _, address, period_seconds = radio_cycle_round
+                admitted = admit_mr_radio_cycle_round(
+                    site, target=target, launch_id=self._admission.launch_id, cycle_id=cycle_id,
+                    round_number=round_number, address=address, radio=radio, period_seconds=period_seconds,
                 )
             elif online_session is None:
                 admitted = admit_collection_task(

@@ -129,6 +129,10 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
                     JOIN sessions s ON s.task_id=t.task_id AND s.session_id=a.session_id
                     WHERE a.operation=? ORDER BY t.task_id""", _OPERATION)
 
+    def cycle_rounds():
+        return rows("tasks", """SELECT task_id,launch_id,cycle_id,round_number,address,radio,period_seconds,round_count
+                    FROM mr_radio_statistics_cycle_rounds ORDER BY task_id""")
+
     def start(child, events, event, cycle_id):
         message = {"command": "start-mesh-cycle", "request_id": cycle_id, "site_id": str(source.site_id),
                    "launch_id": event["launch_id"], "operation": _ROUTE, "target": target, "period_seconds": 30}
@@ -146,6 +150,7 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
         _await((operator.parent / "radio-raw-sealed").is_file)
         (task_id, session_id, state), = tasks()
         assert state == "RUNNING"
+        assert cycle_rounds() == [(task_id, first["launch_id"], "c" * 32, 1, _ADDRESS, 2, 30, 1)]
         assert query(first)[1]["state"] == "running"
         assert rows("history", "SELECT COUNT(*) FROM collection_history_index WHERE task_id=?", task_id) == [(0,)]
         child.kill()
@@ -162,6 +167,8 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
         code, idle = query(cold)
         assert code == 200 and idle["state"] == "idle" and idle["cycle_id"] is None and idle["rounds_started"] == 0
         assert tasks() == [(task_id, session_id, "RAW_ONLY")]
+        old_round, = cycle_rounds()
+        assert old_round == (task_id, first["launch_id"], "c" * 32, 1, _ADDRESS, 2, 30, 1)
         history = rows("history", "SELECT session_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", task_id)
         assert history == [(session_id, "RAW_ONLY", None, receipt_hash)]
         assert rows("history", "SELECT COUNT(*) FROM mr_radio_statistics_facts") == [(0,)]
@@ -176,12 +183,14 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
         _await(lambda: query(cold)[1]["state"] == "stopped")
         _, (new_task, new_session, new_state) = tasks()
         assert new_task != task_id and new_session != session_id and new_state == "COMPLETED"
+        assert cycle_rounds() == [old_round, (new_task, cold["launch_id"], "d" * 32, 1, _ADDRESS, 2, 30, 1)]
         assert rows("history", "SELECT COUNT(*) FROM mr_radio_statistics_facts") == [(2,)]
         close(child, events)
 
     with _running(operator, renderer, env, ids, "reopened") as (child, events, reopened):
         assert query(reopened)[1]["state"] == "idle"
         assert tasks() == [(task_id, session_id, "RAW_ONLY"), (new_task, new_session, "COMPLETED")]
+        assert cycle_rounds() == [old_round, (new_task, cold["launch_id"], "d" * 32, 1, _ADDRESS, 2, 30, 1)]
         assert rows("history", "SELECT session_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", task_id) == history
         assert (raw_dir / "1.receipt").read_bytes() == receipt
         close(child, events)

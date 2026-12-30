@@ -20,6 +20,7 @@ from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationF
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import require_mr_radio_cycle_terminal
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
     list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
@@ -297,6 +298,10 @@ class ProductMeshCycle:
                         options={} if self._online_session is None else {"online_session":self._online_session}
                         if resident_ac_cycle_id is not None:
                             options["resident_ac_round"] = (resident_ac_cycle_id, target.role, target.address)
+                        if self.coordinator.operation == MR_RADIO_STATISTICS:
+                            options["radio_cycle_round"] = (
+                                self._cycle_id, self._started + 1, target.role, target.address, period,
+                            )
                         scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio,**options)
                         self._current=(dispatch,owner,target)
                         self._started+=1
@@ -581,6 +586,23 @@ class ProductMeshCycleGroup:
             for row in evidence:
                 require_resident_ac_mesh_round_raw(runtime, site, root, row)
             return tuple(row[1] for row in evidence)
+
+    def read_radio_cycle_terminal(self, *, origin_launch_id, cycle_id, target, period_seconds):
+        """Reconcile a radio cycle's original Tasks, Sessions and immutable Raw."""
+        if self.coordinator.operation != MR_RADIO_STATISTICS or type(target) is not MeshCycleTarget:
+            raise ValueError("MR radio cycle terminal requires its exact native owner and endpoint")
+        from netconsole.backend.v2_product_runtime_mr_mesh_recovery import require_mr_radio_cycle_raw
+
+        runtime = self._slots[0].runtime
+        with runtime.hold_site() as (site, root, _), runtime.hold_local_source(site) as identity:
+            evidence = require_mr_radio_cycle_terminal(
+                site, launch_id=origin_launch_id, cycle_id=cycle_id, source_id=identity.source_id,
+                generation_id=identity.generation_id, device_id=int(target.device_id), address_id=int(target.address_id),
+                role=target.role, address=target.address, radio=target.radio, period_seconds=period_seconds,
+            )
+            for item, origin in evidence:
+                require_mr_radio_cycle_raw(runtime, site, root, item, origin)
+            return tuple(item for item, _ in evidence)
 
     def stop(self,cycle_id=None):
         with self._lock:
