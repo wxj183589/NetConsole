@@ -26,6 +26,8 @@ Quick Ping、Heartbeat 和 MR 的目标地址已关闭时，审查回包保留�
 
 ## 执行历史及任务细节
 
+首次载入可传 `include_latest=1`，响应追加 `latest_completed`。该字段按可核证的持久完成时间选取最近终态，值为完整执行记录或 `null`。与执行历史使用相同代次范围，省略代次时可跨保留代次。页面显示该记录的计划代次和原启动实例，同时从活动快照读取实时状态和下次可执行时间。带游标的请求使用普通分页。若最近结果读取失败，页面仍尝试读取普通历史。
+
 `GET /api/v2/integer/unattended/plan/executions` 需要当前 `site_id` 和 `launch_id`，可传 `plan_generation`、`cursor` 和 `limit`。默认每页 20 行，范围 1–50。省略代次时查询当前局点保留的所有可确认代次。响应回显请求局点、启动和代次，包含 `items`、`next_cursor` 及 `unindexed_sources`。游标只用于相同局点及代次筛选，`null` 表示末页。[历史路由](../../src/netconsole/backend/v2_product_resident_plan_execution_routes.py) · [原始归因与分页](../../src/netconsole/backend/v2_product_resident_plan_execution_history.py)
 
 先按激活序号降序，再按固定来源顺序，再按该来源的轮次或原始键降序。来源顺序为 `SWITCH`、`FIT_AP_OPTICAL`、`MR_MESH_LINK`、`SYSLOG`、`AC_FIT_AP_RESOURCES`、`AC_MESH_LINK`、`QUICK_PING`、`HEARTBEAT`。混合交换机轮次的 AC 任务归入该轮。Quick Ping 按原轮分组，Heartbeat 按原窗口分组，Syslog 可显示已确认分配但没有消息分片的原 Run。缺少来源索引时使用 `unindexed_sources` 报告覆盖缺口。原任务归因只接受准入、认领或持久运行凭证。[归因实现](../../src/netconsole/backend/v2_product_resident_execution_origins.py) · [跨启动与范围回归](../../tests/test_v2_product_resident_plan_execution_history.py)

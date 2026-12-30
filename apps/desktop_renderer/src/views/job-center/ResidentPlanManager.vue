@@ -6,7 +6,7 @@ import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import {
   changeIntegerResidentPlan, getIntegerResidentPlanExecutions, getIntegerSavedUnattendedPlan,
   type IntegerSavedUnattendedPlanResponse, type IntegerUnattendedScope, type ResidentPlanAction,
-  type ResidentPlanExecutionTask, type ResidentPlanManagement,
+  type ResidentPlanExecution, type ResidentPlanExecutionTask, type ResidentPlanManagement,
 } from '../../api/v2IntegerUnattended'
 import { readPersistedCollectionTaskStatus, readPersistedParentTaskProgress, type PersistedParentTaskProgress, type V2CollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { taskHistoryOperations, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
@@ -47,6 +47,8 @@ const taskStateLabel = (state: string) => Object.hasOwn(taskHistoryStates, state
 const outcomeLabel = (outcome: string) => Object.hasOwn(outcomeLabels, outcome) ? outcomeLabels[outcome] : outcome
 
 const page = shallowRef<Awaited<ReturnType<typeof getIntegerResidentPlanExecutions>>>()
+const latestCompleted = shallowRef<ResidentPlanExecution | null>()
+const latestUnavailable = ref(false)
 const historyError = ref('')
 const historyLoading = ref(false)
 const currentOnly = ref(false)
@@ -102,22 +104,35 @@ function clearEvidence() {
   evidenceMessage.value = ''
 }
 
-async function readHistory(index: number, cursor: string | null) {
-  if (!viewActive) return
+async function readHistory(index: number, cursor: string | null, includeLatest = false) {
+  if (!viewActive || action.value) return
   historyRequest?.abort()
   clearEvidence()
+  if (includeLatest) {
+    latestCompleted.value = undefined
+    latestUnavailable.value = false
+  }
   const request = historyRequest = new AbortController()
   historyLoading.value = true
   historyError.value = ''
   try {
-    const result = await getIntegerResidentPlanExecutions(props.scope, {
-      planGeneration: plannedHistoryGeneration.value, cursor, signal: request.signal,
+    const scope = { ...props.scope }
+    const options = { planGeneration: plannedHistoryGeneration.value, cursor, signal: request.signal }
+    let completionUnavailable = false
+    const result = await getIntegerResidentPlanExecutions(scope, { ...options, includeLatest }).catch(cause => {
+      if (!includeLatest || request.signal.aborted || apiErrorDetail(cause).status === 404) throw cause
+      completionUnavailable = true
+      return getIntegerResidentPlanExecutions(scope, options)
     })
     if (historyRequest !== request || request.signal.aborted) return
     if (result.next_cursor !== null && cursors.value.slice(0, index + 1).includes(result.next_cursor)) {
       throw new Error('常驻计划历史游标未确认')
     }
     page.value = result
+    if (includeLatest) {
+      latestCompleted.value = result.latest_completed
+      latestUnavailable.value = completionUnavailable
+    }
     pageIndex.value = index
     cursors.value[index] = cursor
   } catch (cause) {
@@ -134,9 +149,11 @@ async function readHistory(index: number, cursor: string | null) {
 
 function resetHistory() {
   page.value = undefined
+  latestCompleted.value = undefined
+  latestUnavailable.value = false
   pageIndex.value = 0
   cursors.value = [null]
-  void readHistory(0, null)
+  void readHistory(0, null, true)
 }
 
 function refresh() {
@@ -153,12 +170,15 @@ async function change(requested: ResidentPlanAction) {
   planError.value = ''
   planNotice.value = ''
   let refreshAfterFailure = false
+  let refreshHistory = false
   try {
     if (requested === 'delete' && !await confirm({
       title: '删除常驻计划', message: '删除当前保存的计划，已登记的执行历史仍可查询。',
       confirmText: '删除计划', type: 'DESTRUCTIVE',
     })) return
     if (request.signal.aborted || snapshot.value !== exactSnapshot) return
+    historyRequest?.abort()
+    refreshHistory = true
     let syslogRevision: string | null = null
     if (requested === 'resume' && exactSnapshot.plan.syslog) {
       const listener = await getIntegerSyslogConfig(String(scope.siteId), scope.launchId, request.signal)
@@ -182,7 +202,6 @@ async function change(requested: ResidentPlanAction) {
       planNotice.value = '恢复请求已处理，请查看计划状态。'
     }
     emit('changed')
-    resetHistory()
   } catch (cause) {
     if (actionRequest === request && !request.signal.aborted) {
       const problem = apiErrorDetail(cause)
@@ -194,6 +213,7 @@ async function change(requested: ResidentPlanAction) {
       actionRequest = undefined
       action.value = undefined
       if (refreshAfterFailure) void readPlan()
+      if (refreshHistory) resetHistory()
     }
   }
 }
@@ -284,7 +304,7 @@ watch(() => [props.scope.siteId, props.scope.launchId], () => {
 watch(() => props.refreshKey, () => {
   void readPlan()
   if (pageIndex.value === 0 && !historyLoading.value && !detail.value && !parentDetail.value && !taskRequestId.value && !rawSaving.value) {
-    void readHistory(0, null)
+    void readHistory(0, null, true)
   }
 })
 watch(planGeneration, () => {
@@ -349,9 +369,17 @@ onBeforeUnmount(() => { viewActive = false; abortRequests() })
 
     <div class="resident-plan-toolbar">
       <strong>执行历史</strong>
-      <label v-if="planGeneration !== null"><input v-model="currentOnly" type="checkbox" data-testid="resident-plan-current-history" @change="resetHistory"> 仅当前计划</label>
+      <label v-if="planGeneration !== null"><input v-model="currentOnly" type="checkbox" :disabled="!!action" data-testid="resident-plan-current-history" @change="resetHistory"> 仅当前计划</label>
     </div>
     <p v-if="historyError" role="alert">{{ historyError }}</p>
+    <dl v-if="latestCompleted" class="resident-plan-facts" data-testid="resident-plan-latest-completed">
+      <div><dt>最近已完成结果</dt><dd>{{ sourceLabel(latestCompleted.source) }} · {{ outcomeLabel(latestCompleted.state) }}</dd></div>
+      <div><dt>完成时间</dt><dd>{{ dateTime(latestCompleted.completed_at_ns) }}</dd></div>
+      <div><dt>计划代次</dt><dd>{{ latestCompleted.plan_generation }}</dd></div>
+      <div><dt>启动实例</dt><dd><code>{{ latestCompleted.origin_launch_id }}</code></dd></div>
+    </dl>
+    <p v-else-if="latestUnavailable" role="status">最近已完成结果读取失败，请刷新。</p>
+    <p v-else-if="latestCompleted === null && page?.items.length">当前范围暂无可核证的已完成结果。</p>
     <p v-if="page?.unindexed_sources.length">尚无精确轮次关联的来源 {{ page.unindexed_sources.map(sourceLabel).join('、') }}</p>
     <p v-if="page && !page.items.length && !historyLoading">当前范围暂无可核证的执行记录。</p>
     <p v-if="evidenceMessage" role="status">{{ evidenceMessage }}</p>
@@ -399,8 +427,8 @@ onBeforeUnmount(() => { viewActive = false; abortRequests() })
       </table>
     </div>
     <div v-if="page && (pageIndex > 0 || page.next_cursor !== null)" class="resident-plan-actions">
-      <el-button data-testid="resident-plan-previous" :disabled="historyLoading || pageIndex === 0" @click="readHistory(pageIndex - 1, cursors[pageIndex - 1] ?? null)">上一页</el-button>
-      <el-button data-testid="resident-plan-next" :disabled="historyLoading || page.next_cursor === null" @click="readHistory(pageIndex + 1, page.next_cursor)">下一页</el-button>
+      <el-button data-testid="resident-plan-previous" :disabled="!!action || historyLoading || pageIndex === 0" @click="readHistory(pageIndex - 1, cursors[pageIndex - 1] ?? null)">上一页</el-button>
+      <el-button data-testid="resident-plan-next" :disabled="!!action || historyLoading || page.next_cursor === null" @click="readHistory(pageIndex + 1, page.next_cursor)">下一页</el-button>
     </div>
   </section>
 </template>
@@ -411,7 +439,7 @@ onBeforeUnmount(() => { viewActive = false; abortRequests() })
 .resident-plan-toolbar, .resident-plan-actions, .resident-plan-task { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .resident-plan-toolbar { justify-content: space-between; }
 .resident-plan-facts { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 0; }
-.resident-plan-facts dd { margin: 4px 0 0; }
+.resident-plan-facts dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .resident-plan-history { overflow-x: auto; }
 .resident-plan-history table { width: 100%; border-collapse: collapse; text-align: left; }
 .resident-plan-history :is(th,td) { padding: 8px; vertical-align: top; border-bottom: 1px solid var(--el-border-color-lighter); }

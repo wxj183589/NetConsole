@@ -956,8 +956,10 @@ interface ResidentPlanExecutionPage {
   items: ResidentPlanExecution[]
   next_cursor: string | null
   unindexed_sources: string[]
+  latest_completed?: ResidentPlanExecution | null
 }
 
+const residentCompletionStates = new Set(['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'])
 const residentIdentity = (value: unknown): value is string => typeof value === 'string' && validIntegerId(value)
 const residentOptionalIdentity = (value: unknown) => value === null || residentIdentity(value)
 const residentRunIdentity = (value: unknown) => value === null || (typeof value === 'string'
@@ -980,7 +982,8 @@ function validResidentExecutionTask(task: ResidentPlanExecutionTask): boolean {
 
 function validResidentExecution(item: ResidentPlanExecution, planGeneration: string | null): boolean {
   return !!item && residentCursor(item.execution_key) && residentIdentity(item.plan_generation) && (planGeneration === null || item.plan_generation === planGeneration)
-    && residentIdentity(item.activation_sequence) && /^[a-f0-9]{32}$/.test(item.origin_launch_id)
+    && residentIdentity(item.activation_sequence) && typeof item.origin_launch_id === 'string'
+    && item.origin_launch_id.length === 32 && /^[a-f0-9]{32}$/.test(item.origin_launch_id)
     && residentStatus(item.source) && residentRound(item.round_number) && residentRunIdentity(item.run_id)
     && residentOptionalIdentity(item.parent_task_id) && residentStatus(item.state)
     && residentOptionalStatus(item.failure_reason) && residentOptionalIdentity(item.started_at_ns)
@@ -989,16 +992,18 @@ function validResidentExecution(item: ResidentPlanExecution, planGeneration: str
 }
 
 export async function getIntegerResidentPlanExecutions(
-  scope: IntegerUnattendedScope, options: { planGeneration: string | null; cursor: string | null; signal: AbortSignal },
+  scope: IntegerUnattendedScope,
+  options: { planGeneration: string | null; cursor: string | null; includeLatest?: boolean; signal: AbortSignal },
 ): Promise<ResidentPlanExecutionPage> {
-  const { planGeneration, cursor, signal } = options
-  if (!residentOptionalIdentity(planGeneration) || (cursor !== null && !residentCursor(cursor))) {
+  const { planGeneration, cursor, includeLatest = false, signal } = options
+  if (!residentOptionalIdentity(planGeneration) || (cursor !== null && (!residentCursor(cursor) || includeLatest))) {
     throw new Error('常驻计划历史范围未确认')
   }
   const limit = 20
   const params = new URLSearchParams({ limit: String(limit) })
   if (planGeneration !== null) params.set('plan_generation', planGeneration)
   if (cursor !== null) params.set('cursor', cursor)
+  if (includeLatest) params.set('include_latest', '1')
   const page = await apiRequest<ResidentPlanExecutionPage>(scopePath(scope, 'plan/executions') + '&' + params, {
     signal, coalesce: false,
   })
@@ -1010,6 +1015,12 @@ export async function getIntegerResidentPlanExecutions(
     || new Set(page.items.map(item => item.execution_key)).size !== page.items.length
     || (page.next_cursor !== null && (!residentCursor(page.next_cursor) || page.next_cursor === cursor))
     || !Array.isArray(page.unindexed_sources) || page.unindexed_sources.some(source => !residentStatus(source))) {
+    throw new Error('常驻计划历史或执行证据未确认')
+  }
+  const latest = page.latest_completed
+  if (Object.hasOwn(page, 'latest_completed') !== includeLatest || (latest !== null && includeLatest
+    && (!latest || !validResidentExecution(latest, planGeneration) || !residentCompletionStates.has(latest.state)
+      || !residentIdentity(latest.completed_at_ns)))) {
     throw new Error('常驻计划历史或执行证据未确认')
   }
   return page
