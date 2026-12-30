@@ -927,7 +927,7 @@ def native_ac_runtime(native_ac, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("resident_journal_unreadable", [False, True], ids=["empty-journal", "staged-journal"])
 def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(
-    native_ac, native_ac_runtime, monkeypatch, resident_journal_unreadable,
+    native_ac, native_ac_runtime, monkeypatch, resident_journal_unreadable, request,
 ):
     """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
     from fastapi import FastAPI
@@ -1209,6 +1209,12 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,new_launch)
     cold_site=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
     cold_app=FastAPI()
+    from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+    cold_scheduler=CollectionScheduler()
+    request.addfinalizer(cold_scheduler.shutdown)
+    cold_owner=ProductRuntimeMeshCoordinator(cold_runtime, "AC_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    install_persistent_ac_mesh_collect_route(cold_app,cold_site,new_launch,runtime_owner=cold_owner,scheduler=cold_scheduler)
     @cold_app.middleware("http")
     async def trusted_cold(request,call_next):
         request.state.desktop_session_authenticated=True
@@ -1224,6 +1230,15 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert row["raw_receipt_sha256"]==item.raw_receipt_sha256 and row["state"]=="COMPLETED"
         response=cold.get(f"{history}/{item.task_id}/raw",params=query|{"session_id":str(item.session_id),"receipt_sha256":item.raw_receipt_sha256})
         assert response.status_code==200 and response.content==observed_cycle.payload
+        current=cold.get(path+"/observations",params=query|{"device_id":str(item.device_id),"address_id":str(item.address_id)})
+        assert current.status_code==200,current.text
+        body=current.json()
+        assert body["task_state"]=="NOT_STARTED" and body["items"]==[]
+        retained=body["last_verified_observation"]
+        assert (str(retained["task_id"]),str(retained["session_id"]),retained["received_ns"])==(
+            str(item.task_id),str(item.session_id),str(item.observed_at_ns),
+        )
+        assert retained["items"][0]["peer_name"]=="MR-02"
     cold_site.closed.set()
 
 
@@ -1481,6 +1496,49 @@ def test_runtime_ac_mesh_restart_settles_only_proven_ordinary_tasks(
             assert exact.content == _RESPONSE.encode()
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+
+
+def test_resident_ac_mesh_round_binds_exact_cycle_and_terminal(native_ac, native_ac_runtime):
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
+
+    _, slot, _, _, _, _ = native_ac
+    selection, receipt, _ = native_ac_runtime
+    launch, cycle = "c" * 32, "a" * 32
+    runtime = ProductRuntimeAdmission(selection, receipt, launch)
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(
+        runtime, "AC_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    target = slot.target
+    endpoint = (target.ac_id, target.address_id, target.role, slot.address)
+    owner.reserve_cycle(token := object(), target.ac_id)
+    with pytest.raises(PermissionError, match="endpoint changed before allocation"):
+        owner.prepare_cycle(token, target.ac_id, target.address_id, "1" * 32,
+                            resident_ac_round=(cycle, target.role, "192.0.2.249"))
+    _, prepared = owner.prepare_cycle(token, target.ac_id, target.address_id, "2" * 32,
+                                      resident_ac_round=(cycle, target.role, slot.address))
+    round_slot = prepared._runtime_binding.slot
+    scope = dict(origin_launch_id=launch, cycle_id=cycle, endpoints=(endpoint,),
+                 source_id=round_slot.target.source.source_id, generation_id=round_slot.target.source.generation_id)
+    with runtime.hold_site() as (view, _, __):
+        with pytest.raises(PermissionError, match="terminal is unconfirmed"):
+            require_resident_ac_mesh_terminal(view, **scope)
+        with pytest.raises(PermissionError, match="terminal is unconfirmed"):
+            require_resident_ac_mesh_terminal(view, **(scope | {"cycle_id": "b" * 32}))
+    assert owner.cancel("2" * 32)
+    owner.release_cycle(token)
+    with runtime.hold_site() as (view, _, __):
+        assert require_resident_ac_mesh_terminal(view, **(scope | {"cycle_id": "b" * 32})) == ()
+        (_, evidence, started, proof), = require_resident_ac_mesh_terminal(view, **scope)
+        assert (evidence.task_id, evidence.session_id, evidence.outcome, started, proof) == (
+            round_slot.task_id, round_slot.session_id, "CANCELLED", None, None,
+        )
+        with pytest.raises(PermissionError, match="differs from the original selection"):
+            require_resident_ac_mesh_terminal(view, **(scope | {"generation_id": scope["generation_id"] + 1}))
+        with pytest.raises(PermissionError, match="differs from the original selection"):
+            require_resident_ac_mesh_terminal(view, **(scope | {"origin_launch_id": "e" * 32}))
 
 
 def test_runtime_ac_mesh_origin_conflict_rolls_back_task_and_session(native_ac, native_ac_runtime):

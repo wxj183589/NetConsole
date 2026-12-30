@@ -7,8 +7,9 @@ import {
 import { readPersistedCollectionTaskStatus } from '../../api/v2CollectionHistory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
+import AcFitApClosedHistoryEnd from './AcFitApClosedHistoryEnd.vue'
 
-const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName?: string; acName: string }>()
+const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName?: string; acName: string; closedAtNs?: string }>()
 const emit = defineEmits<{ close: [] }>()
 
 const visible = ref(true)
@@ -17,6 +18,7 @@ const observations = computed(() => page.value?.observations ?? [])
 const loading = ref(false)
 const error = ref('')
 const days = ref(1)
+const closedHistoryEnd = ref<string>()
 const pageNumber = ref(0)
 const saving = ref<string>()
 const saveNotice = ref('')
@@ -92,11 +94,12 @@ async function load(next = false) {
   const active = request = new AbortController()
   if (!next) {
     resetSave()
-    beforeNs = String(BigInt(Date.now()) * 1_000_000n)
+    beforeNs = closedHistoryEnd.value ?? props.closedAtNs ?? String(BigInt(Date.now()) * 1_000_000n)
     page.value = undefined
     pageNumber.value = 0
   }
-  const fromNs = String(BigInt(beforeNs) - BigInt(days.value) * 86_400_000_000_000n)
+  const start = BigInt(beforeNs) - BigInt(days.value) * 86_400_000_000_000n
+  const fromNs = String(start > 0n ? start : 0n)
   loading.value = true
   error.value = ''
   try {
@@ -116,7 +119,7 @@ async function load(next = false) {
   }
 }
 
-watch(() => [props.target, days.value], () => void load(), { immediate: true })
+watch(() => [props.target, days.value, closedHistoryEnd.value], () => void load(), { immediate: true })
 watch(visible, (value) => {
   if (!value) {
     request?.abort()
@@ -134,6 +137,7 @@ onBeforeUnmount(() => {
   <el-dialog v-model="visible" title="FIT-AP 连接记录历史" width="min(960px, 92vw)">
     <p><template v-if="apName">{{ apName }} · </template>{{ target.apMac }}</p>
     <p>{{ acName }} · {{ target.role === 'PRIMARY' ? '主管理' : '备用' }} {{ target.address }}</p>
+    <AcFitApClosedHistoryEnd v-if="closedAtNs" v-model="closedHistoryEnd" :closed-at-ns="closedAtNs" />
     <label>
       采集时间
       <select v-model.number="days">

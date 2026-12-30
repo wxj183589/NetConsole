@@ -1,5 +1,5 @@
 import { apiRequest } from './client'
-import { integerQuickPingIdText, type IntegerWireId } from './v2IntegerCatalog'
+import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 export interface AcFitApHistoryEventTarget {
   siteId: IntegerWireId
@@ -167,7 +167,8 @@ function sameSnapshotEvidence(left: AcFitApHistoryEvent, right: AcFitApHistoryEv
 export async function getAcFitApHistoryEventPage(
   target: AcFitApHistoryEventTarget, options: { fromNs: number | string; beforeNs: number | string; after?: { observed_at_ns: string; task_id: IntegerWireId }; signal?: AbortSignal },
 ): Promise<AcFitApHistoryEventPage> {
-  if (!/^[a-f0-9]{32}$/.test(target.launchId) || ![target.siteId, target.acId, target.addressId].every(id)) {
+  if (!/^[a-f0-9]{32}$/.test(target.launchId)
+    || ![target.siteId, target.acId, target.addressId].every(value => typeof value === 'string' ? validIntegerId(value) : id(value))) {
     throw new Error('AC FIT-AP 历史目标无效')
   }
   const from = BigInt(ns(options.fromNs))

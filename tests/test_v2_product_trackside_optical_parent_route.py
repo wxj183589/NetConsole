@@ -238,6 +238,18 @@ def test_unified_stop_drains_independent_recovered_parents(catalog_parent, ordin
     assert dispatches == original_dispatches
 
 
+def test_early_trackside_startup_recovery_is_reused(catalog_parent, monkeypatch):
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+
+    scans = []
+    monkeypatch.setattr(route, "recover_retired_trackside_owners", lambda runtime, _parents: scans.append(runtime))
+    app = catalog_parent.app
+    app.state.recover_trackside_parents()
+    with TestClient(app):
+        app.state.recover_trackside_parents()
+    assert len(scans) == 1
+
+
 @pytest.mark.parametrize("paused_worker", ["dispatch_parent", "recover_unfinished_parents"])
 def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypatch, paused_worker):
     from netconsole.backend import v2_product_trackside_optical_parent_route as route

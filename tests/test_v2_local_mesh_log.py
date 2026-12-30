@@ -197,6 +197,17 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
 
     with open_client(runtime) as (client, scope):
         assert client.get(history, params=scope, headers=headers).json()["items"] == []
+        # The managed product must never mount the compatibility writers.
+        old_mesh = "/api/rail-transit/mesh-analysis"
+        for path in (
+            "/api/online-mr/mesh-analysis/import",
+            old_mesh + "/bundles/import",
+            old_mesh + "/local-scans/1/import",
+            old_mesh + "/sessions/1/rebuild",
+            old_mesh + "/sessions/1/maintenance",
+        ):
+            assert client.post(path, headers=headers).status_code == 404, path
+        assert client.get(old_mesh + "/profiles", headers=headers).status_code == 404
         query = scope | dict(format="gzip", source_name="mr.log.gz", expected_sha256=sha256(raw).hexdigest())
         response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query, headers=headers, content=raw)
         assert response.status_code == 200, response.text

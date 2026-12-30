@@ -100,10 +100,13 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                   "fit_ap_assignment_periods": _FIT_AP_ASSIGNMENT_PERIOD_DDL}
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
-        from netconsole.repositories.v2_persistent_unattended_plan import _AC_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL
+        from netconsole.repositories.v2_persistent_unattended_plan import (
+            DEDICATED_PLAN_TABLE, _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
+        )
         optional["unattended_plan_mesh_targets"]=_MESH_TARGETS_DDL
         optional["unattended_plan_ac_targets"]=_AC_TARGETS_DDL
         optional["unattended_plan_switch_targets"] = _SWITCH_TARGETS_DDL
+        optional[DEDICATED_PLAN_TABLE] = _DEDICATED_TARGETS_DDL
     expected = _expected_tables(domain)
     if domain == "history" and _syslog_reporter_role_schema_present(db):
         if db.execute(
@@ -112,6 +115,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
             raise ValueError("Syslog reporter role schema has unexpected indexes")
         expected.add("syslog_reporter_roles")
     if domain == "tasks":
+        from netconsole.repositories.v2_parent_child_journal import _resident_optical_round_schema
         from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
         from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
         try:
@@ -137,6 +141,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ground_switch_cycle_origins")
             if _ground_switch_ac_round_schema_ready(db):
                 expected.add("ground_switch_ac_round_batches")
+            if _resident_optical_round_schema(db):
+                expected.update({"resident_optical_cycles", "resident_optical_rounds"})
         except ValueError as exc:
             raise ValueError("collector source registration found unexpected optional native schema") from exc
     if domain == "static":

@@ -4,7 +4,9 @@ import re
 
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_PLAN_FIELD, OPERATIONS, SWITCH_PLAN_FIELD, plan_digest, validate_unattended_plan,
+    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, OPERATIONS,
+    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
+    validate_unattended_plan,
 )
 
 _OPTIONS_DDL = """CREATE TABLE unattended_plan_options (
@@ -44,6 +46,21 @@ _SWITCH_TARGETS_DDL = """CREATE TABLE unattended_plan_switch_targets (
     address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45),
     UNIQUE(operation,device_id)
 ) STRICT, WITHOUT ROWID"""
+_DEDICATED_TARGETS_DDL = """CREATE TABLE unattended_plan_dedicated_targets (
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','AC_MESH_LINK')),
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 31),
+    device_id INTEGER NOT NULL REFERENCES devices(device_id),
+    address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    ac_id INTEGER REFERENCES devices(device_id),
+    ac_address_id INTEGER REFERENCES management_addresses(address_id),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45),
+    ac_address TEXT CHECK(length(ac_address) BETWEEN 2 AND 45),
+    PRIMARY KEY(operation,position),
+    UNIQUE(operation,device_id),
+    CHECK((operation='FIT_AP_OPTICAL' AND ac_id IS NOT NULL AND ac_address_id IS NOT NULL AND ac_address IS NOT NULL)
+       OR (operation='AC_MESH_LINK' AND ac_id IS NULL AND ac_address_id IS NULL AND ac_address IS NULL))
+) STRICT, WITHOUT ROWID"""
 _STATIC_UNATTENDED_PLAN_PROJECTIONS=(
     ("unattended_plan_options",("site_id","syslog_enabled","period_seconds"),(0,)),
     ("unattended_plan_targets",("operation","position","device_id","address_id"),(2,3)),
@@ -52,6 +69,9 @@ _STATIC_UNATTENDED_MESH_PROJECTION=(("unattended_plan_mesh_targets",("position",
 _STATIC_UNATTENDED_AC_PROJECTION = (("unattended_plan_ac_targets", ("position", "device_id", "address_id", "role", "address"), (1, 2)),)
 _STATIC_UNATTENDED_SWITCH_PROJECTION = ((
     "unattended_plan_switch_targets", ("position", "operation", "device_id", "address_id", "role", "address"), (2, 3),
+),)
+_STATIC_UNATTENDED_DEDICATED_PROJECTION = ((
+    DEDICATED_PLAN_TABLE, DEDICATED_PLAN_FIELDS, (2, 3, 4, 5),
 ),)
 
 
@@ -63,12 +83,16 @@ def _switch_plan_schema_present(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name='unattended_plan_switch_targets'").fetchone() is not None
 
 
+def _dedicated_plan_schema_present(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (DEDICATED_PLAN_TABLE,)).fetchone() is not None
+
+
 def _unattended_schema_present(db):
     from netconsole.repositories.v2_integer_foundation import _verify_exact_table
     names=dict(db.execute(
         "SELECT name,type FROM sqlite_schema WHERE name IN ('unattended_plan_options','unattended_plan_targets')"))
     if not names:
-        if _ac_plan_schema_present(db) or _switch_plan_schema_present(db):
+        if _ac_plan_schema_present(db) or _switch_plan_schema_present(db) or _dedicated_plan_schema_present(db):
             raise ValueError("unattended endpoint targets require the base plan extension")
         return False
     if names!={"unattended_plan_options":"table","unattended_plan_targets":"table"}:
@@ -83,14 +107,16 @@ def _unattended_schema_present(db):
         _verify_exact_table(db, "unattended_plan_ac_targets", _AC_TARGETS_DDL, "Static unattended AC plan targets")
     if _switch_plan_schema_present(db):
         _verify_exact_table(db, "unattended_plan_switch_targets", _SWITCH_TARGETS_DDL, "Static unattended switch plan targets")
+    if _dedicated_plan_schema_present(db):
+        _verify_exact_table(db, DEDICATED_PLAN_TABLE, _DEDICATED_TARGETS_DDL, "Static unattended dedicated plan targets")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("
                   "'unattended_plan_options','unattended_plan_targets','unattended_plan_mesh_targets',"
-                  "'unattended_plan_ac_targets','unattended_plan_switch_targets')").fetchone():
+                  "'unattended_plan_ac_targets','unattended_plan_switch_targets',?)", (DEDICATED_PLAN_TABLE,)).fetchone():
         raise ValueError("unexpected unattended plan Static trigger")
     return True
 
 
-def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,include_switch=False):
+def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,include_switch=False,include_dedicated=False):
     if _unattended_schema_present(db):
         raise ValueError("unattended plan extension already exists")
     db.execute(_OPTIONS_DDL)
@@ -98,6 +124,7 @@ def _create_unattended_plan_schema(db,*,include_mesh=True,include_ac=False,inclu
     if include_mesh:db.execute(_MESH_TARGETS_DDL)
     if include_ac:db.execute(_AC_TARGETS_DDL)
     if include_switch:db.execute(_SWITCH_TARGETS_DDL)
+    if include_dedicated:db.execute(_DEDICATED_TARGETS_DDL)
     _unattended_schema_present(db)
 
 
@@ -121,8 +148,14 @@ def _validate_target_pairs(db,plan,*,active):
                     or active and (row[0] or management_address_is_closed(db, target["address_id"]))
                     or key=="mr_mesh_link" and row[2]!="mr"):
                 raise ValueError("unattended device/address identity missing, mismatched or retired")
-    for key, kind in ((AC_PLAN_FIELD, "ac"), (SWITCH_PLAN_FIELD, "switch")):
-        for target in plan.get(key, ()):
+    optical_targets = plan.get(OPTICAL_PLAN_FIELD, ())
+    optical_acs = tuple({"device_id": row["ac_id"], "address_id": row["ac_address_id"],
+                         "role": row["role"], "address": row["ac_address"]} for row in optical_targets)
+    for key, kind, targets in ((AC_PLAN_FIELD, "ac", plan.get(AC_PLAN_FIELD, ())),
+                               (SWITCH_PLAN_FIELD, "switch", plan.get(SWITCH_PLAN_FIELD, ())),
+                               (AC_MESH_PLAN_FIELD, "ac", plan.get(AC_MESH_PLAN_FIELD, ())),
+                               (OPTICAL_PLAN_FIELD, "ac", optical_acs), (OPTICAL_PLAN_FIELD, "fit_ap", optical_targets)):
+        for target in targets:
             row = db.execute(
                 "SELECT d.retired,d.kind,a.role,a.address FROM devices d JOIN management_addresses a USING(device_id) "
                 "WHERE d.device_id=? AND a.address_id=?", (target["device_id"], target["address_id"]),
@@ -132,6 +165,17 @@ def _validate_target_pairs(db,plan,*,active):
                             or management_address_is_closed(db, target["address_id"]))
             ):
                 raise ValueError(f"unattended {kind.upper()} endpoint unavailable")
+            if active and key == OPTICAL_PLAN_FIELD:
+                same_role = db.execute(
+                    "SELECT address_id FROM management_addresses WHERE device_id=? AND role=?",
+                    (target["device_id"], target["role"]),
+                )
+                if [address for address, in same_role if not management_address_is_closed(db, address)] != [target["address_id"]]:
+                    raise ValueError("unattended optical target has an ambiguous current address role")
+    if active:
+        for target in optical_targets:
+            if db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (target["device_id"],)).fetchone() != (target["ac_id"],):
+                raise ValueError("unattended optical target AC assignment changed")
 
 
 def _read_plan(db,site_id,*,present):
@@ -144,8 +188,12 @@ def _read_plan(db,site_id,*,present):
     switch_rows = db.execute(
         "SELECT position,operation,device_id,address_id,role,address FROM unattended_plan_switch_targets ORDER BY position LIMIT 5"
     ).fetchall() if _switch_plan_schema_present(db) else ()
+    dedicated_rows = db.execute(
+        f"SELECT operation,position,{','.join(OPTICAL_TARGET_FIELDS)} FROM {DEDICATED_PLAN_TABLE} "
+        "ORDER BY operation,position LIMIT 33",
+    ).fetchall() if _dedicated_plan_schema_present(db) else ()
     if not options:
-        if rows or ac_rows or switch_rows:
+        if rows or ac_rows or switch_rows or dedicated_rows:
             raise ValueError("unattended plan targets have no stored options")
         return None
     if len(options)!=1 or options[0][0]!=site_id or options[0][1] not in (0,1) or len(rows)>128:
@@ -178,6 +226,7 @@ def _read_plan(db,site_id,*,present):
                 raise ValueError("unattended switch target positions are not continuous")
             selected.append({"operation": operation, "device_id": device_id, "address_id": address_id, "role": role, "address": address})
         result[SWITCH_PLAN_FIELD] = selected
+    result.update(dedicated_plan_targets(dict(zip(DEDICATED_PLAN_FIELDS, row, strict=True)) for row in dedicated_rows))
     result=validate_unattended_plan(result)
     # A later retirement must not erase or reassign the saved target.
     # It is preserved and reported unavailable by the ordinary product.
@@ -223,6 +272,15 @@ def _replace_plan(db,plan):
         ))
     elif plan.get(SWITCH_PLAN_FIELD):
         raise ValueError("unattended switch plan requires its Static extension")
+    if _dedicated_plan_schema_present(db):
+        db.execute(f"DELETE FROM {DEDICATED_PLAN_TABLE}")
+        db.executemany(f"INSERT INTO {DEDICATED_PLAN_TABLE} VALUES (?,?,?,?,?,?,?,?,?)", (
+            (operation, position, *(target.get(key) for key in OPTICAL_TARGET_FIELDS))
+            for source, operation in ((OPTICAL_PLAN_FIELD, "FIT_AP_OPTICAL"), (AC_MESH_PLAN_FIELD, "AC_MESH_LINK"))
+            for position, target in enumerate(plan.get(source, ()))
+        ))
+    elif OPTICAL_PLAN_FIELD in plan or AC_MESH_PLAN_FIELD in plan:
+        raise ValueError("unattended dedicated plan requires its Static extension")
 
 
 def save_unattended_plan(site,plan,expected_digest):
@@ -248,6 +306,8 @@ def save_unattended_plan(site,plan,expected_digest):
             db.execute(_AC_TARGETS_DDL)
         if SWITCH_PLAN_FIELD in plan and not _switch_plan_schema_present(db):
             db.execute(_SWITCH_TARGETS_DDL)
+        if (OPTICAL_PLAN_FIELD in plan or AC_MESH_PLAN_FIELD in plan) and not _dedicated_plan_schema_present(db):
+            db.execute(_DEDICATED_TARGETS_DDL)
         if prior!=plan:
             _replace_plan(db,plan)
         if _read_plan(db,site.site_id,present=True)!=plan:

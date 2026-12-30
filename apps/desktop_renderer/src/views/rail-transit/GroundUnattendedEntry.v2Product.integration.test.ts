@@ -48,6 +48,7 @@ const runtime = vi.hoisted(() => ({
   liveTargets: undefined as Array<Record<string,unknown>> | undefined,
   reservedOwners: undefined as string[] | undefined, heartbeatReady:false, heartbeatStartBody:undefined as unknown,
   planCapability:false, switchPlanMode:false, savedPlan:undefined as Record<string,unknown>|undefined, savedPutBody:undefined as unknown,syslogStartResult:"PARTIAL",
+  opticalPlanMode: false, ambiguousControllerAddress: false,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -82,6 +83,7 @@ const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 41
 const listener = { address: '0.0.0.0', port: 5514, tcp_enabled: true, udp_enabled: true, revision: 'b'.repeat(64) }
 const device = { device_id: 4, name: '已登记检测设备', kind: 'switch', org_id: null, retired: false }
 const acDevice = { ...device, device_id: 19, name: "Ground AC", kind: "ac" }
+const fitApDevice = { ...device, device_id: '9007199254740993', name: '轨旁 AP', kind: 'fit_ap' }
 const batchDevices=[
   {...device,org_id:15,primary_address:'192.0.2.10',backup_address:'192.0.2.11'},
   {...device,device_id:6,name:'已退役设备',org_id:15,retired:true,primary_address:'192.0.2.12',backup_address:null},
@@ -178,12 +180,18 @@ function installTransport() {
         if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
         runtime.savedPutBody=JSON.parse(String(options.body))
         type Endpoint = {device_id:string;address_id:string;role:string;address:string}
-        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;ac_resource_targets?:Endpoint[];switch_targets?:Array<Endpoint & {operation:string}>;syslog:boolean;period_seconds:number|null}}
+        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;ac_resource_targets?:Endpoint[];switch_targets?:Array<Endpoint & {operation:string}>;
+          fit_ap_optical_targets?:Array<Endpoint & {ac_id:string;ac_address_id:string;ac_address:string}>;ac_mesh_targets?:Endpoint[];
+          syslog:boolean;period_seconds:number|null}}
         const review=(rows:typeof body.plan.quick_ping_targets)=>rows.map(row=>({device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'已登记检测设备',role:'PRIMARY',address:'192.0.2.10',reason:null}))
         const reviewAc=(rows:NonNullable<typeof body.plan.ac_resource_targets>)=>rows.map(row=>({...row,
           device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'Ground AC',reason:null}))
         runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets),
           ...(body.plan.ac_resource_targets ? {ac_resource_targets:reviewAc(body.plan.ac_resource_targets)} : {}),
+          ...(body.plan.ac_mesh_targets ? {ac_mesh_targets:reviewAc(body.plan.ac_mesh_targets)} : {}),
+          ...(body.plan.fit_ap_optical_targets ? {fit_ap_optical_targets:body.plan.fit_ap_optical_targets.map(row => ({
+            ...row, state:'READY', reason:null, device_name:fitApDevice.name, ac_name:acDevice.name,
+          }))} : {}),
           ...(body.plan.switch_targets ? {switch_targets:body.plan.switch_targets.map(row=>({...row,device_id:Number(row.device_id),
             address_id:Number(row.address_id),state:'READY',device_name:device.name,reason:null}))} : {})}}
         return response(runtime.savedPlan)
@@ -223,7 +231,17 @@ function installTransport() {
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
         await runtime.startGate
-        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];ac_resource_targets?:unknown[];switch_targets?:unknown[];syslog:boolean}
+        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];ac_resource_targets?:unknown[];switch_targets?:unknown[];
+          fit_ap_optical_targets?:unknown[];ac_mesh_targets?:unknown[];syslog:boolean;period_seconds?:number}
+        const dedicatedOwner = selected.fit_ap_optical_targets?.length ? 'fit_ap_optical' : selected.ac_mesh_targets?.length ? 'ac_mesh_link' : undefined
+        if (dedicatedOwner) {
+          const queued = dedicatedOwner === 'ac_mesh_link'
+          runtime.cycle={active:true,state:queued?'RUNNING':'WAITING',period_seconds:selected.period_seconds,rounds_started:1,rounds_completed:queued?0:1,generation:22,
+            local_stop_available:true,local_stop_pending:false,syslog_ownership:'NONE',
+            last_results:[{owner:dedicatedOwner,status:queued?'QUEUED':'COMPLETED'}],fault:null}
+          runtime.reservedOwners=[dedicatedOwner]
+          return response({...aggregateSnapshot(),start_results:[{owner:dedicatedOwner,status:'QUEUED'}]},202)
+        }
         if (selected.switch_targets?.length) {
           return response({...aggregateSnapshot(), start_results:[{owner:'switch_collection',status:'QUEUED'}]},202)
         }
@@ -315,11 +333,16 @@ function installTransport() {
       case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
         target: { device_id: 4, address_id: 5, role: 'PRIMARY', approved_address: '192.0.2.10' }, has_more: false, next_cursor: null,
         facts: [0, 1, 2].map(probe_sequence => ({ probe_sequence, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 })) })
-      case 'catalog/devices': await runtime.catalogGate;return runtime.failCatalog?response({detail:'Catalog unavailable'},503):response({ ...binding, items: runtime.acPlanMode ? [device, acDevice] : [device], has_more: false, next_cursor: null })
+      case 'catalog/devices': await runtime.catalogGate;return runtime.failCatalog?response({detail:'Catalog unavailable'},503):response({ ...binding,
+        items: [device,...(runtime.acPlanMode ? [acDevice] : []),...(runtime.opticalPlanMode ? [fitApDevice] : [])], has_more: false, next_cursor: null })
+      case 'catalog/devices/9007199254740993': return response({ ...binding, device:fitApDevice, controller_id:19,
+        ports:{items:[],has_more:false,next_cursor:null}, addresses:{items:[{address_id:50,role:'PRIMARY',address:'192.0.2.50'},
+          {address_id:51,role:'BACKUP',address:'192.0.2.51'}],has_more:false,next_cursor:null} })
       case 'catalog/devices/19': return response({ ...binding, device: acDevice, controller_id: null,
         ports: { items: [], has_more: false, next_cursor: null }, addresses: { items: [
           { address_id: 20, role: 'PRIMARY', address: '192.0.2.90' },
           { address_id: 21, role: 'BACKUP', address: '192.0.2.81' },
+          ...(runtime.ambiguousControllerAddress ? [{ address_id: 22, role: 'BACKUP', address: '192.0.2.82' }] : []),
         ], has_more: false, next_cursor: null } })
       case 'catalog/devices/4': return response({ ...binding, device, controller_id: null, ports: { items: [], has_more: false, next_cursor: null },
         addresses: { items: [{ address_id: 5, role: 'PRIMARY', address: '192.0.2.10' }], has_more: false, next_cursor: null } })
@@ -360,6 +383,7 @@ function assertNoLegacy() { expect(runtime.requests.every(request => request.pat
 beforeEach(() => {
   runtime.product = true
   runtime.switchPlanMode = false
+  runtime.opticalPlanMode = false; runtime.ambiguousControllerAddress = false
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
@@ -638,6 +662,87 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(countPath('/unattended/start')).toBe(0)
       await wrapper.get(start).trigger('click')
       await vi.waitFor(()=>expect(runtime.planBody).toMatchObject({switch_targets:switchTargets}))
+      expect(countPath('/unattended/start')).toBe(1)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    { field:'fit_ap_optical_targets', button:'optical', deviceId:fitApDevice.device_id, addressId:'51', period:1,
+      reason:'AC_ASSIGNMENT_CHANGED', label:'FIT-AP 光衰', expected:{ device_id:fitApDevice.device_id, address_id:'51',
+        ac_id:'19', ac_address_id:'21', role:'BACKUP', address:'192.0.2.51', ac_address:'192.0.2.81' } },
+    { field:'ac_mesh_targets', button:'ac-mesh', deviceId:'19', addressId:'21', period:5,
+      reason:'ADDRESS_CHANGED', label:'AC Mesh-Link', expected:{ device_id:'19', address_id:'21', role:'BACKUP', address:'192.0.2.81' } },
+  ])('reopens a saved $field plan, rejects changed endpoints and stops only the exact cycle', async test => {
+    runtime.planCapability=true;runtime.aggregateAvailable=true;runtime.acPlanMode=true;runtime.opticalPlanMode=true
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
+    let wrapper=await openPage('heartbeat')
+    const load='[data-testid="ground-plan-load"]', save='[data-testid="ground-plan-save"]', start='[data-testid="ground-plan-start"]'
+    const add='[data-testid="ground-plan-add-'+test.button+'"]', stop='[data-testid="v2-unattended-cycle-stop"]'
+    const button=(label:string)=>wrapper.get('.ground-plan').findAll('button').find(row=>row.text()===label)!
+    async function configure() {
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      await button('统一采集配置').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(save).exists()).toBe(true))
+    }
+    try {
+      await configure()
+      const [deviceSelect,addressSelect]=wrapper.getComponent({name:'GroundNativeStartPlan'}).findAllComponents({name:'ElSelect'})
+      async function selectTarget() {
+        deviceSelect.vm.$emit('update:modelValue', test.deviceId)
+        await flushPromises()
+        addressSelect.vm.$emit('update:modelValue', test.addressId)
+        await flushPromises()
+      }
+      runtime.ambiguousControllerAddress = true
+      await selectTarget()
+      expect(wrapper.get(add).attributes('disabled')).toBeDefined()
+      expect(wrapper.get(start).attributes('disabled')).toBeDefined()
+      if (test.button === 'optical') expect(wrapper.text()).toContain('AC 归属或同角色管理地址未核实')
+      runtime.ambiguousControllerAddress = false
+      deviceSelect.vm.$emit('update:modelValue', '')
+      await flushPromises()
+      await selectTarget()
+      expect(wrapper.get(add).attributes('disabled')).toBeUndefined()
+      await wrapper.get(add).trigger('click')
+      expect(wrapper.get(add).attributes('disabled')).toBeDefined()
+      expect(button('加入快速 Ping').attributes('disabled')).toBeDefined()
+      await wrapper.get('[data-testid="ground-plan-period"]').setValue('1')
+      expect(wrapper.get(start).attributes('disabled') === undefined).toBe(test.period === 1)
+      await wrapper.get('[data-testid="ground-plan-period"]').setValue(String(test.period))
+      await wrapper.get(save).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('采集方案已保存并确认回读'))
+      expect(runtime.savedPutBody).toEqual({plan:{quick_ping_targets:[],heartbeat_targets:[],mr_mesh_targets:[],
+        [test.field]:[test.expected],syslog:false,period_seconds:test.period},expected_revision:null,syslog_revision:null})
+      expect(countPath('/unattended/start')).toBe(0)
+
+      wrapper.unmount()
+      wrapper=await openPage('heartbeat')
+      await configure()
+      const saved=runtime.savedPlan!, plan=saved.plan as Record<string,Array<Record<string,unknown>>>
+      runtime.savedPlan={...saved,plan:{...plan,[test.field]:plan[test.field]!.map(row=>({...row,state:'UNAVAILABLE',reason:test.reason}))}}
+      await wrapper.get(load).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('1 个目标未通过当前局点核实'))
+      expect(wrapper.get(start).attributes('disabled')).toBeDefined()
+      expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+
+      runtime.savedPlan=saved
+      await wrapper.get(load).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(start).attributes('disabled')).toBeUndefined())
+      expect(wrapper.get('.ground-plan').text()).toContain(test.expected.address)
+      expect(countPath('/unattended/start')).toBe(0)
+      await wrapper.get(start).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(stop).exists()).toBe(true))
+      expect(runtime.planBody).toEqual({quick_ping_targets:[],heartbeat_targets:[],mr_mesh_targets:[],[test.field]:[test.expected],
+        syslog:false,syslog_revision:null,period_seconds:test.period})
+      const outcome = test.button === 'ac-mesh' ? '等待首轮采集结果' : '轮次已完成'
+      expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain(test.label+' · '+outcome)
+      await wrapper.get(stop).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.get(stop).text()).toContain('继续确认本计划排空'))
+      await wrapper.get(stop).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.find(stop).exists()).toBe(false))
+      expect(runtime.finiteStopCalls).toEqual([22,22])
+      expect(countPath('/unattended/stop')).toBe(0)
       expect(countPath('/unattended/start')).toBe(1)
       assertNoLegacy()
     } finally { wrapper.unmount() }

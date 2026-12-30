@@ -159,6 +159,72 @@ def test_switch_plan_survives_static_export_import_upgrade_and_first_source_gate
             _validate(db, site.site_id, "static")
 
 
+@pytest.mark.parametrize("source_field", ("fit_ap_optical_targets", "ac_mesh_link"))
+def test_dedicated_plan_survives_static_round_trip_and_exact_catalog_drift(admitted, tmp_path, source_field):
+    from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+    from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+    from netconsole.core.v2_static_snapshot_validation import DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
+    from netconsole.repositories.v2_persistent_collector_source import _validate
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    site_id = admitted.site.site_id
+    fixture_root = tmp_path / "source"
+    fixture_root.mkdir()
+    site = foundation.initialize_integer_site_from_snapshot(fixture_root, site_id, writer._static_snapshot(admitted.site))
+    old_ac = site.register_device("Old controller", kind="ac")
+    ac = site.register_device("New controller", kind="ac")
+    ap = site.register_device("Trackside FIT-AP", kind="fit_ap")
+    ap_address = site.register_management_address(ap, "PRIMARY", "192.0.2.12")
+    ac_address = site.register_management_address(ac, "PRIMARY", "192.0.2.44")
+    site.register_management_address(old_ac, "PRIMARY", "192.0.2.43")
+    site.enroll_fit_ap(ap, old_ac)
+    replace_fit_ap_controller(site, ap, "Trackside FIT-AP", None, ac, "New controller", None, "192.0.2.44", None,
+                              expected_ac_id=old_ac, expected_assignment_period=0, allow_history_schema=True)
+    old_plan = _plan(site, admitted.device)
+    save_unattended_plan(site, old_plan, None)
+    base = writer._static_snapshot(site)
+    optical = source_field == "fit_ap_optical_targets"
+    endpoint = {"device_id": ac, "address_id": ac_address, "role": "PRIMARY", "address": "192.0.2.44"}
+    if optical:
+        endpoint.update(device_id=ap, address_id=ap_address, address="192.0.2.12", ac_id=ac,
+                        ac_address_id=ac_address, ac_address="192.0.2.44")
+    plan = {"site_id": site_id, "syslog_enabled": False, "period_seconds": 5, "quick_ping": [], "heartbeat": [],
+            "mr_mesh_link": [], source_field: [endpoint]}
+    save_unattended_plan(site, plan, plan_digest(old_plan))
+    target = writer._static_snapshot(site)
+    checked = preflight_static_snapshot(target, expected_site_id=site_id)
+    assert checked.schema == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
+    assert checked.records["fit_ap_controller_transitions"]
+    assert _snapshot_preview(target, checked, "Static.json").unattended_plan_dedicated_targets == 1
+    package = upgrade.create_static_upgrade(base, target, site_id=site_id)
+    for label, snapshot in (("cold-import", target), ("upgrade", base)):
+        root = tmp_path / label
+        root.mkdir()
+        replica = foundation.initialize_integer_site_from_snapshot(root, site_id, snapshot)
+        if snapshot == base:
+            assert upgrade.apply_static_upgrade(replica, package, expected_base=sha256(base).hexdigest()) == {
+                "unattended_plan_changes": 1,
+            }
+        assert writer._static_snapshot(replica) == target
+        assert read_unattended_plan(replica) == plan
+        with closing(replica._open("static")) as db:
+            _validate(db, site_id, "static")
+
+    wire_field = source_field if optical else "ac_mesh_targets"
+    ready, = reviewed_unattended_plan(site, plan, schema_ready=True)["plan"][wire_field]
+    assert ready["state"] == "READY"
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.45", ac_address))
+    changed, = reviewed_unattended_plan(site, read_unattended_plan(site), schema_ready=True)["plan"][wire_field]
+    assert changed["state"] == "UNAVAILABLE"
+    assert changed["reason"] == ("AC_ENDPOINT_UNAVAILABLE" if optical else "ADDRESS_CHANGED")
+    if optical:
+        replace_fit_ap_controller(site, ap, "Trackside FIT-AP", None, old_ac, "Old controller", None, "192.0.2.43", None,
+                                  expected_ac_id=ac, expected_assignment_period=1)
+        reassigned, = reviewed_unattended_plan(site, read_unattended_plan(site), schema_ready=True)["plan"][wire_field]
+        assert reassigned["state"] == "UNAVAILABLE" and reassigned["reason"] == "AC_ASSIGNMENT_CHANGED"
+
+
 @pytest.mark.parametrize("with_assignment_period", [False, True])
 def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted, monkeypatch, with_assignment_period):
     owner=admitted.owner

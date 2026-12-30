@@ -9,8 +9,12 @@ from collections.abc import Callable
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from netconsole.backend.v2_ground_switch_cycle import parse_unattended_switch_targets
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
-from netconsole.backend.v2_unattended_plan import parse_reviewed_switch_targets, parse_unattended_ac_targets
+from netconsole.backend.v2_unattended_plan import (
+    parse_reviewed_switch_targets, parse_unattended_ac_mesh_targets, parse_unattended_ac_targets,
+    parse_unattended_optical_targets,
+)
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_unattended_plan_contract import AC_MESH_WIRE_FIELD, OPTICAL_PLAN_FIELD
 import re
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -96,12 +100,15 @@ def install_persistent_unattended_routes(
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
-                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets, switch_endpoints = parse_unattended_selection(payload)
+                (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets,
+                 switch_endpoints, optical_targets, ac_mesh_targets) = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
             results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision,
                                  period, ac_targets=ac_targets, switch_targets=switch_targets,
-                                 **({"switch_endpoints": switch_endpoints} if switch_endpoints is not None else {}))
+                                 **({"switch_endpoints": switch_endpoints} if switch_endpoints is not None else {}),
+                                 **({"optical_targets": optical_targets} if optical_targets else {}),
+                                 **({"ac_mesh_targets": ac_mesh_targets} if ac_mesh_targets else {}))
             return {**binding, **snapshot(), "start_results": results}
 
 
@@ -109,7 +116,8 @@ def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
     required = {"quick_ping_targets", "syslog", "syslog_revision"}
     if (type(payload) is not dict or set(payload) - {"heartbeat_target", "heartbeat_targets", "mr_mesh_targets",
-                                                     "ac_resource_targets", "switch_targets", "period_seconds"} != required
+                                                     "ac_resource_targets", "switch_targets", "period_seconds",
+                                                     OPTICAL_PLAN_FIELD, AC_MESH_WIRE_FIELD} != required
         or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
@@ -151,18 +159,26 @@ def parse_unattended_selection(payload):
         switch_endpoints = {(row["device_id"], row["address_id"]): (row["role"], row["address"]) for row in reviewed}
     else:
         switch_targets = parse_unattended_switch_targets(raw_switch_targets)
-    if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets or syslog):
+    optical_targets = parse_unattended_optical_targets(payload.get(OPTICAL_PLAN_FIELD, []))
+    ac_mesh_targets = parse_unattended_ac_mesh_targets(payload.get(AC_MESH_WIRE_FIELD, []))
+    finite = bool(targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets)
+    if not (finite or optical_targets or ac_mesh_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
+    if optical_targets and (period is None or finite or syslog or ac_mesh_targets):
+        raise ValueError("trackside FIT-AP requires a dedicated periodic plan")
+    if ac_mesh_targets and (type(period) is not int or period < 5 or finite or syslog):
+        raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
     if period is not None and (type(period) is not int or not 1 <= period <= 3600
-                               or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets)):
+                               or not (finite or optical_targets or ac_mesh_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
     if mesh_targets and (period is None or period<5):raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
     if ac_targets and (period is None or heartbeat is not None):
         raise ValueError("AC resource plans require a cycle and batch Heartbeat selection")
     if switch_targets and (period is None or heartbeat is not None):
         raise ValueError("switch collection plans require a cycle and batch Heartbeat selection")
-    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets, switch_endpoints
+    return (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets,
+            switch_endpoints, optical_targets, ac_mesh_targets)
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.
@@ -245,7 +261,7 @@ class UnattendedCycleOwner:
                     "local_stop_pending": self._local_pending}
 
     def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]] | None = None, *,
-              observe_rounds: Callable[[], tuple[int, int, str | None]] | None = None,
+              observe_rounds: Callable[[], tuple[int, int, str | None] | tuple[int, int, str | None, list[dict]]] | None = None,
               local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
               check_wait: Callable[[], str | None] | None = None,
               allow_resume_after_resource_hold: bool = False) -> None:
@@ -344,7 +360,7 @@ class UnattendedCycleOwner:
         # Native sources already schedule themselves. Read their absolute
         # counts without introducing a second period or dropping skipped polls.
         while not stopping():
-            started, completed, fault = observe_rounds()
+            started, completed, fault, *results = observe_rounds()
             with self._lock:
                 if stopping():
                     return
@@ -352,6 +368,8 @@ class UnattendedCycleOwner:
                     raise ValueError("invalid native unattended round counts")
                 self._started = max(self._started, started)
                 self._completed = max(self._completed, completed)
+                if results:
+                    self._last = [dict(result) for result in results[0]]
                 if fault is not None:
                     self._state, self._fault = "FAILED", fault
                     return

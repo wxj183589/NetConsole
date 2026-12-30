@@ -28,6 +28,7 @@ import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, ne
 import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
+import { getSwitchManagementAddressHistory, type ClosedManagementAddress } from '../../api/v2DeviceInventory'
 import { readHistoryLocations, readHistoryLocationDevices, readHistoryLocationAddresses, historyLocationKey, historyPlacementContains,
   type HistoryLocation, type HistoryLocationDevice, type HistoryLocationAddress, type HistoryLocationAddressRole,
   type HistoryPlacementPeriod } from '../../api/v2HistoryLocationScope'
@@ -55,6 +56,11 @@ const deviceId = ref('')
 const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
 const addressNext = ref<IntegerWireId | null>(null)
 const addressId = ref('')
+const closedAddresses = ref<ClosedManagementAddress[]>()
+const closedAddressNext = ref<string | null>(null)
+const closedAddressLoading = ref(false)
+const closedAddressError = ref(false)
+let closedAddressRequest: AbortController | undefined
 const kind = ref<HistoryKind | 'SYSLOG'>(props.syslogOnly ? 'SYSLOG' : 'QUICK_PING')
 const collectionId = ref('')
 const syslogRunId = ref('')
@@ -250,8 +256,13 @@ let removeListener: (() => void) | undefined
 let visible = false
 let prefilling = false
 const approvedPrefilled = ref(false)
-const selectedAddress = computed(() => addresses.value.find(item => String(item.address_id) === addressId.value))
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
+const canUseClosedAddresses = computed(() => enrolledHistory.value && !unassociatedMode.value
+  && kind.value === 'SYSLOG' && selectedDevice.value?.kind === 'mr')
+const selectableAddresses = computed(() => [
+  ...addresses.value, ...(canUseClosedAddresses.value ? closedAddresses.value ?? [] : []),
+])
+const selectedAddress = computed(() => selectableAddresses.value.find(item => String(item.address_id) === addressId.value))
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 const probeChart = computed(() => {
@@ -381,6 +392,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value='';locationTime.value=null
   priorQueriedRange.value = undefined
+  clearClosedAddresses()
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; syslogProtocol.value='';syslogKeyword.value='';syslogRunId.value='';syslogSessionId.value=''; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; collectionId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
@@ -546,7 +558,8 @@ async function browseDevices(index: number, after?: IntegerWireId) {
   deviceId.value = ''; await loadDevices(binding, after, index)
 }
 async function loadDevice(value: string, after?: IntegerWireId) {
-  catalogRequest?.abort(); if (after === undefined) addresses.value = []; addressNext.value = null; addressId.value = ''; clearHistory()
+  catalogRequest?.abort(); if (after === undefined) { addresses.value = []; clearClosedAddresses() }
+  addressNext.value = null; addressId.value = ''; clearHistory()
   const binding = scope.value
   if (!binding || !devices.value.some(item => String(item.device_id) === value)) return
   const controller = catalogRequest = new AbortController(); catalogLoading.value = true
@@ -560,6 +573,60 @@ async function loadDevice(value: string, after?: IntegerWireId) {
     addresses.value = after === undefined ? valid : [...addresses.value, ...valid]; addressNext.value = detail.addresses.next_cursor
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '设备管理地址读取失败。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+function clearClosedAddresses() {
+  closedAddressRequest?.abort()
+  closedAddressRequest = undefined
+  if (closedAddresses.value?.some(item => String(item.address_id) === addressId.value)) addressId.value = ''
+  closedAddresses.value = undefined
+  closedAddressNext.value = null
+  closedAddressLoading.value = false
+  closedAddressError.value = false
+}
+async function loadClosedAddresses() {
+  const binding = scope.value
+  const device = deviceId.value
+  if (!binding || !canUseClosedAddresses.value || closedAddressLoading.value) return
+  const before = closedAddressNext.value
+  const request = closedAddressRequest = new AbortController()
+  closedAddressLoading.value = true
+  closedAddressError.value = false
+  const requestIsCurrent = () => closedAddressRequest === request && current(binding, request)
+    && deviceId.value === device && canUseClosedAddresses.value
+  try {
+    const result = await getSwitchManagementAddressHistory(binding.siteId, binding.launchId, device, before, request.signal)
+    if (!requestIsCurrent()) return
+    if (!scopeMatches(result, binding) || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
+      || integerQuickPingIdText(result.device_id) !== device || !Array.isArray(result.items) || result.items.length > 20) {
+      throw new Error('历史管理地址范围不一致')
+    }
+    const known = new Set([...addresses.value, ...(closedAddresses.value ?? [])].map(row => String(row.address_id)))
+    let previous = before
+    for (const row of result.items) {
+      const id = integerQuickPingIdText(row?.address_id)
+      if (!id || known.has(id) || (previous !== null && BigInt(id) >= BigInt(previous))
+        || (row.role !== 'PRIMARY' && row.role !== 'BACKUP') || typeof row.address !== 'string'
+        || !/^[0-9a-f:.]{2,45}$/i.test(row.address) || typeof row.closed_at_ns !== 'string' || !validIntegerId(row.closed_at_ns)
+        || (row.opened_at_ns !== null && (typeof row.opened_at_ns !== 'string' || !validIntegerId(row.opened_at_ns)
+          || BigInt(row.opened_at_ns) >= BigInt(row.closed_at_ns)))) {
+        throw new Error('历史管理地址数据无效')
+      }
+      previous = id
+    }
+    const next = integerQuickPingIdText(result.next_cursor)
+    if (result.next_cursor !== null && (!next || result.items.length !== 20 || next !== previous)) {
+      throw new Error('历史管理地址分页无效')
+    }
+    closedAddresses.value = [...(closedAddresses.value ?? []), ...result.items]
+    closedAddressNext.value = next
+  } catch {
+    if (requestIsCurrent()) closedAddressError.value = true
+  } finally {
+    if (closedAddressRequest === request) {
+      closedAddressRequest = undefined
+      closedAddressLoading.value = false
+    }
+  }
 }
 async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
   const requested = queryScope.value
@@ -1009,6 +1076,7 @@ function toggleUnassociatedMode() {
 }
 watch([kind, deviceId, addressId], () => { collectionId.value = '' }, { flush: 'sync' })
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
+watch(canUseClosedAddresses, value => { if (!value) clearClosedAddresses() }, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
 onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
@@ -1037,8 +1105,17 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
       <el-button v-if="devicePage > 0" :disabled="catalogLoading" @click="browseDevices(devicePage - 1, deviceCursors[devicePage - 1])">上一批设备</el-button>
       <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
-      <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
+      <el-select v-model="addressId" :disabled="!selectableAddresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址">
+        <el-option v-for="address in selectableAddresses" :key="String(address.address_id)" :value="String(address.address_id)"
+          :label="addressLabel(address.role) + ' · ' + address.address + ('closed_at_ns' in address ? '（已关闭）' : '')" />
+      </el-select>
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
+      <el-button v-if="canUseClosedAddresses && (!closedAddresses || closedAddressNext !== null || closedAddressError)"
+        data-testid="ground-closed-addresses" :loading="closedAddressLoading" :disabled="catalogLoading || closedAddressLoading" @click="loadClosedAddresses">
+        {{ closedAddressError ? '重试读取历史地址' : closedAddressNext !== null ? '更多历史地址' : '查看历史地址' }}
+      </el-button>
+      <span v-if="closedAddressError" role="alert">历史管理地址未能核实。</span>
+      <span v-else-if="closedAddresses?.length === 0" role="status">暂无已关闭的管理地址。</span>
       <el-input v-if="kind !== 'SYSLOG'" v-model="collectionId" maxlength="19" clearable :placeholder="kind === 'HEARTBEAT' ? '运行 ID（可选）' : '会话 ID（可选）'" :aria-label="kind === 'HEARTBEAT' ? '运行 ID' : '会话 ID'" />
       </template>
       <template v-if="kind === 'SYSLOG' && pagedSyslog && !unassociatedMode">

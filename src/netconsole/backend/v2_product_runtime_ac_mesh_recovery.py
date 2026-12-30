@@ -9,7 +9,7 @@ from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
-    AcMeshProjection, AcMeshSlot, _MAX_RAW, _MAX_RECEIPT, _receipt,
+    AcMeshProjection, AcMeshSlot, _MAX_RAW, _MAX_RECEIPT, _receipt, read_ac_mesh,
 )
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
@@ -126,32 +126,55 @@ def _recover_origin(runtime, site, root, origin):
         cancel_prior_ac_mesh_origin(site, origin)
 
 
-def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha256):
+def _read_dispatch_raw(runtime, site, root, held, origin, started_at_ns, dispatch_sha256):
     admitted = origin.admission
     pins = runtime.pins
+    raw, raw_id, receipt, receipt_id, directory_id = _pin_raw_slots(site, root, held, admitted.session_id, pins)
+    raw_length = root.api.snapshot_length(raw, _MAX_RAW)
+    receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
+    # An old endpoint is only eligible for recovery with its sealed capture.
+    target, address = _resolve_origin_target(runtime, site, origin, allow_retired=bool(raw_length and receipt_length))
+    slot = AcMeshSlot(pins.reservation, target, address, admitted.task_id, admitted.session_id, 1,
+                      pins.static_file_id, pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id)
+    require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
+    if not raw_length and not receipt_length:
+        return slot, None
+    if not raw_length or not receipt_length:
+        raise PermissionError("ordinary AC Mesh-Link dispatch Raw is unsealed")
+    payload = root.api.read_snapshot(raw, raw_length)
+    body = root.api.read_snapshot(receipt, receipt_length)
+    fields = loads(body)
+    received_ns = require_id(fields.get("received_ns") if type(fields) is dict else None)
+    if received_ns < started_at_ns or body != _receipt(slot, payload, received_ns):
+        raise PermissionError("ordinary AC Mesh-Link receipt differs from the original capture")
+    return slot, AcMeshProjection(slot, sha256(body).hexdigest(), received_ns)
+
+
+def _recover_dispatch(runtime, site, root, origin, started_at_ns, dispatch_sha256):
     with _hold_retired_launch(runtime, origin.launch_id) as (held, abrupt_writer_exit):
-        raw, raw_id, receipt, receipt_id, directory_id = _pin_raw_slots(site, root, held, admitted.session_id, pins)
-        raw_length = root.api.snapshot_length(raw, _MAX_RAW)
-        receipt_length = root.api.snapshot_length(receipt, _MAX_RECEIPT)
-        # An old endpoint is only eligible for recovery with its sealed capture.
-        target, address = _resolve_origin_target(runtime, site, origin, allow_retired=bool(raw_length and receipt_length))
-        slot = AcMeshSlot(pins.reservation, target, address, admitted.task_id, admitted.session_id, 1,
-                          pins.static_file_id, pins.tasks_file_id, pins.history_file_id, directory_id, raw_id, receipt_id)
-        require_ac_mesh_dispatch_scope(origin, slot, started_at_ns, dispatch_sha256)
-        projection = None
-        if raw_length or receipt_length:
-            if not (raw_length and receipt_length):
-                raise PermissionError("ordinary AC Mesh-Link dispatch Raw is unsealed")
-            payload = root.api.read_snapshot(raw, raw_length)
-            body = root.api.read_snapshot(receipt, receipt_length)
-            fields = loads(body)
-            received_ns = require_id(fields.get("received_ns") if type(fields) is dict else None)
-            if received_ns < started_at_ns or body != _receipt(slot, payload, received_ns):
-                raise PermissionError("ordinary AC Mesh-Link receipt differs from the original capture")
-            projection = AcMeshProjection(slot, sha256(body).hexdigest(), received_ns)
+        slot, projection = _read_dispatch_raw(runtime, site, root, held, origin, started_at_ns, dispatch_sha256)
         finish_retired_ac_mesh_dispatch(
             site, origin, slot, started_at_ns, dispatch_sha256, projection, abrupt_writer_exit=abrupt_writer_exit,
         )
+
+
+def require_resident_ac_mesh_round_raw(runtime, site, root, round_evidence):
+    """Check the last round's original Raw and exit proof while holding the recovery scope."""
+    origin, item, started, dispatch = round_evidence
+    with _hold_retired_launch(runtime, origin.launch_id) as (held, _):
+        if started is None:
+            _resolve_origin_target(runtime, site, origin)
+            return
+        slot, projection = _read_dispatch_raw(runtime, site, root, held, origin, started, dispatch)
+        if projection is None and item.raw_receipt_sha256 is None and item.outcome in {"FAILED", "CANCELLED"}:
+            return
+        if projection is None or (
+            projection.receipt_sha256, projection.received_ns, slot.raw_file_id, slot.receipt_file_id,
+            f"ac_mesh_link/session-{slot.session_id}/1.raw",
+        ) != (item.raw_receipt_sha256, item.observed_at_ns, item.raw_file_id, item.receipt_file_id, item.raw_locator):
+            raise PermissionError("resident AC Mesh-Link terminal Raw differs from the original dispatch")
+        if item.outcome == "OBSERVED" and len(read_ac_mesh(projection)) != item.fact_count:
+            raise PermissionError("resident AC Mesh-Link Facts differ from the original dispatch")
 
 
 def _recover_dispatched(runtime, site, root, identity):

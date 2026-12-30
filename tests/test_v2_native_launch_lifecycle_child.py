@@ -688,9 +688,26 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
         assert (ready["status"], ready["launch_id"]) == ("ready", announced["launch_id"])
         assert ready["site_id"] == site_id
         assert ready.get("launch_fallback_reason") == ("PRIOR_LAUNCH_CLOSE_PROOF_MISSING" if read_only else None)
+        trackside_operations = {"fit-ap", "ac-fit-ap-resources", "switch-lldp", "switch-port-inventory"}
+        available = set(announced.get("runtime_collection_operations", ()))
         if read_only:
             assert ready["write_enabled"] is False
             assert ready["metadata_edit_enabled"] is False
+            assert not trackside_operations & available
+        elif additive:
+            assert trackside_operations <= available
+            trackside = "/api/v2/integer/catalog/fit-ap-optical/parent/current"
+            requested_launch = announced["launch_id"]
+            with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as connection:
+                connection.request("GET", f"{trackside}?site_id={site_id}&requested_launch_id={requested_launch}", headers=_HEADERS)
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                assert response.status == 200 and payload["status"] == "idle", payload
+            other_site = 1 if site_id != 1 else 2
+            with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as connection:
+                connection.request("GET", f"{trackside}?site_id={other_site}&requested_launch_id={requested_launch}", headers=_HEADERS)
+                response = connection.getresponse()
+                assert response.status == 409, response.read()
         return ready
 
     def assert_read_only_start():

@@ -6,7 +6,10 @@ from netconsole.backend.v2_product_ac_resource_batch import AcResourceBatchTarge
 from netconsole.backend.v2_product_quick_ping_batch import QuickPingBatchTarget, parse_quick_ping_batch
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_PLAN_FIELD, SWITCH_PLAN_FIELD, plan_digest, validate_unattended_ac_target, validate_unattended_switch_targets,
+    AC_MESH_PLAN_FIELD, AC_MESH_WIRE_FIELD, AC_PLAN_FIELD, OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS,
+    OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, validate_unattended_ac_mesh_targets,
+    SWITCH_PLAN_FIELD, plan_digest, validate_unattended_ac_target, validate_unattended_optical_targets,
+    validate_unattended_switch_targets,
 )
 
 
@@ -32,6 +35,14 @@ def endpoint_plan_wire(target):
     return target | {"device_id": str(target["device_id"]), "address_id": str(target["address_id"])}
 
 
+def parse_unattended_ac_mesh_targets(raw):
+    if type(raw) is not list or len(raw) > 2:
+        raise ValueError("select at most two exact AC Mesh-Link endpoints")
+    return tuple(validate_unattended_ac_mesh_targets([
+        ac_plan_target(row) for row in parse_unattended_ac_targets(raw)
+    ]))
+
+
 def parse_reviewed_switch_targets(raw):
     if type(raw) is not list or len(raw) > 4:
         raise ValueError("select at most two devices and four switch operations")
@@ -44,6 +55,26 @@ def parse_reviewed_switch_targets(raw):
     return tuple(validate_unattended_switch_targets(selected))
 
 
+def optical_plan_wire(target):
+    return target | {key: str(target[key]) for key in OPTICAL_TARGET_IDS}
+
+
+def parse_unattended_optical_targets(raw):
+    if type(raw) is not list or len(raw) > OPTICAL_TARGET_LIMIT:
+        raise ValueError("select a bounded set of trackside FIT-AP optical endpoints")
+    selected = []
+    for target in raw:
+        if type(target) is not dict or target.keys() != set(OPTICAL_TARGET_FIELDS):
+            raise ValueError("select exact AP and AC optical endpoints")
+        ap, ac = parse_quick_ping_batch({"targets": [
+            {"device_id": target["device_id"], "address_id": target["address_id"]},
+            {"device_id": target["ac_id"], "address_id": target["ac_address_id"]},
+        ]})
+        selected.append(target | dict(zip(OPTICAL_TARGET_IDS, (ap.device_id, ap.address_id, ac.device_id, ac.address_id),
+                                          strict=True)))
+    return tuple(validate_unattended_optical_targets(selected))
+
+
 @dataclass(frozen=True, slots=True)
 class SavedUnattendedPlan:
     quick_ping_targets: tuple[QuickPingBatchTarget, ...]
@@ -53,6 +84,8 @@ class SavedUnattendedPlan:
     period_seconds: int | None
     ac_resource_targets: tuple[AcResourceBatchTarget, ...] = ()
     switch_targets: tuple[dict, ...] = ()
+    fit_ap_optical_targets: tuple[dict, ...] = ()
+    ac_mesh_targets: tuple[dict, ...] = ()
 
     def payload(self) -> dict:
         def targets(rows):
@@ -65,6 +98,10 @@ class SavedUnattendedPlan:
             result["ac_resource_targets"] = [endpoint_plan_wire(ac_plan_target(row)) for row in self.ac_resource_targets]
         if self.switch_targets:
             result[SWITCH_PLAN_FIELD] = [endpoint_plan_wire(row) for row in self.switch_targets]
+        if self.fit_ap_optical_targets:
+            result[OPTICAL_PLAN_FIELD] = [optical_plan_wire(row) for row in self.fit_ap_optical_targets]
+        if self.ac_mesh_targets:
+            result[AC_MESH_WIRE_FIELD] = [endpoint_plan_wire(row) for row in self.ac_mesh_targets]
         return result
 
     def repository_payload(self, site_id: int) -> dict:
@@ -77,6 +114,10 @@ class SavedUnattendedPlan:
             result[AC_PLAN_FIELD] = [ac_plan_target(row) for row in self.ac_resource_targets]
         if self.switch_targets:
             result[SWITCH_PLAN_FIELD] = [row.copy() for row in self.switch_targets]
+        if self.fit_ap_optical_targets:
+            result[OPTICAL_PLAN_FIELD] = [row.copy() for row in self.fit_ap_optical_targets]
+        if self.ac_mesh_targets:
+            result[AC_MESH_PLAN_FIELD] = [row.copy() for row in self.ac_mesh_targets]
         return result
 
     def revision(self, site_id: int) -> str:
@@ -85,7 +126,8 @@ class SavedUnattendedPlan:
 
 def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     """Same bounded integer target parser as the actual native start contract."""
-    if type(payload) is not dict or set(payload) - {"ac_resource_targets", SWITCH_PLAN_FIELD} not in ({
+    if type(payload) is not dict or set(payload) - {"ac_resource_targets", SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD,
+                                                    AC_MESH_WIRE_FIELD} not in ({
         "quick_ping_targets", "heartbeat_targets", "syslog", "period_seconds"
     },{"quick_ping_targets", "heartbeat_targets", "mr_mesh_targets", "syslog", "period_seconds"}):
         raise ValueError("exact saved unattended configuration required")
@@ -98,12 +140,19 @@ def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
     mesh=targets("mr_mesh_targets") if "mr_mesh_targets" in payload else ()
     ac = parse_unattended_ac_targets(payload.get("ac_resource_targets", []))
     switches = parse_reviewed_switch_targets(payload.get(SWITCH_PLAN_FIELD, []))
+    optical = parse_unattended_optical_targets(payload.get(OPTICAL_PLAN_FIELD, []))
+    mesh_ac = parse_unattended_ac_mesh_targets(payload.get(AC_MESH_WIRE_FIELD, []))
     if len(mesh)>2 or len({target.device_id for target in mesh})!=len(mesh):raise ValueError("select at most two distinct MR Mesh devices")
     syslog, period = payload["syslog"], payload["period_seconds"]
-    if type(syslog) is not bool or not (quick_ping or heartbeat or mesh or ac or switches or syslog):
+    finite = bool(quick_ping or heartbeat or mesh or ac or switches)
+    if optical and (period is None or finite or syslog):
+        raise ValueError("trackside FIT-AP optical targets require a dedicated periodic plan")
+    if mesh_ac and (type(period) is not int or period < 5 or finite or optical or syslog):
+        raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
+    if type(syslog) is not bool or not (finite or optical or mesh_ac or syslog):
         raise ValueError("at least one saved source required")
     if period is not None and (type(period) is not int or not (5 if mesh else 1) <= period <= 3600
-                               or not (quick_ping or heartbeat or mesh or ac or switches)):
+                               or not (finite or optical or mesh_ac)):
         raise ValueError("bounded finite round period required")
     if mesh and (type(period) is not int or not 5<=period<=3600):
         raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
@@ -111,7 +160,7 @@ def parse_saved_unattended_plan(payload: object) -> SavedUnattendedPlan:
         raise ValueError("AC resource plans require a finite round period")
     if switches and period is None:
         raise ValueError("switch collection plans require a finite round period")
-    return SavedUnattendedPlan(quick_ping, heartbeat, mesh, syslog, period, ac, switches)
+    return SavedUnattendedPlan(quick_ping, heartbeat, mesh, syslog, period, ac, switches, optical, mesh_ac)
 
 
 def parse_saved_unattended_write(payload: object) -> tuple[SavedUnattendedPlan, str | None, str | None]:
@@ -141,7 +190,8 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         return {"schema_ready": schema_ready, "revision": None, "plan": None}
     legacy_fields={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat"}
     current_fields=legacy_fields|{"mr_mesh_link"}
-    if (not schema_ready or type(plan) is not dict or set(plan) - {AC_PLAN_FIELD, SWITCH_PLAN_FIELD} not in (legacy_fields,current_fields)
+    if (not schema_ready or type(plan) is not dict or set(plan) - {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD,
+                                                                  AC_MESH_PLAN_FIELD} not in (legacy_fields,current_fields)
             or require_id(plan["site_id"]) != site.site_id):
         raise ValueError("saved plan scope unavailable")
 
@@ -156,15 +206,20 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         "mr_mesh_targets":wire_targets(plan.get("mr_mesh_link",[])),
         "ac_resource_targets":[endpoint_plan_wire(row) for row in plan.get(AC_PLAN_FIELD, ())],
         SWITCH_PLAN_FIELD:[endpoint_plan_wire(row) for row in plan.get(SWITCH_PLAN_FIELD, ())],
+        OPTICAL_PLAN_FIELD:[optical_plan_wire(row) for row in plan.get(OPTICAL_PLAN_FIELD, ())],
+        AC_MESH_WIRE_FIELD:[endpoint_plan_wire(row) for row in plan.get(AC_MESH_PLAN_FIELD, ())],
         "syslog":plan["syslog_enabled"],"period_seconds":plan["period_seconds"],
     })
     ids=tuple(sorted({row.address_id for row in (*parsed.quick_ping_targets,*parsed.heartbeat_targets,*parsed.mr_mesh_targets)}
                      | {int(row.address_id) for row in parsed.ac_resource_targets}
-                     | {row["address_id"] for row in parsed.switch_targets}))
+                     | {row["address_id"] for row in parsed.switch_targets}
+                     | {row["address_id"] for row in parsed.ac_mesh_targets}
+                     | {row[key] for row in parsed.fit_ap_optical_targets for key in ("address_id", "ac_address_id")}))
     from netconsole.repositories.v2_persistent_management_address import management_address_period_schema_present
 
     evidence = {}
     closed_addresses = set()
+    controllers = {}
     if ids:
         # The caller owns its native lease/transaction guard or the ordinary
         # Static writer's exclusive pinned gate. No second owner is acquired.
@@ -179,6 +234,12 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
                 """SELECT d.device_id,a.address_id,d.name,d.retired,a.role,a.address,d.kind
                    FROM management_addresses a JOIN devices d USING(device_id)
                    WHERE a.address_id IN (""" + ",".join("?" for _ in ids) + ")",ids).fetchall()
+            optical_ids = tuple(row["device_id"] for row in parsed.fit_ap_optical_targets)
+            if optical_ids:
+                controllers = dict(db.execute(
+                    "SELECT fit_ap_id,ac_id FROM fit_ap_ac WHERE fit_ap_id IN ("
+                    + ",".join("?" for _ in optical_ids) + ")", optical_ids,
+                ))
         evidence={(row[0],row[1]):row for row in rows}
     def review(targets, *, require_mr=False):
         output=[]
@@ -245,4 +306,24 @@ def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> 
         reviewed["ac_resource_targets"] = review_exact(map(ac_plan_target, parsed.ac_resource_targets), "ac")
     if parsed.switch_targets:
         reviewed[SWITCH_PLAN_FIELD] = review_exact(parsed.switch_targets, "switch")
+    if parsed.fit_ap_optical_targets:
+        optical = []
+        for selected in parsed.fit_ap_optical_targets:
+            ap, = review_exact((selected,), "fit_ap")
+            controller, = review_exact(({
+                "device_id": selected["ac_id"], "address_id": selected["ac_address_id"],
+                "role": selected["role"], "address": selected["ac_address"],
+            },), "ac")
+            reason = ap["reason"]
+            if reason is None and controllers.get(selected["device_id"]) != selected["ac_id"]:
+                reason = "AC_ASSIGNMENT_CHANGED"
+            if reason is None and controller["reason"] is not None:
+                reason = "AC_ENDPOINT_UNAVAILABLE"
+            optical.append(optical_plan_wire(selected) | {
+                "device_name": ap["device_name"], "ac_name": controller["device_name"],
+                "state": "READY" if reason is None else "UNAVAILABLE", "reason": reason,
+            })
+        reviewed[OPTICAL_PLAN_FIELD] = optical
+    if parsed.ac_mesh_targets:
+        reviewed[AC_MESH_WIRE_FIELD] = review_exact(parsed.ac_mesh_targets, "ac")
     return {"schema_ready": True, "revision": parsed.revision(site.site_id), "plan": reviewed}

@@ -55,7 +55,7 @@ def _read_prior_batch(
 
 def install_persistent_fit_ap_optical_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductFitApOpticalOwner | None = None,
-    scheduler: CollectionScheduler | None = None, runtime_owner=None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None, ground_reserved=None,
 ) -> None:
     """Attach to the existing Desktop-session middleware and parent-owned lease."""
     if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
@@ -74,7 +74,7 @@ def install_persistent_fit_ap_optical_route(
             raise ValueError("runtime FIT-AP optical owner differs from authenticated Catalog scope")
 
     if runtime_owner is not None:
-        runtime_owner.attach_batch(scheduler,site.active)
+        runtime_owner.attach_batch(scheduler, site.active, ground_reserved=ground_reserved)
 
         def batch_scope(request, response, site_id, launch):
             response.headers.update(_NO_STORE)

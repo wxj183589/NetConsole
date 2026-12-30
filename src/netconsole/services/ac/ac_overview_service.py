@@ -46,7 +46,7 @@ def build_ac_overview(
 
     This is intentionally a business service rather than a Job Center adapter.  The
     Job Center handler can therefore use the same V2 implementation as other AC
-    consumers without delegating a production task to ``legacy_tasks``.
+    consumers without delegating a production task to a retired dispatcher.
     """
 
     _emit(progress, "ac_overview_refresh", 0, 4, "正在读取 FIT-AP 资源")

@@ -130,21 +130,43 @@ def install_persistent_ac_mesh_collect_route(app: FastAPI, site, launch_id: str,
             raise HTTPException(403, "independent AC Mesh-Link approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        retained = None
         try:
-            state, rows = runtime_owner.read_current_observation(device, address) if runtime_owner is not None else owner.read_current_observation()
+            if runtime_owner is not None:
+                state, command, same_task = runtime_owner.read_current_observation(device, address)
+                items = []
+                if command is not None:
+                    items = [
+                        {"received_ns": command["received_ns"], "device_clock": row["device_clock"],
+                         "local_ap_name": row["local_ap_name"], "peer_name": row["peer_name"],
+                         "peer_mac": row["peer_mac"], "local_mac": row["local_mac"],
+                         "reported_state": row["reported_link_state"], "rssi": row["rssi"],
+                         "rx_packets": str(row["rx_packets"]), "tx_packets": str(row["tx_packets"])}
+                        for row in command["observations"]
+                    ]
+                    if not same_task:
+                        retained = {"task_id": command["task_id"], "session_id": command["session_id"],
+                                    "received_ns": command["received_ns"], "items": items}
+                        items = []
+            else:
+                state, rows = owner.read_current_observation()
+                items = [
+                    {"received_ns": str(row[7]), "device_clock": row[8], "local_ap_name": row[9], "peer_name": row[10],
+                     "peer_mac": row[11], "local_mac": row[12], "reported_state": row[13], "rssi": row[14],
+                     "rx_packets": str(row[15]), "tx_packets": str(row[16])}
+                    for row in rows
+                ]
         except PermissionError:
             raise HTTPException(403, "AC Mesh-Link current observation unavailable", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
             raise HTTPException(503, "AC Mesh-Link observation not confirmed", headers=_NO_STORE) from None
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        return {
+        result = {
             "site_id": site_id, "launch_id": launch_id, "device_id": device_id, "address_id": address_id,
             "source_mode": "ac-mesh-link-verified-observations", "task_state": state,
-            "items": [
-                {"received_ns": str(row[7]), "device_clock": row[8], "local_ap_name": row[9], "peer_name": row[10],
-                 "peer_mac": row[11], "local_mac": row[12], "reported_state": row[13], "rssi": row[14],
-                 "rx_packets": str(row[15]), "tx_packets": str(row[16])}
-                for row in rows
-            ],
+            "items": items,
         }
+        if retained is not None:
+            result["last_verified_observation"] = retained
+        return result

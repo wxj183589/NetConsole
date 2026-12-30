@@ -24,9 +24,9 @@ export interface IntegerUnattendedOwnerStatus {
   drain: typeof DRAIN_STATES[number]
 }
 const RESERVED_OWNERS = ['quick_ping', 'heartbeat', 'mr_mesh_link', 'ac_fit_ap_resources',
-  'switch_lldp', 'switch_port_inventory'] as const
+  'switch_lldp', 'switch_port_inventory', 'fit_ap_optical', 'ac_mesh_link'] as const
 const SWITCH_CYCLE_OWNERS = { SWITCH_LLDP: 'switch_lldp', SWITCH_PORT_INVENTORY: 'switch_port_inventory' } as const
-const ROUND_RESULT_OWNERS = ['quick_ping', 'heartbeat', 'ac_fit_ap_resources', 'switch_collection'] as const
+const ROUND_RESULT_OWNERS = ['quick_ping', 'heartbeat', 'ac_fit_ap_resources', 'switch_collection', 'fit_ap_optical', 'ac_mesh_link'] as const
 export type IntegerUnattendedReservedOwner = typeof RESERVED_OWNERS[number]
 export interface IntegerMrMeshCycleStatus {
   cycle_id: string | null
@@ -83,7 +83,7 @@ export interface IntegerUnattendedStatus {
     syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
-    last_results: Array<{owner:typeof ROUND_RESULT_OWNERS[number];status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
+    last_results: Array<{owner:typeof ROUND_RESULT_OWNERS[number];status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'|'QUEUED'}>
     fault: string | null
   }
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
@@ -147,6 +147,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || reserved.some(owner=>!RESERVED_OWNERS.includes(owner))
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
+    || (reserved.some(owner => owner === 'fit_ap_optical' || owner === 'ac_mesh_link') && reserved.length !== 1)
     || (cycleReserved && reserved.length===0)
     || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved))) throw new Error('无人值守预约所有者范围未确认')
   const switchOperations = result.switch_cycle_operations
@@ -207,7 +208,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || !Number.isSafeInteger(cycle.rounds_completed) || cycle.rounds_completed < 0 || cycle.rounds_completed > cycle.rounds_started
     || !Array.isArray(cycle.last_results) || cycle.last_results.length > ROUND_RESULT_OWNERS.length
     || new Set(cycle.last_results.map(item => item.owner)).size !== cycle.last_results.length
-    || cycle.last_results.some(item => !ROUND_RESULT_OWNERS.includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
+    || cycle.last_results.some(item => !ROUND_RESULT_OWNERS.includes(item.owner)
+      || (!['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status) && !(item.owner === 'ac_mesh_link' && item.status === 'QUEUED')))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
     || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
@@ -456,9 +458,59 @@ export interface IntegerUnattendedAcTarget {
   role: 'PRIMARY' | 'BACKUP'
   address: string
 }
+export interface IntegerUnattendedOpticalTarget extends IntegerUnattendedAcTarget {
+  ac_id: string
+  ac_address_id: string
+  ac_address: string
+}
+const validSavedId = (id: unknown): id is string => typeof id === 'string' && id.trim() === id && validIntegerId(id)
 function validAcEndpoint(target: {role: unknown; address: unknown}): boolean {
   return (target.role === 'PRIMARY' || target.role === 'BACKUP')
     && typeof target.address === 'string' && target.address.length > 0 && target.address.length <= 45
+}
+function usablePlanAddress(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > 45) return false
+  try {
+    if (/^[0-9a-f:]+$/.test(value) && value.includes(':')) {
+      const host = '[' + value + ']'
+      return value !== '::' && !value.startsWith('ff') && new URL('http://' + host).hostname === host
+    }
+    if (!/^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/.test(value)) return false
+    const first = Number(value.split('.')[0])
+    return value !== '0.0.0.0' && value !== '255.255.255.255' && !(first >= 224 && first < 240)
+      && new URL('http://' + value).hostname === value
+  } catch {
+    return false
+  }
+}
+function validExactEndpoint(target: IntegerUnattendedAcTarget): boolean {
+  return !!target && validSavedId(target.device_id) && validSavedId(target.address_id)
+    && validAcEndpoint(target) && usablePlanAddress(target.address)
+}
+export function validIntegerUnattendedAcMeshTargets(targets: IntegerUnattendedAcTarget[]): boolean {
+  return Array.isArray(targets) && targets.length <= 2
+    && targets.every(row => validExactEndpoint(row) && Object.keys(row).length === 4)
+    && new Set(targets.map(row => row.device_id)).size === targets.length
+}
+export function validIntegerUnattendedOpticalTargets(targets: IntegerUnattendedOpticalTarget[]): boolean {
+  if (!Array.isArray(targets) || targets.length > 32) return false
+  const aps = new Set<string>()
+  const controllers = new Map<string, string>()
+  for (const row of targets) {
+    if (!validExactEndpoint(row) || Object.keys(row).length !== 7 || !validSavedId(row.ac_id)
+      || !validSavedId(row.ac_address_id) || !usablePlanAddress(row.ac_address)
+      || row.device_id === row.ac_id || row.address_id === row.ac_address_id || aps.has(row.device_id)
+      || row.role !== targets[0]?.role) return false
+    const endpoint = row.ac_address_id + '/' + row.ac_address
+    if (controllers.has(row.ac_id) && controllers.get(row.ac_id) !== endpoint) return false
+    controllers.set(row.ac_id, endpoint)
+    aps.add(row.device_id)
+  }
+  return true
+}
+function validDedicatedCycle(optical: number, acMesh: number, otherTargets: number, syslog: boolean, period: unknown): boolean {
+  return !(optical || acMesh) || (!otherTargets && !syslog && !(optical && acMesh)
+    && typeof period === 'number' && Number.isInteger(period) && period >= (acMesh ? 5 : 1) && period <= 3600)
 }
 export interface IntegerUnattendedSwitchTarget {
   operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY'
@@ -491,6 +543,8 @@ export interface IntegerUnattendedSelection {
   mr_mesh_targets?: Array<{device_id:string;address_id:string}>
   ac_resource_targets?: IntegerUnattendedAcTarget[]
   switch_targets?: Array<IntegerUnattendedSwitchTarget | IntegerReviewedSwitchTarget>
+  fit_ap_optical_targets?: IntegerUnattendedOpticalTarget[]
+  ac_mesh_targets?: IntegerUnattendedAcTarget[]
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -499,7 +553,7 @@ export interface IntegerUnattendedSelection {
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
-    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'switch_collection' | 'resident_plan'
+    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'switch_collection' | 'fit_ap_optical' | 'ac_mesh_link' | 'resident_plan'
     status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
@@ -509,7 +563,11 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   const meshTargets=selection.mr_mesh_targets??[]
   const acTargets=selection.ac_resource_targets??[]
   const switchTargets=selection.switch_targets === undefined ? [] : selection.switch_targets
+  const opticalTargets = selection.fit_ap_optical_targets === undefined ? [] : selection.fit_ap_optical_targets
+  const acMeshTargets = selection.ac_mesh_targets === undefined ? [] : selection.ac_mesh_targets
   const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
+  const ordinaryTargets = targets.length + heartbeatTargets.length + meshTargets.length + acTargets.length
+    + (Array.isArray(switchTargets) ? switchTargets.length : 0)
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
     || (selection.heartbeat_target === undefined) === (selection.heartbeat_targets === undefined)
@@ -519,18 +577,21 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
     || acTargets.length>64 || new Set(acTargets.map(target=>target.device_id)).size!==acTargets.length
     || acTargets.some(target=>!targetValid(target) || !validAcEndpoint(target))
     || !validSwitchTargets(switchTargets)
+    || !validIntegerUnattendedOpticalTargets(opticalTargets) || !validIntegerUnattendedAcMeshTargets(acMeshTargets)
+    || !validDedicatedCycle(opticalTargets.length, acMeshTargets.length, ordinaryTargets, selection.syslog, selection.period_seconds)
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
     || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < (meshTargets.length ? 5 : 1)
-      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !switchTargets.length)))
+      || selection.period_seconds > 3600 || !(ordinaryTargets + opticalTargets.length + acMeshTargets.length)))
     || (meshTargets.length>0&&selection.period_seconds===undefined)
     || (acTargets.length>0 && (selection.period_seconds===undefined || !!selection.heartbeat_target))
     || (switchTargets.length>0 && (selection.period_seconds===undefined || !!selection.heartbeat_target))
-    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !switchTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+    || (!(ordinaryTargets + opticalTargets.length + acMeshTargets.length) && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),
     ...(meshTargets.length ? ['mr_mesh_link'] : []), ...(acTargets.length ? ['ac_fit_ap_resources'] : []),
-    ...(switchTargets.length ? ['switch_collection'] : []), ...(selection.syslog ? ['syslog'] : [])])
+    ...(switchTargets.length ? ['switch_collection'] : []), ...(selection.syslog ? ['syslog'] : []),
+    ...(opticalTargets.length ? ['fit_ap_optical'] : []), ...(acMeshTargets.length ? ['ac_mesh_link'] : [])])
   const results = result.start_results
   const resident = Array.isArray(results) && results.find(item => item.owner === 'resident_plan')
   if (resident && resident.status === 'UNCONFIRMED') expected.add('resident_plan')
@@ -626,6 +687,8 @@ export interface IntegerSavedUnattendedPlan {
   mr_mesh_targets?:SavedPlanTarget[]
   ac_resource_targets?:IntegerUnattendedAcTarget[]
   switch_targets?:IntegerReviewedSwitchTarget[]
+  fit_ap_optical_targets?: IntegerUnattendedOpticalTarget[]
+  ac_mesh_targets?: IntegerUnattendedAcTarget[]
   syslog:boolean
   period_seconds:number|null
 }
@@ -638,6 +701,8 @@ export interface IntegerSavedPlanReviewedTarget {
   address:string|null
   reason:string|null
 }
+type IntegerSavedPlanReviewedOpticalTarget = IntegerUnattendedOpticalTarget
+  & Pick<IntegerSavedPlanReviewedTarget, 'state' | 'device_name' | 'reason'> & { ac_name: string | null }
 export interface IntegerSavedUnattendedPlanResponse {
   model:'netconsole-v2-integer';schema_version:1;site_id:IntegerWireId;launch_id:string
   schema_ready:boolean
@@ -648,17 +713,26 @@ export interface IntegerSavedUnattendedPlanResponse {
     mr_mesh_targets?:IntegerSavedPlanReviewedTarget[]
     ac_resource_targets?:Array<IntegerSavedPlanReviewedTarget & Pick<IntegerUnattendedAcTarget, 'role' | 'address'>>
     switch_targets?:Array<IntegerSavedPlanReviewedTarget & Pick<IntegerReviewedSwitchTarget, 'operation' | 'role' | 'address'>>
+    fit_ap_optical_targets?: IntegerSavedPlanReviewedOpticalTarget[]
+    ac_mesh_targets?: Array<IntegerSavedPlanReviewedTarget & Pick<IntegerUnattendedAcTarget, 'role' | 'address'>>
     syslog:boolean
     period_seconds:number|null
   }
 }
-const validSavedId=(id:unknown):id is string=>typeof id==='string'&&id===id.trim()&&validIntegerId(id)
 const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
-function validSavedOptions(quick:number,heartbeat:number,mesh:number,ac:number,switches:number,syslog:unknown,period:unknown):boolean {
-  const finite = quick+heartbeat+mesh+ac+switches
+function validSavedOptions(plan: IntegerSavedUnattendedPlan | NonNullable<IntegerSavedUnattendedPlanResponse['plan']>): boolean {
+  const mesh = plan.mr_mesh_targets?.length ?? 0
+  const ac = plan.ac_resource_targets?.length ?? 0
+  const switches = plan.switch_targets?.length ?? 0
+  const optical = plan.fit_ap_optical_targets?.length ?? 0
+  const acMesh = plan.ac_mesh_targets?.length ?? 0
+  const ordinary = plan.quick_ping_targets.length + plan.heartbeat_targets.length + mesh + ac + switches
+  const finite = ordinary + optical + acMesh
+  const { syslog, period_seconds: period } = plan
   return typeof syslog==='boolean'&&(finite>0||syslog)
     &&(period===null ? ac === 0 && switches === 0 : typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&finite>0)
     &&(!mesh||typeof period==='number'&&period>=5)
+    &&validDedicatedCycle(optical, acMesh, ordinary, syslog, period)
 }
 function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
   if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
@@ -666,7 +740,8 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
     ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
     ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
   if(value.plan===null)return value
-  const validReview=(row:IntegerSavedPlanReviewedTarget, frozenEndpoint=false)=>!!row&&integerQuickPingIdText(row.device_id)!==null&&integerQuickPingIdText(row.address_id)!==null
+  const compactId = (id: unknown) => integerQuickPingIdText(id) !== null
+  const validReview=(row:IntegerSavedPlanReviewedTarget, frozenEndpoint=false, validId = compactId)=>!!row&&validId(row.device_id)&&validId(row.address_id)
       &&(row.device_name===null||typeof row.device_name==='string'&&row.device_name.length>0&&row.device_name.length<=255)
       &&(row.state==='READY'?!!row.device_name&&validAcEndpoint(row)&&row.reason===null
         :row.state==='UNAVAILABLE'&&(frozenEndpoint?validAcEndpoint(row):row.address===null&&row.role===null)
@@ -678,11 +753,21 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
   const meshTargets=plan?.mr_mesh_targets??[]
   const acTargets=plan?.ac_resource_targets??[]
   const switchTargets=plan?.switch_targets === undefined ? [] : plan.switch_targets
+  const opticalTargets = plan?.fit_ap_optical_targets === undefined ? [] : plan.fit_ap_optical_targets
+  const acMeshTargets = plan?.ac_mesh_targets === undefined ? [] : plan.ac_mesh_targets
   if(!plan||!validReviewRows(plan.quick_ping_targets)||!validReviewRows(plan.heartbeat_targets)||!validReviewRows(meshTargets)||!validReviewRows(acTargets,true)
     ||!Array.isArray(switchTargets)||!switchTargets.every(row=>validReview(row,true))
     ||!validSwitchTargets(switchTargets.map(row=>({operation:row.operation,device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address})),true)
+    ||!Array.isArray(opticalTargets)||!opticalTargets.every(row=>validReview(row,true,validSavedId)
+      && (row.state === 'UNAVAILABLE' && row.ac_name === null || typeof row.ac_name === 'string'
+        && row.ac_name.length > 0 && row.ac_name.length <= 255))
+    ||!validIntegerUnattendedOpticalTargets(opticalTargets.map(({device_id,address_id,role,address,ac_id,ac_address_id,ac_address}) =>
+      ({device_id,address_id,role,address,ac_id,ac_address_id,ac_address})))
+    ||!validReviewRows(acMeshTargets,true)||!validIntegerUnattendedAcMeshTargets(acMeshTargets.map(row => ({
+      device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address,
+    })))
     ||meshTargets.length>2||new Set(meshTargets.map(row=>String(row.device_id))).size!==meshTargets.length
-    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,meshTargets.length,acTargets.length,switchTargets.length,plan.syslog,plan.period_seconds))
+    ||!validSavedOptions(plan))
     throw new Error('已保存采集方案内容未确认')
   return value
 }
@@ -692,7 +777,9 @@ export async function getIntegerSavedUnattendedPlan(scope:IntegerUnattendedScope
 export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
   expectedRevision:string|null,syslogRevision:string|null,signal?:AbortSignal){
   const normalizedPlan={...plan,mr_mesh_targets:plan.mr_mesh_targets??[],ac_resource_targets:plan.ac_resource_targets??[],
-    switch_targets:plan.switch_targets === undefined ? [] : plan.switch_targets}
+    switch_targets:plan.switch_targets === undefined ? [] : plan.switch_targets,
+    fit_ap_optical_targets:plan.fit_ap_optical_targets === undefined ? [] : plan.fit_ap_optical_targets,
+    ac_mesh_targets:plan.ac_mesh_targets === undefined ? [] : plan.ac_mesh_targets}
   const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
     &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
     &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
@@ -702,7 +789,9 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
     ||normalizedPlan.ac_resource_targets.some(row=>!row||Object.keys(row).length!==4||!validSavedId(row.device_id)||!validSavedId(row.address_id)||!validAcEndpoint(row))
     ||new Set(normalizedPlan.ac_resource_targets.map(row=>row.device_id)).size!==normalizedPlan.ac_resource_targets.length
     ||!validSwitchTargets(normalizedPlan.switch_targets,true)
-    ||!validSavedOptions(normalizedPlan.quick_ping_targets.length,normalizedPlan.heartbeat_targets.length,normalizedPlan.mr_mesh_targets.length,normalizedPlan.ac_resource_targets.length,normalizedPlan.switch_targets.length,normalizedPlan.syslog,normalizedPlan.period_seconds)
+    ||!validIntegerUnattendedOpticalTargets(normalizedPlan.fit_ap_optical_targets)
+    ||!validIntegerUnattendedAcMeshTargets(normalizedPlan.ac_mesh_targets)
+    ||!validSavedOptions(normalizedPlan)
     ||!(expectedRevision===null||validPlanRevision(expectedRevision))
     ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')
   const result=validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{
@@ -714,9 +803,15 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
   if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,normalizedPlan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,normalizedPlan.heartbeat_targets)||!idsMatch(saved.mr_mesh_targets??[],normalizedPlan.mr_mesh_targets)
     ||!idsMatch(saved.ac_resource_targets??[],normalizedPlan.ac_resource_targets)
     ||!idsMatch(saved.switch_targets??[],normalizedPlan.switch_targets)
+    ||!idsMatch(saved.fit_ap_optical_targets??[],normalizedPlan.fit_ap_optical_targets)
+    ||!idsMatch(saved.ac_mesh_targets??[],normalizedPlan.ac_mesh_targets)
     ||(saved.switch_targets??[]).some((row,i)=>row.operation!==normalizedPlan.switch_targets[i]?.operation
       ||row.address!==normalizedPlan.switch_targets[i]?.address||row.role!==normalizedPlan.switch_targets[i]?.role)
     ||(saved.ac_resource_targets??[]).some((row,i)=>row.address!==normalizedPlan.ac_resource_targets[i]?.address||row.role!==normalizedPlan.ac_resource_targets[i]?.role)
+    ||(saved.fit_ap_optical_targets??[]).some((row,i)=>row.role!==normalizedPlan.fit_ap_optical_targets[i]?.role
+      ||row.address!==normalizedPlan.fit_ap_optical_targets[i]?.address||row.ac_id!==normalizedPlan.fit_ap_optical_targets[i]?.ac_id
+      ||row.ac_address_id!==normalizedPlan.fit_ap_optical_targets[i]?.ac_address_id||row.ac_address!==normalizedPlan.fit_ap_optical_targets[i]?.ac_address)
+    ||(saved.ac_mesh_targets??[]).some((row,i)=>row.role!==normalizedPlan.ac_mesh_targets[i]?.role||row.address!==normalizedPlan.ac_mesh_targets[i]?.address)
     ||saved.syslog!==normalizedPlan.syslog||saved.period_seconds!==normalizedPlan.period_seconds)throw new Error('采集方案保存回读未确认')
   return result
 }
