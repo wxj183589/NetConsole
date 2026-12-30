@@ -1264,6 +1264,10 @@ def serve_from_parent(
             from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
             product_runtime_directory.enter_context(pin_operator_private_windows_profile(operator / "catalog-runtime"))
+        if fixed_operator_directory is not None and product_approval_provider is not None and valid_native_session:
+            from netconsole.services.v2_native_ssh_budget import bind_operator_native_ssh_budget
+
+            product_runtime_directory.enter_context(bind_operator_native_ssh_budget(fixed_operator_directory))
         host_approval: CatalogHostApproval | None = None
         if host_approval_supplier is not None and site_id == selection.site_id:
             host_approval = host_approval_supplier.supply(selection)
