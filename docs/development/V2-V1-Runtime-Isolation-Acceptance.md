@@ -50,6 +50,8 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
+在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
+
 ## V1 资产保全证据
 
 保全核对使用现有清单、摘要和回执。本轮未访问业务内容、迁移或修改真实资产。现有保全记录位于 Workspace 的 `test-data/NetConsole/_evidence/G-v1-retirement-readback/20261229-1446`。
