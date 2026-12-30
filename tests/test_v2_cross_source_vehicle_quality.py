@@ -1,0 +1,80 @@
+"""Bounded contract tests for the V2 cross-source vehicle quality report."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from netconsole.backend import v2_cross_source_vehicle_quality as composite
+from netconsole.backend.v2_vehicle_quality_workbook import render_vehicle_quality_report
+from netconsole.repositories.v2_product_export_tasks import VehicleQualityExportRequest
+
+
+def _event(source, timestamp_ns, event_id, *, outcome=None, rtt_ms=None, state="OBSERVED"):
+    return composite._event(
+        source=source, timestamp_ns=timestamp_ns, event_id=event_id,
+        event_type=source.lower(), state=state, outcome=outcome, rtt_ms=rtt_ms,
+        details={"device_id": "11", "address_id": "22"},
+        raw_reference={"kind": source, "receipt_sha256": "a" * 64},
+    )
+
+
+def test_global_cursor_round_trip_and_scope_binding():
+    scope = composite._scope_digest(
+        site_id=1, launch_id="a" * 32, vehicle_id=11, assignment_id=22,
+        start="2026-01-01T00:00:00.000Z", before="2026-01-02T00:00:00.000Z",
+        sources=("QUICK_PING", "HEARTBEAT"),
+    )
+    key = (1_000, composite._SOURCE_ORDER["HEARTBEAT"], "heartbeat:2")
+    cursor = composite.encode_global_cursor(scope, key)
+    assert composite.decode_global_cursor(cursor, scope) == key
+    with pytest.raises(ValueError, match="scope"):
+        composite.decode_global_cursor(cursor, "b" * 32)
+
+
+def test_stats_keep_unknown_out_of_probe_denominator():
+    events = [
+        _event("QUICK_PING", 60_000_000_000, "quick-ping:1", outcome="REPLY", rtt_ms=0),
+        _event("QUICK_PING", 60_100_000_000, "quick-ping:2", outcome="NO_REPLY", state="NO_REPLY"),
+        _event("QUICK_PING", 60_200_000_000, "quick-ping:3", outcome=None, state="UNKNOWN"),
+    ]
+    stats = composite._stats(events, 0, 120_000_000_000)["QUICK_PING"]
+    assert (stats["count"], stats["valid_observations"], stats["replies"], stats["no_replies"]) == (3, 2, 1, 1)
+    assert stats["rtt_min_ms"] == 0 and stats["rtt_avg_ms"] == 0 and stats["rtt_p95_ms"] == 0
+    assert stats["unknown"] == 1
+
+
+def test_composite_workbook_contains_source_summary_and_timeline(tmp_path: Path):
+    snapshot = {
+        "selection": {"site_id": 1, "launch_id": "a" * 32, "vehicle_id": 11,
+                      "assignment_id": 22, "kind": "CROSS_SOURCE",
+                      "received_from": "2026-01-01T00:00:00.000Z", "received_before": "2026-01-01T01:00:00.000Z"},
+        "window": {"received_from": "2026-01-01T00:00:00.000Z", "received_before": "2026-01-01T01:00:00.000Z",
+                   "frozen_at": "2026-01-01T00:00:01.000Z"},
+        "source_status": {"QUICK_PING": {"state": "AVAILABLE", "count": 1}},
+        "stats": {"QUICK_PING": {"count": 1, "valid_observations": 1, "replies": 1, "no_replies": 0,
+                                  "unknown": 0, "error": 0, "rtt_count": 1, "rtt_avg_ms": 0,
+                                  "rtt_p95_ms": 0, "coverage_minutes": 1, "first_timestamp": "2026-01-01T00:00:00.000Z",
+                                  "last_timestamp": "2026-01-01T00:00:00.000Z"}},
+        "rows": [_event("QUICK_PING", 1_767_225_600_000_000_000, "quick-ping:1", outcome="REPLY", rtt_ms=0)],
+    }
+    source = tmp_path / "input.json"
+    output = tmp_path / "report.xlsx"
+    payload = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()
+    source.write_bytes(payload)
+    result = render_vehicle_quality_report(source, __import__("hashlib").sha256(payload).hexdigest(), output)
+    assert result.row_count == 1 and output.exists() and output.stat().st_size == result.size_bytes
+    from openpyxl import load_workbook
+    workbook = load_workbook(output, read_only=True)
+    assert workbook.sheetnames == ["报告范围", "质量汇总", "跨来源时间轴"]
+    workbook.close()
+
+
+def test_export_request_admits_composite_report_kind():
+    request = VehicleQualityExportRequest(
+        vehicle_id=11, assignment_id=22, device_id=33, address_id=44, role="PRIMARY",
+        effective_from="2026-01-01T00:00:00.000Z", effective_until=None,
+        kind="CROSS_SOURCE", received_from="2026-01-01T00:00:00.000Z",
+        received_before="2026-01-01T01:00:00.000Z",
+    )
+    assert request.kind == "CROSS_SOURCE"

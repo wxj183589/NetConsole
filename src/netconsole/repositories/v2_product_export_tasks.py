@@ -83,8 +83,8 @@ class VehicleQualityExportRequest:
             require_id(value)
         if type(self.role) is not str or self.role not in {"PRIMARY", "BACKUP"}:
             raise ValueError("exact vehicle assignment role required")
-        if type(self.kind) is not str or self.kind not in {"QUICK_PING", "HEARTBEAT"}:
-            raise ValueError("exact vehicle quality probe kind required")
+        if type(self.kind) is not str or self.kind not in {"QUICK_PING", "HEARTBEAT", "CROSS_SOURCE"}:
+            raise ValueError("exact vehicle quality report kind required")
         for value in (self.effective_from, self.received_from, self.received_before):
             if history_utc_millis(value) != value:
                 raise ValueError("vehicle quality request times must be canonical UTC milliseconds")

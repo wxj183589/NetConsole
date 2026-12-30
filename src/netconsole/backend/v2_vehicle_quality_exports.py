@@ -359,6 +359,11 @@ class VehicleQualityExports:
 
 
 def install_vehicle_quality_exports(app, runtime, *, lease_active):
+    # The composite vehicle report shares this admission lease and the native
+    # Export Worker. It is installed here so Catalog shutdown drains both
+    # report paths together without introducing a second task owner.
+    from netconsole.backend.v2_cross_source_vehicle_quality import install_cross_source_vehicle_quality
+    install_cross_source_vehicle_quality(app, runtime, lease_active=lease_active)
     owner = VehicleQualityExports(runtime)
     site = str(runtime.enrollment.site_id)
     launch = runtime.launch_id

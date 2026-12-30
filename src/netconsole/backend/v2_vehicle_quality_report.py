@@ -86,6 +86,12 @@ def prepare_vehicle_quality_snapshot(
     require_id(vehicle_id)
     require_id(assignment_id)
     start, before = history_utc_millis(received_from), history_utc_millis(received_before)
+    if kind == "CROSS_SOURCE":
+        from netconsole.backend.v2_cross_source_vehicle_quality import prepare_cross_source_snapshot
+        return prepare_cross_source_snapshot(
+            runtime, snapshot_path, vehicle_id=vehicle_id, assignment_id=assignment_id,
+            received_from=start, received_before=before, should_cancel=should_cancel,
+        )
     if (
         kind not in ("QUICK_PING", "HEARTBEAT") or (start, before) != (received_from, received_before)
         or not 0 < history_epoch_millis(before) - history_epoch_millis(start) <= 31 * _DAY_MS
