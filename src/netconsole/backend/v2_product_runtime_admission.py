@@ -96,6 +96,7 @@ class ProductRuntimeAdmission:
         if identity is not None and identity.state == "COMMITTED":
             self._recover_heartbeat_completions()
             self._recover_quick_ping_completions()
+            self._recover_syslog_interruption()
             self._recover_ac_resource_tasks()
             self._recover_mr_mesh_pre_dispatch_tasks()
             if ac_mesh_origin_schema:
@@ -134,6 +135,17 @@ class ProductRuntimeAdmission:
             _logger.warning("Quick Ping terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("Quick Ping terminal recovery restored %d task(s)", recovered)
+
+    def _recover_syslog_interruption(self):
+        from netconsole.backend.v2_product_runtime_syslog_history import recover_verified_writer_syslog
+
+        try:
+            result = recover_verified_writer_syslog(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("Syslog interrupted recovery unavailable: %s", type(exc).__name__)
+            return
+        if result is not None and result["abandoned_more_segments"]:
+            _logger.warning("Syslog interrupted recovery incomplete: recovered=%d", result["abandoned_confirmed_segments"])
 
     def _recover_ac_resource_tasks(self):
         from netconsole.backend.v2_product_runtime_ac_resource_recovery import recover_prior_ac_resource_tasks

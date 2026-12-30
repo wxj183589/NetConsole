@@ -4619,7 +4619,8 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
 
 
 @pytest.mark.parametrize("case", ["bound", "old_proof", "wrong_task", "bounded", "marker_only", "marker_wrong_launch",
-                                     "partial_raw_close", "busy_released", "busy_held", "busy_proof_changed"])
+                                     "partial_raw_close", "busy_released", "busy_held", "busy_proof_changed",
+                                     "retired_writer", "retired_writer_damaged_raw"])
 def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without_inventing_archive(monkeypatch,tmp_path,enrolled,case):
     """Recover actual socket ingress and durable Raw evidence after simulated process loss."""
     import sqlite3
@@ -4726,11 +4727,31 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     if case == "marker_wrong_launch":
         # Inert name collision. The real launch's close proof remains absent.
         (control / f"{close_prefix}-{'f' * 32}-closed.proof").mkdir()
+    retired_writer = case.startswith("retired_writer")
+    if retired_writer:
+        monkeypatch.setattr(ProductRuntimeAdmission, "recovered_writer_launch_id", property(
+            lambda self: owned.launch_id if self.launch_id == "b" * 32 else None,
+        ), raising=False)
+        if case == "retired_writer_damaged_raw":
+            (old_run / "1.raw").write_bytes(original["1.raw"] + b"fixture damage")
     restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
-    recoverable = interrupted_close or case in {"bound", "bounded", "busy_released"}
+    if case == "retired_writer_damaged_raw":
+        assert synthetic_syslog_task_state(leaf, task) == "RUNNING"
+        (old_run / "1.raw").write_bytes(original["1.raw"])
+        assert replay.recover_verified_writer_syslog(restarted)["abandoned_confirmed_segments"] == 1
+    recoverable = retired_writer or interrupted_close or case in {"bound", "bounded", "busy_released"}
     scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
     with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token="a"*32,launch_id=restarted.launch_id,
             runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
+        if retired_writer:
+            item, payload = replay.read_enrolled_syslog_task_raw(restarted, task)
+            path = f"/api/v2/integer/tasks/history/{task}/raw"
+            select = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
+                      "session_id": str(session), "receipt_sha256": item.raw_receipt_sha256}
+            response = client.get(path, params=select, headers=headers)
+            assert response.status_code == 200 and response.content == payload == original["1.raw"]
+            assert client.get(path, params=select | {"session_id": str(session + 999)}, headers=headers).status_code == 409
+            assert client.get(path, params=select | {"receipt_sha256": "f" * 64}, headers=headers).status_code == 409
         if partial_close:
             with restarted.hold_site() as (site, _, __):
                 assert read_native_syslog_abandoned_prefix(site, run_id) == 1
@@ -4779,7 +4800,7 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         assert started.status_code==200,started.text
         recovery=started.json()["finalization_recovery"]
         assert recovery["abandoned_recovery_state"]=="UNCONFIRMED"
-        assert recovery["abandoned_confirmed_segments"]==(1 if recoverable else 0)
+        assert recovery["abandoned_confirmed_segments"]==(1 if recoverable and not retired_writer else 0)
         if case in {"bounded", "busy_held", "busy_proof_changed"}:
             assert recovery["abandoned_more_segments"]
         state=synthetic_syslog_task_state(leaf, task)
@@ -4790,8 +4811,9 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
                 assert item.outcome=="DRAIN_UNCONFIRMED" and item.fact_count==1
                 assert (item.task_id, item.session_id) == (task, session)
                 assert item.raw_receipt_sha256==sha256(original[f"{target_segment}.receipt"]).hexdigest()
-            with pytest.raises(PermissionError,match="not independently sealed"):
-                replay.read_enrolled_syslog_task_raw(restarted,task)
+            if not retired_writer:
+                with pytest.raises(PermissionError, match="not independently sealed"):
+                    replay.read_enrolled_syslog_task_raw(restarted, task)
         assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
         if interrupted_close:
             again = client.post(url + "/reopen", params=scope, headers=headers)
@@ -4824,6 +4846,9 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
                 assert read_native_syslog_abandoned_prefix(site,int(old_run.name.split("-")[1]))==2
             assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
+    if retired_writer:
+        third = ProductRuntimeAdmission(owned._selection, owned._receipt, "c" * 32)
+        assert replay.read_enrolled_syslog_task_raw(third, task) == (item, original["1.raw"])
     assert proof.read_bytes()==before_proof
     assert not (control / f"{close_prefix}-{owned.launch_id}-closed.proof").exists()
     rows,history_rows=runtime_syslog_finalization_rows(leaf)
