@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
+import type { BackendDownloadRequest } from '../../../../desktop_electron/src/shared/bridge'
 
 const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string;observedAtNs?:string|null}>()
 interface Cursor {observed_at_ns:IntegerWireId;task_id:IntegerWireId}
@@ -25,14 +26,15 @@ const initialEnd=endOfCurrentMinute()
 let defaultFrom=localTime(initialEnd-24*3600000)
 let defaultBefore=localTime(initialEnd)
 const from=ref(defaultFrom),before=ref(defaultBefore)
-const page=ref<Page>(),busy=ref(false),exporting=ref(false),error=ref(''),exportNotice=ref('')
+const page=ref<Page>(),busy=ref(false),error=ref(''),exportNotice=ref('')
+const fileAction=ref<'history'|'raw'|null>(null)
 let epoch=0,controller:AbortController|undefined
 function clear(keepPage = false) {
   ++epoch
   controller?.abort()
   if (!keepPage) page.value = undefined
   busy.value = false
-  exporting.value = false
+  fileAction.value = null
   error.value = ''
   exportNotice.value = ''
 }
@@ -89,30 +91,46 @@ async function load(next=false){
   }catch(cause){if(current===epoch&&!signal.aborted)error.value=cause instanceof Error?cause.message:'收光历史读取失败。'}
   finally{if(current===epoch)busy.value=false}
 }
-async function exportCurrentPage(){
+async function saveEvidence(action: 'history'|'raw', request: BackendDownloadRequest, description: string) {
+  if (busy.value || fileAction.value) return
+  const current=epoch
+  fileAction.value=action;exportNotice.value='';error.value=''
+  try{
+    const result=await downloadBackendResource(request)
+    if(current!==epoch)return
+    if(result.status==='saved')exportNotice.value=description+'已保存。'
+    else if(result.status==='started')exportNotice.value='已请求下载'+description+'。'
+    else if(result.status==='failed')error.value=result.error||description+'保存失败。'
+  }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:description+'保存失败。'}
+  finally{if(current===epoch)fileAction.value=null}
+}
+function exportCurrentPage(){
   const currentPage=page.value
-  if(!currentPage?.items.length||busy.value||exporting.value)return
+  if(!currentPage?.items.length)return
   const start=Date.parse(from.value),end=Date.parse(before.value)
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end)return
-  const current=epoch
-  exporting.value=true;exportNotice.value='';error.value=''
-  try{
-    const result=await downloadBackendResource({
-      apiPath:'/api/v2/integer/catalog/switch-port-inventory/optical-history/export',
-      query:{site_id:String(props.siteId),requested_launch_id:props.launchId,device_id:String(props.deviceId),address_id:String(props.addressId),
-        interface:props.interfaceName,from_ns:String(BigInt(start)*1000000n),before_ns:String(BigInt(end)*1000000n),
-        task_ids:currentPage.items.map(row=>String(row.task_id)).join(','),
-        session_ids:currentPage.items.map(row=>String(row.session_id)).join(','),
-        receipt_sha256s:currentPage.items.map(row=>row.receipt_sha256).join(',')},
-      suggestedName:'netconsole-v2-switch-optical-history-page.json',
-      filters:[{name:'JSON 文件',extensions:['json']}],
-    })
-    if(current!==epoch)return
-    if(result.status==='saved')exportNotice.value='当前页交换机光功率历史已保存。'
-    else if(result.status==='started')exportNotice.value='已请求下载当前页交换机光功率历史。'
-    else if(result.status==='failed')error.value=result.error||'当前页历史导出失败。'
-  }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'当前页历史导出失败。'}
-  finally{if(current===epoch)exporting.value=false}
+  return saveEvidence('history', {
+    apiPath:'/api/v2/integer/catalog/switch-port-inventory/optical-history/export',
+    query:{site_id:String(props.siteId),requested_launch_id:props.launchId,device_id:String(props.deviceId),address_id:String(props.addressId),
+      interface:props.interfaceName,from_ns:String(BigInt(start)*1000000n),before_ns:String(BigInt(end)*1000000n),
+      task_ids:currentPage.items.map(row=>String(row.task_id)).join(','),
+      session_ids:currentPage.items.map(row=>String(row.session_id)).join(','),
+      receipt_sha256s:currentPage.items.map(row=>row.receipt_sha256).join(',')},
+    suggestedName:'netconsole-v2-switch-optical-history-page.json',
+    filters:[{name:'JSON 文件',extensions:['json']}],
+  }, '当前页交换机光功率历史')
+}
+function saveRaw(point: Point) {
+  const currentPage = page.value
+  if (!currentPage?.items.includes(point)) return
+  const task = String(point.task_id)
+  return saveEvidence('raw', {
+    apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+    query: {site_id:currentPage.site_id, requested_launch_id:currentPage.launch_id,
+      session_id:String(point.session_id), receipt_sha256:point.receipt_sha256},
+    suggestedName: 'NetConsole-V2-Switch-Optical-' + task + '.raw',
+    filters: [{name:'原始命令响应', extensions:['raw']}],
+  }, '交换机端口原始回显')
 }
 const labels={OBSERVED:'已核实',MISSING_PORT:'原观测无该接口',AMBIGUOUS_PORT:'原接口匹配不唯一',MISSING_RX:'原观测未报告收光'}
 function displayTime(ns:IntegerWireId){return new Date(Number(BigInt(ns)/1000000n)).toLocaleString()}
@@ -132,7 +150,7 @@ const plot=computed(()=>{
     <label>时间开始 <input v-model="from" aria-label="收光历史开始" type="datetime-local" /></label>
     <label>时间结束 <input v-model="before" aria-label="收光历史结束" type="datetime-local" /></label>
     <button :disabled="busy" @click="load()">{{ busy?'读取中…':'查询收光趋势' }}</button>
-      <button v-if="page?.items.length" :disabled="busy||exporting" data-testid="switch-optical-history-export" @click="exportCurrentPage">{{exporting?'导出中…':'导出当前页 JSON'}}</button>
+      <button v-if="page?.items.length" :disabled="busy||fileAction!==null" data-testid="switch-optical-history-export" @click="exportCurrentPage">{{fileAction==='history'?'导出中…':'导出当前页 JSON'}}</button>
     <p v-if="error" role="alert">{{ error }}</p>
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
     <template v-if="page">
@@ -140,11 +158,13 @@ const plot=computed(()=>{
       <svg v-if="plot.length" role="img" aria-label="本页实际收光数值散点（不插值）" viewBox="0 0 300 120" width="300" height="120">
         <circle v-for="point in plot" :key="point.row.task_id" :cx="point.x" :cy="point.y" r="4" fill="currentColor"><title>{{ displayTime(point.row.observed_at_ns) }} · {{ point.row.rx_dbm }} dBm</title></circle>
       </svg>
-      <table v-if="page.items.length"><thead><tr><th>观测时间</th><th>原管理地址</th><th>收光(dBm)</th><th>发光(dBm)</th><th>依据</th></tr></thead>
+      <table v-if="page.items.length"><thead><tr><th>观测时间</th><th>原管理地址</th><th>收光(dBm)</th><th>发光(dBm)</th><th>依据</th><th>原始回显</th></tr></thead>
         <tbody><tr v-for="point in page.items" :key="point.task_id"><td>{{ displayTime(point.observed_at_ns) }}</td>
           <td>{{ point.captured_address }} · {{ point.role==='PRIMARY'?'主用':'备用' }} · {{ point.vendor }}</td>
           <td>{{ point.rx_dbm===null?'未知':point.rx_dbm }}</td><td>{{ point.tx_dbm===null?'未知':point.tx_dbm }}</td>
-          <td>{{ labels[point.state] }}</td></tr></tbody></table>
+          <td>{{ labels[point.state] }}</td>
+          <td><button type="button" :disabled="busy||fileAction!==null" :aria-label="'保存任务 '+point.task_id+' 的原始回显'"
+            data-testid="switch-optical-history-raw" @click="saveRaw(point)">保存 Raw</button></td></tr></tbody></table>
       <p v-else>本页没有本机完整端口观测。</p>
       <button :disabled="!page.next_cursor||busy" data-testid="switch-optical-history-next" @click="load(true)">下一页</button>
     </template>
