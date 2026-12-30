@@ -111,6 +111,9 @@ class ProductRuntimeAdmission:
             self._recover_ac_resource_tasks()
             if self._recovered_writer_launch_id is not None:
                 self._recover_optical_tasks()
+                from netconsole.backend.v2_product_runtime_switch_recovery import recover_retired_switch_tasks
+
+                recover_retired_switch_tasks(self)
             self._recover_mr_mesh_pre_dispatch_tasks()
             if ac_mesh_origin_schema:
                 self._recover_ac_mesh_pre_dispatch_tasks()
