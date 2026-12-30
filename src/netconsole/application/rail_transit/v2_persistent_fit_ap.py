@@ -168,6 +168,10 @@ class FitApOpticalDeferred(RuntimeError):
         self.receipt = receipt
 
 
+class FitApOpticalCommandRejected(ValueError):
+    """The device returned an explicit optical command rejection."""
+
+
 def run_persistent_fit_ap_optical(
     port: TrustedFitApOpticalPort, *, sequence: int,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
@@ -221,7 +225,7 @@ def _fit_ap_optical_rows(readback: bytes) -> tuple[dict[str, object | None], ...
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
         raise ValueError("FIT-AP optical response contains controls or incomplete paging")
     if _OPTICAL_COMMAND_REJECTION.search(output):
-        raise ValueError("FIT-AP optical response contains a command rejection")
+        raise FitApOpticalCommandRejected("FIT-AP optical response contains a command rejection")
     rows = tuple(parse_fit_ap_transceiver_diagnosis_snapshots(output))
     interfaces = [row.get("optical_interface_normalized") for row in rows]
     if (
