@@ -64,6 +64,10 @@ def run_mesh_log_import(context: JobContext) -> dict[str, object]:
         source_device_id=str(context.params.get("source_device_id") or ""),
         parse_task_id=context.job_id,
     )
+    # The importer preserves Raw and any already parsed records when a file is
+    # cancelled mid-stream.  The Job Center task must still terminate as
+    # cancelled instead of reporting that partial import as success.
+    context.check_cancelled()
     payload: dict[str, object] = {
         "imported_count": result.imported_count,
         "duplicate_count": result.duplicate_count,
