@@ -350,6 +350,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!active(site, launch, stamp)) return
       const failure = apiErrorDetail(cause)
       const failureStatus = failure.status ?? 0
+      if (!wrote && dispatched && failureStatus === 409 && failure.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+        state.value = t('devices.editor.static_capacity_exceeded', '基础资料超过快照容量上限，变更未写入。')
+        return
+      }
       const identityConflict = !wrote && dispatched && failure.code === 'HTTP_ERROR' && (
         ordinaryAllocation && failureStatus === 400
           && failure.originalMessage === 'ordinary device identity already exists; reconcile before new allocation'
