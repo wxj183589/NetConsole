@@ -355,11 +355,6 @@ class PerformanceProfilingMiddleware:
                     ),
                 )
             end_request_profile(token)
-def create_isolated_v2_app() -> FastAPI:
-    """Uvicorn factory for explicit, loopback-only integration runs (never a production default)."""
-    if not os.environ.get("NETCONSOLE_V2_REPOSITORY_ROOT") or not os.environ.get("NETCONSOLE_V2_SITE_UUID"):
-        raise ValueError("V2 product factory requires pinned repository and site")
-    return create_app(RuntimeMode.TEST)
 
 
 def create_app(

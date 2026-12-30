@@ -54,7 +54,7 @@
 
 ### C00
 
-- **入口与新路径**：`src/netconsole/backend/api/main.py:create_isolated_v2_app/create_app` → `src/netconsole/backend/api/v2_product_repository_router.py` 的站点只读路由 → `src/netconsole/services/v2_product_repository.py:ProductRepositoryReader` → `src/netconsole/repositories/v2_shadow.py:Shadow`。独立环回 Backend 提供四域版本、Static 身份绑定、Tasks 阶段回执、Dynamic 投影和 History/Catalog 观测元数据。另一路 `command_evidence` 验证 C02 Raw 制品，只返回有限元数据，按产品局点键供独立只读核对；不得据此推导生产局点的稳定 UUID。
+- **入口与新路径**：`src/netconsole/backend/api/v2_isolated_repository.py:create_isolated_v2_app` → `src/netconsole/backend/api/v2_product_repository_router.py` 的站点只读路由 → `src/netconsole/services/v2_product_repository.py:ProductRepositoryReader` → `src/netconsole/repositories/v2_shadow.py:Shadow`。独立环回 Backend 提供四域版本、Static 身份绑定、Tasks 阶段回执、Dynamic 投影和 History/Catalog 观测元数据。另一路 `command_evidence` 验证 C02 Raw 制品，只返回有限元数据，按产品局点键供独立只读核对；不得据此推导生产局点的稳定 UUID。
 - **旧路径与后续**：不改设备管理、任务中心、历史/API 的既有查询权威。Catalog 摘要不等于读验 Raw。后续须逐业务切换读路径，确保站点和格式兼容、旧缺失语义、查询性能及可回退，再考虑撤除旧 DAO。
 - **证据**：`97fdf517`、`b177c115`、`4809aa87`、`16dfcf39`；`tests/test_v2_product_repository_api.py`；复核 [C00](../../development/v2-c00-product-reader.md)。
 

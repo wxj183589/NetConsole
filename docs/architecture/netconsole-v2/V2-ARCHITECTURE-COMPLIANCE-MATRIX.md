@@ -158,7 +158,7 @@
 |代号|真实调用、提交、已留证据|边界|
 |---|---|---|
 |A|V2-A 架构审计、性能基线、风险登记、迁移清单及其 XLSX；[C15](C15-module-migration.md) 引用原表和调用路径。|审计完成不等于新架构已交付。|
-|B|[契约](B01-data-contract.md)、[批次日志](B04-recoverable-batch-journal.md)、[状态语义](B11-history-state.md)、[历史映射](B12-legacy-observation-mapping.md)；隔离 create_app → v2_product_repository_router → ProductRepositoryReader，见 C15/C00 和 `tests/test_v2_product_repository_api.py`。|影子库、只读或合成验证；不复用正式库。|
+|B|[契约](B01-data-contract.md)、[批次日志](B04-recoverable-batch-journal.md)、[状态语义](B11-history-state.md)、[历史映射](B12-legacy-observation-mapping.md)；隔离 create_isolated_v2_app → v2_product_repository_router → ProductRepositoryReader，见 C15/C00 和 `tests/test_v2_product_repository_api.py`。|影子库、只读或合成验证；不复用正式库。|
 |C|[C01](C01-collection-engine.md)、[C03](C03-isolated-standard.md)、[C11](C11-projection-dispatch.md)、[C15](C15-module-migration.md) 中 C02/C04–10 的真实应用/worker→适配器及测试；`6702ed01` 为隔离 C 收口。|生产默认仍走兼容装配；采到解码文本不等于传输字节。|
 |L|Ground 现有 POST start → `application/rail_transit/v2_ground_wiring.py` / `v2_multi_source_capture.py` → FileReceiptSink → GET execution-runs；[D09 回执](D09-ground-capture-attestation.md) 与 [D10 重启](D10-ground-restart-admission.md)。`tests/test_v2c_product_ground_wiring.py`、`tests/test_v2d_ground_restart_generation.py`；D09 主线 14 项和门禁 12/12，D10 增量覆盖真实进程退出、旧代次拒绝及新代次成功。|隔离采集，模拟输入，实际进程与文件；D10 陈旧封段不能认领；未断电验收。|
 |Q|[C12](C12-resource-pressure.md)：资源探针→引擎准入/限载，`tests/test_v2_collection_resource_probe.py`。|合成压力，不是低配长稳。|

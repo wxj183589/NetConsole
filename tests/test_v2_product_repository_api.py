@@ -1,11 +1,15 @@
 import os
+import subprocess
+import sys
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
-from netconsole.backend.api.main import create_app, create_isolated_v2_app
+from netconsole.backend.api.main import create_app
+from netconsole.backend.api.v2_isolated_repository import create_isolated_v2_app
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_identity_contract import (
@@ -112,6 +116,44 @@ def test_product_reads_site_pinned_catalog_and_domains_without_mutating(
         assert client.get(url + "/repository").status_code == 503
         monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     assert digests() == before
+    assert not paths.data_root.exists()
+
+
+def test_isolated_factory_excludes_ordinary_backend_in_fresh_process(settings, monkeypatch):
+    paths, shadow = settings
+    shadow.create()
+    enable(monkeypatch, shadow)
+    script = """
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from fastapi.testclient import TestClient
+from uvicorn.importer import import_from_string
+
+factory = import_from_string("netconsole.backend.api.v2_isolated_repository:create_isolated_v2_app")
+with TestClient(factory()) as client:
+    assert client.get(f"/api/v2/sites/{os.environ['NETCONSOLE_V2_SITE_UUID']}/repository").status_code == 200
+    assert client.get("/api/rail-transit/ground-unattended/profile").status_code == 404
+    assert client.post("/api/rail-transit/trackside-ap-business/update", json={}).status_code == 404
+
+for retired in (
+    "netconsole.backend.api.main",
+    "netconsole.backend.api.router",
+    "netconsole.backend.electron_runtime",
+    "netconsole.core.database",
+    "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.task_repository",
+):
+    assert retired not in sys.modules, retired
+"""
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(source_root)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not paths.data_root.exists()
 
 
 def test_partial_binding_refused_before_startup(settings, monkeypatch):
@@ -128,6 +170,10 @@ def test_wrong_site_profile_or_runtime_refused_before_startup(settings, monkeypa
     enable(monkeypatch, shadow)
     with pytest.raises(ValueError, match="isolated TEST configuration"):
         create_app(RuntimeMode.SERVER, paths=paths)
+    with monkeypatch.context() as production:
+        production.setenv("NETCONSOLE_RUNTIME_MODE", "server")
+        with pytest.raises(ValueError, match="isolated TEST configuration"):
+            create_isolated_v2_app()
     monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", uid(2))
     with pytest.raises(RepositoryUnavailable):
         create_app(RuntimeMode.TEST, paths=paths)
@@ -292,8 +338,6 @@ def test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down(
     import json
     import os
     import socket
-    import subprocess
-    import sys
     import time
 
     if os.name != "posix":
@@ -317,7 +361,7 @@ def test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down(
                 sys.executable,
                 "-m",
                 "uvicorn",
-                "netconsole.backend.api.main:create_isolated_v2_app",
+                "netconsole.backend.api.v2_isolated_repository:create_isolated_v2_app",
                 "--factory",
                 "--fd",
                 str(sock.fileno()),
@@ -371,8 +415,8 @@ def test_real_isolated_uvicorn_starts_on_loopback_and_shuts_down(
     )
 
 
-def test_pinned_isolated_product_disables_manual_legacy_ground_collection(settings, monkeypatch):
-    _, shadow = settings
+def test_pinned_ordinary_app_disables_manual_legacy_ground_collection(settings, monkeypatch):
+    paths, shadow = settings
     shadow.create()
     enable(monkeypatch, shadow)
     monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
@@ -389,7 +433,7 @@ def test_pinned_isolated_product_disables_manual_legacy_ground_collection(settin
     monkeypatch.setattr(GroundUnattendedSupervisor, "request_arp_refresh", unexpected_collection)
     monkeypatch.setattr(QuickPingService, "start", unexpected_collection)
     ground = "/api/rail-transit/ground-unattended"
-    with TestClient(create_isolated_v2_app()) as client:
+    with TestClient(create_app(RuntimeMode.TEST, paths=paths)) as client:
         caps = client.get(ground + "/execution-modes")
         assert caps.status_code == 200
         assert {mode["mode"]: mode["available"] for mode in caps.json()["modes"]} == {
@@ -408,7 +452,7 @@ def test_pinned_isolated_product_disables_manual_legacy_ground_collection(settin
 
 
 @pytest.mark.parametrize("pinned", [True, False])
-def test_trackside_update_cannot_dispatch_legacy_worker_from_pinned_v2_factory(settings, monkeypatch, pinned):
+def test_trackside_update_cannot_dispatch_legacy_worker_from_pinned_ordinary_app(settings, monkeypatch, pinned):
     from tests.support.job_process_test_support import FakeLocalProcessAdapter
     from tests.test_trackside_ap_business_export_web import _enable_feature
 
@@ -418,9 +462,7 @@ def test_trackside_update_cannot_dispatch_legacy_worker_from_pinned_v2_factory(s
         enable(monkeypatch, shadow)
         # The binding itself must protect command admission, not just an env switch.
         monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
-        app = create_isolated_v2_app()
-    else:
-        app = create_app(RuntimeMode.TEST, paths=paths)
+    app = create_app(RuntimeMode.TEST, paths=paths)
     adapter = FakeLocalProcessAdapter(app.state.task_service)
     # Preserve the startup composition and HTTP route; the substitute never
     # starts a real worker, allocates a connector, or makes a device request.

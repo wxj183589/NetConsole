@@ -64,7 +64,7 @@ def main() -> None:
         )
         import fastapi
         from fastapi.testclient import TestClient
-        from netconsole.backend.api.main import create_isolated_v2_app
+        from netconsole.backend.api.v2_isolated_repository import create_isolated_v2_app
 
         sh = Shadow(shadowpath, site)
         sh.create()
