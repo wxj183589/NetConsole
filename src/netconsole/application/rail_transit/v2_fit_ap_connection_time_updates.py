@@ -129,7 +129,6 @@ def project_capwap_establishment_updates(
                 continue
             fit_ap_id, period = row.assignment
             update["fit_ap_id"] = encode_id(fit_ap_id)
-            if period:
-                update["fit_ap_assignment_period"] = encode_id(period)
+            update["fit_ap_assignment_period"] = encode_id(period) if period else "0"
         updates.append(update)
     return updates

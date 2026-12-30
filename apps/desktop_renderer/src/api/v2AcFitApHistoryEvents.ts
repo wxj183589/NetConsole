@@ -80,6 +80,7 @@ export interface AcFitApHistoryEventPage {
 
 const path = '/api/v2/integer/catalog/ac-fit-ap-resources/history-events'
 const id = (value: unknown): boolean => integerQuickPingIdText(value) !== null
+const period = (value: unknown): boolean => value === '0' || id(value)
 const digest = (value: unknown): boolean => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const physicalMac = (value: unknown): value is string => typeof value === 'string'
   && /^[a-f0-9]{12}$/.test(value) && value !== '000000000000'
@@ -120,7 +121,7 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
       && observationNs.test(event.previous_observed_at_ns) && BigInt(event.previous_observed_at_ns) <= BigInt(event.observed_at_ns)))
     && (event.fit_ap_id === undefined || (id(event.fit_ap_id) && event.previous_observed_at_ns !== undefined
       && id(event.session_id) && event.address !== undefined))
-    && (event.fit_ap_assignment_period === undefined || (id(event.fit_ap_id) && id(event.fit_ap_assignment_period)))
+    && (event.fit_ap_assignment_period === undefined || (id(event.fit_ap_id) && period(event.fit_ap_assignment_period)))
     && digest(event.previous_raw_sha256) && digest(event.raw_sha256)
     && digest(event.previous_raw_receipt_sha256) && digest(event.raw_receipt_sha256)
 }
@@ -138,7 +139,7 @@ function validCapwapUpdate(
     && [update.source_id, update.generation_id, update.apid, update.previous_task_id, update.task_id,
       update.previous_session_id, update.session_id].every(id)
     && (update.fit_ap_id === undefined || id(update.fit_ap_id))
-    && (update.fit_ap_assignment_period === undefined || (id(update.fit_ap_id) && id(update.fit_ap_assignment_period)))
+    && (update.fit_ap_assignment_period === undefined || (id(update.fit_ap_id) && period(update.fit_ap_assignment_period)))
     && String(update.previous_task_id) !== String(update.task_id)
     && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
     && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')

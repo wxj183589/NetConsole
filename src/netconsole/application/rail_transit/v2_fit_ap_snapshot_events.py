@@ -210,8 +210,7 @@ def project_fit_ap_snapshot_events(
                 if new_assignment is not None and old_assignment == new_assignment:
                     fit_ap_id, period = new_assignment
                     event["fit_ap_id"] = encode_id(fit_ap_id)
-                    if period:
-                        event["fit_ap_assignment_period"] = encode_id(period)
+                    event["fit_ap_assignment_period"] = encode_id(period) if period else "0"
                 events.append(event)
         prior_by_apid = {apid: (current, item) for apid, item in current_by_apid.items()}
         prior_mac_counts = current_mac_counts

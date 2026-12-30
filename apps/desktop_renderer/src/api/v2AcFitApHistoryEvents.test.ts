@@ -95,11 +95,18 @@ describe('AC FIT-AP history event API', () => {
     const oldPage = { ...basePage, events: [event] }
     const exactEvent = { ...event, previous_session_id: 40, session_id: '9007199254740999' }
     const exactPage = { ...basePage, events: [{ ...exactEvent, role: 'BACKUP', address: '192.0.2.23' }] }
+    const periodZero = { ...exactPage.events[0]!, previous_observed_at_ns: '900000000',
+      fit_ap_id: '9007199254740993', fit_ap_assignment_period: '0' }
+    const periodZeroPage = { ...basePage, events: [periodZero] }
     mocks.apiRequest.mockResolvedValueOnce(oldPage).mockResolvedValueOnce(exactPage)
+      .mockResolvedValueOnce(periodZeroPage)
+      .mockResolvedValueOnce({ ...basePage, events: [{ ...periodZero, fit_ap_id: undefined }] })
       .mockResolvedValueOnce({ ...basePage, events: [{ ...event, session_id: 41 }] })
       .mockResolvedValueOnce({ ...basePage, events: [{ ...exactEvent, role: 'BACKUP' }] })
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(oldPage)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(exactPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(periodZeroPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
   })
@@ -134,7 +141,8 @@ describe('AC FIT-AP history event API', () => {
     const page = { ...basePage, capwap_establishment_updates: [update] }
     mocks.apiRequest.mockResolvedValueOnce(page)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(page)
-    const identifiedPage = { ...page, capwap_establishment_updates: [{ ...update, fit_ap_id: '9007199254740993' }] }
+    const identifiedPage = { ...page, capwap_establishment_updates: [{ ...update,
+      fit_ap_id: '9007199254740993', fit_ap_assignment_period: '0' }] }
     mocks.apiRequest.mockResolvedValueOnce(identifiedPage)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(identifiedPage)
     for (const invalid of [
@@ -143,6 +151,7 @@ describe('AC FIT-AP history event API', () => {
       { raw_receipt_sha256: 'missing' }, { address_id: 4 },
       { ap_mac: '01005e000001' }, { ap_mac: 'ffffffffffff' }, { ap_mac: '000000000000' },
       { fit_ap_id: null }, { fit_ap_id: 0 }, { fit_ap_id: 9007199254740992 }, { fit_ap_id: '9223372036854775808' },
+      { fit_ap_assignment_period: '0' },
     ]) {
       mocks.apiRequest.mockResolvedValueOnce({ ...page, capwap_establishment_updates: [{ ...update, ...invalid }] })
       await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('最近接入时刻证据无效')

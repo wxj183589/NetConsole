@@ -45,6 +45,15 @@ describe('AC FIT-AP connection history API', () => {
     })).resolves.toMatchObject({ observations: [observation] })
   })
 
+  it('preserves period zero only with a verified FIT-AP ID', async () => {
+    const observation = { ...row, fit_ap_id: 42, fit_ap_assignment_period: '0' }
+    const range = { fromNs: '0', beforeNs: '100000', signal: new AbortController().signal }
+    vi.mocked(apiRequest).mockResolvedValueOnce(page({ observations: [observation] }))
+    await expect(getAcFitApConnectionHistoryPage(target, range)).resolves.toMatchObject({ observations: [observation] })
+    vi.mocked(apiRequest).mockResolvedValueOnce(page({ observations: [{ ...observation, fit_ap_id: undefined }] }))
+    await expect(getAcFitApConnectionHistoryPage(target, range)).rejects.toThrow(/invalid evidence/)
+  })
+
   it.each([null, 0, '42', 9007199254740992, '9223372036854775808'])('rejects invalid FIT-AP ID %s', async fit_ap_id => {
     vi.mocked(apiRequest).mockResolvedValue({ ...page(), observations: [{ ...row, fit_ap_id }] })
     await expect(getAcFitApConnectionHistoryPage(target, {
