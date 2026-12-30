@@ -683,6 +683,57 @@ def test_collect_service_continues_when_one_command_fails(monkeypatch, tmp_path)
     assert any(item.command == "display transceiver interface" and not item.success for item in result.command_results)
 
 
+def test_collect_service_preserves_existing_facts_when_inventory_command_fails(
+    monkeypatch,
+    tmp_path,
+):
+    connection = FakeConnection(
+        fail_commands={"display device", "display device manuinfo"}
+    )
+    monkeypatch.setattr(
+        h3c_collect_service.netmiko_connection,
+        "ConnectHandler",
+        lambda **_kwargs: connection,
+    )
+    repository = make_repository(tmp_path)
+    device = make_device()
+    repository.upsert_device_fact(
+        {
+            "device_uuid": device.device_uuid,
+            "sysname": "OLD-SW",
+            "model": "OLD-MODEL",
+            "serial_number": "OLD-SN",
+            "mac_address": "old-mac",
+            "software_version": "OLD-V",
+            "bootrom_version": "OLD-B",
+            "vendor": "H3C",
+            "uptime": "OLD-UP",
+            "collected_at": "2026-01-01T00:00:00",
+            "raw_log_path": "old.log",
+        }
+    )
+
+    result = collect_h3c_device_details(
+        device,
+        "demo",
+        repository=repository,
+        paths=make_paths(tmp_path),
+    )
+
+    assert result.success is True
+    assert repository.get_collect_run(result.collect_run_uuid)["status"] == "partial_success"
+    fact = repository.get_device_fact(device.device_uuid)
+    assert fact["sysname"] == "SW01"
+    assert fact["model"] == "OLD-MODEL"
+    assert fact["serial_number"] == "OLD-SN"
+    assert fact["mac_address"] == "old-mac"
+    assert fact["software_version"] == "Version 7.1.070 Release 6607P20"
+    assert fact["bootrom_version"] != "OLD-B"
+    assert fact["uptime"] == "12 weeks, 3 days, 4 hours, 5 minutes"
+    assert fact["collect_run_uuid"] == result.collect_run_uuid
+    assert fact["raw_log_path"] != "old.log"
+
+
 def test_zte_optical_detail_failure_keeps_brief_snapshot(
     monkeypatch,
     tmp_path,
