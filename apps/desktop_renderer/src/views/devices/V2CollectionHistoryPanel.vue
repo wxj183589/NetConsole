@@ -101,14 +101,18 @@ const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
 const rangeStart=ref(localTime(endOfCurrentMinute-23*3600000))
 const rangeEnd=ref(localTime(endOfCurrentMinute))
 const meshMode=ref<'local'|'peer'|null>(null)
+const isMeshHistory = computed(() => props.operation === 'AC_MESH_LINK' || props.operation === 'MR_MESH_LINK')
+// Mesh-Link has its own return route. The remaining operations match the resource-return contract.
+const supportsImportedHistory = computed(() => isMeshHistory.value ||
+  ['AC_FIT_AP_RESOURCES', 'SWITCH_PORT_INVENTORY', 'SWITCH_LLDP', 'FIT_AP_OPTICAL'].includes(props.operation))
 const meshTarget=computed<MrHistoryTarget|undefined>(()=>{
   const role=props.addressRole,start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
-  if(!['AC_MESH_LINK','MR_MESH_LINK'].includes(props.operation)||(role!=='PRIMARY'&&role!=='BACKUP')||!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000)return undefined
+  if(!isMeshHistory.value||(role!=='PRIMARY'&&role!=='BACKUP')||!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000)return undefined
   return {siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),addressId:String(props.addressId),
           role,from:new Date(start).toISOString(),before:new Date(end).toISOString()}
 })
 const importedMeshRoleReady=computed(()=>
-  !['AC_MESH_LINK','MR_MESH_LINK'].includes(props.operation)||props.addressRole==='PRIMARY'||props.addressRole==='BACKUP')
+  !isMeshHistory.value||props.addressRole==='PRIMARY'||props.addressRole==='BACKUP')
 function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode.value=mode}}
 
 let epoch=0
@@ -466,7 +470,8 @@ function formatOpticalHistoryTime(stamp:string){
 }
 
 async function loadImported(next=false) {
-  const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'
+  if (!supportsImportedHistory.value) return
+  const mesh = isMeshHistory.value
   const meshOperation=props.operation==='AC_MESH_LINK'?'AC_MESH_LINK':'MR_MESH_LINK'
   const addressRole=props.addressRole
   const selectedRole=addressRole==='PRIMARY'||addressRole==='BACKUP'?addressRole:undefined
@@ -804,7 +809,7 @@ async function saveSwitchHistory() {
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
         </select>
       </label>
-      <template v-if="['AC_MESH_LINK','MR_MESH_LINK'].includes(operation) && addressRole">
+      <template v-if="isMeshHistory && addressRole">
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-local-history' : 'mr-complete-local-history'" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-peer-history' : 'mr-complete-peer-history'" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
       </template>
@@ -814,7 +819,7 @@ async function saveSwitchHistory() {
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
       <button v-if="nativeMrArchiveMode && nativeMrArchiveCursor" type="button" data-testid="native-mr-archive-next" :disabled="state==='loading'" @click="loadNativeMrArchive(true)">下一页 MR 历史</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
-      <button v-if="!fixedWindow" type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
+      <button v-if="!fixedWindow && supportsImportedHistory" type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>

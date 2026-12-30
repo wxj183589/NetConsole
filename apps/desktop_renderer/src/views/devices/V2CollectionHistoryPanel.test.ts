@@ -1227,6 +1227,26 @@ it('rejects an imported MR page whose echoed role differs from the selected addr
   wrapper.unmount()
 })
 
+it.each(['MR_RADIO_STATISTICS', 'MR_CHANNEL_BUSY', 'MR_MESH_SWITCH_HISTORY'] as const)(
+  'keeps local %s history accessible without a machine return action',
+  operation => {
+    const wrapper = mount(Panel, { props: { ...props, operation, addressRole: 'PRIMARY' } })
+    expect(wrapper.find('[data-testid="imported-resource-history"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="native-mr-archive-history"]').isVisible()).toBe(true)
+    expect(wrapper.get('[data-testid="native-mr-archive-export"]').isVisible()).toBe(true)
+    wrapper.unmount()
+  },
+)
+
+it.each(['AC_FIT_AP_RESOURCES', 'SWITCH_PORT_INVENTORY', 'SWITCH_LLDP', 'FIT_AP_OPTICAL'] as const)(
+  'offers the existing machine resource return action for %s',
+  operation => {
+    const wrapper = mount(Panel, { props: { ...props, operation, addressRole: 'PRIMARY' } })
+    expect(wrapper.get('[data-testid="imported-resource-history"]').isVisible()).toBe(true)
+    wrapper.unmount()
+  },
+)
+
 it('keeps imported Mesh History unavailable when the address role is absent',async()=>{
   const wrapper=mount(Panel,{props:{...props,operation:'MR_MESH_LINK'}})
   const button=wrapper.get('[data-testid="imported-mr-mesh-history"]')
