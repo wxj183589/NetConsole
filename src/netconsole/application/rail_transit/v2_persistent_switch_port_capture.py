@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -137,10 +137,8 @@ def _read_current_address(site, target: IntegerSwitchPortCapture) -> str:
     return row[0]
 
 
-def capture_approved_switch_ports(
-    slot: ApprovedSwitchPortSlot, *, session: H3cSwitchPortSession,
-    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
-) -> ApprovedSwitchPortProjection:
+@contextmanager
+def _held_switch_port_capture_scope(slot: ApprovedSwitchPortSlot):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not ApprovedSwitchPortSlot:
         raise PermissionError("switch port capture requires independent Desktop approval")
     enrollment = slot.reservation.enrollment
@@ -158,6 +156,14 @@ def capture_approved_switch_ports(
                                      receipt_file_id=slot.receipt_file_id,
                                      payload=None, receipt=None, payload_limit=_RAW_LIMIT,
                                      receipt_limit=_RECEIPT_LIMIT)
+        yield root, site, held, folder
+
+
+def capture_approved_switch_ports(
+    slot: ApprovedSwitchPortSlot, *, session: H3cSwitchPortSession,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+) -> ApprovedSwitchPortProjection:
+    with _held_switch_port_capture_scope(slot) as (root, _, __, folder):
         witness = None
         def persist(payload, stamp):
             nonlocal witness

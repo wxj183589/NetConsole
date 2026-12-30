@@ -441,9 +441,14 @@ def test_runtime_switch_port_capability_requires_actual_schemas(ordinary,domain,
 
 
 @pytest.mark.parametrize("stop_first", [False,True])
-def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(ordinary, monkeypatch, stop_first):
+def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(ordinary, monkeypatch, stop_first, request):
     from concurrent.futures import ThreadPoolExecutor
+    import socket
     from threading import Lock
+
+    import netmiko
+
+    from netconsole.application.rail_transit import v2_switch_host_session as host_session
 
     f=ordinary;site=f.site
     device_a,device_b=(site.register_device(name,kind="switch") for name in ("Switch A","Switch B"))
@@ -457,12 +462,53 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
         monkeypatch.setattr(module,"_reserve_persistent_v2_collector",admission._reserve_persistent_v2_collector)
     monkeypatch.setattr(raw,"runtime_mode",lambda:RuntimeMode.DESKTOP)
     monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    monkeypatch.setattr(host_session, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     original=raw._publish_approved_empty_pair
     monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *args,**kwargs:original(*args,**kwargs,write_and_flush=lambda p,data:p.write_bytes(data)))
     outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
     both=Event();release=Event();opened=set();closed=set();lock=Lock()
+    sockets = []
+
+    def connect(endpoint, *, timeout):
+        assert endpoint in {("192.0.2.81", 22), ("192.0.2.83", 22)} and timeout > 0
+        owned, peer = socket.socketpair()
+        peer.settimeout(1)
+        with lock:
+            sockets.append((owned, peer))
+        return owned
+
+    def cleanup_sockets():
+        for owned, peer in sockets:
+            owned.close()
+            peer.close()
+
+    request.addfinalizer(cleanup_sockets)
+
     class Host:
-        def __init__(self,address):self.host=address
+        RETURN = "\n"
+        protocol = "ssh"
+
+        def __init__(self, *, host, sock, **_options):
+            self.host = host
+            self.sock = sock
+
+        def establish_connection(self):
+            assert self.sock.fileno() != -1
+
+        def write_channel(self, _text):
+            pass
+
+        def session_preparation(self):
+            pass
+
+        def clear_buffer(self, *, backoff):
+            assert not backoff
+
+        def disconnect(self):
+            assert self.sock.fileno() == -1
+            with lock:
+                closed.add(self.host)
+
         def send_command_timing(self,command,**kwargs):
             if command==ports._COMMANDS[0]:
                 with lock:
@@ -470,13 +516,9 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
                     if len(opened)==2:both.set()
                 assert release.wait(8)
             return outputs[command]
-    @contextmanager
-    def session(slot,*,credential_provider,**kwargs):
-        assert credential_provider(slot).slot==slot
-        try:yield Host(slot.approved_address)
-        finally:
-            with lock:closed.add(slot.approved_address)
-    monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
+    monkeypatch.setattr(socket, "create_connection", connect)
+    monkeypatch.setattr(netmiko, "ConnectHandler", Host)
+    assert not (site.directory / "raw" / "switch_lldp").exists()
     budget=ResourceBudget()
     owner=ProductRuntimeSwitchPortCoordinator(f.runtime,"SWITCH_PORT_INVENTORY",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
     output=StringIO()
@@ -560,6 +602,8 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
             evidence=owner.read_collection_evidence(int(results[0].json()["task_id"]))
             assert evidence.task.state=="COMPLETED" and evidence.item.fact_count==2 and evidence.payload
         assert closed==opened=={"192.0.2.81","192.0.2.83"}
+        assert len(sockets) == 2 and all(owned.fileno() == -1 and peer.recv(1) == b"" for owned, peer in sockets)
+        assert not (site.directory / "raw" / "switch_lldp").exists()
         ready=client.get("/api/v2/integer/ready",headers=headers).json()
         assert ready["collection_finite_budget"]["dispatched_slots"]==0
         assert ready["collection_finite_budget"]["reserved_raw_bytes"]==0

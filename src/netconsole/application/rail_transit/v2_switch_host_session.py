@@ -1,7 +1,7 @@
-"""One independently scoped ephemeral H3C Switch LLDP session for the product Host."""
+"""One independently scoped ephemeral SSH session for an approved switch capture."""
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from threading import Event
 from typing import Protocol
@@ -9,8 +9,12 @@ from typing import Protocol
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
     _check_start, _close_owned, _open_direct,
 )
+from netconsole.application.rail_transit.v2_integer_trackside_switch import _read_current_switch_address
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
-    ApprovedSwitchLldpSlot, _held_switch_capture_scope,
+    ApprovedSwitchLldpSlot, _held_switch_capture_scope, _pin_switch_dynamic,
+)
+from netconsole.application.rail_transit.v2_persistent_switch_port_capture import (
+    ApprovedSwitchPortSlot, _held_switch_port_capture_scope,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -45,9 +49,34 @@ HostSwitchCredentialProvider = Callable[[ApprovedSwitchLldpSlot], HostSwitchSshC
 
 
 @contextmanager
+def _held_switch_port_ssh_scope(slot: ApprovedSwitchLldpSlot, port_slot: ApprovedSwitchPortSlot):
+    target = port_slot.target
+    request = slot.request
+    if (
+        slot.reservation, slot.static_file_id, slot.dynamic_file_id, slot.session_id,
+        slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
+        request.site_id, request.source_id, request.generation_id, request.device_id, request.address_id,
+        slot.approved_address,
+    ) != (
+        port_slot.reservation, port_slot.static_file_id, port_slot.dynamic_file_id, port_slot.session_id,
+        port_slot.raw_directory_id, port_slot.raw_file_id, port_slot.receipt_file_id,
+        target.site_id, target.source_id, target.generation_id, target.device_id, target.address_id,
+        target.approved_address,
+    ):
+        raise PermissionError("switch port SSH credential scope differs from the approved capture")
+    with _held_switch_port_capture_scope(port_slot) as (root, site, held, _):
+        with site.transaction_guard(), closing(site._open("static")) as static:
+            if _read_current_switch_address(static, request) != (target.approved_address,):
+                raise PermissionError("switch port SSH target is no longer current")
+        _pin_switch_dynamic(root, site, slot, held)
+        yield
+
+
+@contextmanager
 def open_native_switch_ssh_session(
     slot: ApprovedSwitchLldpSlot, *, credential_provider: HostSwitchCredentialProvider,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event, connector=None, vendor="H3C",
+    port_slot: ApprovedSwitchPortSlot | None = None,
 ) -> Iterator:
     if (
         runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not ApprovedSwitchLldpSlot
@@ -55,6 +84,8 @@ def open_native_switch_ssh_session(
         or type(budget) is not ResourceBudget or not callable(sample) or type(stop) is not Event
     ):
         raise PermissionError("switch SSH requires exact native Host scope")
+    if port_slot is not None and (type(port_slot) is not ApprovedSwitchPortSlot or port_slot.target.vendor != vendor):
+        raise PermissionError("switch port SSH requires an exact native capture slot and vendor")
     device_type = {"H3C": H3C_NETMIKO_DEVICE_TYPE, "ZTE": ZTE_NETMIKO_DEVICE_TYPE}.get(vendor)
     if device_type is None:
         raise PermissionError("switch SSH vendor is unsupported")
@@ -69,7 +100,8 @@ def open_native_switch_ssh_session(
     try:
         # The guard, exact current Static target, Dynamic and empty Raw pair
         # must all verify before the independent credential is even requested.
-        with _held_switch_capture_scope(slot):
+        capture_scope = _held_switch_capture_scope(slot) if port_slot is None else _held_switch_port_ssh_scope(slot, port_slot)
+        with capture_scope:
             try:
                 credential = credential_provider(slot)
             except Exception:
@@ -81,7 +113,7 @@ def open_native_switch_ssh_session(
                 session, owned = _open_direct(slot.approved_address, credential, stop, connector=connector, device_type=device_type)
                 # Netmiko timing acquisition starts with any pending bytes.
                 # Drain setup-only prompt fragments before issuing the first
-                # LLDP command; captured command text stays unmodified.
+                # capture command; captured command text stays unmodified.
                 session.clear_buffer(backoff=False)
             finally:
                 del credential
