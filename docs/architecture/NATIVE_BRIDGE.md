@@ -33,7 +33,7 @@ Electron-only E1 已删除无生产调用者的 `QtDesktopAdapter`。Python `Des
 
 | 能力 | 输入 | main 约束 | 当前用途 |
 | --- | --- | --- | --- |
-| `getAppInfo` | 无 | 只返回版本、平台、是否打包 | 状态展示 |
+| `getAppInfo` | 无 | 返回版本、平台、是否打包。V2 另返回经当前受管 Backend 就绪确认的构建身份，缺失或失效为 `UNKNOWN` | 状态展示 |
 | `getBackendStatus` | 无 | 不返回令牌 | 生命周期展示 |
 | `getRuntimeConfig` | 无 | 仅后端 `ready` 且受信 sender 可取 | Vue 内存 API 配置 |
 | `openTaskWindow` / `onTaskCenterOpenRequested` | 可选的受控 `taskId/module/status` / 固定回调 | 兼容入口只恢复主窗口；有 taskId 打开当前页详情，无 taskId 打开列表，不创建 BrowserWindow | 业务页、托盘和通知点击定位任务 |

@@ -1,6 +1,6 @@
 import { expect,it,vi } from 'vitest'
 import { DESKTOP_IPC, V2_MESH_PREVIEW_IPC } from '../src/shared/bridge'
-const ipc=vi.hoisted(()=>({invoke:vi.fn(async()=>({success:true})),send:vi.fn(),on:vi.fn(),removeListener:vi.fn(),expose:vi.fn()}))
+const ipc=vi.hoisted(()=>({invoke:vi.fn(async(): Promise<unknown>=>({success:true})),send:vi.fn(),on:vi.fn(),removeListener:vi.fn(),expose:vi.fn()}))
 vi.mock('electron',()=>({contextBridge:{exposeInMainWorld:ipc.expose},ipcRenderer:ipc}))
 it('actual persistent product preload exposes bounded clipboard write and report IPC but never reads clipboard',async()=>{
   await import('../src/preload/persistent-catalog')
@@ -49,4 +49,16 @@ it('forwards only bounded MESH checkpoint metadata through the persistent preloa
   expect(ipc.invoke).toHaveBeenCalledTimes(2)
   await bridge.saveV2MeshPreviewCheckpoint(null)
   expect(ipc.invoke).toHaveBeenLastCalledWith(V2_MESH_PREVIEW_IPC.save, null)
+})
+
+it('receives Backend build identity through the existing app info channel', async () => {
+  await import('../src/preload/persistent-catalog')
+  const [, bridge] = ipc.expose.mock.calls[0] as unknown as [string, Record<string, () => unknown>]
+  const version = '1.6.0-dev.0'
+  const commit = 'a'.repeat(40)
+  const appInfo = { version, platform: 'win32', isPackaged: true,
+    backendBuild: { status: 'VERIFIED', buildId: version + '+' + commit, version, commit } }
+  ipc.invoke.mockResolvedValueOnce(appInfo)
+  expect(await bridge.getAppInfo()).toEqual(appInfo)
+  expect(ipc.invoke).toHaveBeenLastCalledWith(DESKTOP_IPC.getAppInfo)
 })

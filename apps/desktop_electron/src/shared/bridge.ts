@@ -1,9 +1,15 @@
 export type BackendState = 'starting' | 'ready' | 'stopped' | 'failed'
 
+/** VERIFIED identifies the current authenticated Backend's own build declaration. */
+export type BackendBuildIdentity =
+  | { readonly status: 'UNKNOWN' }
+  | { readonly status: 'VERIFIED'; readonly buildId: string; readonly version: string; readonly commit: string }
+
 export interface AppInfo {
   version: string
   platform: string
   isPackaged: boolean
+  readonly backendBuild?: BackendBuildIdentity
 }
 
 export interface BackendStatus {

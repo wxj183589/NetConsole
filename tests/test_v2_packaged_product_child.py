@@ -12,6 +12,26 @@ from netconsole import entrypoint
 from netconsole.backend import v2_persistent_catalog_child as catalog
 from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_product_quick_ping_prepare as prepare
+from netconsole.core.version import V2_PRODUCT_VERSION
+
+
+_BACKEND_COMMIT = "a" * 40
+_BACKEND_METADATA = {
+    "app_version": V2_PRODUCT_VERSION,
+    "product_version": V2_PRODUCT_VERSION,
+    "git_commit_full": _BACKEND_COMMIT,
+    "git_commit_short": _BACKEND_COMMIT[:8],
+    "backend_commit": _BACKEND_COMMIT,
+    "frontend_commit": "b" * 40,
+    "build_dirty": False,
+    "build_source": "git-release",
+}
+
+
+def _metadata_path(assets):
+    directory = assets / "runtime"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "build-metadata.json"
 
 
 @pytest.fixture()
@@ -38,21 +58,66 @@ def frozen(tmp_path, monkeypatch):
     return runtime, operator, renderer
 
 
-def test_exact_frozen_entry_uses_bundle_and_known_folder(frozen, monkeypatch):
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_exact_frozen_entry_uses_bundle_and_known_folder(frozen, monkeypatch, with_metadata):
     runtime, operator, renderer = frozen
+    if with_metadata:
+        _metadata_path(renderer.parent).write_text(json.dumps(_BACKEND_METADATA), encoding="utf-8")
 
-    def serve(control, output, *, fixed_operator_directory, bundled_renderer_root, product_approval_provider, allow_private_fit_ap_credential):
+    def serve(control, output, *, fixed_operator_directory, bundled_renderer_root, product_approval_provider,
+              allow_private_fit_ap_credential, backend_build):
         assert allow_private_fit_ap_credential is True
         assert control is runtime.stdin and output is runtime.stdout
         assert fixed_operator_directory == operator and bundled_renderer_root == renderer
         assert type(product_approval_provider) is product.ProductCollectorApprovalProvider
         assert product.os.environ["NETCONSOLE_RUNTIME_MODE"] == "desktop-packaged"
+        assert backend_build == (
+            {"version": V2_PRODUCT_VERSION, "commit": _BACKEND_COMMIT, "dirty": False} if with_metadata else None
+        )
         return 9
 
     monkeypatch.setattr(product, "serve_from_parent", serve)
     monkeypatch.setattr(entrypoint.sys, "argv", runtime.argv)
     assert entrypoint.main() == 9
     assert runtime.stdout.getvalue() == ""
+
+
+@pytest.mark.parametrize("changes", [
+    {"backend_commit": "a" * 39}, {"git_commit_full": "b" * 40}, {"git_commit_short": "b" * 8},
+    {"app_version": "1.6.1"}, {"app_version": "1.6.1", "product_version": "1.6.1"},
+    {"build_source": "source-worktree"}, {"build_dirty": 0},
+])
+def test_invalid_packaged_build_metadata_is_not_announced(frozen, changes):
+    _, _, renderer = frozen
+    _metadata_path(renderer.parent).write_text(json.dumps(_BACKEND_METADATA | changes), encoding="utf-8")
+    assert product._embedded_backend_build(renderer.parents[3]) is None
+
+
+def test_packaged_build_metadata_ignores_invalid_internal_and_adjacent_files(frozen):
+    _, _, renderer = frozen
+    backend = renderer.parents[3]
+    _metadata_path(backend / "netconsole" / "assets").write_text(json.dumps(_BACKEND_METADATA), encoding="utf-8")
+    assert product._embedded_backend_build(backend) is None
+    internal = _metadata_path(renderer.parent)
+    internal.write_text("{bad json", encoding="utf-8")
+    assert product._embedded_backend_build(backend) is None
+    internal.write_text(json.dumps(_BACKEND_METADATA) + " " * 16_384, encoding="utf-8")
+    assert product._embedded_backend_build(backend) is None
+
+
+def test_source_product_does_not_read_or_announce_backend_build(frozen, monkeypatch):
+    runtime, _, renderer = frozen
+    runtime.argv = ["source-product"]
+    runtime.frozen = False
+    _metadata_path(renderer.parent).write_text(json.dumps(_BACKEND_METADATA), encoding="utf-8")
+
+    def serve(_control, _output, **kwargs):
+        assert "backend_build" not in kwargs
+        return 9
+
+    monkeypatch.setattr(product, "serve_from_parent", serve)
+    monkeypatch.setattr(product, "_embedded_backend_build", lambda *_: pytest.fail("source read bundled metadata"))
+    assert product.main() == 9
 
 
 @pytest.mark.parametrize("bad", ["source", "extra-arg", "redirected-bundle", "no-renderer", "test-mode", "test-storage"])

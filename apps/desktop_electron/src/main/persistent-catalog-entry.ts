@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import {
   DESKTOP_IPC,
   V2_MESH_PREVIEW_CHECKPOINT_KEY, V2_MESH_PREVIEW_CHECKPOINT_LIFETIME_MS, V2_MESH_PREVIEW_IPC,
+  type AppInfo,
   type V2NativeCollectionOperation,
   type V2NativeCollectionRequest,
   type V2NativeCollectionResult,
@@ -1844,9 +1845,14 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
-  ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
+  ipcMain.handle(DESKTOP_IPC.getAppInfo, async (event): Promise<AppInfo> => {
     requireShell(event)
-    return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
+    const appInfo = { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
+    const backendBuild = windowCloseRequested ? { status: 'UNKNOWN' as const } : await owned.getBackendBuild()
+    if (windowCloseRequested || !isCurrent() || !shellScope.allowed(event)) {
+      return { ...appInfo, backendBuild: { status: 'UNKNOWN' } }
+    }
+    return { ...appInfo, backendBuild }
   })
   ipcMain.handle(DESKTOP_IPC.getBackendStatus, async event => {
     requireShell(event)
