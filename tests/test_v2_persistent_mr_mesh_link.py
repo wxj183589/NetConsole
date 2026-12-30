@@ -2315,7 +2315,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 drained = owner.read_collection_evidence(int(recovered["last"]["task_id"]))
                 assert drained.payload == payload and drained.task.state == "FAILED"
                 if radio_statistics:
-                    from netconsole.repositories.v2_mr_runtime_dispatch_origins import admit_mr_radio_cycle_round
+                    from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+                        admit_mr_radio_cycle_round, bind_resident_mr_radio_cycle,
+                    )
                     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
 
                     assert read_terminal(**(original | {"cycle_id": new_cycle})) == (drained.item,)
@@ -2377,6 +2379,12 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                     rejected_id = "81" * 16
                     resident_id = "82" * 16
                     resident_proof = original | {"cycle_id": resident_id, "resident_plan_sha256": plan_revision}
+                    binding = dict(launch_id=launch, source_id=local_source, generation_id=local_generation,
+                                   device_id=int(selected_target.device_id), address_id=int(selected_target.address_id),
+                                   role=selected_target.role, address=selected_target.address, radio=selected_target.radio,
+                                   period_seconds=5, plan_sha256=plan_revision)
+                    for cycle_id in (rejected_id, resident_id):
+                        bind_resident_mr_radio_cycle(view, cycle_id=cycle_id, **binding)
 
                     def confirm_gate(proof):
                         assert read_terminal(**proof) == ()
@@ -2387,6 +2395,12 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                         confirm_gate(resident_proof | {"cycle_id": rejected_id})
                         raise PermissionError("fixture resident activation rejected")
 
+                    with pytest.raises(PermissionError, match="original plan binding"):
+                        owner.cycle.start_resident(
+                            "83" * 16, selected_target, 5, radio_plan_sha256=plan_revision,
+                            before_dispatch=lambda: pytest.fail("unbound cycle reached activation"),
+                        )
+                    assert owner.cycle.shutdown_drained and not owner._cycle_reservations
                     with pytest.raises(PermissionError, match="fixture resident activation rejected"):
                         owner.cycle.start_resident(
                             rejected_id, selected_target, 5, radio_plan_sha256=plan_revision, before_dispatch=reject_activation,
