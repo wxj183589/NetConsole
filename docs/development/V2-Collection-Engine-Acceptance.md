@@ -51,13 +51,14 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | D176 与 A181 原计划冷停、封账和后继启动 | **46 PASS**，另有同站 Syslog 封账期间 Quick Ping 历史并行回读 **1 PASS**。全监听失败且正向证明完备时，冷启动可结清原计划并再次合法启动；证据缺失、篡改或 Raw 不符继续拒绝，旧 Run 无可归档任务时无新增 Raw、Task、Session 或 History。有效受理的旧轮次继续按原任务排空。首次调用的 CONTROL 路径命名不合规，39 个夹具 setup 错误由更正后的批次复验。证据 `ROG-aa820ec14/a181-managed.xml` 和 `a181-archive-control.xml`。 |
 | J004 地面交换机轮次时序 | **49 PASS**，集成 `d06f1b09ee5217a316b5373d454d0d2a61883e63`。测试在轮次真正开始后辨认周期之间的 `WAITING`，保留业务断言、范围和超时。父基线及组合源码延迟首次准入后，三个原用例各 3 PASS。证据 `.local-reports/ROG-J004-postmerge-d06f1b09e.xml`。 |
 | H-GateA 四轮混合资源释放 | **PASS（有限样本）**。在 Windows CONTROL 与隔离 SQLite 中完成四轮端口、LLDP、Quick Ping、Heartbeat、TCP/UDP Syslog 混采。每轮 16 个 SSH 租约满载时保留 2 张等待票，混跑采样为 1 活跃、2 等待、12 MiB Raw 预留，精确取消 26.47–34.25 ms，LLDP 对端 EOF，Syslog 每轮按原 Run/Session 封账 2 条。每轮结束槽、票和 Raw 预留归零，16 个租约均可重取。业务线程从 13 回到 9，Catalog 退出回到 1。两轮预算文件及 ACL 竞争探查为 86/85 次、0 获取、正常退出，最长打开 1.40 ms。四轮不足以判定长稳，证据 `H-GateA-multi-round/31c0fa82-1798658117244`。 |
+| H Windows 原生 fping 回环，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **3 PASS**。本机批准的随包 fping 5.5 和 Cygwin DLL 与来源清单匹配。Quick Ping 通过正式 Catalog 路由运行，子进程退出码为 0，三条回应和原 Task/Session、Raw 回执绑定，独立批准的新启动可回读相同 Facts，进程预算归还。Heartbeat 的两项 Windows 组件探针验证正常回读与停止后仅保留已确认前缀、子进程退出。证据 `H-GateA-native-fping/f8f8b8f4-1798659076898/pytest.xml`。 |
 
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
 | 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
 | Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。Syslog/WMESH 有受管监听生命周期和独立入站限额。A、F 与 ROG 按监听和有限任务模型确认共同管理验收，验证监听、探测与 SSH 同时满载时的限额、隔离和排空。 |
 | 准入和并发预算统一 | PARTIAL | J003 复验通过默认 16 SSH 租约满载下两张原票等待、非 SSH 探测继续派发及预算释放。四张等待票可占满 16 MiB Raw 预留，届时准入有界拒绝。仍待核验长期混合负载下派发锁内 Windows 文件/ACL 操作的延迟。 |
-| 连接及资源生命周期统一 | PARTIAL | J003/A181/H 的有限混合、取消、封账和跨进程预算证据通过，资源在每轮归零。真实设备、真实 fping、跨账户和长时间增长曲线未验证。 |
+| 连接及资源生命周期统一 | PARTIAL | J003/A181/H 的有限混合、取消、封账和跨进程预算证据通过，资源在每轮归零。真实 fping 已在本机回环验证 Quick Ping 正式路径和 Heartbeat 组件。真实设备、跨账户和长时间资源增长曲线待验。 |
 | 取消、超时、重试正确 | PARTIAL | 两对来源的等待/在途取消已验证。A、C、D、E、F 核验默认预算下单设备连接超时、断网和批量部分取消。按原 Task/Session 证明零重复派发和收据，其他来源可继续。 |
 | 排空和异常恢复正确 | PARTIAL | A181 已复验 F189 的全监听未准入冷启动、重复停止、坏证拒绝和后继合法启动。D176 的交换机与 Syslog 已受理任务原位排空回归通过。跨进程资源与真实生产负载的剩余验收见下文。 |
 | 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；监听和专用工具边界见上表。A、F 以共存时总资源上限和同一宿主排空证明入站监听受统一管理。 |

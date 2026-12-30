@@ -48,6 +48,8 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 | 当前主线同源制品与 GUI | **NOT VERIFIED** | 回读提交缺同 SHA 的正式双包与实际 Windows GUI 验收。需要从同一制品证明交互首登、正常关闭、冷重开、安装和卸载的数据保护，以及无 V1 环境中的独立运行。真实设备、生产数据、物理 Windows 和 72 小时长稳继续待验。 |
 | 受管 Backend 构建身份 | **源码及定向验证 PASS，正式制品 NOT VERIFIED** | G034 已合入 `096b811b05c75705481b960a27aef52527dd7c1b`。固定 Product Backend 从冻结包内读取元数据，Electron 经当前子进程的已认证 ready 后通过 `getAppInfo()` 返回构建身份。仍需在同源正式制品启动后核对该字段与包内 Backend 身份。 |
 
+独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
+
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
 在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
