@@ -2185,6 +2185,30 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each([1, 2])('shows the vehicle assignment retirement conflict for %i selected devices', async count => {
+    const message = '退役未执行。车辆「Train-42」的 MR 关联尚未结束。请在「车辆 MR 地址关联」中核对失效时间。'
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true,
+      device_retire_enabled: true, device_batch_retire_enabled: true })
+    const selected = { ...device, kind: 'mr', backup_address: null }
+    const second = { ...selected, device_id: '9007199254740994', name: 'Second MR' }
+    m.list.mockResolvedValue({ ...page([], null), items: count === 1 ? [selected] : [selected, second] })
+    const previous = await m.detail('8', highId)
+    m.detail.mockReset().mockResolvedValue({ ...previous, device: selected })
+    m.retireSelection.mockReset().mockRejectedValue(new ApiRequestError(message, 409, 'VEHICLE_MR_ASSIGNMENT_BLOCKS_RETIREMENT'))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    const listCalls = m.list.mock.calls.length
+
+    await clickText(wrapper, count === 1 ? '退役' : '批量退役'); await flushPromises()
+
+    expect(m.retireSelection).toHaveBeenCalledTimes(1)
+    expect(m.warning).toHaveBeenCalledWith(message)
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.list).toHaveBeenCalledTimes(listCalls)
+    expect(wrapper.text()).toContain(`已选 ${count} 台`)
+    wrapper.unmount()
+  })
+
   it('does not dispatch an ID-only retirement after exact permission is revoked during confirmation', async () => {
     const enrollment = { ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true }
     m.ready.mockResolvedValue({ ...enrollment, device_batch_retire_enabled: true })

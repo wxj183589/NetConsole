@@ -14,6 +14,7 @@ type Permission = 'create' | 'update' | 'retire'
 const disabled = () => ({ create: false, update: false, retire: false })
 type Capability = Record<Permission, boolean>
 const selectedByUnattendedPlan = 'stop and drain the unattended plan before retiring its devices'
+const vehicleMrRetirementConflict = 'VEHICLE_MR_ASSIGNMENT_BLOCKS_RETIREMENT'
 const unattendedRetirementMessage = () => t('devices.batch.retire_active_plan', '设备仍在无人值守采集计划中。请停止计划并确认采集任务已排空，再退役所选设备。')
 
 function comparableAddress(value: string | null): string | null {
@@ -442,6 +443,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         ElMessage.warning(unattendedRetirementMessage())
         return
       }
+      if (dispatched && !wrote && detail.status === 409 && detail.code === vehicleMrRetirementConflict) {
+        ElMessage.warning(detail.message)
+        return
+      }
       if (exactRetirement && dispatched && !wrote && detail.status === 409) {
         if (detail.originalMessage === 'selected device metadata changed or retired') {
           ElMessage.warning('所选设备资料已变化，未退役。请刷新后核对。')
@@ -772,6 +777,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         const detail=apiErrorDetail(cause)
         if (retiring && dispatched && detail.status === 409 && detail.originalMessage === selectedByUnattendedPlan) {
           summary.value = unattendedRetirementMessage()
+          ElMessage.warning(summary.value)
+          return false
+        }
+        if (retiring && dispatched && detail.status === 409 && detail.code === vehicleMrRetirementConflict) {
+          summary.value = detail.message
           ElMessage.warning(summary.value)
           return false
         }

@@ -1451,7 +1451,26 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, StaticSnapshotCapacityError
+        from netconsole.repositories.v2_integer_foundation import (
+            DeviceEditConflict, StaticSnapshotCapacityError, VehicleMrRetirementConflict,
+        )
+
+        def vehicle_mr_retirement_conflict(exc: VehicleMrRetirementConflict) -> HTTPException:
+            end = exc.effective_until or "未设置失效时间"
+            return HTTPException(409, detail={
+                "code": "VEHICLE_MR_ASSIGNMENT_BLOCKS_RETIREMENT",
+                "message": (
+                    f"退役未执行。车辆「{exc.fleet_code}」与 MR「{exc.device_name}」的关联（{exc.address}，{exc.role}，"
+                    f"{exc.effective_from} 至 {end}）尚未结束。"
+                    "请在基础资料的「车辆 MR 地址关联」中核对失效时间，关联结束后再退役。"
+                ),
+                "details": {
+                    "assignment_id": str(exc.assignment_id), "vehicle_id": str(exc.vehicle_id),
+                    "fleet_code": exc.fleet_code, "device_id": str(exc.device_id), "device_name": exc.device_name,
+                    "address_id": str(exc.address_id), "address": exc.address, "role": exc.role,
+                    "effective_from": exc.effective_from, "effective_until": exc.effective_until,
+                },
+            }, headers=_NO_STORE)
 
         def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False,
                    unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False,
@@ -2917,6 +2936,8 @@ def open_v2_persistent_catalog(
                     changed = mutate(writer, lambda current, **options: move_device_organizations(
                         current, targets, destination, **options), device_organization_periods=True)
                     with runtime_metadata.hold_site() as (current,_,__):receipt=readback_device_organizations(current,targets,destination,changed)
+            except VehicleMrRetirementConflict as exc:
+                raise vehicle_mr_retirement_conflict(exc) from None
             except (BatchScopeChanged, DeviceEditConflict) as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except ValueError as exc:
@@ -3241,11 +3262,15 @@ def open_v2_persistent_catalog(
                     if writer is runtime_metadata:
                         retired = retire_runtime_devices({identity}, lambda current: current.retire_managed_device(identity))
                     else:
-                        retired = mutate(writer, lambda current: current.retire_device(identity))
+                        retired = mutate(writer, lambda current: current.retire_device(
+                            identity, require_ended_vehicle_assignments=True,
+                        ))
                 if not retired:
                     raise HTTPException(404, "persistent V2 device not found or already retired", headers=_NO_STORE)
             except HTTPException:
                 raise
+            except VehicleMrRetirementConflict as exc:
+                raise vehicle_mr_retirement_conflict(exc) from None
             except DeviceEditConflict as exc:
                 raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
             except (OSError, sqlite3.DatabaseError) as exc:

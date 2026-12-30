@@ -3,7 +3,9 @@ import re
 from contextlib import closing
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_integer_foundation import _installation_identity_role_filter, _verify_org_retirement_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _installation_identity_role_filter, _verify_org_retirement_schema, require_vehicle_mr_periods_ended,
+)
 from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
@@ -145,6 +147,7 @@ def retire_device_selection(site,targets):
         if db.execute(f"""SELECT 1 FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id
         WHERE r.ac_id IN ({ph}) AND d.retired=0 AND r.fit_ap_id NOT IN ({ph}) LIMIT 1""",ids+ids).fetchone():
             raise BatchScopeChanged("current FIT-AP dependents must be explicitly selected")
+        require_vehicle_mr_periods_ended(db, tuple(ids))
         db.execute(f"UPDATE devices SET retired=1 WHERE device_id IN ({ph})",ids)
         record_device_organization_periods(site, db, device_ids=tuple(ids))
         after=_read_devices(db,targets)

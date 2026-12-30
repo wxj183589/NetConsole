@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import BytesIO
 from ipaddress import ip_address
 import json
@@ -1729,6 +1730,45 @@ class DeviceEditConflict(ValueError):
     """The editable device snapshot changed after the caller read it."""
 
 
+@dataclass
+class VehicleMrRetirementConflict(ValueError):
+    assignment_id: int
+    vehicle_id: int
+    fleet_code: str
+    device_id: int
+    device_name: str
+    address_id: int
+    address: str
+    role: str
+    effective_from: str
+    effective_until: str | None
+
+    def __str__(self) -> str:
+        return f"vehicle {self.fleet_code} MR assignment {self.assignment_id} must end before retirement"
+
+
+def require_vehicle_mr_periods_ended(db: sqlite3.Connection, device_ids: tuple[int, ...]) -> None:
+    """Check within the Static write transaction before changing retirement state."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='vehicle_device_address_assignments'").fetchone() is None:
+        return
+    _verify_vehicle_assignment_schema(db)
+    now = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    placeholders = ",".join("?" for _ in device_ids)
+    row = db.execute(f"""
+        SELECT a.assignment_id, a.vehicle_id, v.fleet_code, a.device_id, d.name, a.address_id, m.address,
+               a.role, a.effective_from, a.effective_until
+        FROM vehicle_device_address_assignments a
+        JOIN devices d ON d.device_id = a.device_id AND d.retired = 0
+        JOIN vehicles v ON v.vehicle_id = a.vehicle_id
+        JOIN management_addresses m ON m.address_id = a.address_id AND m.device_id = a.device_id
+        WHERE a.device_id IN ({placeholders}) AND (a.effective_until IS NULL OR a.effective_until > ?)
+        ORDER BY a.device_id, a.effective_from, a.assignment_id
+        LIMIT 1
+        """, (*device_ids, now)).fetchone()
+    if row is not None:
+        raise VehicleMrRetirementConflict(*row)
+
+
 class OrganizationParentConflict(ValueError):
     """The selected parent changed before the child could be registered."""
 
@@ -2716,6 +2756,7 @@ class IntegerSite:
                    WHERE r.ac_id=? AND d.retired=0 LIMIT 1""", (device_id,),
             ).fetchone() is not None:
                 raise ValueError("current FIT-AP association must be reconciled before retiring AC")
+            require_vehicle_mr_periods_ended(connection, (device_id,))
             changed = bool(connection.execute(
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (device_id,),
             ).rowcount)
@@ -2723,10 +2764,14 @@ class IntegerSite:
                 record_device_organization_periods(self, connection, device_ids=(device_id,))
             return changed
 
-    def retire_device(self, device_id: int) -> bool:
+    def retire_device(self, device_id: int, *, require_ended_vehicle_assignments: bool = False) -> bool:
+        device_id = require_id(device_id)
         with closing(self._open("static", writable=True)) as connection, connection:
+            if require_ended_vehicle_assignments:
+                connection.execute("BEGIN IMMEDIATE")
+                require_vehicle_mr_periods_ended(connection, (device_id,))
             changed = bool(connection.execute(
-                "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (require_id(device_id),),
+                "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (device_id,),
             ).rowcount)
             if changed:
                 record_device_organization_periods(self, connection, device_ids=(device_id,))

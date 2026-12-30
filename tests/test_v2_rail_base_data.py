@@ -116,7 +116,8 @@ def test_native_rail_csv_keeps_exact_static_identity(admitted):  # noqa: F811
     assert static_path.read_bytes() == static_before_export
 
 
-def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted):  # noqa: F811
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted, batch):  # noqa: F811
     owner=admitted.owner
     def prepare(site):
         vehicle=site.register_vehicle("Train-MR")
@@ -128,6 +129,11 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         return vehicle,device,address
     with owner.metadata_writer().open(runtime=owner) as writer:
         vehicle,device,address=writer.mutate(prepare)
+    with closing(admitted.site._open("history", writable=True)) as db, db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,?)",
+                   (device, "retained MR event"))
+    raw = admitted.site.directory / "raw" / "retained-mr.bin"
+    raw.write_bytes(b"isolated MR evidence")
     path="/api/v2/integer/catalog/rail-base-data/vehicle-assignments"
     scope={"site_id":"8","requested_launch_id":owner.launch_id};headers={"x-netconsole-session":"a"*32}
     payload={"vehicle_id":str(vehicle),"device_id":str(device),"address_id":str(address),"role":"PRIMARY","expected_address":"192.0.2.77","effective_from":"2026-12-21T00:00:00.000Z"}
@@ -154,13 +160,53 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         next_period=client.post(path,params=scope,headers=headers,json=payload|{"effective_from":"2026-12-21T12:00:00.000Z"})
         assert next_period.status_code==200,next_period.text
         next_assignment = next_period.json()["assignment_id"]
-        retired = client.delete(f"/api/v2/integer/catalog/devices/{device}", params={"site_id": "8"}, headers=headers)
-        assert retired.status_code == 200, retired.text
+        devices = "/api/v2/integer/catalog/devices"
+
+        def retire():
+            if not batch:
+                return client.delete(f"{devices}/{device}", params={"site_id": "8"}, headers=headers)
+            return client.post(f"{devices}/batch-retire", params=scope, headers=headers, json={"targets": [
+                {"device_id": str(admitted.device), "name": "before", "kind": "switch", "org_id": str(admitted.line),
+                 "primary_address": "192.0.2.1", "backup_address": None},
+                {"device_id": str(device), "name": "MR-Train", "kind": "mr", "org_id": None,
+                 "primary_address": "192.0.2.77", "backup_address": None},
+            ]})
+
+        def verify_conflict(assignments, expected_end):
+            previous_receipt = owner.static_receipt
+            conflict = retire()
+            assert conflict.status_code == 409, conflict.text
+            detail = conflict.json()["detail"]
+            assert detail["code"] == "VEHICLE_MR_ASSIGNMENT_BLOCKS_RETIREMENT"
+            assert all(text in detail["message"] for text in ("车辆 MR 地址关联", "Train-MR", "MR-Train", "192.0.2.77"))
+            assert detail["details"] == {
+                "assignment_id": str(next_assignment), "vehicle_id": str(vehicle), "fleet_code": "Train-MR",
+                "device_id": str(device), "device_name": "MR-Train", "address_id": str(address),
+                "address": "192.0.2.77", "role": "PRIMARY",
+                "effective_from": "2026-12-21T12:00:00.000Z", "effective_until": expected_end,
+            }
+            readback = client.get("/api/v2/integer/catalog/rail-base-data", params=scope, headers=headers)
+            assert readback.status_code == 200, readback.text
+            assert readback.json()["vehicle_assignments"] == assignments
+            assert readback.json()["mr_addresses"] == initial.json()["mr_addresses"]
+            assert admitted.site.device(admitted.device)[2] is False
+            assert admitted.site.device(device)[2] is False
+            assert owner.static_receipt == previous_receipt
+
+        verify_conflict(next_period.json()["vehicle_assignments"], None)
+        future_end = "2099-12-22T00:00:00.000Z"
+        scheduled = client.put(f"{path}/{next_assignment}", params=scope, headers=headers,
+                               json={"expected_effective_until": None, "effective_until": future_end})
+        assert scheduled.status_code == 200, scheduled.text
+        verify_conflict(scheduled.json()["vehicle_assignments"], future_end)
+
         ended_at = "2026-12-22T00:00:00.000Z"
         closed = client.put(f"{path}/{next_assignment}", params=scope, headers=headers,
-                            json={"expected_effective_until": None, "effective_until": ended_at})
+                            json={"expected_effective_until": future_end, "effective_until": ended_at})
         assert closed.status_code == 200, closed.text
-        assert closed.json()["mr_addresses"] == []
+        retired = retire()
+        assert retired.status_code == 200, retired.text
+        assert admitted.site.device(admitted.device)[2] is batch
         assert [row["effective_until"] for row in closed.json()["vehicle_assignments"]] == [
             "2026-12-21T10:00:00.000Z", ended_at,
         ]
@@ -170,7 +216,12 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         assert "retired" in stale.json()["detail"]
         readback = client.get("/api/v2/integer/catalog/rail-base-data", params=scope, headers=headers)
         assert readback.status_code == 200, readback.text
+        assert readback.json()["mr_addresses"] == []
         assert readback.json()["vehicle_assignments"] == closed.json()["vehicle_assignments"]
+        archived = client.get(f"{devices}/{device}", params={"site_id": "8"}, headers=headers)
+        assert archived.status_code == 200, archived.text
+        assert archived.json()["device"]["retired"] is True
+        assert [row["address_id"] for row in archived.json()["addresses"]["items"]] == [address]
 
         replacement = client.post("/api/v2/integer/catalog/devices", params={"site_id": "8"}, headers=headers,
                                   json={"name": "Replacement MR", "kind": "mr", "org_id": None,
@@ -188,6 +239,11 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         *old_assignments, new_assignment = reassigned.json()["vehicle_assignments"]
         assert old_assignments == closed.json()["vehicle_assignments"]
         assert (new_assignment["device_id"], new_assignment["address_id"]) == (target["device_id"], target["address_id"])
+    with closing(admitted.site._open("history")) as db:
+        assert db.execute("SELECT device_id,session_id,observed_at_ns,event_kind FROM device_events").fetchall() == [
+            (device, 1, 123, "retained MR event"),
+        ]
+    assert raw.read_bytes() == b"isolated MR evidence"
 
 
 def test_vehicle_assignment_rejects_address_corrected_after_selection(admitted):
