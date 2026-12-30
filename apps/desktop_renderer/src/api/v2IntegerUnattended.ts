@@ -91,7 +91,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan' | 'cycle/stop'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary' | 'plan' | 'plan/pause' | 'plan/resume' | 'plan/executions' | 'cycle/stop'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -703,8 +703,67 @@ export interface IntegerSavedPlanReviewedTarget {
 }
 type IntegerSavedPlanReviewedOpticalTarget = IntegerUnattendedOpticalTarget
   & Pick<IntegerSavedPlanReviewedTarget, 'state' | 'device_name' | 'reason'> & { ac_name: string | null }
+const RESIDENT_PLAN_STATES = ['ABSENT', 'READY', 'STOPPED', 'PAUSED', 'STARTING', 'ACTIVE', 'PAUSE_PENDING', 'STOP_PENDING', 'BLOCKED'] as const
+export type ResidentPlanAction = 'pause' | 'resume' | 'delete'
+
+interface ResidentPlanExecutionTiming {
+  last_execution_time_ns: string | null
+  last_execution_round: number | null
+  next_eligible_time_ns: string | null
+}
+
+interface ResidentPlanExecutionMember extends ResidentPlanExecutionTiming {
+  owner: 'mr_mesh_link' | 'ac_mesh_link'
+  target: IntegerUnattendedAcTarget
+  last: { outcome: string } | null
+}
+
+interface ResidentPlanExecutionSummary extends ResidentPlanExecutionTiming {
+  last_execution_results: Array<{ owner: typeof ROUND_RESULT_OWNERS[number]; status: string }>
+  members: ResidentPlanExecutionMember[]
+}
+
+export interface ResidentPlanManagement {
+  state: typeof RESIDENT_PLAN_STATES[number]
+  action_token: string | null
+  plan_generation: string | null
+  can_pause: boolean
+  can_resume: boolean
+  can_delete: boolean
+  execution?: ResidentPlanExecutionSummary | null
+}
+
+function validResidentPlanToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512 && value === value.trim()
+}
+
+function validResidentExecutionTiming(value: ResidentPlanExecutionTiming): boolean {
+  return residentOptionalIdentity(value.last_execution_time_ns) && residentRound(value.last_execution_round)
+    && residentOptionalIdentity(value.next_eligible_time_ns)
+}
+
+function validResidentExecutionSummary(value: ResidentPlanExecutionSummary): boolean {
+  return !!value && validResidentExecutionTiming(value) && Array.isArray(value.last_execution_results)
+    && value.last_execution_results.every(result => !!result && ROUND_RESULT_OWNERS.includes(result.owner) && residentStatus(result.status))
+    && Array.isArray(value.members) && value.members.every(member => !!member
+      && (member.owner === 'mr_mesh_link' || member.owner === 'ac_mesh_link') && validExactEndpoint(member.target)
+      && validResidentExecutionTiming(member) && (member.last === null || (!!member.last && residentStatus(member.last.outcome))))
+}
+
+function validResidentPlanManagement(value: ResidentPlanManagement, hasPlan: boolean): boolean {
+  return !!value && RESIDENT_PLAN_STATES.includes(value.state)
+    && (hasPlan ? value.state !== 'ABSENT' : value.state === 'ABSENT' || value.state === 'BLOCKED')
+    && (value.plan_generation === null || (typeof value.plan_generation === 'string' && validIntegerId(value.plan_generation)))
+    && [value.can_pause, value.can_resume, value.can_delete].every(flag => typeof flag === 'boolean')
+    && (value.execution == null || validResidentExecutionSummary(value.execution))
+    && (!(value.can_resume || value.can_delete) || ['READY', 'STOPPED', 'PAUSED'].includes(value.state))
+    && (value.action_token === null || validResidentPlanToken(value.action_token))
+    && (!(value.can_pause || value.can_resume || value.can_delete) || (hasPlan && validResidentPlanToken(value.action_token)))
+}
+
 export interface IntegerSavedUnattendedPlanResponse {
   model:'netconsole-v2-integer';schema_version:1;site_id:IntegerWireId;launch_id:string
+  management?: ResidentPlanManagement
   schema_ready:boolean
   revision:string|null
   plan:null|{
@@ -738,6 +797,8 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
     ||integerQuickPingIdText(value.site_id)!==String(scope.siteId)||value.launch_id!==scope.launchId
     ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
     ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
+  if (value.management !== undefined && !validResidentPlanManagement(value.management, value.plan !== null))
+    throw new Error('常驻计划管理身份未确认')
   if(value.plan===null)return value
   const compactId = (id: unknown) => integerQuickPingIdText(id) !== null
   const validReview=(row:IntegerSavedPlanReviewedTarget, frozenEndpoint=false, validId = compactId)=>!!row&&validId(row.device_id)&&validId(row.address_id)
@@ -826,4 +887,128 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
   }))
   if (!result.schema_ready || !matchesIntegerSavedUnattendedPlan(result.plan, plan)) throw new Error('采集方案保存回读未确认')
   return result
+}
+
+export async function changeIntegerResidentPlan(
+  scope: IntegerUnattendedScope, action: ResidentPlanAction, snapshot: IntegerSavedUnattendedPlanResponse,
+  syslogRevision: string | null, signal: AbortSignal,
+): Promise<IntegerSavedUnattendedPlanResponse> {
+  validateSavedUnattendedPlan(scope, snapshot)
+  const management = snapshot.management
+  const plan = snapshot.plan
+  const actionKey = ('can_' + action) as 'can_pause' | 'can_resume' | 'can_delete'
+  if (!plan || !validPlanRevision(snapshot.revision) || !management?.[actionKey]
+    || !validResidentPlanToken(management.action_token)
+    || (action === 'resume' && plan.syslog ? !validPlanRevision(syslogRevision) : syslogRevision !== null)) {
+    throw new Error('常驻计划身份或操作条件已变化，请刷新')
+  }
+  const body = { expected_revision: snapshot.revision, action_token: management.action_token }
+  const result = await apiRequest<IntegerSavedUnattendedPlanResponse>(
+    scopePath(scope, action === 'delete' ? 'plan' : action === 'pause' ? 'plan/pause' : 'plan/resume'), {
+      method: action === 'delete' ? 'DELETE' : 'POST',
+      body: JSON.stringify(action === 'resume' ? { ...body, syslog_revision: syslogRevision } : body),
+      signal, coalesce: false,
+    },
+  )
+  signal.throwIfAborted()
+  validateSavedUnattendedPlan(scope, result)
+  if (!result.management || (action === 'delete' ? result.plan !== null : result.revision !== snapshot.revision)) {
+    throw new Error('常驻计划操作结果未确认')
+  }
+  return result
+}
+
+export interface ResidentPlanExecutionTask {
+  task_id: string
+  session_id: string
+  run_id: string | null
+  operation: string
+  state: string
+  outcome: string | null
+  started_at_ns: string | null
+  completed_at_ns: string | null
+  failure_reason: string | null
+  history: { fact_count: number | null; raw_receipt_sha256: string | null } | null
+}
+
+export interface ResidentPlanExecution {
+  execution_key: string
+  plan_generation: string
+  activation_sequence: string
+  origin_launch_id: string
+  source: string
+  round_number: number | null
+  run_id: string | null
+  parent_task_id: string | null
+  state: string
+  started_at_ns: string | null
+  completed_at_ns: string | null
+  failure_reason: string | null
+  tasks: ResidentPlanExecutionTask[]
+}
+
+interface ResidentPlanExecutionPage {
+  site_id: IntegerWireId
+  launch_id: string
+  plan_generation: string | null
+  items: ResidentPlanExecution[]
+  next_cursor: string | null
+  unindexed_sources: string[]
+}
+
+const residentIdentity = (value: unknown): value is string => typeof value === 'string' && validIntegerId(value)
+const residentOptionalIdentity = (value: unknown) => value === null || residentIdentity(value)
+const residentRunIdentity = (value: unknown) => value === null || (typeof value === 'string'
+  && (validIntegerId(value) || /^[a-f0-9]{32}$/.test(value)))
+const residentRound = (value: number | null) => value === null || Number.isSafeInteger(value) && value > 0
+const residentStatus = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 128
+const residentOptionalStatus = (value: unknown) => value === null || residentStatus(value)
+const residentCursor = (value: unknown): value is string => typeof value === 'string'
+  && value.length > 0 && value.length <= 2048 && value === value.trim()
+
+function validResidentExecutionTask(task: ResidentPlanExecutionTask): boolean {
+  return !!task && residentIdentity(task.task_id) && residentIdentity(task.session_id)
+    && residentRunIdentity(task.run_id) && residentStatus(task.operation) && residentStatus(task.state)
+    && residentOptionalStatus(task.outcome) && residentOptionalStatus(task.failure_reason)
+    && residentOptionalIdentity(task.started_at_ns) && residentOptionalIdentity(task.completed_at_ns)
+    && (task.history === null || (!!task.history
+      && (task.history.fact_count === null || Number.isSafeInteger(task.history.fact_count) && task.history.fact_count >= 0)
+      && (task.history.raw_receipt_sha256 === null || validPlanRevision(task.history.raw_receipt_sha256))))
+}
+
+function validResidentExecution(item: ResidentPlanExecution, planGeneration: string | null): boolean {
+  return !!item && residentCursor(item.execution_key) && residentIdentity(item.plan_generation) && (planGeneration === null || item.plan_generation === planGeneration)
+    && residentIdentity(item.activation_sequence) && /^[a-f0-9]{32}$/.test(item.origin_launch_id)
+    && residentStatus(item.source) && residentRound(item.round_number) && residentRunIdentity(item.run_id)
+    && residentOptionalIdentity(item.parent_task_id) && residentStatus(item.state)
+    && residentOptionalStatus(item.failure_reason) && residentOptionalIdentity(item.started_at_ns)
+    && residentOptionalIdentity(item.completed_at_ns) && Array.isArray(item.tasks) && item.tasks.every(validResidentExecutionTask)
+    && new Set(item.tasks.map(task => task.task_id)).size === item.tasks.length
+}
+
+export async function getIntegerResidentPlanExecutions(
+  scope: IntegerUnattendedScope, options: { planGeneration: string | null; cursor: string | null; signal: AbortSignal },
+): Promise<ResidentPlanExecutionPage> {
+  const { planGeneration, cursor, signal } = options
+  if (!residentOptionalIdentity(planGeneration) || (cursor !== null && !residentCursor(cursor))) {
+    throw new Error('常驻计划历史范围未确认')
+  }
+  const limit = 20
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (planGeneration !== null) params.set('plan_generation', planGeneration)
+  if (cursor !== null) params.set('cursor', cursor)
+  const page = await apiRequest<ResidentPlanExecutionPage>(scopePath(scope, 'plan/executions') + '&' + params, {
+    signal, coalesce: false,
+  })
+  signal.throwIfAborted()
+  if (!page || (residentIdentity(page.site_id) ? page.site_id : integerQuickPingIdText(page.site_id)) !== String(scope.siteId)
+    || page.launch_id !== scope.launchId
+    || page.plan_generation !== planGeneration || !Array.isArray(page.items) || page.items.length > limit
+    || page.items.some(item => !validResidentExecution(item, planGeneration))
+    || new Set(page.items.map(item => item.execution_key)).size !== page.items.length
+    || (page.next_cursor !== null && (!residentCursor(page.next_cursor) || page.next_cursor === cursor))
+    || !Array.isArray(page.unindexed_sources) || page.unindexed_sources.some(source => !residentStatus(source))) {
+    throw new Error('常驻计划历史或执行证据未确认')
+  }
+  return page
 }

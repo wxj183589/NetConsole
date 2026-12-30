@@ -16,7 +16,7 @@ import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSaved
 const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean; acResourceAvailable?: boolean;
   switchLldpAvailable?: boolean; switchPortsAvailable?: boolean; fitApOpticalAvailable?: boolean;
   acMeshAvailable?: boolean }>()
-const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
+const emit = defineEmits<{ pending: [value: boolean]; changed: []; saved: [] }>()
 type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
 type Selected = {device_id: string; address_id: string; label: string; unavailable?:boolean}
 const open = ref(false), loading = ref(false), addressLoading = ref(false), listenerLoading = ref(false), starting = ref(false)
@@ -371,6 +371,7 @@ async function savePlan(){
     const saved=await saveIntegerUnattendedPlan(scope,plan,previous.revision,syslogRevision,request.signal)
     if(request!==planRequest||!matches(scope,saved))return
     savedPlan.value=saved;planNotice.value='采集方案已保存并确认回读；不会自动启动。'
+    emit('saved')
   }catch(cause){
     if(request===planRequest&&!request.signal.aborted){
       savedPlan.value=undefined;planError.value=apiErrorDetail(cause).status===409 ? '当前计划或采集状态已变化；确认停止相关采集后刷新已保存方案再保存。' : '采集方案保存未确认；请刷新已保存方案，勿直接重复覆盖。'

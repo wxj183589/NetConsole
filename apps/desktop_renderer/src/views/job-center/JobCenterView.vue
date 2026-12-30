@@ -32,6 +32,7 @@ import GroundNativeStartPlan from '../rail-transit/GroundNativeStartPlan.vue'
 
 const DeviceTaskCreateDialog = defineAsyncComponent(() => import('./DeviceTaskCreateDialog.vue'))
 const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskResultDialog.vue'))
+const ResidentPlanManager = defineAsyncComponent(() => import('./ResidentPlanManager.vue'))
 const V2LocalMeshLogView = defineAsyncComponent(() => import('../rail-transit/V2LocalMeshLogView.vue'))
 
 const route = useRoute()
@@ -107,6 +108,8 @@ const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
 const v2HistoryCopyReadonly = ref(true)
 const v2LocalMeshHistoryOpen = ref(false)
+const v2ResidentPlanOpen = ref(false)
+const v2ResidentPlanRefreshKey = ref(0)
 const v2ResourceLabel = computed(() => ({
   NORMAL: '资源正常', DEFER_ANALYSIS: '资源偏紧，优先采集落地',
   STOP_CAPTURE: '资源不足或未确认，暂停新增采集',
@@ -276,7 +279,15 @@ const v2OwnerRows = computed(() => {
   }))
 })
 
+watch([
+  () => v2NativeStatus.value?.state,
+  () => v2NativeStatus.value?.cycle?.state,
+  () => v2NativeStatus.value?.cycle?.rounds_completed,
+  () => v2NativeStatus.value?.mr_mesh_cycle?.rounds_completed,
+], () => { v2ResidentPlanRefreshKey.value++ })
+
 function refreshV2TaskCenter(): void {
+  v2ResidentPlanRefreshKey.value++
   void refreshV2Tasks()
 }
 
@@ -901,7 +912,14 @@ function residentProgressLabel(task: TaskItem): string {
               :ac-mesh-available="v2NativeStatus?.owners.ac_mesh_link.configured === true"
               @pending="v2TaskCenterPending = $event"
               @changed="refreshV2TaskCenter"
+              @saved="v2ResidentPlanRefreshKey++"
             />
+          </section>
+          <section v-if="v2Scope && v2ScopeMatches()" aria-label="V2 常驻计划" class="v2-task-center-entry">
+            <el-button data-testid="v2-resident-plan-open" :aria-expanded="v2ResidentPlanOpen"
+              @click="v2ResidentPlanOpen = !v2ResidentPlanOpen">常驻计划管理</el-button>
+            <ResidentPlanManager v-if="v2ResidentPlanOpen" :scope="v2Scope" :refresh-key="v2ResidentPlanRefreshKey"
+              :read-only="v2HistoryCopyReadonly || v2PriorLaunchCloseProofMissing" @changed="refreshV2Tasks" />
           </section>
           <el-alert v-if="v2PriorLaunchCloseProofMissing" data-testid="v2-task-prior-launch-notice"
             :title="t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。')"

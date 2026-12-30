@@ -165,6 +165,25 @@ describe('JobCenterView V2 product integration', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('opens resident management and execution history from the Product Tasks route when new collection is unavailable', async () => {
+    mocks.apiRequest.mockResolvedValueOnce({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: Number(scope.siteId), launch_id: scope.launchId,
+      schema_ready: true, revision: null, plan: null, management: {
+        state: 'ABSENT', plan_generation: null, action_token: null, can_pause: false, can_resume: false, can_delete: false,
+      },
+    }).mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, plan_generation: null,
+      items: [], next_cursor: null, unindexed_sources: [] })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      await flushPromises()
+      expect(wrapper.find('[aria-label="V2任务创建与周期计划"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="v2-resident-plan-open"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('暂无计划'))
+      expect(wrapper.text()).toContain('执行历史')
+      expect(mocks.apiRequest).toHaveBeenCalledWith(expect.stringContaining('/unattended/plan/executions?'), expect.any(Object))
+    } finally { wrapper.unmount() }
+  })
+
   it('uses the mature layout with real host-bound task evidence and no legacy task API', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()
