@@ -19,7 +19,9 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_syslog_facts import (
     read_native_syslog_high_water, read_native_syslog_listener_settings, require_unused_native_syslog_scope,
 )
-from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogBindUnavailable, IntegerSyslogRawAdmission,
+)
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
 
@@ -352,6 +354,7 @@ class ProductRuntimeSyslog:
             from netconsole.backend.v2_product_runtime_syslog_history import (
                 _read_recovery_checkpoint, _save_recovery_checkpoint,
                 recover_latest_closed_syslog_finalization, recover_latest_unclosed_syslog_tasks,
+                retain_syslog_bind_unavailable,
             )
             try:
                 self._finalization_recovery = recover_latest_closed_syslog_finalization(
@@ -396,10 +399,13 @@ class ProductRuntimeSyslog:
                     owner.request_shutdown()
                     raise RuntimeError("Syslog shutdown requested")
                 return owner.start()
-            except BaseException:
+            except BaseException as error:
                 if self._owner is owner:
                     try:
                         owner.stop()
+                        if (bind_before_start is not None and isinstance(error, IntegerSyslogBindUnavailable)
+                                and owner.shutdown_resources_released and not owner.collection_tasks()):
+                            retain_syslog_bind_unavailable(self._runtime, raw.scope)
                     finally:
                         if owner.shutdown_resources_released:
                             resources.close()

@@ -8,6 +8,7 @@ its caller; this module accepts only complete application payloads.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import socket
@@ -62,6 +63,11 @@ def validate_integer_syslog_test_config(config: SyslogListenerConfig) -> None:
 
 class IntegerSyslogIngressUnavailable(RuntimeError):
     """The integer site/run Raw handoff is not admitted or not usable."""
+
+
+
+class IntegerSyslogBindUnavailable(IntegerSyslogIngressUnavailable):
+    """Every enabled listener failed to bind before the Raw owner was admitted."""
 
 
 class IntegerSyslogReceiptCapacityExceeded(RuntimeError):
@@ -528,6 +534,15 @@ class IntegerSyslogIngress:
                 if listeners.tcp is None and listeners.udp is None:
                     reason = self._listener_unavailable_reason(listeners)
                     self._fail_closed(reason)
+                    if config is not None:
+                        enabled = {transport for transport, is_enabled in (
+                            ("TCP", config.tcp_enabled), ("UDP", config.udp_enabled),
+                        ) if is_enabled}
+                        if enabled and listeners.bind_errors.keys() == enabled and all(
+                            error in {errno.EADDRINUSE, errno.EACCES, 10048, 10013}
+                            for error in listeners.bind_errors.values()
+                        ):
+                            raise IntegerSyslogBindUnavailable(reason)
                     raise IntegerSyslogIngressUnavailable(reason)
                 admission = self._admit()
                 if self._shutdown_requested.is_set():

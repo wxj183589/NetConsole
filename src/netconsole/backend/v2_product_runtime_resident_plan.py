@@ -608,6 +608,26 @@ def _is_switch_syslog_retirement_plan(plan):
     )
 
 
+def _settle_retired_switch_syslog_bind_failure(runtime, site, root, data_held, control, held, owner, *, sealed=False):
+    """Retire an unactivated Switch/Syslog start with positive native bind-failure evidence."""
+    from netconsole.backend.v2_product_runtime_resident_switch import (
+        require_resident_switch_claim_empty, seal_retired_resident_switch_cycle,
+    )
+    from netconsole.backend.v2_product_runtime_syslog_history import has_resident_syslog_bind_unavailable
+
+    plan = owner["plan"]
+    if (owner["action"] != "START_PENDING" or owner["launch_id"] == runtime.launch_id
+            or not _is_switch_syslog_retirement_plan(plan) or plan["quick_ping"] or plan["heartbeat"]):
+        return False
+    run_id = _read_claim_syslog_run(runtime, control, held, owner)
+    if run_id is None or not has_resident_syslog_bind_unavailable(runtime, site, root, data_held, control, held, owner, run_id):
+        return False
+    if not sealed:
+        seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner, settle_interrupted=False)
+    require_resident_switch_claim_empty(site, owner, claim_sha256=sha256(_canonical(owner)).hexdigest())
+    return True
+
+
 def _retired_switch_syslog_stop(runtime, control, records, plan):
     if len(records) < 3 or not _is_switch_syslog_retirement_plan(plan):
         return None
@@ -705,11 +725,12 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
             raise PermissionError("resident plan staged revocation identity is unconfirmed")
         stage, = stages
         records = _read_history(runtime, control, held=held, recovering_stage=stage)
-        if len(records) < 3 or [record["action"] for record in records[-3:]] not in (
+        failed_bind = [record["action"] for record in records[-2:]] == ["START_PENDING", "STOP_REQUESTED"]
+        if not failed_bind and [record["action"] for record in records[-3:]] not in (
             ["START_PENDING", "ACTIVE", "STOP_REQUESTED"], ["RECOVERY_CLAIM", "ACTIVE", "STOP_REQUESTED"],
         ):
             raise PermissionError("resident plan staged revocation lacks its exact stopped owner")
-        pending, owner, stop = records[-3:]
+        owner, stop = records[-2:]
         if not _is_switch_syslog_retirement_plan(owner["plan"]):
             raise PermissionError("resident plan staged revocation is outside Switch and Syslog recovery")
         with _rename_ticket(control, stage) as (handle, staged_id):
@@ -726,9 +747,15 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
             with runtime.hold_local_source(site) as source:
                 if (source.source_id, source.generation_id) != (stop["source_id"], stop["generation_id"]):
                     raise PermissionError("resident plan local source generation changed")
-                _require_retired_switch_syslog_drained(
-                    runtime, site, root, data_held, control, held, pending, owner, stop, require_existing_close=True,
-                )
+                if failed_bind:
+                    if not _settle_retired_switch_syslog_bind_failure(
+                        runtime, site, root, data_held, control, held, owner, sealed=True,
+                    ):
+                        raise PermissionError("resident plan staged revocation lacks bind failure evidence")
+                else:
+                    _require_retired_switch_syslog_drained(
+                        runtime, site, root, data_held, control, held, records[-3], owner, stop, require_existing_close=True,
+                    )
                 final = location.directory / _filename(site.site_id, event["sequence"])
                 _move_ticket(handle, final)
         reader, final_id = _pin_raw_object(control, final, held)
@@ -1223,6 +1250,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 2)
             elif retired := _retired_switch_syslog_stop(runtime, control, records, plan):
                 retired_switch_syslog = retired
+            elif has_switches and _settle_retired_switch_syslog_bind_failure(runtime, site, root, data_held, control, held, owner):
+                pass
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
                 pending = records[-3] if owner["action"] == "ACTIVE" else None
                 _require_resident_terminal(runtime, site, root, control, held, owner, pending=pending)

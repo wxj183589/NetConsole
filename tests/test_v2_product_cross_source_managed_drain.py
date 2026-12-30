@@ -41,6 +41,7 @@ def _serve(operator, renderer, resources, boundary):
         v2_persistent_quick_ping_native as quick_ping,
     )
     from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
+    from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
     from netconsole.backend.v2_product_switch_cycle import SwitchCollectionCycle
     from test_v2_product_runtime_heartbeat import _Child, _STAMP
 
@@ -80,9 +81,18 @@ def _serve(operator, renderer, resources, boundary):
     dispatch = SwitchCollectionCycle._dispatch
     create_file = resident_plan._create_file
     rename_no_replace = resident_plan._rename_no_replace
+    append = resident_plan.append_resident_plan_event
 
     def pause_before_first_round(*_args, **_kwargs):
         _park_until_exit(gate / "switch-boundary")
+
+    def pause_before_bind_proof(*_args):
+        _park_until_exit(gate / "before-bind-proof")
+
+    def pause_before_activation(runtime, action, **kwargs):
+        if action == "ACTIVE":
+            _park_until_exit(gate / "before-activation")
+        return append(runtime, action, **kwargs)
 
     def pause_before_revoke_stage(root, path, stack, forbidden):
         if path.name.startswith("unattended-resident-plan-"):
@@ -91,7 +101,8 @@ def _serve(operator, renderer, resources, boundary):
 
     def pause_before_revoke_publication(stage, final):
         if stage.name.startswith("unattended-resident-plan-"):
-            _park_until_exit(gate / "before-revoke-publication")
+            if boundary != "before-bind-revoke-publication" or json.loads(stage.read_bytes())["action"] == "REVOKED":
+                _park_until_exit(gate / boundary)
         return rename_no_replace(stage, final)
 
     def pause_before_retirement_publication(stage, final):
@@ -122,15 +133,20 @@ def _serve(operator, renderer, resources, boundary):
             patch.setattr(SwitchCollectionCycle, "run_round", pause_before_first_round)
         elif boundary == "before-revoke-stage":
             patch.setattr(resident_plan, "_create_file", pause_before_revoke_stage)
-        elif boundary == "before-revoke-publication":
+        elif boundary in {"before-revoke-publication", "before-bind-revoke-publication"}:
             patch.setattr(resident_plan, "_rename_no_replace", pause_before_revoke_publication)
         elif boundary == "before-retirement-publication":
             patch.setattr(resident_plan, "_rename_no_replace", pause_before_retirement_publication)
+        elif boundary == "before-bind-proof":
+            patch.setattr(syslog_history, "retain_syslog_bind_unavailable", pause_before_bind_proof)
+        elif boundary == "before-activation":
+            patch.setattr(resident_plan, "append_resident_plan_event", pause_before_activation)
         elif boundary in {"before-admission", "no-admissions", "single-admission"}:
             patch.setattr(SwitchCollectionCycle, "_prepare", pause_before_admission)
         elif boundary:
             patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
-        first = boundary not in {None, "before-revoke-stage", "before-revoke-publication", "before-retirement-publication"}
+        first = boundary not in {None, "before-revoke-stage", "before-revoke-publication", "before-retirement-publication",
+                                 "before-bind-revoke-publication"}
         return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=_LLDP)
 
 
@@ -597,3 +613,160 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
             assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
             assert persisted_evidence() == original_evidence
             close(child, events)
+
+
+@windows_control
+@pytest.mark.parametrize("boundary", [
+    "forced-exit", "explicit-stop", "interrupted-revocation", "before-bind-proof",
+    "before-activation", "changed-proof", "unexpected-raw",
+])
+def test_failed_syslog_bind_resolves_only_exact_unadmitted_start(control_temp, route_runtime, boundary):  # noqa: F811
+    source, _ = route_runtime
+    site_id = str(source.site_id)
+    with closing(source._open("static")) as db:
+        switch_address, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (_SWITCH_ID,),
+        ).fetchone()
+    partial = boundary == "before-activation"
+    unresolved = partial or boundary in {"before-bind-proof", "changed-proof", "unexpected-raw"}
+
+    def call(event, method, path, body=None):
+        return _request(event, method, path, {"site_id": site_id, "launch_id": event["launch_id"]}, body, _HTTP_HEADERS)
+
+    def journal():
+        return [json.loads(path.read_bytes())["action"] for path in sorted(control.glob("unattended-resident-plan-*.json"))
+                if ".stage-" not in path.name]
+
+    def evidence():
+        raw = {path.relative_to(site): path.read_bytes() for path in (site / "raw").rglob("*") if path.is_file()}
+        rows = {}
+        for domain, tables in (("tasks", ("tasks", "sessions", "collection_admissions")),
+                               ("history", ("collection_history_index", "syslog_facts"))):
+            with closing(sqlite3.connect((site / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                for table in tables:
+                    rows[table] = db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+        return raw, rows
+
+    def interrupt(event, method, path, marker, body=None):
+        responses = Queue()
+
+        def request():
+            try:
+                responses.put(call(event, method, path, body))
+            except ConnectionError as exc:
+                responses.put(exc)
+
+        thread = Thread(target=request, daemon=True)
+        thread.start()
+        _await((control_temp / marker).is_file)
+        return thread, responses
+
+    def kill(child, request=None):
+        child.kill()
+        assert child.wait(timeout=10) != 0
+        if request is not None:
+            thread, responses = request
+            thread.join(timeout=5)
+            assert isinstance(responses.get(timeout=1), ConnectionError)
+
+    def close(child, events):
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        occupied.bind(("127.0.0.1", 0))
+        config = SyslogListenerConfig("127.0.0.1", occupied.getsockname()[1], partial, True)
+        source.set_syslog_settings(bind_address=config.address, port=config.port, tcp_enabled=partial, udp_enabled=True)
+        operator, renderer, env, site = _seed(control_temp, source)
+        control = read_fixed_catalog_selection(operator).location.directory
+        resources = ((_SWITCH_ID, switch_address),)
+        switch = {"device_id": str(_SWITCH_ID), "address_id": str(switch_address),
+                  "role": "PRIMARY", "address": "192.0.2.33"}
+        plan = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": True,
+                "period_seconds": 3600, "switch_targets": [switch | {"operation": operation}
+                for operation in (_LLDP, _PORTS)]}
+        revision = {"syslog_revision": syslog_listener_revision(source.site_id, config)}
+        first_boundary = boundary if boundary in {"before-bind-proof", "before-activation"} else "during-drain"
+        with _running(operator, renderer, env, resources, first_boundary) as (child, _, first):
+            assert call(first, "PUT", _GROUND + "/plan", {"plan": plan, "expected_revision": None} | revision)[0] == 200
+            start = plan | revision
+            if first_boundary == boundary:
+                request = interrupt(first, "POST", _GROUND + "/start", boundary, start)
+                assert not list(control.glob("*bind-unavailable.proof"))
+                if partial:
+                    with socket.create_connection((config.address, config.port), timeout=2) as sender:
+                        sender.sendall(_PAYLOAD + b"\n")
+                    _await(lambda: bool(list((site / "raw" / "syslog").rglob("*.raw"))))
+            else:
+                request = None
+                code, started = call(first, "POST", _GROUND + "/start", start)
+                assert code == 202 and {"owner": "syslog", "status": "UNCONFIRMED"} in started["start_results"], started
+                _await(lambda: call(first, "GET", _GROUND + "/status")[1]["cycle"]["state"] == "FAILED")
+                proof, = control.glob("*bind-unavailable.proof")
+            assert journal() == ["START_PENDING"]
+            if not partial:
+                raw, rows = evidence()
+                assert not raw and not any(rows.values())
+            if boundary == "explicit-stop":
+                code, listener = call(first, "GET", _API + "/syslog/status")
+                assert code == 200 and listener["resources_released"] and listener["udp_address"] is None, listener
+                for _ in range(2):
+                    code, stopped = call(first, "POST", _GROUND + "/stop")
+                    assert (code, stopped["state"]) == (503, "DRAIN_FAILED"), stopped
+                    assert stopped["owners"]["syslog"]["drain"] == "FINALIZATION_FAILED"
+                occupied.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
+                    available.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    available.bind((config.address, config.port))
+            kill(child, request)
+
+    if boundary == "changed-proof":
+        changed = json.loads(proof.read_bytes()) | {"run_directory_id": "f" * 32}
+        proof.write_text(json.dumps(changed, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    elif boundary == "unexpected-raw":
+        run, = (site / "raw" / "syslog").iterdir()
+        (run / "1.raw").write_bytes(_PAYLOAD)
+
+    if boundary == "interrupted-revocation":
+        with _running(operator, renderer, env, resources, "before-bind-revoke-publication") as (child, _, cold):
+            request = interrupt(cold, "POST", _GROUND + "/stop", "before-bind-revoke-publication")
+            stage, = control.glob("unattended-resident-plan-*.stage-*.json")
+            staged_bytes = stage.read_bytes()
+            assert json.loads(staged_bytes)["action"] == "REVOKED"
+            kill(child, request)
+
+    expected = (202, "DRAIN_PENDING") if unresolved else (200, "DRAINED")
+    original = evidence()
+    for _ in range(2):
+        with _running(operator, renderer, env, resources, None) as (child, events, cold):
+            assert cold["launch_id"] != first["launch_id"]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
+                available.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                available.bind((config.address, config.port))
+            if partial:
+                original = evidence()
+                assert original[0]
+            for _ in range(2):
+                code, stopped = call(cold, "POST", _GROUND + "/stop")
+                assert (code, stopped["state"]) == expected, stopped
+            assert journal() == ["START_PENDING", "STOP_REQUESTED"] + ([] if unresolved else ["REVOKED"])
+            assert evidence() == original
+            close(child, events)
+    if boundary == "interrupted-revocation":
+        assert not stage.exists()
+        assert any(path.read_bytes() == staged_bytes for path in control.glob("unattended-resident-plan-*.json"))
+
+    if boundary == "forced-exit":
+        old_run, = (site / "raw" / "syslog").iterdir()
+        with _running(operator, renderer, env, resources, None) as (child, events, cold):
+            code, started = call(cold, "POST", _GROUND + "/start", plan | revision)
+            assert code == 202 and {"owner": "syslog", "status": "ACCEPTED"} in started["start_results"], started
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(_PAYLOAD, (config.address, config.port))
+            _await(lambda: call(cold, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            _await(lambda: call(cold, "POST", _GROUND + "/stop")[0] == 200)
+            close(child, events)
+        assert not list(old_run.iterdir())
+        assert_synthetic_syslog_raw_hashes(site, (_PAYLOAD,))
