@@ -857,11 +857,11 @@ async function saveSwitchHistory() {
     <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
     <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ showingPersistedHistory ? (persistedCursor !== null ? '本页无匹配任务，可继续下一页。' : '本页暂无匹配的历史任务。') : imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-if="items.length">
-      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th v-if="showingPersistedSwitchHistory">采集时地址 ID / 角色</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>{{ showingPersistedHistory ? '结束时间' : '观测时间' }}</th><th>证据</th></tr></thead>
+      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th v-if="showingPersistedHistory">采集时地址 ID / 角色</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>{{ showingPersistedHistory ? '结束时间' : '观测时间' }}</th><th>证据</th></tr></thead>
       <tbody>
         <tr v-for="item in items" :key="showingPersistedHistory ? item.session_id : item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td>
-          <td v-if="showingPersistedSwitchHistory" :data-testid="persistedPortHistory ? 'switch-port-history-captured-target' : 'switch-lldp-history-captured-target'">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
+          <td v-if="showingPersistedHistory" :data-testid="persistedPortHistory ? 'switch-port-history-captured-target' : persistedLldpHistory ? 'switch-lldp-history-captured-target' : undefined">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
           <td>{{ item.outcome ?? item.persistedRow?.state }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns || '—' }}</td>
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>

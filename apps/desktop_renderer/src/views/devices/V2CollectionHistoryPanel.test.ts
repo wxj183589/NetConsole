@@ -881,7 +881,15 @@ it('continues exact AC history through an empty display page and replays and sav
     await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
     await flushPromises()
     expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(scope, expect.objectContaining({ ...request, cursor: '15' }))
+    const headers = wrapper.findAll('thead th').map(cell => cell.text())
+    const addressColumn = headers.indexOf('采集时地址 ID / 角色')
+    expect(addressColumn).toBeGreaterThanOrEqual(0)
     const [observed, failed] = wrapper.findAll('tbody tr')
+    for (const row of [observed!, failed!]) {
+      const cells = row.findAll('td')
+      expect(cells).toHaveLength(headers.length)
+      expect(cells[addressColumn]?.text()).toBe(props.addressId + ' · 备用')
+    }
     expect(failed!.text()).toContain('FAILED')
     expect(failed!.get('button').attributes('disabled')).toBeDefined()
     expect(failed!.findAll('button')).toHaveLength(1)
@@ -931,7 +939,11 @@ it('discards an old persisted AC history page when the selected role changes', a
     resolveOldPage({ ...persistedAcPage, items: [persistedAcRow] })
     await flushPromises()
     expect(persistedTaskHistoryMock.mock.calls[0]?.[1].signal.aborted).toBe(true)
-    expect(wrapper.get('tbody tr').findAll('td')[1]?.text()).toBe('22')
+    const headers = wrapper.findAll('thead th').map(cell => cell.text())
+    const cells = wrapper.get('tbody tr').findAll('td')
+    expect(cells).toHaveLength(headers.length)
+    expect(cells[headers.indexOf('Task')]?.text()).toBe('22')
+    expect(cells[headers.indexOf('采集时地址 ID / 角色')]?.text()).toBe(props.addressId + ' · 主用')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
   } finally { wrapper.unmount() }
 })
