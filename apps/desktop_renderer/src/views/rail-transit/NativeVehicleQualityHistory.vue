@@ -60,9 +60,21 @@ const assignment = computed(() => assignments.value.find(row => String(row.assig
 const compositeSummaryRows = computed(() => compositePage.value
   ? Object.entries(compositePage.value.stats).map(([source, row]) => ({
     source, ...row, status: compositePage.value?.source_status[source]?.state ?? row.status,
+    positionEvidence: `${row.position_evidence.matched} / ${row.position_evidence.ambiguous} / ${row.position_evidence.unknown}`,
   })) : [])
 const compositeEventRows = computed(() => compositePage.value
-  ? compositePage.value.events.map(event => ({ ...event, raw: event.raw_reference ? '可追溯' : '—' })) : [])
+  ? compositePage.value.events.map(event => {
+    const evidence = event.details.position_evidence
+    const position = evidence && typeof evidence === 'object' && !Array.isArray(evidence)
+      ? evidence as { status?: unknown; reason?: unknown }
+      : undefined
+    return {
+      ...event,
+      raw: event.raw_reference ? '可追溯' : '—',
+      position: typeof position?.status === 'string' ? position.status : 'UNKNOWN',
+      positionReason: typeof position?.reason === 'string' ? position.reason : '缺少事件时刻 Radio/BSSID 与 AP 身份有效期证据',
+    }
+  }) : [])
 const ambiguous = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'AMBIGUOUS').length ?? 0)
 const unassigned = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'UNASSIGNED').length ?? 0)
 const sources = [
@@ -521,12 +533,14 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'replies', label: '回复', width: 80 }, { key: 'no_replies', label: '未回复', width: 90 },
           { key: 'unknown', label: '未知', width: 80 }, { key: 'coverage_minutes', label: '覆盖分钟', width: 100 },
           { key: 'rtt_avg_ms', label: '平均 RTT', width: 100 }, { key: 'rtt_p95_ms', label: 'P95 RTT', width: 100 },
+          { key: 'positionEvidence', label: '位置证据（已核证/冲突/未知）', width: 190 },
         ]" row-key="source" compact />
       <NcDataTable v-if="compositeEventRows.length" table-id="vehicle-cross-source-quality-events" route-key="vehicle-history"
         :data="compositeEventRows" :columns="[
           { key: 'timestamp', label: '事件时间 UTC', minWidth: 210 }, { key: 'source', label: '来源', width: 130 },
           { key: 'event_type', label: '事件类型', minWidth: 170 }, { key: 'state', label: '状态', width: 120 },
           { key: 'outcome', label: '结果', width: 110 }, { key: 'rtt_ms', label: 'RTT', width: 90 },
+          { key: 'position', label: '实际位置', width: 110 }, { key: 'positionReason', label: '位置证据说明', minWidth: 300 },
           { key: 'raw', label: '原始证据', width: 100 },
         ]" row-key="event_id" compact />
       <p v-else>所选窗口没有已核证跨来源事件。</p>

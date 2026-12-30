@@ -33,6 +33,7 @@ export interface CrossSourceVehicleQualityStats {
   window_minutes: number
   first_timestamp: string | null
   last_timestamp: string | null
+  position_evidence: { matched: number; ambiguous: number; unknown: number }
   status: 'AVAILABLE' | 'UNAVAILABLE'
 }
 export interface CrossSourceVehicleQualityPage {

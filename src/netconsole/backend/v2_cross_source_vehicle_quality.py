@@ -9,7 +9,7 @@ window is fixed and the opaque cursor is valid only for the exact query scope.
 from __future__ import annotations
 
 import base64
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -48,6 +48,7 @@ _SOURCE_ORDER = {
 }
 _SOURCES = tuple(_SOURCE_ORDER)
 _EVENT_ID = re.compile(r"^[a-z0-9_.:-]{1,512}$")
+_POSITION_STATUSES = {"MATCHED", "AMBIGUOUS", "UNKNOWN"}
 
 
 def _wire_time(ns: int) -> str:
@@ -80,12 +81,61 @@ def _number(value: Any) -> float | None:
     return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def _position_evidence(details: dict[str, Any]) -> dict[str, Any]:
+    """Return only event-time location evidence supplied by a verified reader.
+
+    A vehicle/address assignment proves the vehicle identity at receipt time,
+    but it does not prove the train's physical AP, station, or section.  The
+    latter requires a Radio/BSSID alias with a validity interval.  Do not use
+    the current AP index or the vehicle operating range as a fallback.
+
+    A future reader may provide an explicit, already reconciled
+    ``position_evidence`` object.  Until then this function deliberately
+    reports UNKNOWN while retaining any independently verified vehicle
+    identity or ambiguity.
+    """
+    supplied = details.get("position_evidence")
+    if isinstance(supplied, dict) and supplied.get("status") in _POSITION_STATUSES:
+        return dict(supplied)
+
+    location = details.get("vehicle_location")
+    if isinstance(location, dict):
+        vehicle_status = location.get("status")
+        if vehicle_status == "MATCHED":
+            result: dict[str, Any] = {
+                "status": "UNKNOWN",
+                "reason": "EVENT_TIME_RADIO_BSSID_BINDING_UNAVAILABLE",
+                "vehicle_identity_status": "MATCHED",
+            }
+            for key in ("vehicle_id", "fleet_code"):
+                if location.get(key) is not None:
+                    result[key] = location[key]
+            return result
+        if vehicle_status in {"AMBIGUOUS", "UNASSIGNED"}:
+            return {
+                "status": "UNKNOWN",
+                "reason": "VEHICLE_ADDRESS_ASSIGNMENT_AMBIGUOUS"
+                if vehicle_status == "AMBIGUOUS" else "VEHICLE_ADDRESS_ASSIGNMENT_UNAVAILABLE",
+                "vehicle_identity_status": vehicle_status,
+            }
+
+    if "ap_identity_state" in details:
+        return {
+            "status": "UNKNOWN",
+            "reason": "AP_EVENT_TIME_RADIO_BSSID_BINDING_UNAVAILABLE",
+            "ap_identity_state": details.get("ap_identity_state", "UNKNOWN"),
+        }
+    return {"status": "UNKNOWN", "reason": "EVENT_TIME_RADIO_BSSID_BINDING_UNAVAILABLE"}
+
+
 def _event(*, source: str, timestamp_ns: int, event_id: str, event_type: str, state: str,
            details: dict[str, Any], raw_reference: dict[str, Any] | None = None,
            outcome: str | None = None, rtt_ms: float | None = None,
            observations: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
     if source not in _SOURCE_ORDER or not _EVENT_ID.fullmatch(event_id):
         raise ValueError("invalid cross-source vehicle quality event identity")
+    details = dict(details)
+    details.setdefault("position_evidence", _position_evidence(details))
     return {
         "event_id": event_id,
         "source": source,
@@ -252,6 +302,10 @@ def _stats(events: list[dict[str, Any]], start_ns: int, before_ns: int) -> dict[
     result: dict[str, Any] = {}
     for source in _SOURCES:
         rows = by_source.get(source, [])
+        position_counts = Counter(
+            str((row.get("details") or {}).get("position_evidence", {}).get("status", "UNKNOWN"))
+            for row in rows
+        )
         rtts = sorted(row["rtt_ms"] for row in rows if row["rtt_ms"] is not None)
         metric_values: dict[str, list[float]] = defaultdict(list)
         for row in rows:
@@ -284,6 +338,11 @@ def _stats(events: list[dict[str, Any]], start_ns: int, before_ns: int) -> dict[
             "first_timestamp": rows[0]["timestamp"] if rows else None,
             "last_timestamp": rows[-1]["timestamp"] if rows else None,
             "status": "AVAILABLE",
+            "position_evidence": {
+                "matched": position_counts.get("MATCHED", 0),
+                "ambiguous": position_counts.get("AMBIGUOUS", 0),
+                "unknown": position_counts.get("UNKNOWN", 0),
+            },
         }
     return result
 

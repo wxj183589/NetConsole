@@ -42,6 +42,38 @@ def test_stats_keep_unknown_out_of_probe_denominator():
     assert (stats["count"], stats["valid_observations"], stats["replies"], stats["no_replies"]) == (3, 2, 1, 1)
     assert stats["rtt_min_ms"] == 0 and stats["rtt_avg_ms"] == 0 and stats["rtt_p95_ms"] == 0
     assert stats["unknown"] == 1
+    assert stats["position_evidence"] == {"matched": 0, "ambiguous": 0, "unknown": 3}
+
+
+def test_position_evidence_keeps_vehicle_identity_but_refuses_current_ap_inference():
+    event = _event("MESH", 60_000_000_000, "mesh:1")
+    event["details"]["vehicle_location"] = {
+        "status": "MATCHED", "vehicle_id": "71", "fleet_code": "车组71",
+    }
+    event["details"].pop("position_evidence")
+    # The generic event constructor has already applied the same projection;
+    # rebuilding it proves that a known vehicle/address assignment does not
+    # become a physical AP location without event-time Radio/BSSID evidence.
+    evidence = composite._position_evidence(event["details"])
+    assert evidence == {
+        "status": "UNKNOWN",
+        "reason": "EVENT_TIME_RADIO_BSSID_BINDING_UNAVAILABLE",
+        "vehicle_identity_status": "MATCHED",
+        "vehicle_id": "71",
+        "fleet_code": "车组71",
+    }
+
+
+def test_explicit_verified_position_evidence_is_preserved_and_counted():
+    event = _event("SYSLOG", 60_000_000_000, "syslog:1")
+    event["details"]["position_evidence"] = {
+        "status": "MATCHED", "ap_device_id": "301", "site_id": "8", "section": "S1",
+        "evidence": "EVENT_TIME_RADIO_BSSID_VALIDITY",
+    }
+    evidence = composite._position_evidence(event["details"])
+    assert evidence["status"] == "MATCHED" and evidence["ap_device_id"] == "301"
+    stats = composite._stats([event], 0, 120_000_000_000)["SYSLOG"]
+    assert stats["position_evidence"] == {"matched": 1, "ambiguous": 0, "unknown": 0}
 
 
 def test_composite_workbook_contains_source_summary_and_timeline(tmp_path: Path):
@@ -67,6 +99,7 @@ def test_composite_workbook_contains_source_summary_and_timeline(tmp_path: Path)
     from openpyxl import load_workbook
     workbook = load_workbook(output, read_only=True)
     assert workbook.sheetnames == ["报告范围", "质量汇总", "跨来源时间轴"]
+    assert "实际位置状态" in [cell.value for cell in workbook["跨来源时间轴"][1]]
     workbook.close()
 
 

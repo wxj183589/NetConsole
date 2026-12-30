@@ -146,7 +146,7 @@ def _fill_cross_source_workbook(book, snapshot):
         _append_literal(scope, [label, value])
     summary.append(["来源", "状态", "事件数", "有效观测", "回复", "未回复", "未知", "错误",
                     "RTT 样本", "平均 RTT (ms)", "P95 RTT (ms)", "覆盖 UTC 分钟", "来源指标",
-                    "首条时间", "末条时间"])
+                    "首条时间", "末条时间", "实际位置已核证", "位置证据冲突", "位置未知"])
     for source in sorted(stats):
         row = stats[source]
         status = source_status.get(source, {}).get("state", row.get("status", "UNAVAILABLE"))
@@ -155,17 +155,23 @@ def _fill_cross_source_workbook(book, snapshot):
                         row.get("error", 0), row.get("rtt_count", 0), row.get("rtt_avg_ms"),
                         row.get("rtt_p95_ms"), row.get("coverage_minutes", 0),
                         json.dumps(row.get("metrics", {}), ensure_ascii=False, sort_keys=True),
-                        row.get("first_timestamp"), row.get("last_timestamp")])
+                        row.get("first_timestamp"), row.get("last_timestamp"),
+                        (row.get("position_evidence") or {}).get("matched", 0),
+                        (row.get("position_evidence") or {}).get("ambiguous", 0),
+                        (row.get("position_evidence") or {}).get("unknown", 0)])
     detail.append(["事件时间 UTC", "时间语义", "来源", "事件类型", "状态", "结果", "RTT (ms)",
-                   "事件 ID", "设备 ID", "地址 ID", "任务/Raw 证据"])
+                   "实际位置状态", "位置证据说明", "事件 ID", "设备 ID", "地址 ID", "任务/Raw 证据"])
     rows = snapshot.get("rows", [])
     for item in rows:
         details = item.get("details") or {}
+        position = details.get("position_evidence") or {}
         ref = item.get("raw_reference") or {}
         _append_literal(detail, [item.get("timestamp"), item.get("time_semantic"), item.get("source"),
                                  item.get("event_type"), item.get("state"), item.get("outcome"),
-                                 item.get("rtt_ms"), item.get("event_id"), details.get("device_id"),
-                                 details.get("address_id"), json.dumps(ref, ensure_ascii=False, sort_keys=True)])
+                                 item.get("rtt_ms"), position.get("status", "UNKNOWN"),
+                                 position.get("reason", ""), item.get("event_id"),
+                                 details.get("device_id"), details.get("address_id"),
+                                 json.dumps(ref, ensure_ascii=False, sort_keys=True)])
     for sheet in book.worksheets:
         apply_standard_sheet_style(sheet)
 
