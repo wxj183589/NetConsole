@@ -6,7 +6,21 @@ import { ApiRequestError } from '../../api/client'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import DeviceArchiveListView from './DeviceArchiveListView.vue'
 import DeviceDetailView from './DeviceDetailView.vue'
-
+it('blocks stale export until the draft search is applied to native inventory', async () => {
+  const wrapper = await render()
+  await wrapper.get('input[aria-label="搜索设备名称或管理 IP"]').setValue('  edge  ')
+  for (const format of ['CSV','XLSX']) {
+    expect(button(wrapper, '导出筛选范围 ' + format).attributes('disabled')).toBeDefined()
+  }
+  await wrapper.get('form.archive-filter-row').trigger('submit')
+  await flushPromises()
+  expect(m.inventory.mock.lastCall?.[1].search).toBe('edge')
+  m.download.mockResolvedValue({ status:'saved' })
+  await button(wrapper,'导出筛选范围 CSV').trigger('click')
+  expect(m.download.mock.lastCall?.[0].query).toEqual({site_id:site, requested_launch_id:launch, search:'edge'})
+  assertNoLegacy()
+  wrapper.unmount()
+})
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
   archiveRead:vi.fn(), archiveWrite:vi.fn(), download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),

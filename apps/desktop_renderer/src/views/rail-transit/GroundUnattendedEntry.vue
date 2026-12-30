@@ -8,11 +8,11 @@ import { isV2ProductMode } from '../../router/v2ProductGuard'
 
 const props = defineProps<{ initialTab?: string }>()
 // The trusted window/site mode survives temporary runtime loss and remounts.
-const v2Product = ref(isV2ProductMode() || siteContextMode.value === 'v2-product')
+const v2Product = ref(import.meta.env.MODE === 'v2-product' || isV2ProductMode() || siteContextMode.value === 'v2-product')
 watch(siteContextMode, mode => { if (mode === 'v2-product') v2Product.value = true })
 const Native = defineAsyncComponent(() => import('./GroundNativeEntry.vue'))
-const Modes = defineAsyncComponent(() => import('./GroundExecutionModes.vue'))
-const Standard = defineAsyncComponent(() => import('./GroundUnattendedView.vue'))
+const Modes = import.meta.env.MODE === 'v2-product' ? null : defineAsyncComponent(() => import('./GroundExecutionModes.vue'))
+const Standard = import.meta.env.MODE === 'v2-product' ? null : defineAsyncComponent(() => import('./GroundUnattendedView.vue'))
 
 const checkingLaunch = ref(false)
 const priorLaunchCloseProofMissing = ref(false)

@@ -176,7 +176,19 @@ function installTransport() {
       return response({...binding,run_id:10,session_id:11,drain:pending?'DRAIN_PENDING':'DRAINED',archive_confirmed:!pending},pending?202:200)
     }
     switch (path) {
+      case 'unattended/plan/pause':
+      case 'unattended/plan/resume':
       case 'unattended/plan': {
+        if (method === 'DELETE' || method === 'POST') {
+          expect(url.searchParams.get('site_id')).toBe('41')
+          expect(url.searchParams.get('launch_id')).toBe(launchId)
+          const token = (runtime.savedPlan?.management as {action_token:string}).action_token
+          const resume = path.endsWith('/resume')
+          expect(JSON.parse(String(options.body))).toEqual({expected_revision:'b'.repeat(64),action_token:token,
+            ...(resume ? {syslog_revision:null} : {})})
+          if (method === 'DELETE') return response({...binding, revision:null,plan:null,management:{state:'ABSENT'}})
+          return response({...runtime.savedPlan,start_results:[{owner:'quick_ping',status:'ACCEPTED'}],management:{state:resume?'ACTIVE':'PAUSE_PENDING'}},202)
+        }
         if(!runtime.planCapability)return response({detail:'unsupported'},404)
         if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
         runtime.savedPutBody=JSON.parse(String(options.body))
@@ -374,11 +386,23 @@ function installTransport() {
   }))
 }
 
-async function openPage(tab: string, routed = false) {
+async function openPage(tab: string, routed = false, productRoute = false) {
   const router = createRouter({ history: createMemoryHistory(), routes: [{
     path: '/rail-transit/ground-unattended', name: 'ground-unattended', component: GroundUnattendedEntry,
     props: route => ({ initialTab: typeof route.query.tab === 'string' ? route.query.tab : '' }),
   }, { path: '/rail-transit/ground-unattended-replay', name: 'ground-unattended-replay', component: defineComponent({ template: '<div data-testid="ground-replay-route" />' }) }] })
+  if (productRoute) {
+    const { visibleV2ProductNavigation, flattenNavigation } = await import('../../navigation/registry')
+    const { appRoutes } = await import('../../router/routes')
+    const { enforceV2ProductRoute } = await vi.importActual<typeof import('../../router/v2ProductGuard')>('../../router/v2ProductGuard')
+    const entries = flattenNavigation(visibleV2ProductNavigation()).filter(e => e.route_name === 'ground-unattended')
+    expect(entries).toHaveLength(1)
+    const record = appRoutes.flatMap(r => r.children ?? []).find(r => r.name === entries[0].route_name)!
+    expect(record.meta?.navigationId).toBe(entries[0].navigation_id)
+    expect('/'+record.path).toBe(entries[0].route_path)
+    router.addRoute({...record,path:'/'+record.path})
+    router.beforeEach(to => enforceV2ProductRoute(to,true))
+  }
   await router.push({ name: 'ground-unattended', query: { tab, fixture: 'preserve' }, hash: '#history' })
   await router.isReady()
   const wrapper = mount(routed ? RouterView : GroundUnattendedEntry, {
@@ -430,6 +454,44 @@ afterEach(() => {
 })
 
 describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
+  it('withholds lifecycle writes when the action token is missing', async()=>{
+    runtime.planCapability=true
+    runtime.savedPlan={...binding,schema_ready:true,revision:'b'.repeat(64),plan:{quick_ping_targets:[],heartbeat_targets:[],syslog:true,period_seconds:null},
+      management:{state:'ACTIVE',plan_generation:'1',action_token:null,can_pause:true,can_resume:false,can_delete:false}}
+    const wrapper=await openPage('heartbeat')
+    try {
+      await waitPage(wrapper,'[aria-label="驻留计划管理"]')
+      const button=(label:string)=>wrapper.findAll('button').find(b=>b.text()===label)!
+      await button('核对驻留计划').trigger('click')
+      await vi.waitFor(()=>expect(button('暂停计划').attributes('disabled')).toBeDefined())
+      expect(runtime.requests.some(r=>r.method!=='GET' && r.path.includes('/plan'))).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+  it.each([
+    ['ACTIVE','暂停计划','暂停已受理'],
+    ['PAUSED','按已保存方案启动或恢复','启动请求已受理'],
+    ['STOPPED','删除已保存方案','已删除保存的方案'],
+  ])('reviews %s before changing a resident plan through the native Product page',async(state,label,notice)=>{
+    runtime.planCapability=true
+    runtime.savedPlan={...binding,schema_ready:true,revision:'b'.repeat(64),
+      management:{state,plan_generation:'7',action_token:'d'.repeat(64),can_pause:state==='ACTIVE',
+        can_resume:state==='PAUSED',can_delete:state==='STOPPED'},
+      plan:{quick_ping_targets:[{device_id:4,address_id:5,state:'READY',device_name:'站点设备',role:'PRIMARY',address:'192.0.2.10',reason:null}],
+        heartbeat_targets:[],syslog:false,period_seconds:7}}
+    const wrapper=await openPage('heartbeat',true,true)
+    try {
+      await waitPage(wrapper,'[aria-label="驻留计划管理"]')
+      const action=(name:string)=>wrapper.findAll('button').find(b=>b.text()===name)!
+      await action('核对驻留计划').trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('站点设备'))
+      expect(wrapper.text()).not.toContain('d'.repeat(64))
+      await action(label).trigger('click')
+      await action('确认'+label).trigger('click')
+      await vi.waitFor(()=>expect(wrapper.text()).toContain(notice))
+      expect(action('确认'+label)).toBeUndefined()
+    } finally {wrapper.unmount()}
+  })
+
   it.each([['quick_ping',true],['heartbeat',false],[undefined,false]])('permits only independent real Heartbeat start with a verified %s aggregate reservation',async(owner,allowed)=>{
     runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:owner==='heartbeat'?'heartbeat':'quick_ping',status:'COMPLETED'}],fault:null}
     runtime.reservedOwners=owner?[owner]:undefined

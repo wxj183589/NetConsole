@@ -4,6 +4,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { t } from '../../i18n/runtime'
+import GroundResidentActions from './GroundResidentActions.vue'
 import GroundNativeStartPlan from './GroundNativeStartPlan.vue'
 import GroundNativeLiveSummary from './GroundNativeLiveSummary.vue'
 import GroundNativeResources from './GroundNativeResources.vue'
@@ -44,6 +45,7 @@ let unattendedStatusFailure: 'transient' | 'definitive' | undefined
 let removeUnattendedRuntimeListener: (() => void) | undefined
 const unattendedRuntimeAvailable = ref(true)
 const unattendedStopRequestedFor = ref('')
+const managementPending = ref(false)
 const aggregatePending = ref(false)
 function unattendedScope() {
   const scope = getRuntimeConfig().integerPersistentReadOnly
@@ -224,7 +226,7 @@ const cycleReserved = computed(() => {
 })
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || !!status?.aggregate_request_pending || cycleReserved.value || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return managementPending.value || aggregatePending.value || !!status?.aggregate_request_pending || cycleReserved.value || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 function independentStartBlocked(owner:'quick_ping'|'heartbeat'|'syslog'):boolean {
@@ -432,6 +434,9 @@ async function changeTab(tab: string | number) {
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
     <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
+    <GroundResidentActions v-if="aggregateScope && unattendedStatus?.state === 'OPEN' && active"
+      :scope="aggregateScope" :blocked="aggregatePending || !!unattendedStatus.aggregate_request_pending || unattendedBusy === 'stop' || stopRequestedForCurrentScope"
+      @pending="managementPending=$event" @changed="refreshUnattended()"/>
     <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || cycleReserved"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && !unattendedStartBlocked"
       :ac-resource-available="unattendedStatus?.owners.ac_fit_ap_resources.configured === true"
