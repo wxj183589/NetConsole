@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -20,6 +21,7 @@ from typing import Any
 from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
+from netconsole.backend.v2_persistent_vehicle_history import _MAX_PAGE as _VEHICLE_HISTORY_PAGE_LIMIT
 from netconsole.backend.v2_persistent_vehicle_history import (
     _read_assignment,
     _read_vehicle_history_page,
@@ -191,7 +193,7 @@ def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
             site, root, source_id=identity.source_id, generation_id=identity.generation_id,
             site_id=site_id, launch_id=launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
             kind=kind, received_from=start, received_before=before, cursor=cursor,
-            limit=min(_MAX_PAGE, _MAX_EVENTS_PER_SOURCE - len(events)),
+            limit=min(_VEHICLE_HISTORY_PAGE_LIMIT, _MAX_EVENTS_PER_SOURCE - len(events)),
         )
         for item in page["items"]:
             fact = item["fact"]
@@ -257,8 +259,13 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
             include_collection_evidence=True,
         )
         for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
-            ref = {"kind": "SYSLOG", "task_id": str(bound.task_id), "collection_id": str(row[0]),
-                   "sequence": str(row[2]), "receipt_sha256": row[10], "raw_locator": bound.raw_locator}
+            ref = {
+                "kind": "SYSLOG", "task_id": str(bound.task_id), "task_session_id": str(bound.session_id),
+                "collection_id": str(row[0]), "raw_stream_id": str(row[1]), "sequence": str(row[2]),
+                "run_id": str(row[3]), "segment_id": str(row[4]), "origin": origin,
+                "source_id": str(original[1][0]), "generation_id": str(original[1][1]),
+                "raw_sha256": row[10], "receipt_sha256": row[11], "raw_locator": bound.raw_locator,
+            }
             details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
                        "parse_state": row[12], "mapping_state": row[20], "event_type": getattr(event, "event_type", None),
                        "reported_time_text": row[16]}
@@ -278,9 +285,7 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
                     event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
                     event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
                     state=str(projected.get("evidence_state") or "UNKNOWN"),
-                    details=projected, raw_reference={"kind": "SYSLOG", "task_id": projected["task_id"],
-                        "collection_id": projected["raw_session_id"], "sequence": projected["sequence"],
-                        "receipt_sha256": projected["raw_sha256"]},
+                    details=projected, raw_reference=ref,
                 ))
         if not more:
             return events, ap_events
@@ -374,7 +379,7 @@ def decode_global_cursor(value: str, scope_digest: str) -> tuple[int, int, str]:
 def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, before: str,
               selected: tuple[str, ...]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     site_id = require_id(runtime.enrollment.site_id)
-    with runtime.hold_site() as (site, root, held):
+    with runtime.hold_site() as (site, root, held), ExitStack() as local_source:
         assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
         if assignment is None:
             raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
@@ -392,46 +397,42 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
             except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
                 statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
 
-        identity = None
         try:
-            identity = runtime.hold_local_source(site)
-            identity.__enter__()
+            identity = local_source.enter_context(runtime.hold_local_source(site))
         except PermissionError:
             identity = None
             for source in ("MR", "MESH", "ONLINE_MR"):
                 if source in selected:
                     statuses[source] = _source_status("UNAVAILABLE", reason="local source unavailable")
-        try:
-            for kind, source in (("MR_MESH_LINK", "MESH"), ("MR_MESH_SWITCH_HISTORY", "MR"), ("MR_CHANNEL_BUSY", "MR")):
-                if source in selected and identity is not None:
-                    add(source, lambda kind=kind: _mr_events(site, root, site_id=site_id, launch_id=runtime.launch_id,
-                        vehicle_id=vehicle_id, assignment_id=assignment_id, kind=kind, start=start, before=before,
-                        identity=identity))
-            add("QUICK_PING", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
-                vehicle_id=vehicle_id, assignment_id=assignment_id, kind="QUICK_PING", start=start, before=before))
-            add("HEARTBEAT", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
-                vehicle_id=vehicle_id, assignment_id=assignment_id, kind="HEARTBEAT", start=start, before=before))
-            if identity is not None and "ONLINE_MR" in selected:
-                add("ONLINE_MR", lambda: _online_events(site, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
-                    assignment_id=assignment_id, start=start, before=before, identity=identity))
-            start_ns, before_ns = _ns_from_utc(start), _ns_from_utc(before)
+        for kind, source in (("MR_MESH_LINK", "MESH"), ("MR_MESH_SWITCH_HISTORY", "MR"), ("MR_CHANNEL_BUSY", "MR")):
+            if source in selected and identity is not None:
+                add(source, lambda kind=kind: _mr_events(site, root, site_id=site_id, launch_id=runtime.launch_id,
+                    vehicle_id=vehicle_id, assignment_id=assignment_id, kind=kind, start=start, before=before,
+                    identity=identity))
+        add("QUICK_PING", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
+            vehicle_id=vehicle_id, assignment_id=assignment_id, kind="QUICK_PING", start=start, before=before))
+        add("HEARTBEAT", lambda: _probe_events(site, root, held, site_id=site_id, launch_id=runtime.launch_id,
+            vehicle_id=vehicle_id, assignment_id=assignment_id, kind="HEARTBEAT", start=start, before=before))
+        if identity is not None and "ONLINE_MR" in selected:
+            add("ONLINE_MR", lambda: _online_events(site, launch_id=runtime.launch_id, vehicle_id=vehicle_id,
+                assignment_id=assignment_id, start=start, before=before, identity=identity))
+        if "SYSLOG" in selected or "AC_FIT_AP" in selected:
+            lower = max(start, assignment["effective_from"])
+            upper = min(before, assignment["effective_until"] or before)
             syslog, ap = ([], [])
-            if "SYSLOG" in selected or "AC_FIT_AP" in selected:
-                try:
+            try:
+                if lower < upper:
                     syslog, ap = _syslog_events(runtime, site, root, device_id=assignment["device_id"],
-                        address_id=assignment["address_id"], start_ns=start_ns, before_ns=before_ns,
+                        address_id=assignment["address_id"], start_ns=_ns_from_utc(lower), before_ns=_ns_from_utc(upper),
                         current_role=assignment["role"])
-                    if "SYSLOG" in selected:
-                        events.extend(syslog); statuses["SYSLOG"] = _source_status("AVAILABLE", count=len(syslog))
-                    if "AC_FIT_AP" in selected:
-                        events.extend(ap); statuses["AC_FIT_AP"] = _source_status("AVAILABLE", count=len(ap))
-                except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
-                    for source in ("SYSLOG", "AC_FIT_AP"):
-                        if source in selected:
-                            statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
-        finally:
-            if identity is not None:
-                identity.__exit__(None, None, None)
+                for source, rows in (("SYSLOG", syslog), ("AC_FIT_AP", ap)):
+                    if source in selected:
+                        events.extend(rows)
+                        statuses[source] = _source_status("AVAILABLE", count=len(rows))
+            except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
+                for source in ("SYSLOG", "AC_FIT_AP"):
+                    if source in selected:
+                        statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
         events.sort(key=_sort_key)
         if len(events) > _MAX_TOTAL_EVENTS:
             raise ValueError("cross-source vehicle quality query exceeds bounded event limit")

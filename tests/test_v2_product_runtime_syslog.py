@@ -2,6 +2,7 @@
 import json
 from dataclasses import replace
 import socket
+import time
 from types import SimpleNamespace
 import pytest
 
@@ -357,6 +358,67 @@ def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_su
     assert calls == ["receipt"]
 
 
+def _assert_cross_source_syslog_window(client, headers, export_scope, run_ids, originals, previous, current):
+    from contextlib import closing
+    from io import BytesIO
+    import json
+
+    from openpyxl import load_workbook
+
+    scope = {key: export_scope[key] for key in ("site_id", "requested_launch_id")}
+    window = {"received_from": export_scope["from_at"], "received_before": export_scope["before_at"]}
+    path = "/api/v2/integer/vehicle-quality/cross-source"
+    exports = "/api/v2/integer/vehicle-quality/exports"
+    previous_vehicle, assignment, start, cutover = previous
+    replay = {}
+    for run, (vehicle, assignment_id), expected_ap_count in zip(run_ids, (previous[:2], current), (2, 1), strict=True):
+        selected = {"vehicle_id": str(vehicle), "assignment_id": str(assignment_id)}
+        result = client.get(path, params=scope | selected | window, headers=headers)
+        assert result.status_code == 200, result.text
+        report = result.json()
+        assert report["source_status"]["MR"] == {"state": "AVAILABLE", "count": 0}
+        assert report["source_status"]["MESH"] == {"state": "AVAILABLE", "count": 0}
+        assert report["stats"]["SYSLOG"]["count"] == 2
+        assert report["stats"]["AC_FIT_AP"]["count"] == expected_ap_count
+        assert {event["raw_reference"]["run_id"] for event in report["events"]} == {str(run)}
+        replay[run] = report["events"]
+    indexed = {(str(row["session_id"]), str(row["raw_stream_id"]), str(row["sequence"])): row for row in originals}
+    for events in replay.values():
+        for event in events:
+            if event["source"] == "AC_FIT_AP":
+                ref = event["raw_reference"]
+                original = indexed[(ref["collection_id"], ref["raw_stream_id"], ref["sequence"])]
+                assert ref["raw_sha256"] == original["raw_sha256"]
+                assert ref["receipt_sha256"] == original["segment_receipt_sha256"] != ref["raw_sha256"]
+                assert ref["source_id"] == str(original["source_id"]) and ref["generation_id"] == str(original["generation_id"])
+    request = window | {
+        "vehicle_id": str(previous_vehicle), "assignment_id": str(assignment), "device_id": "11", "address_id": "22",
+        "role": "BACKUP", "effective_from": start, "effective_until": cutover,
+        "kind": "CROSS_SOURCE", "request_key": "e" * 32,
+    }
+    admitted = client.post(exports, params=scope, headers=headers, json=request)
+    assert admitted.status_code == 202, admitted.text
+    task_path = f"{exports}/{admitted.json()['task_id']}"
+
+    deadline = time.monotonic() + 25
+    while True:
+        result = client.get(task_path, params=scope, headers=headers)
+        assert result.status_code == 200, result.text
+        task = result.json()
+        if task["status"] not in {"ADMITTED", "RUNNING"} or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    assert task["status"] == "COMPLETED", task
+    artifact = task["artifact_download"]
+    output = client.get(artifact["api_path"], params=artifact["query"], headers=headers)
+    assert output.status_code == 200, output.text
+    with closing(load_workbook(BytesIO(output.content), read_only=True)) as workbook:
+        report = workbook["跨来源时间轴"].values
+        columns = next(report)
+        refs = [json.loads(row[columns.index("任务/Raw 证据")]) for row in report]
+    assert refs == [event["raw_reference"] for event in replay[run_ids[0]]]
+
+
 @pytest.mark.parametrize(("additive", "clock_case"), [
     (False, "missing"), (True, "missing"), (False, "covered"), (False, "before_assignment"),
 ])
@@ -587,11 +649,12 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
             )
             close_vehicle_device_address_assignment(site, assignment_id=interval, expected_effective_until=None,
                                                      effective_until=cutover)
-            add_vehicle_device_address_assignment(site, vehicle_id=current, **target, effective_from=cutover)
-            return previous, current, {"station_ids": [str(start), str(end)], "segment_ids": [str(segment)]}
+            current_interval = add_vehicle_device_address_assignment(site, vehicle_id=current, **target, effective_from=cutover)
+            return (previous, interval, current, current_interval,
+                    {"station_ids": [str(start), str(end)], "segment_ids": [str(segment)]})
 
         with owned.metadata_writer().open(runtime=owned) as writer:
-            previous_vehicle, current_vehicle, operating_scope = writer.mutate(
+            previous_vehicle, previous_assignment, current_vehicle, current_assignment, operating_scope = writer.mutate(
                 record_assignments, management_address_periods=reported_clock,
             )
     assert_runtime_syslog_counts(leaf)
@@ -663,6 +726,11 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
         assert all("reporter_role_evidence" not in row for row in doc["items"])
         assert {base64.b64decode(row["original_payload_base64"]) for row in doc["items"]}=={datagrams[0],datagrams[1],streams[0]}
         assert all(sha256(base64.b64decode(row["original_payload_base64"])).hexdigest()==row["raw_sha256"] for row in doc["items"])
+        if clock_case == "covered":
+            _assert_cross_source_syslog_window(
+                client, headers, export_scope, run_ids, doc["items"],
+                (previous_vehicle, previous_assignment, previous_start, cutover), (current_vehicle, current_assignment),
+            )
         filtered=client.get(path,params=export_scope|{"event_type":"MESH_LINKUP","mac":"0200-0000-0001","mac_field":"PEER"},headers=headers)
         assert filtered.status_code==200 and filtered.json()["summary"]["matched_rows"]==1
         assert client.get(path,params=export_scope|{"role":"PRIMARY"},headers=headers).status_code==403
