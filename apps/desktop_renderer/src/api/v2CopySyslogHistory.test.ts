@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
+import { enrolledSyslogRawDownloadRequest, enrolledUnassociatedSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type UnassociatedSyslogFact, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
 
 const selection: SyslogReplaySelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const from = String(BigInt(Date.parse(selection.from)) * 1_000_000n)
@@ -75,6 +75,24 @@ it('builds a fixed Save As request from one enrolled Syslog row and its exact Ra
   expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, raw_evidence: undefined })).toThrow('Syslog')
   expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, origin: undefined })).toThrow('Syslog')
   expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, device_id: '18' })).toThrow('Syslog')
+})
+
+it('binds unassociated Raw Save As to the exact source, saved state, page and row', () => {
+  const observation: UnassociatedSyslogFact = { ...unassociatedRow, mapping_state: 'UNMAPPED', origin: 'MACHINE_RETURN',
+    raw_evidence: { size: 4, sha256: 'f'.repeat(64), segment_receipt_sha256: 'a'.repeat(64) } }
+  const after = { ...cursor, sequence: 2 }
+  expect(enrolledUnassociatedSyslogRawDownloadRequest(unassociatedSelection, observation, { after, limit: 1 })).toMatchObject({
+    apiPath: '/api/v2/integer/history-index/syslog-facts', expectedSizeBytes: 4, expectedSha256: 'f'.repeat(64),
+    query: { source_ip: observation.source_ip, mapping_state: 'UNMAPPED', after_sequence: '2', raw_sequence: '3',
+      raw_session_id: '7', raw_segment_id: '5', raw_origin: 'MACHINE_RETURN', segment_receipt_sha256: 'a'.repeat(64) },
+  })
+  const request = enrolledUnassociatedSyslogRawDownloadRequest(unassociatedSelection, observation)
+  expect(request.query).not.toHaveProperty('device_id')
+  expect(request.query).not.toHaveProperty('address_id')
+  expect(() => enrolledUnassociatedSyslogRawDownloadRequest(unassociatedSelection, observation, { after: cursor })).toThrow('Syslog')
+  for (const changes of [{ source_ip: '192.0.2.6' }, { mapping_state: 'AMBIGUOUS' as const }, { raw_evidence: undefined }]) {
+    expect(() => enrolledUnassociatedSyslogRawDownloadRequest(unassociatedSelection, { ...observation, ...changes })).toThrow('Syslog')
+  }
 })
 
 it.each([

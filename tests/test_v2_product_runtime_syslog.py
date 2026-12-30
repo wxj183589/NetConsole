@@ -4985,6 +4985,15 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
     token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     samples={}
+    history_endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
+    raw_endpoint = "/api/v2/integer/history-index/syslog-facts"
+
+    def raw_selection(row):
+        return {**{f"raw_{key}": str(row[key]) for key in ("run_id", "segment_id", "session_id", "sequence", "received_ns", "origin")},
+                "raw_stream_id": str(row["raw_stream_id"]), "raw_sha256": row["raw_evidence"]["sha256"],
+                "segment_receipt_sha256": row["raw_evidence"]["segment_receipt_sha256"]}
+
+    previous_raw = None
     with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
             runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
@@ -5000,6 +5009,9 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
             assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
                 "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
             assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
+            if previous_raw is not None:
+                blocked = client.get(raw_endpoint, params=previous_raw, headers=headers)
+                assert blocked.status_code in {403,503} and blocked.headers["content-type"] == "application/json"
             destination=("127.0.0.1",config.port)
             samples[expected]=(f"<34>Dec 22 12:00:00 host {expected}-TCP".encode(),f"<34>Dec 22 12:00:00 host {expected}-UDP".encode()+b"\x00\xff")
             tcp_text,udp_text=samples[expected]
@@ -5015,6 +5027,14 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
             assert active_export.status_code in {403,409,503} and "content-disposition" not in active_export.headers
             stopped=client.post(url+"/stop",params=scope,headers=headers)
             assert stopped.status_code==200 and stopped.json()["confirmed_facts"]==3,stopped.text
+            if expected == "UNMAPPED":
+                low, high = runtime_syslog_test_receive_bounds(leaf)
+                current_query = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
+                                 "source_ip": "127.0.0.3", "mapping_state": expected,
+                                 "received_from_ns": str(low), "received_before_ns": str(high + 1)}
+                current_page = client.get(history_endpoint, params=current_query, headers=headers)
+                assert current_page.status_code == 200, current_page.text
+                previous_raw = current_query | raw_selection(current_page.json()["items"][0])
     cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     low,high=runtime_syslog_test_receive_bounds(leaf)
     from datetime import UTC,datetime
@@ -5037,7 +5057,6 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
             runtime_admission=cold,live_static_enrollment=cold.live_static_enrollment) as app,TestClient(app) as client:
         history_query = {key: base[key] for key in ("site_id", "requested_launch_id", "source_ip")}
         history_query.update(mapping_state="UNMAPPED", limit=1, received_from_ns=str(low), received_before_ns=str(high+1))
-        history_endpoint = "/api/v2/integer/history-index/syslog-unassociated-facts"
         first = client.get(history_endpoint, params=history_query, headers=headers)
         assert first.status_code == 200, first.text
         page = first.json()
@@ -5049,6 +5068,27 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
         assert len(tail["items"]) == 1 and not tail["has_more"] and tail["next_cursor"] is None
         assert tail["items"][0]["origin"] == "NATIVE_CAPTURE"
         assert tail["items"][0]["sequence"] != page["items"][0]["sequence"]
+        for replay_page, seek in ((page, {}), (tail, cursor)):
+            row = replay_page["items"][0]
+            raw_query = history_query | seek | raw_selection(row)
+            verified = client.get(raw_endpoint, params=raw_query, headers=headers)
+            payload = samples["UNMAPPED"][row["transport"] == "UDP"]
+            assert verified.status_code == 200 and verified.content == payload
+            assert verified.headers["x-netconsole-raw-payload-sha256"] == sha256(payload).hexdigest()
+            assert verified.headers["x-netconsole-raw-receipt-sha256"] == raw_query["segment_receipt_sha256"]
+            assert verified.headers["content-type"] == "application/octet-stream" and verified.headers["cache-control"] == "no-store"
+        assert client.get(raw_endpoint, params=history_query | raw_selection(tail["items"][0]), headers=headers).status_code == 403
+        assert client.get(raw_endpoint, params=raw_query).status_code == 401
+        for change, code in (
+            ({"site_id": "999"}, 409), ({"requested_launch_id": "d" * 32}, 409),
+            ({"source_ip": "127.0.0.4"}, 403), ({"mapping_state": "AMBIGUOUS"}, 403),
+            ({"mapping_state": "MAPPED"}, 400), ({"device_id": "11", "address_id": "22"}, 400),
+            ({"run_id": str(row["run_id"])}, 400), ({"transport": row["transport"]}, 400),
+            ({"raw_segment_id": "99"}, 403), ({"raw_sequence": "99"}, 403), ({"raw_origin": "MACHINE_RETURN"}, 403),
+            ({"raw_sha256": "e" * 64}, 403), ({"segment_receipt_sha256": "e" * 64}, 403),
+        ):
+            denied = client.get(raw_endpoint, params=raw_query | change, headers=headers)
+            assert denied.status_code == code, denied.text
         excluded_cursor = {"after_received_ns": str(captured[0][8]), "after_session_id": archived_run,
                            "after_raw_stream_id": archived_run, "after_sequence": 1}
         assert client.get(history_endpoint, params=history_query | excluded_cursor, headers=headers).status_code == 403
@@ -5087,12 +5127,22 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
         other=client.get(endpoint,params=base|{"source_ip":"127.0.0.4","mapping_state":"UNMAPPED"},headers=headers)
         assert other.status_code==200 and other.json()["summary"]["matched_rows"]==2
         row=doc["items"][0]
+        ambiguous_query = history_query | {"mapping_state": "AMBIGUOUS"}
+        ambiguous_page = client.get(history_endpoint, params=ambiguous_query, headers=headers)
+        assert ambiguous_page.status_code == 200, ambiguous_page.text
+        ambiguous_row = ambiguous_page.json()["items"][0]
+        ambiguous_raw = ambiguous_query | raw_selection(ambiguous_row)
+        verified_ambiguous = client.get(raw_endpoint, params=ambiguous_raw, headers=headers)
+        assert verified_ambiguous.status_code == 200
+        assert verified_ambiguous.content == samples["AMBIGUOUS"][ambiguous_row["transport"] == "UDP"]
         path=leaf/"raw"/"syslog"/f'run-{row["run_id"]}-session-{row["session_id"]}-stream-{row["raw_stream_id"]}'/f'{row["segment_id"]}.raw'
         initial=path.read_bytes()
         try:
             path.write_bytes(initial+b"fixture tamper")
             damaged=client.get(endpoint,params=base|{"mapping_state":"AMBIGUOUS"},headers=headers)
             assert damaged.status_code in {403,409,503} and "content-disposition" not in damaged.headers
+            damaged_raw = client.get(raw_endpoint, params=ambiguous_raw, headers=headers)
+            assert damaged_raw.status_code in {403,503} and damaged_raw.headers["content-type"] == "application/json"
         finally:path.write_bytes(initial)
 
 
