@@ -42,20 +42,30 @@ def read_device_replacement_ids(db, device_id: int) -> tuple[int | None, int | N
 
 
 def register_device_replacement(
-    site: "IntegerSite", old_device_id: int, *, expected_primary_address_id: int,
-    name: str, kind: str, org_id: int | None, primary_address: str, backup_address: str | None,
+    site: "IntegerSite", old_device_id: int, *, expected_primary_address_id: int | None,
+    name: str, kind: str, org_id: int | None, primary_address: str | None, backup_address: str | None,
+    expected_backup_address_id: int | None = None,
 ) -> int:
     from netconsole.repositories.v2_integer_foundation import (
         DeviceEditConflict, _insert_device_with_addresses, _validate_managed_device_addresses,
     )
 
     old_device_id = require_id(old_device_id)
-    expected_primary_address_id = require_id(expected_primary_address_id)
+    if expected_primary_address_id is not None:
+        require_id(expected_primary_address_id)
+    if expected_backup_address_id is not None:
+        require_id(expected_backup_address_id)
+    if expected_primary_address_id is None and expected_backup_address_id is None:
+        raise ValueError("replacement requires an exact current management address identity")
     if org_id is not None:
         org_id = require_id(org_id)
     if kind == "fit_ap":
         raise ValueError("FIT-AP replacement is managed by AC discovery")
-    _validate_managed_device_addresses(primary_address, backup_address)
+    identity_role = "PRIMARY" if primary_address is not None else "BACKUP"
+    identity_address = primary_address if primary_address is not None else backup_address
+    _validate_managed_device_addresses(identity_address, backup_address)
+    expected_addresses = {role: address for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address))
+                          if address is not None}
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         old = db.execute(
@@ -65,12 +75,14 @@ def register_device_replacement(
             raise DeviceEditConflict("replacement requires the exact retired device and its installation metadata")
         active = active_management_address_filter(db)
         addresses = db.execute(
-            f"SELECT address_id, role, address FROM management_addresses a WHERE device_id=?{active} ORDER BY role",
+            f"SELECT address_id, role, address FROM management_addresses a WHERE device_id=?{active} LIMIT 3",
             (old_device_id,),
         ).fetchall()
-        if ([(role, address) for _, role, address in addresses]
-                != ([("BACKUP", backup_address)] if backup_address else []) + [("PRIMARY", primary_address)]
-                or addresses[-1][0] != expected_primary_address_id):
+        address_ids = {role: address_id for address_id, role, _ in addresses}
+        if (len(addresses) != len(expected_addresses)
+                or {role: address for _, role, address in addresses} != expected_addresses
+                or address_ids.get("PRIMARY") != expected_primary_address_id
+                or (expected_backup_address_id is not None and address_ids.get("BACKUP") != expected_backup_address_id)):
             raise DeviceEditConflict("the retired device's exact management address binding is required")
         schema_present = replacement_schema_present(db)
         if schema_present and db.execute(
@@ -80,8 +92,8 @@ def register_device_replacement(
         if db.execute(
             f"""SELECT 1 FROM devices d JOIN management_addresses a USING (device_id)
                WHERE d.retired=0 AND d.name=? AND d.kind=? AND d.org_id IS ?
-                 AND a.role='PRIMARY' AND a.address=?{active} LIMIT 1""",
-            (name, kind, org_id, primary_address),
+                 AND a.role=? AND a.address=?{active} LIMIT 1""",
+            (name, kind, org_id, identity_role, identity_address),
         ).fetchone() is not None:
             raise DeviceEditConflict("an active device already uses this installation identity")
         if not schema_present:
