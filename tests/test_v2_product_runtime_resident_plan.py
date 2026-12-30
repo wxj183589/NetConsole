@@ -145,7 +145,8 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
     with pytest.raises(PermissionError, match="revocation"):
         _verify_transitions([pending, active, _event("REVOKED", 3, "2" * 64)])
     with pytest.raises(PermissionError, match="recovery claim"):
-        _verify_transitions([pending, _event("RECOVERY_CLAIM", 2, "1" * 64, launch_id="f" * 32)])
+        _verify_transitions([pending, _event("RECOVERY_CLAIM", 2, "1" * 64, launch_id="f" * 32)
+                             | {"source_id": _SOURCE_ID + 1}])
     with pytest.raises(PermissionError, match="revocation"):
         _verify_transitions([pending, active, _event("REVOKED", 3, "2" * 64)])
     with pytest.raises(PermissionError, match="overlaps"):

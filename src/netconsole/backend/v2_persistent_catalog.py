@@ -4809,8 +4809,7 @@ def open_v2_persistent_catalog(
                         has_probes = bool(targets or heartbeat or heartbeat_targets)
                         mixed_syslog_probes = syslog_revision is not None and period is not None and has_probes
                         if (resident_recovery is not None and not switch_targets
-                                and (ac_targets or mixed_syslog_probes or resident_mr_targets is not None
-                                     or dedicated_owners)):
+                                and (ac_targets or has_probes or resident_mr_targets is not None or dedicated_owners)):
                             # Either the prior intent or our new claim can be the latest durable event.
                             resident_uncertain_prior = resident_recovery
                             resident_cycle_launch_id = runtime_admission.launch_id
