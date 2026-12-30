@@ -683,6 +683,43 @@ def test_collect_service_continues_when_one_command_fails(monkeypatch, tmp_path)
     assert any(item.command == "display transceiver interface" and not item.success for item in result.command_results)
 
 
+def test_collect_service_cancellation_stops_h3c_commands_and_closes_run(
+    monkeypatch,
+    tmp_path,
+):
+    connection = FakeConnection()
+    monkeypatch.setattr(
+        h3c_collect_service.netmiko_connection,
+        "ConnectHandler",
+        lambda **_kwargs: connection,
+    )
+    repository = make_repository(tmp_path)
+    device = make_device()
+    run_ids = []
+    create_run = repository.create_collect_run
+
+    def capture_run(data):
+        run_ids.append(data["collect_run_uuid"])
+        return create_run(data)
+
+    monkeypatch.setattr(repository, "create_collect_run", capture_run)
+
+    with pytest.raises(BackgroundTaskCancelled, match="设备详情采集已取消"):
+        collect_h3c_device_details(
+            device,
+            "demo",
+            repository=repository,
+            paths=make_paths(tmp_path),
+            cancel_check=lambda: len(connection.commands) >= 1,
+        )
+
+    assert connection.commands == ["display version"]
+    assert connection.disconnected is True
+    collect_run = repository.get_collect_run(run_ids[0])
+    assert collect_run["status"] == "cancelled"
+    assert repository.get_device_fact(device.device_uuid) is None
+
+
 def test_collect_service_preserves_existing_facts_when_inventory_command_fails(
     monkeypatch,
     tmp_path,
