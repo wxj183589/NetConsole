@@ -518,6 +518,83 @@ def test_import_allows_an_unchanged_legacy_installation_identity(admitted):
     assert rejected["errors"] == [{"line": 2, "message": "相同名称、类型、组织及主地址已存在（包括退役）"}]
 
 
+@pytest.mark.parametrize("peer_mode", ["same-batch", "existing", "retired", "other-org", "still-primary"])
+def test_import_preserves_backup_only_installation_identity(admitted, peer_mode):
+    owner = admitted.owner
+    backup = "192.0.2.30"
+    name = "Shared switch"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        other_org = session.mutate(lambda site: site.register_organization("Other station", "station", admitted.line))
+        target = session.mutate(lambda site: site.create_managed_device(
+            name, kind="switch", org_id=admitted.line, primary_address="192.0.2.21", backup_address=backup,
+        ))
+        if peer_mode in {"same-batch", "still-primary"}:
+            peer = session.mutate(lambda site: site.create_managed_device(
+                name, kind="switch", org_id=admitted.line, primary_address="192.0.2.22", backup_address=backup,
+            ))
+
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    header = "\t".join(device_import._V1_HEADER) + "\n"
+    text = header + "Renamed first\tswitch\t\t\t\t192.0.2.1\t\t\t\n"
+    text += f"{name}\tswitch\t__CLEAR__\t\t\t192.0.2.21\t\t\t\n"
+    payload = {
+        "text": text,
+        "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+        "match_strategy": "SITE_PRIMARY_IP",
+        "write_mode": "UPDATE_ONLY",
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        ready = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert ready.status_code == 200 and ready.json()["preview_digest"], ready.text
+        if peer_mode in {"existing", "retired", "other-org"}:
+            with owner.metadata_writer().open(runtime=owner) as session:
+                peer = session.mutate(lambda site: site.save_device(
+                    name, kind="switch", org_id=other_org if peer_mode == "other-org" else admitted.line,
+                    backup_address=backup,
+                ))
+                if peer_mode == "retired":
+                    session.mutate(lambda site: site.retire_managed_device(peer))
+        if peer_mode == "same-batch":
+            payload = payload | {"text": text + f"{name}\tswitch\t__CLEAR__\t\t\t192.0.2.22\t\t\t\n"}
+
+        before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+        receipt = owner.static_receipt
+        preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert preview.status_code == 200, preview.text
+        prepared = preview.json()
+        result = client.post(prefix, params=scope, headers=headers,
+                             json=payload | {"preview_digest": prepared["preview_digest"] or ready.json()["preview_digest"]})
+        blocked = peer_mode in {"same-batch", "existing", "retired"}
+        if blocked:
+            assert result.status_code == 409, result.text
+            assert prepared["preview_digest"] is None
+            assert prepared["errors"] and all(error["line"] in {3, 4} for error in prepared["errors"])
+            assert result.json()["detail"]["details"]["errors"] == prepared["errors"]
+            assert owner.static_receipt == receipt
+            assert all(path.read_bytes() == data for path, data in before.items())
+        else:
+            assert result.status_code == 200, result.text
+            assert prepared["errors"] == [] and prepared["preview_digest"]
+            assert all(path.read_bytes() == data for path, data in before.items() if path.name != "static.sqlite3")
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT name FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == (
+            "before" if blocked else "Renamed first",
+        )
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY role", (target,)).fetchall() == (
+            [("BACKUP", backup), ("PRIMARY", "192.0.2.21")] if blocked else [("BACKUP", backup)]
+        )
+        assert db.execute("SELECT org_id,retired FROM devices WHERE device_id=?", (peer,)).fetchone() == (
+            other_org if peer_mode == "other-org" else admitted.line, int(peer_mode == "retired"),
+        )
+
+
 def test_native_blank_template_is_readonly_scoped_and_empty_import_creates_nothing(admitted):
     from netconsole.services.v2_device_import_workbook import read_device_workbook
 
