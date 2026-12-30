@@ -32,6 +32,7 @@ import type {
 } from './bridge'
 
 export const v2MrAcRawDownloadPath = /^\/api\/v2\/integer\/history-index\/(?:mr-mesh|ac-mesh|mr-mesh-switch-history|mr-channel-busy)\/([1-9][0-9]{0,18})\/result\/raw$/
+export const v2SwitchHistoryReportDownloadPath = /^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/(?:switch-lldp-neighbors|switch-port-facts)$/
 
 export function validateV2ConfigSaveForceRequest(value: unknown): V2ConfigSaveForceRequest {
   const validId = (id: unknown): id is string => typeof id === 'string'
@@ -152,6 +153,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/syslog-facts$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','run_id','session_id','after_received_ns','after_session_id','after_raw_stream_id','after_sequence','limit','transport','keyword','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']), required: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
+  { pattern: v2SwitchHistoryReportDownloadPath, query: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']), required: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
   { pattern: v2MrAcRawDownloadPath, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
@@ -869,6 +871,9 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if(apiPath==='/api/v2/integer/catalog/switch-port-inventory/optical-history/export'&&artifactSuffix!=='.json')
     throw new TypeError('交换机光功率历史导出必须为 JSON')
+  if (v2SwitchHistoryReportDownloadPath.test(apiPath) && (artifactSuffix !== '.json' || record.destinationPath !== undefined)) {
+    throw new TypeError('交换机历史证据需要独立的 JSON 另存操作')
+  }
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if(apiPath==='/api/v2/integer/local-diagnostic/wireless-export'&&artifactSuffix!=='.'+query?.format)throw new TypeError('无线观测导出文件格式不匹配')
   if (apiPath === '/api/v2/integer/catalog/device-archive/export'
@@ -1210,6 +1215,12 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   }
   const persistedRaw=/^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
   if(persistedRaw&&([query.site_id,query.session_id,persistedRaw[1]].some(value=>! /^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)||! /^[a-f0-9]{32}$/.test(query.requested_launch_id)||! /^[a-f0-9]{64}$/.test(query.receipt_sha256)))throw new TypeError('invalid persisted Raw scope')
+  const switchReport = v2SwitchHistoryReportDownloadPath.exec(apiPath)
+  if (switchReport && ([query.site_id, query.session_id, switchReport[1]].some(value =>
+    !/^[1-9][0-9]{0,18}$/.test(value) || BigInt(value) > 9223372036854775807n)
+    || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{64}$/.test(query.receipt_sha256))) {
+    throw new TypeError('invalid exact switch history report scope')
+  }
   const quickPingRaw=/^\/api\/v2\/integer\/quick-ping\/history\/([1-9][0-9]{0,18})\/raw$/.exec(apiPath)
   if(quickPingRaw&&([query.site_id,query.session_id,quickPingRaw[1]].some(value=>! /^[1-9][0-9]{0,18}$/.test(value)||BigInt(value)>9223372036854775807n)
       ||! /^[a-f0-9]{32}$/.test(query.launch_id)||!['0','1','2'].includes(query.probe_sequence)||! /^[a-f0-9]{64}$/.test(query.receipt_sha256)

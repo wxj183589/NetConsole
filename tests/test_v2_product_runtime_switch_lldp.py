@@ -460,7 +460,9 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
                                "receipt_sha256": observed["raw_receipt_sha256"]}
         detail_path = f"{history_path}/{observed['task_id']}/switch-lldp-neighbors"
         raw_path = f"{history_path}/{observed['task_id']}/raw"
-        original_detail = client.get(detail_path, params=exact_query, headers=headers).json()
+        original_response = client.get(detail_path, params=exact_query, headers=headers)
+        assert original_response.status_code == 200
+        original_detail = original_response.json()
         original_raw = client.get(raw_path, params=exact_query, headers=headers).content
         # Historical LLDP must remain readable when the mutable source binding
         # is cleaned up after capture. Tasks/History and the receipt remain the
@@ -494,7 +496,13 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
             assert historical["raw_receipt_sha256"] == observed["raw_receipt_sha256"]
             detail = client.get(detail_path, params=exact_query, headers=headers)
             assert detail.status_code == 200, (change, detail.text)
-            assert detail.json() == original_detail
+            assert detail.content == original_response.content
+            assert detail.headers["cache-control"] == "no-store"
+            assert detail.headers["content-type"] == "application/json"
+            assert int(detail.headers["content-length"]) == len(detail.content)
+            assert detail.headers["x-content-sha256"] == sha256(detail.content).hexdigest()
+            assert detail.headers["x-netconsole-raw-receipt-sha256"] == exact_query["receipt_sha256"]
+            assert client.get(detail_path, params=exact_query | {"receipt_sha256": "0" * 64}, headers=headers).status_code == 409
             saved = client.get(raw_path, params=exact_query, headers=headers)
             assert saved.status_code == 200 and saved.content == original_raw
             assert original_detail["captured_address"] == "192.0.2.82"
