@@ -22,6 +22,7 @@ from netconsole.backend.v2_product_runtime_ssh_drain import (
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_ground_switch_dispatch_origins import bind_ground_switch_raw
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus,
     finish_collection_task, read_collection_task,
@@ -535,6 +536,11 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
                 )
                 if standalone is not None:
                     bind_runtime_switch_raw(site, standalone, raw_file_id=raw, receipt_file_id=receipt)
+                elif admit_ground is not None:
+                    bind_ground_switch_raw(
+                        site, admitted, launch_id=runtime.launch_id, target=target, vendor=vendor,
+                        raw_file_id=raw, receipt_file_id=receipt,
+                    )
                 slot = ApprovedSwitchLldpSlot(
                     p.reservation, request, target.address, admitted.session_id, p.dynamic_file_id,
                     directory, raw, receipt, static_file_id=p.static_file_id, vendor=vendor,

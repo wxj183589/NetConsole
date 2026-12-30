@@ -16,6 +16,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _insert_collection_admission, _prepare_collection_finish,
     _require_collection_domains, _tasks_history_transaction, _tasks_transaction, _validate_scope,
 )
+from netconsole.repositories.v2_switch_runtime_origins import (
+    SwitchRuntimeOrigin, _insert_switch_runtime_origin, switch_runtime_origin_schema_ready,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
@@ -376,6 +379,84 @@ def read_retired_ground_switch_candidates(site, *, current_launch_id, source_id,
                ORDER BY o.task_id LIMIT ?""",
             (after_task_id, current_launch_id, source_id, generation_id, GROUND_SWITCH_RECOVERY_PAGE_SIZE),
         ))
+
+
+def bind_ground_switch_raw(site, admission, *, launch_id, target, vendor, raw_file_id, receipt_file_id):
+    """Persist the provisioned pair and frozen endpoint before a Ground Owner can claim dispatch."""
+    with _tasks_transaction(site) as db:
+        row = db.execute(
+            """SELECT o.cycle_id,o.round_number,a.admitted_at_ns FROM ground_switch_dispatch_origins AS o
+               JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
+               WHERE o.task_id=? AND o.launch_id=? AND t.state='ADMITTED' AND a.started_at_ns IS NULL""",
+            (admission.task_id, launch_id),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("Ground switch Raw binding requires its original unclaimed dispatch")
+        cycle_id, round_number, admitted_at = row
+        origins = _read_dispatch_origins(db, site.site_id, launch_id, cycle_id, round_number)
+        origin = next((item for item in origins if item.admission == admission), None)
+        if origin is None or (admission.source_id, admission.generation_id, admission.device_id,
+                              admission.address_id, admission.role, origin.address) != (
+            target.source_id, target.generation_id, target.device_id, target.address_id, target.role, target.address,
+        ):
+            raise PermissionError("Ground switch Raw binding differs from its original endpoint")
+        raw_origin = SwitchRuntimeOrigin(admission, launch_id, target.local_device_id, target.address,
+                                         vendor, admitted_at, raw_file_id, receipt_file_id)
+        _insert_switch_runtime_origin(db, raw_origin, ground_dispatch=origin.dispatch)
+
+
+def _read_running_ground_switch_raw_origin(db, site_id, origin):
+    admission, dispatch = origin.admission, origin.dispatch
+    if (origin not in _read_dispatch_origins(db, site_id, origin.launch_id, dispatch.cycle_id, dispatch.round_number)
+            or not switch_runtime_origin_schema_ready(db)):
+        raise PermissionError("Ground switch dispatch lacks its original Raw binding")
+    row = db.execute(
+        """SELECT o.local_device_id,o.vendor,o.raw_file_id,o.receipt_file_id,o.proof_sha256,
+                  a.admitted_at_ns,a.started_at_ns
+           FROM switch_runtime_origins AS o JOIN collection_admissions AS a USING(task_id)
+           JOIN tasks AS t USING(task_id)
+           WHERE o.task_id=? AND o.session_id=? AND o.launch_id=? AND o.address=?
+             AND t.state='RUNNING' AND a.started_at_ns IS NOT NULL AND a.completed_at_ns IS NULL
+             AND o.raw_file_id IS NOT NULL AND o.receipt_file_id IS NOT NULL""",
+        (admission.task_id, admission.session_id, origin.launch_id, origin.address),
+    ).fetchone()
+    if row is None:
+        raise PermissionError("Ground switch dispatch lacks its original running Raw binding")
+    local, vendor, raw, receipt, proof, admitted_at, started_at = row
+    raw_origin = SwitchRuntimeOrigin(admission, origin.launch_id, local, origin.address, vendor, admitted_at, raw, receipt)
+    if raw_origin.proof(ground_dispatch=dispatch) != proof:
+        raise PermissionError("Ground switch Raw binding differs from its original dispatch")
+    return raw_origin, started_at
+
+
+def read_running_ground_switch_raw_origin(site, origin):
+    _require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        return _read_running_ground_switch_raw_origin(db, site.site_id, origin)
+
+
+def archive_retired_ground_switch_raw(site, origin, *, current_launch_id, raw_origin, started_at, captured):
+    """Archive the original running Task and sealed pair while the caller holds the native pins."""
+    if not _hex(current_launch_id, 32) or origin.launch_id == current_launch_id:
+        raise PermissionError("Ground switch Raw recovery requires a retired launch")
+    admission = origin.admission
+    if (captured.task_id, captured.session_id, captured.raw_file_id, captured.receipt_file_id) != (
+        admission.task_id, admission.session_id, raw_origin.raw_file_id, raw_origin.receipt_file_id,
+    ):
+        raise PermissionError("Ground switch captured Raw differs from its original binding")
+    result = _prepare_collection_finish(
+        site, admission, outcome="RAW_ONLY", error_code="GROUND_SWITCH_WRITER_EXITED_AFTER_RAW",
+        observed_at_ns=captured.observed_at_ns, raw_receipt_sha256=captured.raw_receipt_sha256,
+        raw_file_id=captured.raw_file_id, receipt_file_id=captured.receipt_file_id, raw_locator=captured.raw_locator,
+    )
+    with _tasks_history_transaction(site, wait_for_readers=True) as db:
+        if (_read_running_ground_switch_raw_origin(db, site.site_id, origin) != (raw_origin, started_at)
+                or db.execute("SELECT 1 FROM history_db.collection_history_index WHERE task_id=?",
+                              (admission.task_id,)).fetchone() is not None):
+            raise PermissionError("Ground switch Raw origin or History changed before recovery")
+        _commit_collection_finish(db, site, admission, **result)
 
 
 def finish_retired_ground_switch_dispatch(site, origin, *, current_launch_id):
