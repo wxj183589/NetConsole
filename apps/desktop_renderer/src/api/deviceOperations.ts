@@ -166,6 +166,14 @@ export interface DeviceTaskSchedule {
   request: { kind: DeviceTaskKind; device_uuids: string[] }
   status: 'WAITING' | 'SUBMITTED' | 'FAILED' | 'CANCELLED'
   error: string
+  next_execution_at?: string | null
+  last_execution_at?: string | null
+  execution_round?: number
+  execution_task_id?: string | null
+  execution_run_id?: string | null
+  execution_status?: string | null
+  execution_result?: string
+  execution_error?: string
 }
 
 export function listDeviceTaskSchedules(): Promise<DeviceTaskSchedule[]> {

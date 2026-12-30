@@ -17,6 +17,7 @@ from netconsole.services.device_task_service import (
     DeviceTaskReference,
     DeviceTaskRequest,
     DeviceTaskSchedule,
+    DeviceTaskScheduleView,
     DeviceTaskTargetChanged,
     FIT_AP_TASK_COMMANDS,
     upgrade_lab_enabled,
@@ -175,9 +176,9 @@ def start_device_task(request: Request, payload: DeviceTaskRequest, expected_sit
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("/schedules", response_model=list[DeviceTaskSchedule],
+@router.get("/schedules", response_model=list[DeviceTaskScheduleView],
             dependencies=[Depends(require_feature("module.devices"))])
-def list_device_schedules(request: Request) -> list[DeviceTaskSchedule]:
+def list_device_schedules(request: Request) -> list[DeviceTaskScheduleView]:
     return _service(request).list_schedules(_site(request))
 
 

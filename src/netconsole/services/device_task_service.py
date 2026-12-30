@@ -20,7 +20,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.models.device_detail import identify_device_platform
 from netconsole.models.task_snapshot import TaskSnapshot, utc_now_iso
-from netconsole.models.task_state import TERMINAL_TASK_STATES
+from netconsole.models.task_state import TERMINAL_TASK_STATES, TaskState
 from netconsole.parsers.h3c.version_parser import parse_version
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
@@ -145,6 +145,24 @@ class DeviceTaskSchedule(BaseModel):
     template_info: dict[str, object]
     status: Literal["WAITING", "SUBMITTED", "FAILED", "CANCELLED"] = "WAITING"
     error: str = ""
+
+
+class DeviceTaskScheduleView(DeviceTaskSchedule):
+    """Backend-authoritative execution projection for the task-center view.
+
+    The persisted schedule remains the small one-shot admission record above.
+    These fields are derived from the durable Task snapshot when the schedule
+    list is read; the Renderer must not infer execution times or outcomes.
+    """
+
+    next_execution_at: AwareDatetime | None = None
+    last_execution_at: AwareDatetime | None = None
+    execution_round: int = Field(default=0, ge=0)
+    execution_task_id: str | None = None
+    execution_run_id: str | None = None
+    execution_status: str | None = None
+    execution_result: str = ""
+    execution_error: str = ""
 
 
 def _device_task_lifecycle(snapshot: TaskSnapshot) -> str | None:
@@ -460,8 +478,35 @@ class DeviceTaskApplicationService:
             task_id=task_id, run_id=task_id, target_count=len(ids), scheduled_at=schedule.scheduled_at, lifecycle="CREATED",
         )
 
-    def list_schedules(self, site: str) -> list[DeviceTaskSchedule]:
-        return list(reversed(self._read_schedules(self._schedule_path(site))))
+    def list_schedules(self, site: str) -> list[DeviceTaskScheduleView]:
+        records = list(reversed(self._read_schedules(self._schedule_path(site))))
+        repository = self.task_service.repository(site)
+        views: list[DeviceTaskScheduleView] = []
+        for record in records:
+            snapshot = repository.get(record.task_id)
+            execution = {
+                "next_execution_at": record.scheduled_at if record.status == "WAITING" else None,
+                "execution_round": 0 if snapshot is None and record.status == "WAITING" else 1,
+                "execution_task_id": None,
+                "execution_run_id": None,
+                "execution_status": None,
+                "execution_result": "",
+                "execution_error": record.error,
+            }
+            if snapshot is not None:
+                result = snapshot.result if isinstance(snapshot.result, dict) else {}
+                execution.update({
+                    "last_execution_at": snapshot.finished_time or snapshot.started_time or snapshot.created_time,
+                    "execution_task_id": snapshot.task_id,
+                    "execution_run_id": snapshot.task_id,
+                    "execution_status": snapshot.status.value,
+                    "execution_result": str(result.get("business_status") or _device_task_lifecycle(snapshot) or ""),
+                    "execution_error": snapshot.error_message or str(result.get("error_message") or record.error),
+                })
+            else:
+                execution["last_execution_at"] = None
+            views.append(DeviceTaskScheduleView.model_validate({**record.model_dump(), **execution}))
+        return views
 
     def cancel_schedule(self, site: str, task_id: str) -> None:
         path = self._schedule_path(site)
@@ -470,8 +515,9 @@ class DeviceTaskApplicationService:
             record = next((item for item in records if item.task_id == task_id), None)
             if record is None:
                 raise KeyError(task_id)
-            if record.status == "WAITING" and self.task_service.repository(site).get(task_id) is not None:
-                raise ValueError("任务已启动，请在任务详情停止执行")
+            snapshot = self.task_service.repository(site).get(task_id)
+            if snapshot is not None and snapshot.status not in TERMINAL_TASK_STATES:
+                raise ValueError("任务正在运行，请先停止并排空后再删除计划")
             if record.status == "WAITING":
                 record.status = "CANCELLED"
             else:
@@ -611,7 +657,9 @@ class DeviceTaskApplicationService:
         snapshot = self.task_service.repository(site).get(task_id)
         if snapshot is None or snapshot.task_type != DEVICE_TASK_TYPE or snapshot.owner != DEVICE_TASK_OWNER:
             raise KeyError(task_id)
-        if snapshot.status not in TERMINAL_TASK_STATES:
+        if snapshot.status == TaskState.CANCELLED:
+            raise ValueError("已取消任务不能重试，请新建任务")
+        if snapshot.status not in {TaskState.COMPLETED, TaskState.FAILED}:
             raise ValueError("任务结束后才能重试失败设备")
         result = snapshot.result or {}
         kind = result.get("kind")
