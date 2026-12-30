@@ -69,7 +69,7 @@ def site(tmp_path):
 
 def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1,
           heartbeat_run_id=111, heartbeat_role="PRIMARY", heartbeat_sequence=222,
-          heartbeat_received_at="2027-01-15T08:00:00.000+08:00"):
+          heartbeat_received_at="2027-01-15T08:00:00.000+08:00", observed_at_ns=_OBSERVED, admitted_at_ns=None):
     if operation == "HEARTBEAT":
         scope = (heartbeat_run_id, heartbeat_sequence, site.site_id, 3, 4, device_id, address_id, heartbeat_role, target_ip)
         slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
@@ -110,11 +110,14 @@ def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     path.with_suffix(".receipt").write_bytes(receipt)
-    admission = admit_collection_task(site, operation=operation, session_id=None, admitted_at_ns=_OBSERVED-1, **target)
+    admission = admit_collection_task(
+        site, operation=operation, session_id=None,
+        admitted_at_ns=observed_at_ns-1 if admitted_at_ns is None else admitted_at_ns, **target,
+    )
     transition_collection_task(site, admission, expected="ADMITTED", state="RUNNING")
     finish_collection_task(
         site, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=sha256(receipt).hexdigest(),
-        raw_file_id="b"*32, receipt_file_id="c"*32, raw_locator=locator, observed_at_ns=_OBSERVED,
+        raw_file_id="b"*32, receipt_file_id="c"*32, raw_locator=locator, observed_at_ns=observed_at_ns,
     )
     return admission, payload, receipt
 
@@ -396,7 +399,6 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
     import tempfile
     from netconsole.application.rail_transit import v2_persistent_history_index as probe_history
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-    from netconsole.repositories import v2_integer_catalog as catalog
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
 
     runtime = object.__new__(ProductRuntimeAdmission)
@@ -432,14 +434,16 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
     monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
     monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
     monkeypatch.setattr(tempfile, "TemporaryFile", lambda **_: BytesIO())
-    monkeypatch.setattr(catalog.IntegerCatalog, "get_device", lambda *_a, **_k:
-                        SimpleNamespace(addresses=SimpleNamespace(items=[SimpleNamespace(address_id=13, role=registered_role)])))
     monkeypatch.setattr(probe_history, "read_enrolled_heartbeat_fact", verified)
     monkeypatch.setattr(tasks, "read_collection_task", lambda *_: terminal)
     selection = dict(operation="HEARTBEAT", from_at=stamp, before_at="2027-01-16T00:00:00Z",
                      device_id=17, address_id=13, collection_id=selected_run, role="PRIMARY")
     with closing(site._open("history")) as db:
         with db:
+            db.execute("CREATE TABLE devices(device_id INTEGER PRIMARY KEY)")
+            db.execute("CREATE TABLE management_addresses(address_id INTEGER PRIMARY KEY, device_id INTEGER, role TEXT)")
+            db.execute("INSERT INTO devices VALUES (17)")
+            db.execute("INSERT INTO management_addresses VALUES (13, 17, ?)", (registered_role,))
             db.execute(foundation._HEARTBEAT_FACTS_DDL)
             db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
             db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (primary, opposite))
@@ -454,7 +458,7 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
                 enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
             return
         if not allowed:
-            with pytest.raises(PermissionError, match="历史地址角色与当前登记不一致"):
+            with pytest.raises(PermissionError, match="拒绝不完整导出"):
                 enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
             return
         spool = enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
@@ -462,3 +466,127 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
     assert document["collection_id"] == 111
     assert [(fact["run_id"], fact["role"]) for item in document["items"] for fact in item["facts"]] == [(111, "PRIMARY")]
     assert document["summary"] == {"items": 1, "facts": 1, "complete_committed_range": True}
+
+
+@pytest.mark.parametrize("transition", ["swap", "replace"])
+@pytest.mark.parametrize("same_millisecond", [False, True], ids=["stable-milliseconds", "same-millisecond"])
+def test_enrolled_heartbeat_export_preserves_exact_address_history(site, monkeypatch, transition, same_millisecond):
+    from contextlib import contextmanager
+
+    from netconsole.application.rail_transit import v2_persistent_history_index as probe_history
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_persistent_management_address as addresses
+
+    writer = foundation.PersistentIntegerSite(site.directory.parent, site.site_id)
+    line = writer.register_organization("Fixture line", "line")
+    writer.register_site_profile("Fixture site", line)
+    writer.set_syslog_settings()
+    device = writer.register_device("Fixture switch", kind="switch")
+    other_device = writer.register_device("Other fixture switch", kind="switch")
+    primary_ip = "192.0.2.1"
+    address = writer.register_management_address(device, "PRIMARY", primary_ip)
+    writer.register_management_address(device, "BACKUP", "192.0.2.2")
+    first_at = "2027-01-15T00:00:00.000+00:00"
+    boundary = "2027-01-15T00:00:01.000+00:00"
+    end = "2027-01-15T00:00:02.000+00:00"
+    bucket = history_epoch_nanos(boundary)
+    changed_at_ns = bucket + (500_000 if same_millisecond else 0)
+    first_ns = bucket + 300_000 if same_millisecond else history_epoch_nanos(first_at)
+    second_ns = bucket + 700_000 if same_millisecond else bucket
+    first, first_raw, first_receipt = _seed(
+        site, "HEARTBEAT", device_id=device, address_id=address,
+        heartbeat_received_at=boundary if same_millisecond else first_at, observed_at_ns=first_ns,
+    )
+    monkeypatch.setattr(addresses, "time_ns", lambda: changed_at_ns)
+    if transition == "swap":
+        original = addresses.read_management_address_roles(writer, device)
+        addresses.swap_management_address_roles(writer, device, expected=original, allow_role_swap_schema=True)
+        second_address, second_role, second_ip = address, "BACKUP", primary_ip
+    else:
+        second_ip = "192.0.2.3"
+        second_address = addresses.change_management_address(
+            writer, device, role="PRIMARY", expected_address_id=address, expected_address=primary_ip,
+            replacement_address=second_ip, allow_period_schema=True,
+        )
+        second_role = "PRIMARY"
+    second, _, _ = _seed(
+        site, "HEARTBEAT", device_id=device, address_id=second_address, heartbeat_run_id=112,
+        target_ip=second_ip, heartbeat_role=second_role, heartbeat_received_at=boundary,
+        observed_at_ns=second_ns,
+    )
+    task_by_run = {111: first.task_id, 112: second.task_id}
+    origin_override = {}
+
+    @contextmanager
+    def held(_runtime, *, exclusive=False):
+        assert exclusive
+        yield site, None, None
+
+    def verify_fixture_raw(_site, _root, _held, *, include_raw, **scope):
+        assert include_raw
+        bound, raw, receipt = read_collection_raw_evidence(site, task_by_run[scope["run_id"]])
+        facts = enrolled_export._committed_facts(site, bound, raw, receipt)
+        if scope["run_id"] in origin_override:
+            bound = replace(bound, raw_locator=origin_override[scope["run_id"]])
+        return tuple(facts[0][field] for field in enrolled_export._HEARTBEAT_FIELDS), bound, raw, receipt
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
+    monkeypatch.setattr(probe_history, "read_enrolled_heartbeat_fact", verify_fixture_raw)
+    runtime = object.__new__(ProductRuntimeAdmission)
+
+    def export(**changes):
+        selection = dict(operation="HEARTBEAT", from_at=first_at, before_at=end if same_millisecond else boundary,
+                         device_id=device, address_id=address, role="PRIMARY")
+        spool = enrolled_export.build_enrolled_unattended_history_export(runtime, **(selection | changes))
+        return json.loads(b"".join(enrolled_export.iter_enrolled_export(spool)))
+
+    item, = export(collection_id=111 if same_millisecond else None)["items"]
+    assert item["task"]["task_id"] == first.task_id
+    assert item["facts"][0]["role"] == "PRIMARY"
+    assert base64.b64decode(item["raw"]["payload_base64"]) == first_raw
+    assert base64.b64decode(item["raw"]["receipt_base64"]) == first_receipt
+    assert export(from_at=boundary, before_at=end, address_id=second_address, role=second_role,
+                  collection_id=112 if same_millisecond else None)["items"][0]["task"]["task_id"] == second.task_id
+    with pytest.raises(PermissionError, match="不属于当前局点"):
+        export(device_id=other_device)
+    if transition == "swap":
+        with pytest.raises(PermissionError, match="拒绝不完整导出"):
+            export(before_at=end)
+        assert export(before_at=end, collection_id=111)["items"][0]["task"]["task_id"] == first.task_id
+
+    # An internally reconciled row with the old assignment must still fail if
+    # its receive instant falls after that role or address ceased to be valid.
+    late, _, _ = _seed(
+        site, "HEARTBEAT", device_id=device, address_id=address, heartbeat_run_id=113,
+        heartbeat_received_at=boundary, observed_at_ns=second_ns,
+    )
+    task_by_run[113] = late.task_id
+    message = "事实接收时的登记不一致" if transition == "swap" else "不在管理地址有效期内"
+    with pytest.raises(PermissionError, match=message):
+        export(before_at=end, collection_id=113)
+
+    native_proof = verify_fixture_raw(site, None, None, include_raw=True, run_id=112)
+    origin_override[112] = "machine-transfer/0123456789abcdef-1.raw"
+    returned = dict(from_at=boundary, before_at=end, address_id=second_address, role=second_role, collection_id=112)
+    if not same_millisecond:
+        assert export(**returned)["items"][0]["origin"] == "MACHINE_RETURN"
+        return
+    with pytest.raises(PermissionError, match="缺少原始任务时间证据"):
+        export(**returned)
+
+    ambiguous, _, _ = _seed(
+        site, "HEARTBEAT", device_id=device, address_id=address, heartbeat_run_id=114,
+        heartbeat_received_at=boundary, admitted_at_ns=bucket + 400_000, observed_at_ns=bucket + 800_000,
+    )
+    task_by_run[114] = ambiguous.task_id
+    with pytest.raises(PermissionError, match="原始任务时间无法确定"):
+        export(collection_id=114)
+
+    # Existing proof without the shared timestamp binding cannot resolve a
+    # transition inside the receipt's millisecond.
+    monkeypatch.setattr(probe_history, "read_enrolled_heartbeat_fact", lambda *_args, **_scope: native_proof)
+    with closing(writer._open("tasks", writable=True)) as db, db:
+        db.execute("DELETE FROM collection_admissions WHERE task_id=?", (second.task_id,))
+    with pytest.raises(PermissionError, match="缺少原始任务时间证据"):
+        export(**returned)

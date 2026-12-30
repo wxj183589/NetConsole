@@ -353,9 +353,11 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     from contextlib import ExitStack
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_utc_millis, history_epoch_millis
-    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     from netconsole.repositories.v2_persistent_history_index import (
         MeshHistoryIndexSelection, read_history_index, read_mesh_history_index,
+    )
+    from netconsole.repositories.v2_persistent_management_address import (
+        management_address_role_at, read_management_address_period, read_management_address_role_revision,
     )
     from netconsole.repositories.v2_persistent_collection_tasks import (
         CollectionHistoryItem, read_collection_history, read_collection_raw_evidence, read_collection_task,
@@ -487,8 +489,56 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     "receipt_base64": base64.b64encode(receipt).decode("ascii")},
         }, bound.fact_count)
 
+    def validate_probe_times(site, static, registration, selection, operation, task_id, session_id, stamps, *, native):
+        current_role, revision, period = registration
+        opened, closed = period or (None, None)
+
+        def crosses_transition(start_ns, before_ns):
+            if any(boundary is not None and start_ns < boundary < before_ns for boundary in (opened, closed)):
+                return True
+            return revision is not None and start_ns < revision and static.execute(
+                """SELECT 1 FROM management_address_role_swaps
+                   WHERE device_id=? AND changed_at_ns>? AND changed_at_ns<?
+                     AND (primary_address_id=? OR backup_address_id=?) LIMIT 1""",
+                (selection.device_id, start_ns, before_ns, selection.address_id, selection.address_id),
+            ).fetchone() is not None
+
+        bounds = None
+        for stamp in stamps:
+            start_ns = history_epoch_millis(stamp) * 1_000_000
+            before_ns = start_ns + 1_000_000
+            if crosses_transition(start_ns, before_ns):
+                # Native admission precedes capture and terminal completion follows it.
+                # A machine-return task is a mapped import, not the original admission.
+                if bounds is None and native:
+                    with closing(site._open("tasks")) as tasks:
+                        bounds = tasks.execute(
+                            """SELECT a.admitted_at_ns,a.completed_at_ns FROM collection_admissions a
+                               JOIN tasks t USING(task_id) JOIN sessions s USING(session_id)
+                               WHERE a.task_id=? AND a.session_id=? AND a.operation=? AND a.source_id=?
+                                 AND a.generation_id=? AND a.device_id=? AND a.address_id=? AND a.role=?
+                                 AND s.task_id=a.task_id AND s.source_id=a.source_id AND s.generation_id=a.generation_id
+                                 AND t.state='COMPLETED' AND a.outcome='OBSERVED'""",
+                            (task_id, session_id, operation, selection.source_id, selection.generation_id,
+                             selection.device_id, selection.address_id, selection.role),
+                        ).fetchone()
+                if bounds is None or not all(type(stamp_ns) is int and stamp_ns > 0 for stamp_ns in bounds):
+                    raise PermissionError("缺少原始任务时间证据，无法确定历史地址在变更毫秒内的状态")
+                admitted, completed = bounds
+                start_ns, before_ns = max(start_ns, admitted), min(before_ns, completed + 1)
+                if start_ns >= before_ns or crosses_transition(start_ns, before_ns):
+                    raise PermissionError("原始任务时间无法确定历史地址在变更毫秒内的状态")
+            if (opened is not None and start_ns < opened) or (closed is not None and start_ns >= closed):
+                raise PermissionError("历史事实的接收时间不在管理地址有效期内")
+            historical_role = (
+                management_address_role_at(static, selection.address_id, current_role, start_ns)
+                if revision is not None and start_ns < revision else current_role
+            )
+            if historical_role != selection.role:
+                raise PermissionError("历史地址角色与事实接收时的登记不一致")
+
     try:
-        with runtime.hold_site(exclusive=True) as (site, root, _held):
+        with runtime.hold_site(exclusive=True) as (site, root, _held), ExitStack() as indexes:
             header = {
                 "model":"netconsole-v2-unattended-history-export","schema_version":1,
                 "evidence":"V2_TASKS_HISTORY_RAW_FACTS_RECONCILED","authority":"NATIVE_ENROLLED_RUNTIME",
@@ -512,21 +562,31 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 if selected[0][0] != role:
                     raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
                 header["interval"]["time_basis"] = "COMPLETED_AT"
-            if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}:
-                catalog=IntegerCatalog(site)
+            if probe:
+                static = indexes.enter_context(closing(site._open("static")))
+                static.execute("BEGIN")
+                address_history = {}
                 for selected_device,selected_address in selections_requested:
-                    detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
-                    if detail is None or len(detail.addresses.items)!=1 or detail.addresses.items[0].address_id!=selected_address:
+                    registration = static.execute(
+                        """SELECT a.role FROM management_addresses a JOIN devices d USING(device_id)
+                           WHERE d.device_id=? AND a.address_id=?""",
+                        (selected_device, selected_address),
+                    ).fetchone()
+                    if registration is None:
                         raise PermissionError("设备和管理地址不属于当前局点")
                     selected_role = expected_roles[selected_device, selected_address]
-                    if detail.addresses.items[0].role != selected_role:
+                    current_role, = registration
+                    revision = read_management_address_role_revision(static, selected_device, selected_address)
+                    if current_role != selected_role and revision is None:
                         raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
+                    period = read_management_address_period(static, selected_address)
+                    address_history[selected_device, selected_address] = (current_role, revision, period)
                     for kind in probe_kinds:
                         scope=HistoryIndexSelection(kind,selected_device,selected_address,selected_role,start_text,end_text,
                                                      collection_id)
                         other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if selected_role=="PRIMARY" else "PRIMARY",start_text,end_text,collection_id)
                         if read_history_index(site,other,limit=1)[0]:
-                            raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
+                            raise PermissionError("所选范围含有同一地址的不同历史角色，拒绝不完整导出")
                         selections.append(scope)
                 if targets is not None:
                     header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role,
@@ -595,6 +655,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 for kind,row in merge(*(pages(scope) for scope in selections),
                         key=lambda entry:(entry[1].received_utc,entry[0],entry[1].collection_id,entry[1].sequence,entry[1].device_id,entry[1].address_id)):
                     device_id,address_id,role=row.device_id,row.address_id,row.role
+                    registration = address_history[device_id, address_id]
                     if kind == "QUICK_PING":
                         key = (row.task_id,row.collection_id,row.capture_launch_id)
                         observation = (*key,row.sequence,row.source_id,row.generation_id,row.device_id,row.address_id,row.role,row.received_at)
@@ -613,6 +674,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                                     raise ValueError("所选时间范围截断 Quick Ping 原始完整运行，请扩大时间范围")
                                 if any(not start_text <= history_utc_millis(fact[9]) < end_text for fact in rows):
                                     raise ValueError("所选时间范围截断 Quick Ping 完整三探针")
+                                validate_probe_times(
+                                    site, static, registration, row, kind, row.task_id, row.collection_id,
+                                    (fact[9] for fact in rows), native=origin == "NATIVE_CAPTURE",
+                                )
                                 emit_item({
                                     "task":{"task_id":row.task_id,"session_id":row.collection_id,
                                             "state":"COMPLETED","operation":"QUICK_PING",
@@ -644,6 +709,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         )
                         if fact[9] != row.received_at:
                             raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
+                        validate_probe_times(
+                            site, static, registration, row, kind, bound.task_id, bound.session_id,
+                            (row.received_utc,), native=not bound.raw_locator.startswith("machine-transfer/"),
+                        )
                         emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
                         target_counts[(kind,device_id,address_id)]+=1
                 if pending:
