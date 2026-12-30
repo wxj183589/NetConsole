@@ -37,13 +37,17 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 
 本轮生产改动为 `ceba9233feb8185bf49c17c29716c4925f122ec7` 的 Scheduler 与配套回归。父基线完成 2,000 个不同设备后，有限资源计数归零，但公平性历史仍保留 2,000 个设备键。现使用已有票号处理同优先级、同提交时刻的 FIFO，保留优先级老化逻辑并回收完成设备键。Regression 在固定时钟下检查设备键释放和相同时间的准入次序。生产文件 Ruff PASS，测试文件的 8 个 E702 在父基线已存在。[Scheduler 源码](../../src/netconsole/core/v2_collection_scheduler.py) · [定向回归](../../tests/test_v2_collection_scheduler.py)
 
+## 默认 SSH 预算耗尽复验
+
+J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog 和 16 个真实预算租约，复现 2 个等待 SSH 的端口及 LLDP Owner 占住全部有限槽。独立 Quick Ping 和 Heartbeat 入队后，计数为 2 活跃、2 等待、16 MiB Raw 预留。两个探测分别在 5,004 ms 和 5,008 ms 返回 HTTP 503，均未启动 fping。精确取消原端口 Task/Session 用时 44 ms，预算仍满时两项探测均可恢复。释放一个 SSH 槽后，原 LLDP 成功，连接关闭。原 Syslog Run/Session 可独立排空、封账并回读 TCP/UDP 历史。最终票据、Raw 预留及保护占用归零，16 个 SSH 槽均可重新取得。探针 2 PASS 表示成功复现和恢复，默认预算隔离项仍为 PARTIAL。J003 负责调整共享派发与既有连接租约的交界。证据 `J002/d8f33cbd-saturation/junit.xml`、`j002_two_waiting_finite_owners.json` 和 `j002_non_ssh_progress.json`。
+
 ## Gate A 逐项裁定
 
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
 | 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
 | Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。Syslog/WMESH 有受管监听生命周期和独立入站限额。A、F 与 ROG 按监听和有限任务模型确认共同管理验收，验证监听、探测与 SSH 同时满载时的限额、隔离和排空。 |
-| 准入和并发预算统一 | PARTIAL | A、D 核验默认 16 出站槽占满时，待连接任务、异类有限任务和局点切换的行为。定量记录并发、队列及站点作用域，证实按既有并发合同隔离或明确拒绝。 |
+| 准入和并发预算统一 | PARTIAL | J002 已复现默认 16 出站槽耗尽后，等待 SSH 的两个 Owner 阻塞无关探测。J003 的退出条件为保留原任务、等待期限、设备互斥及 Raw 预算，非 SSH 探测可派发，取消、过期和排空可释放资源。 |
 | 连接及资源生命周期统一 | PARTIAL | D、F、H 核验网络中断和真实传输超时后原连接、子进程和线程按期退出或保留显式未确认状态。收到退出证据后，各项资源归零。 |
 | 取消、超时、重试正确 | PARTIAL | 两对来源的等待/在途取消已验证。A、C、D、E、F 核验默认预算下单设备连接超时、断网和批量部分取消。按原 Task/Session 证明零重复派发和收据，其他来源可继续。 |
 | 排空和异常恢复正确 | PARTIAL | F、A 补 Syslog 端口冲突从未接受业务数据时的正向终止或精确失败证据。F189 的受管回环两次冷启动及重试仍为 `DRAIN_PENDING`；原来已验的 D176 行为继续单列。完成此场景及再次启动后，检查原 Task/Session、Raw、History 和零重复派发。 |
