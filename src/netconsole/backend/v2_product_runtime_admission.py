@@ -54,12 +54,19 @@ class RuntimeSitePins:
 class ProductRuntimeAdmission:
     """Created only after the actual protected parent launch was consumed."""
 
-    def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *, verified_primary_anchor=None):
+    def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
+                 verified_primary_anchor=None, recovered_writer_launch_id: str | None = None):
         if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
                 or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
                 or not _hex(launch_id, 32)):
             raise PermissionError("ordinary runtime admission requires enrolled primary site and trusted parent")
+        if recovered_writer_launch_id is not None and (
+            selection.additive or not _hex(recovered_writer_launch_id, 32)
+            or recovered_writer_launch_id in {"0" * 32, launch_id}
+        ):
+            raise PermissionError("abrupt writer differs from exact primary predecessor")
         self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
+        self._recovered_writer_launch_id = recovered_writer_launch_id
         from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
         self.enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
         self._check_receipt()
@@ -197,6 +204,11 @@ class ProductRuntimeAdmission:
     @property
     def collector_guard_drained(self):
         return self.pins.reservation.runtime_guard.drained
+
+    @property
+    def recovered_writer_launch_id(self) -> str | None:
+        """Exact prior writer evidenced by the current fixed Product startup."""
+        return self._recovered_writer_launch_id
 
     @property
     def live_static_enrollment(self):

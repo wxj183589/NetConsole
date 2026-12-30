@@ -222,6 +222,30 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
         ) != data:
             raise PermissionError("native launch close proof readback unconfirmed")
 
+def _consume_held_launch(control, receipt, record, readers, writer_lifetime):
+    """Publish one-use writer authority for a validated, pinned launch record."""
+    _require_current(record)
+    launch = record["launch_id"]
+    data = _consumed_bytes(receipt, launch, record)
+    if len(data) > _LIMIT:
+        raise ValueError("native launch proof too large")
+    # CREATE_NEW is the one-use claim across processes.
+    path = control.canonical_root / f"product-native-launch-{launch}-consumed.proof"
+    with ExitStack() as writers:
+        handle, identity = _create_file(control, path, writers, {control.file_id, receipt.root_file_id})
+        _write_marker_handle(handle, data)
+    handle, reopened = _pin_raw_object(control, path, readers)
+    if reopened != identity or control.api.read_snapshot(
+        handle, control.api.snapshot_length(handle, _LIMIT),
+    ) != data:
+        raise ValueError("native launch consumed proof readback changed")
+    _require_current(record)
+    if writer_lifetime is not None:
+        _bind_writer_instance(control, receipt, launch, data, reopened, writer_lifetime)
+        _require_current(record)
+    return launch
+
+
 def consume_product_native_launch(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt,
     writer_lifetime: ExitStack | None = None,
@@ -254,29 +278,6 @@ def consume_product_native_launch(
             # condition that can be cured by issuing another launch ID.
             from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
             _verify_pending_config_proofs(control,receipt,readers)
-            _require_current(record)
-            data = _consumed_bytes(receipt, launch, record)
-            if len(data) > _LIMIT:
-                raise ValueError("native launch proof too large")
-            # Scope the marker to the launch, not the site or variation of
-            # the intent. CREATE_NEW is the one-use claim across processes.
-            path = selection.location.directory / f"product-native-launch-{launch}-consumed.proof"
-            with ExitStack() as writers:
-                handle, identity = _create_file(
-                    control, path, writers, {selection.location.file_id, receipt.root_file_id},
-                )
-                _write_marker_handle(handle, data)
-            handle, reopened = _pin_raw_object(control, path, readers)
-            if (
-                reopened != identity or control.api.read_snapshot(
-                    handle, control.api.snapshot_length(handle, _LIMIT),
-                ) != data
-            ):
-                raise ValueError("native launch consumed proof readback changed")
-            _require_current(record)
-            if writer_lifetime is not None:
-                _bind_writer_instance(control, receipt, launch, data, reopened, writer_lifetime)
-                _require_current(record)
-            return launch
+            return _consume_held_launch(control, receipt, record, readers, writer_lifetime)
     except (OSError, RuntimeError, TypeError, ValueError):
         return None

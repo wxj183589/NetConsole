@@ -17,7 +17,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _cr
 from netconsole.backend import v2_product_native_launch as native
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_persistent_catalog import (
-    TrustedV2CatalogEnrollment, _MARKER, _ADDITIVE_MARKER, _MAX_MARKER, _ReadOnlySite,
+    _MARKER, _ADDITIVE_MARKER, _MAX_MARKER, _ReadOnlySite,
     _no_live_journals, _ready_marker, _rollback_header,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import _require_completed_facts_scope
@@ -276,11 +276,25 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
     A prior consumed ticket requires its exact durable close proof. Pending
     old collector grants block; no evidence or DATA is removed or overwritten.
     """
+    fresh, _ = _rotate_product_native_launch(selection, receipt, verified_primary_anchor=verified_primary_anchor)
+    return fresh
+
+
+def rotate_interrupted_product_native_launch(selection, receipt, writer_lifetime: ExitStack):
+    """Recover only in fixed primary Product startup after normal rotation refused."""
+    if not isinstance(writer_lifetime, ExitStack):
+        raise TypeError("interrupted launch requires managed writer lifetime")
+    return _rotate_product_native_launch(selection, receipt, writer_lifetime=writer_lifetime)
+
+
+def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor=None, writer_lifetime=None):
+    interrupted = writer_lifetime is not None
     if (
         type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
         or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
         or receipt.root.is_relative_to(selection.location.directory)
         or selection.location.directory.is_relative_to(receipt.root)
+        or interrupted and selection.additive
     ):
         raise PermissionError("rotation requires selected primary product scope")
     profile = selection.location.directory
@@ -300,18 +314,42 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
             try:
                 consumed, consumed_id = _read(control, consumed_path, held)
             except FileNotFoundError:
-                if advanced or time() < record["expires_at_unix"]:
+                if interrupted or advanced or time() < record["expires_at_unix"]:
                     raise PermissionError("old unconsumed launch remains current")
                 _absent(control, closed_path)
             else:
                 if len(forbidden) != 3:
                     raise PermissionError("old launch consumption unconfirmed")
-                _verify_consumed_launch_close(
-                    selection, receipt, control, held, record=record, previous=previous, consumed=consumed,
-                    consumed_id=consumed_id, forbidden=forbidden,
-                )
+                if interrupted:
+                    if consumed != native._consumed_bytes(previous, old, record) or consumed_id in forbidden:
+                        raise PermissionError("interrupted launch differs from exact consumed generation")
+                    _absent(control, closed_path)
+                    forbidden.add(consumed_id)
+                else:
+                    _verify_consumed_launch_close(
+                        selection, receipt, control, held, record=record, previous=previous, consumed=consumed,
+                        consumed_id=consumed_id, forbidden=forbidden,
+                    )
             site = stopped.enter_context(_stopped_data(receipt, **({"verified_primary_anchor": verified_primary_anchor} if verified_primary_anchor is not None else {})))
-            if advanced:
+            if interrupted:
+                from netconsole.backend.v2_product_abrupt_writer_recovery import (
+                    verify_abrupt_writer, verify_interrupted_tasks,
+                )
+                from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
+                from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
+
+                verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
+                                     consumed_id=consumed_id, forbidden=forbidden)
+                current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=True)
+                if forbidden & current_ids:
+                    raise PermissionError("interrupted launch receipt aliases prior launch")
+                forbidden.update(current_ids)
+                verify_primary_static_ancestor(
+                    selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
+                )
+                _verify_pending_config_proofs(control, receipt, held)
+                verify_interrupted_tasks(site)
+            if advanced or interrupted:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
                 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 
@@ -319,14 +357,14 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
                     receipt.static_snapshot_sha256
                 ):
                     raise PermissionError("Catalog successor Static differs from verified final generation")
-            if not selection.additive:
+            if not selection.additive and not interrupted:
                 _spent_grants(selection, receipt, control, held, site, old)
             archive = profile / f"product-native-launch-{old}-retired.json"
             _absent(control, archive)
             fresh = token_hex(16)
             if not _hex(fresh, 32) or fresh in ("0"*32, old):
                 raise PermissionError("fresh launch identity unconfirmed")
-            for suffix in ("consumed.proof", "closed.proof", "retired.json"):
+            for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof"):
                 _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
             _move_ticket(handle, archive)
         moved, ident = _read(control, archive, held)
@@ -334,23 +372,28 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
             raise PermissionError("retired native launch readback unconfirmed")
         _absent(control, ticket)
         issued = int(time())
-        replacement = native._canonical(dict(
+        fresh_record = dict(
             record, launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued+900,
             ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256,
-        ))
+        )
+        replacement = native._canonical(fresh_record)
         with ExitStack() as writer:
             handle, new_id = _create_file(control, ticket, writer, forbidden)
             _write_marker_handle(handle, replacement)
             control.api.rewind(handle)
             if control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT)) != replacement:
                 raise PermissionError("new launch ticket readback unconfirmed")
-            # Consumer cannot open the writer-pinned ticket until DATA exclusion
-            # has released; no startup race can spend it against our own guard.
+            if interrupted:
+                # The successor that proved the interruption must claim the
+                # ticket before publishing it. A competing ordinary startup
+                # must never consume the renewed identity without that proof.
+                native._consume_held_launch(control, receipt, fresh_record, held, writer_lifetime)
+            # A normal consumer cannot open the ticket before DATA exclusion releases.
             stopped.close()
         readback, new_readback_id = _read(control, ticket, held)
         if readback != replacement or new_id != new_readback_id:
             raise PermissionError("new launch ticket identity changed")
-        return fresh
+        return fresh, old if interrupted else None
 
 def stage_first_additive_runtime_launch(selection, receipt, *, verified_primary_anchor=None):
     """Trusted Product child startup after protected roster selection.

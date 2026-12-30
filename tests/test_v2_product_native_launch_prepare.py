@@ -51,7 +51,7 @@ def fixture(monkeypatch, tmp_path):
             _, identity = driver.open_checked(path, held, directory=True, read_control=True)
             yield SimpleNamespace(
                 api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
-                volume_id=volume, file_id=bytes(identity.file_id).hex(),
+                canonical_root=path, volume_id=volume, file_id=bytes(identity.file_id).hex(),
             )
 
     def read_selection(path):
