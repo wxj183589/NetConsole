@@ -7,6 +7,7 @@ from hashlib import sha256
 from sqlite3 import DatabaseError
 from threading import RLock
 
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 
 _MAX_RETAINED_BINDINGS = 128
@@ -203,6 +204,11 @@ class CatalogSwitchParentChildAdapter:
             provide_saved_switch_credentials(prepared.coordinator, prepared, admission.role)
             rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
             self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
+        except HostFitApSshCloseUnconfirmed:
+            evidence = self.read_parent_child(admission.task_id, admission.session_id)
+            if not isinstance(evidence, ParentChildEvidence) or evidence.outcome != "DRAIN_UNCONFIRMED":
+                raise
+            return evidence
         except (OSError, RuntimeError, ValueError, DatabaseError) as error:
             try:
                 settled = prepared.owner.reject_unstarted(error_code=rejection)

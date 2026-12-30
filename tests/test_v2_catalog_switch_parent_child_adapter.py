@@ -791,10 +791,9 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             prepared = adapter.prepare_parent_child_target(
                 parent_task_id=9, child_ref=child_ref, scope=scope, identity=identity, request_id=request_id, admit=admit,
             )
-            with pytest.raises(HostFitApSshCloseUnconfirmed):
-                adapter.dispatch_parent_child(prepared)
+            uncertain = adapter.dispatch_parent_child(prepared)
             native = prepared.owner._drain_admission()
-            uncertain = adapter.read_parent_child(native.task_id, native.session_id)
+            assert uncertain == adapter.read_parent_child(native.task_id, native.session_id)
             assert uncertain.outcome == "DRAIN_UNCONFIRMED" and uncertain.fact_count is None
             if close_at == "exit":
                 assert uncertain.raw_receipt_sha256
