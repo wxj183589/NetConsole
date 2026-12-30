@@ -557,21 +557,25 @@ def _require_combined_dedicated_owner_drained(runtime, site, root, data_held, co
 
 def _require_resident_terminal(runtime, site, root, control, held, owner):
     retired = owner["launch_id"] != runtime.launch_id
+    plan = owner["plan"]
+    mr_only = bool(plan["mr_mesh_link"]) and not any(plan.get(field) for field in (
+        "quick_ping", "heartbeat", "syslog_enabled", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
+        OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD,
+    ))
     # Managed rotation verifies the exact interrupted writer and holds its
-    # successor guard for this process. Dedicated owners still prove their own
-    # exact cycle and terminal Tasks below before permitting this transition.
-    if owner["plan"].get(AC_MESH_PLAN_FIELD):
+    # successor guard. The exact cycle and terminal Tasks still gate recovery.
+    if plan.get(AC_MESH_PLAN_FIELD) or mr_only:
         recovered_writer = runtime.is_recovered_writer(owner["launch_id"])
     else:
         recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
-                            and any(owner["plan"].get(source) for source, _ in _DEDICATED_CYCLES))
+                            and any(plan.get(source) for source, _ in _DEDICATED_CYCLES))
     if retired and not recovered_writer:
         _require_retired_close(runtime, control, held, owner["launch_id"])
-    if owner["plan"].get(OPTICAL_PLAN_FIELD):
+    if plan.get(OPTICAL_PLAN_FIELD):
         from netconsole.backend.v2_product_runtime_resident_optical import require_resident_optical_terminal
 
         require_resident_optical_terminal(runtime, site, root, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
-    if owner["plan"].get(AC_MESH_PLAN_FIELD):
+    if plan.get(AC_MESH_PLAN_FIELD):
         from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
 
         evidence = require_resident_ac_mesh_terminal(
@@ -580,16 +584,16 @@ def _require_resident_terminal(runtime, site, root, control, held, owner):
             endpoints=tuple(tuple(row[key] for key in ("device_id", "address_id", "role", "address"))
                             for row in owner["plan"][AC_MESH_PLAN_FIELD]),
         )
-        if retired and is_combined_dedicated_plan(owner["plan"]):
+        if retired and is_combined_dedicated_plan(plan):
             from netconsole.backend.v2_product_runtime_ac_mesh_recovery import require_resident_ac_mesh_round_raw
 
             for row in evidence:
                 require_resident_ac_mesh_round_raw(runtime, site, root, row)
-    if owner["plan"].get(AC_PLAN_FIELD):
+    if plan.get(AC_PLAN_FIELD):
         from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
 
         require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
-    if owner["plan"].get("mr_mesh_link"):
+    if plan.get("mr_mesh_link"):
         _require_resident_mr_terminal(site, owner, retired=retired)
 
 

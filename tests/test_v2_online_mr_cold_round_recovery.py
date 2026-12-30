@@ -212,11 +212,15 @@ def test_cold_start_confirms_original_resident_round_after_terminal_commit(
     ("abrupt_exact_pair", "RUNNING", True),
     ("abrupt_other_launch_pair", "RUNNING", False),
     ("abrupt_damaged_payload_pair", "RUNNING", False),
+    ("abrupt_intermediate_pair", "RUNNING", True),
+    ("abrupt_intermediate_other_launch_pair", "RUNNING", False),
+    ("abrupt_intermediate_damaged_payload_pair", "RUNNING", False),
 ])
 def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     monkeypatch, tmp_path, enrolled, proof, task_state, settles,  # noqa: F811
 ):
-    prior, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    intermediate = proof.startswith("abrupt_intermediate_")
+    prior, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=intermediate)
     monkeypatch.setattr(recovery, "_protected_profile", local_source._protected_profile)
     monkeypatch.setattr(runtime, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session",
@@ -314,6 +318,10 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
 
     launch = prior.launch_id if proof == "same_launch" else "b" * 32
     recovered_writer = verified_launch if proof.startswith("abrupt_") else None
+    intermediate_writers = ()
+    if intermediate:
+        recovered_writer = "9" * 32
+        intermediate_writers = (verified_launch,)
     if proof in {"rollback_retry", "rollback_retry_pair"}:
         commit_finish = online._commit_collection_finish
 
@@ -334,7 +342,8 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     terminal = "COMPLETED" if task_state == "COMPLETED" else "RAW_ONLY" if has_pair else "FAILED"
     for _ in range(2):
         current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch,
-                                                  recovered_writer_launch_id=recovered_writer)
+                                                  recovered_writer_launch_id=recovered_writer,
+                                                  intermediate_writer_launch_ids=intermediate_writers)
         with current.hold_site() as (site, _, __):
             status = tasks.read_collection_task(site, admitted.task_id)
             history = tasks.read_collection_history_task(site, admitted.task_id)

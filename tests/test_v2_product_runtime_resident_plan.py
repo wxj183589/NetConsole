@@ -201,9 +201,11 @@ def test_mr_journal_preserves_ordered_endpoints_and_gives_each_launch_its_own_cy
         _verify_transitions([pending, active | {"mr_cycle": next_binding}])
 
 
-@pytest.mark.parametrize(("target_count", "with_heartbeat"), [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize(("target_count", "with_heartbeat", "abrupt"), [
+    (1, False, False), (2, False, False), (2, True, False), (1, False, True),
+])
 def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_original_cycle(
-    monkeypatch, tmp_path, enrolled, target_count, with_heartbeat,
+    monkeypatch, tmp_path, enrolled, target_count, with_heartbeat, abrupt,
 ):
     import json
     import sqlite3
@@ -222,6 +224,7 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     from netconsole.backend import v2_product_native_launch as native
     from netconsole.backend import v2_product_runtime_admission as admission_module
     from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
     from netconsole.backend import v2_product_ssh_credentials as local_ssh
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -237,7 +240,7 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     runtime, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     for module in (mesh, approvals, dispatch):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
-    for module in (resident, local_ssh, grants):
+    for module in (resident, local_ssh, grants, syslog_history):
         monkeypatch.setattr(module, "_protected_profile", protected)
     for module in (native, resident, local_ssh, admission_module):
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
@@ -405,11 +408,12 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     original_evidence = evidence()
     assert len(original_evidence[1]) == len(original_evidence[2]) == target_count
 
-    def reopen(launch_id):
-        return admission_module.ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, launch_id)
+    def reopen(launch_id, *, recovered_writer=None):
+        return admission_module.ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, launch_id,
+                                                       recovered_writer_launch_id=recovered_writer)
 
-    def confirm_blocked(launch_id, expected_evidence):
-        blocked = reopen(launch_id)
+    def confirm_blocked(launch_id, expected_evidence, *, recovered_writer=None):
+        blocked = reopen(launch_id, recovered_writer=recovered_writer)
         with open_catalog(blocked) as app, TestClient(app) as client:
             status = cycle(client, blocked)
             assert status["rounds_started"] == 0 and status["state"] == "FAILED"
@@ -423,18 +427,20 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
             _wait(lambda: app.state.probe_owned_shutdown() == "closed")
 
     confirm_blocked("c" * 32, original_evidence)
-    native.persist_product_native_launch_closed(runtime._selection, receipt, runtime.launch_id,
-                                                catalog_successor=runtime.static_receipt, runtime_successor=True)
-    ticket.rename(control / f"product-native-launch-{runtime.launch_id}-retired.json")
+    recovered_writer = runtime.launch_id if abrupt else None
+    if not abrupt:
+        native.persist_product_native_launch_closed(runtime._selection, receipt, runtime.launch_id,
+                                                    catalog_successor=runtime.static_receipt, runtime_successor=True)
+        ticket.rename(control / f"product-native-launch-{runtime.launch_id}-retired.json")
     task_id = original_evidence[1][0][2]
     with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
         db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE task_id=?", (task_id,))
-    confirm_blocked("e" * 32, evidence())
+    confirm_blocked("e" * 32, evidence(), recovered_writer=recovered_writer)
     with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
         db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?", (task_id,))
     assert evidence() == original_evidence
 
-    second = reopen("f" * 32)
+    second = reopen("f" * 32, recovered_writer=recovered_writer)
     with open_catalog(second) as app, TestClient(app) as client:
         current = observe_round(client, second, 2 * target_count)
         assert set(calls.values()) == {2}
