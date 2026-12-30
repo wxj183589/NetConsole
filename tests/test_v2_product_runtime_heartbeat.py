@@ -2548,21 +2548,31 @@ def test_heartbeat_successor_blocks_duplicate_fping_for_the_unconfirmed_device(m
         }
 
 
-@pytest.mark.parametrize("case", ["before-fact", "last-fact", "unconfirmed-tail"])
+@pytest.mark.parametrize("case", [
+    "before-fact", "last-fact", "raw-only", "unconfirmed-tail", "damaged-terminal-raw",
+    "missing-terminal-history", "nonempty-cancelled", "missing-cancelled-task", "no-window-evidence",
+])
 def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_path, enrolled, case):
     import multiprocessing
     import sqlite3
     from contextlib import closing
+    from time import time_ns
 
-    from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
+    from netconsole.backend.v2_product_local_source import hold_profile
+    from netconsole.backend.v2_product_runtime_heartbeat_recovery import (
+        recover_prior_heartbeat_completions,
+        require_retired_resident_heartbeat_terminal,
+    )
 
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     owned.register_local_source(11, 22)
     reservation, _, guard, _, _ = enrolled
+    admitted_from_ns = time_ns()
+    raw_only = case == "raw-only"
     child = multiprocessing.get_context("spawn").Process(
         target=_heartbeat_exit_after_capture_boundary,
         args=(tmp_path, replace(reservation, enrollment=owned.enrollment), leaf, guard),
-        kwargs={"one_slot": case == "last-fact", "before_fact_commit": case == "before-fact"},
+        kwargs={"one_slot": case == "last-fact", "before_fact_commit": case == "before-fact", "raw_only": raw_only},
     )
     child.start()
     try:
@@ -2596,19 +2606,56 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
     with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
         rows = db.execute("SELECT task_id,session_id,state FROM tasks JOIN sessions USING (task_id) ORDER BY task_id").fetchall()
         assert [(task, session) for task, session, _ in rows] == task_pairs
-        assert [state for _, _, state in rows] == ["COMPLETED"] + (
+        assert [state for _, _, state in rows] == ["RAW_ONLY" if raw_only else "COMPLETED"] + (
             ["RUNNING"] if expected_pending else []
         ) + ["CANCELLED"] * (len(task_pairs) - expected_pending - 1)
     with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
-        assert db.execute("SELECT receipt_sha256 FROM heartbeat_facts").fetchall() == [(receipt_sha,)]
+        assert db.execute("SELECT receipt_sha256 FROM heartbeat_facts").fetchall() == ([] if raw_only else [(receipt_sha,)])
         assert db.execute("SELECT raw_receipt_sha256 FROM collection_history_index ORDER BY task_id").fetchall() == (
             [(receipt_sha,)] + [(None,)] * (len(task_pairs) - expected_pending - 1)
         )
     assert {path: path.read_bytes() for path in run.iterdir()} == original_raw
+    terminal_error = {
+        "unconfirmed-tail": "lacks a terminal History record",
+        "damaged-terminal-raw": "differs from independently retained seal",
+        "missing-terminal-history": "lacks a terminal History record",
+        "nonempty-cancelled": "contains unconfirmed capture evidence",
+        "missing-cancelled-task": "differs from its original atomic Tasks admission",
+        "no-window-evidence": "lacks complete exact window evidence",
+    }.get(case)
+    if case == "damaged-terminal-raw":
+        (run / "1.raw").write_bytes(b"changed after the successful terminal commit")
+    elif case == "nonempty-cancelled":
+        (run / "2.raw").write_bytes(b"capture survived despite a cancelled Task")
+    elif case == "missing-terminal-history":
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+            db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task_pairs[0][0],))
+    elif case == "missing-cancelled-task":
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+            db.execute("DELETE FROM collection_admissions WHERE task_id=?", (task_pairs[1][0],))
+    elif case == "no-window-evidence":
+        window.rename(window.with_suffix(".unavailable"))
+    files = [*leaf.glob("*.sqlite3"), *run.iterdir(), *control.glob("heartbeat-runtime-*.proof")]
+    before_gate = {path: path.read_bytes() for path in files}
+    with (successor.hold_site() as (site, root, _),
+          hold_profile(successor) as (protected_control, _, identity, _)):
+        owner = {"launch_id": owned.launch_id, "source_id": identity.source_id,
+                 "generation_id": identity.generation_id,
+                 "plan": {"heartbeat": [{"device_id": 11, "address_id": 22}]}}
+        if terminal_error is None:
+            require_retired_resident_heartbeat_terminal(
+                successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
+            )
+        else:
+            with pytest.raises((PermissionError, ValueError), match=terminal_error):
+                require_retired_resident_heartbeat_terminal(
+                    successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
+                )
+    assert {path: path.read_bytes() for path in files} == before_gate
     if expected_pending:
         with pytest.raises(RuntimeError, match="previous device window drain unconfirmed"):
             runtime_hb.prepare_runtime_heartbeat(successor, 11, 22)
-    else:
+    elif terminal_error is None:
         assert runtime_hb.prepare_runtime_heartbeat(successor, 11, 22).run_id > int(original["run_id"])
 
 
