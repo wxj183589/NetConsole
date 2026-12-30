@@ -93,6 +93,16 @@ class ProfilingCursor(sqlite3.Cursor):
 
 
 class ProfilingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:  # type: ignore[no-untyped-def]
+        try:
+            return bool(super().__exit__(exc_type, exc_value, traceback))
+        finally:
+            # sqlite3.Connection's context manager commits or rolls back but
+            # deliberately leaves the connection open.  connect_sqlite()
+            # creates per-operation connections, so every managed block must
+            # release the underlying file handle after the transaction ends.
+            self.close()
+
     def cursor(self, factory=ProfilingCursor):  # type: ignore[no-untyped-def]
         return super().cursor(factory)
 
