@@ -254,10 +254,9 @@ def _cancel_empty_window_slot(site, root, control, held, forbidden, identity, ca
     return "CANCELLED"
 
 
-def _iter_writer_windows(runtime, root, control, identity, *, accepts_writer, wanted):
+def _read_writer_window(runtime, root, control, identity, launch_id, first, last):
     p = runtime.pins
     site = runtime.enrollment.site_id
-    pattern = re.compile(rf"heartbeat-runtime-site-{site}-launch-([0-9a-f]{{32}})-window-([1-9][0-9]{{0,18}})-([1-9][0-9]{{0,18}})\.proof")
     scope = {
         "kind": "netconsole-v2-runtime-heartbeat-window", "schema": 1, "site_id": str(site),
         "source_id": str(identity.source_id), "generation_id": str(identity.generation_id),
@@ -265,6 +264,40 @@ def _iter_writer_windows(runtime, root, control, identity, *, accepts_writer, wa
         "source_profile_file_id": runtime._local_profile_id,
     }
     forbidden = _proof_exclusions(runtime, root, control)
+    path = control.canonical_root / f"heartbeat-runtime-site-{site}-launch-{launch_id}-window-{first}-{last}.proof"
+    with ExitStack() as held:
+        record = _read_proof(control, path, held, forbidden.copy())
+    if (type(record.get("schema")) is not int or
+            record.keys() != scope.keys() | {"launch_id", "run_id", "device_id", "address_id", "role", "directory_id", "slots"}
+            or record["launch_id"] != launch_id
+            or any(record[key] != expected for key, expected in scope.items())
+            or not _hex(record["directory_id"], 32) or record["directory_id"] in forbidden
+            or type(record["slots"]) is not list or not 1 <= len(record["slots"]) <= _SLOT_COUNT):
+        raise PermissionError("Heartbeat window proof differs from the recovered writer scope")
+    run, device, address = (_proof_id(record[key]) for key in ("run_id", "device_id", "address_id"))
+    if record["role"] not in ("PRIMARY", "BACKUP"):
+        raise ValueError("Heartbeat window has no original target role")
+    bindings, window_tasks, window_sessions = [], [], set()
+    object_ids = forbidden | {record["directory_id"]}
+    for sequence, slot in enumerate(record["slots"], 1):
+        if type(slot) is not list or len(slot) != 4 or any(not _hex(value, 32) for value in slot[2:]):
+            raise ValueError("Heartbeat window has an invalid slot binding")
+        task, session = (_proof_id(value) for value in slot[:2])
+        raw_id, receipt_id = slot[2:]
+        if raw_id == receipt_id or {raw_id, receipt_id} & object_ids or session in window_sessions:
+            raise PermissionError("Heartbeat window slots alias original objects")
+        object_ids.update((raw_id, receipt_id))
+        window_tasks.append(task)
+        window_sessions.add(session)
+        bindings.append((task, session, (run, sequence, record["directory_id"], raw_id, receipt_id)))
+    if (window_tasks[0], window_tasks[-1]) != (first, last) or window_tasks != sorted(set(window_tasks)):
+        raise PermissionError("Heartbeat window does not preserve its ordered Task identities")
+    return (device, address, record["role"]), bindings
+
+
+def _iter_writer_windows(runtime, root, control, identity, *, accepts_writer, wanted):
+    site = runtime.enrollment.site_id
+    pattern = re.compile(rf"heartbeat-runtime-site-{site}-launch-([0-9a-f]{{32}})-window-([1-9][0-9]{{0,18}})-([1-9][0-9]{{0,18}})\.proof")
     with scandir(control.canonical_root) as entries:
         for entry in entries:
             match = pattern.fullmatch(entry.name)
@@ -274,34 +307,10 @@ def _iter_writer_windows(runtime, root, control, identity, *, accepts_writer, wa
             first, last = int(match[2]), int(match[3])
             if not wanted(first, last):
                 continue
-            with ExitStack() as held:
-                record = _read_proof(control, control.canonical_root / entry.name, held, forbidden.copy())
-            if (type(record.get("schema")) is not int or
-                    record.keys() != scope.keys() | {"launch_id", "run_id", "device_id", "address_id", "role", "directory_id", "slots"}
-                    or record["launch_id"] != launch_id
-                    or any(record[key] != expected for key, expected in scope.items())
-                    or not _hex(record["directory_id"], 32) or record["directory_id"] in forbidden
-                    or type(record["slots"]) is not list or not 1 <= len(record["slots"]) <= _SLOT_COUNT):
-                raise PermissionError("Heartbeat window proof differs from the recovered writer scope")
-            run, device, address = (_proof_id(record[key]) for key in ("run_id", "device_id", "address_id"))
-            if record["role"] not in ("PRIMARY", "BACKUP"):
-                raise ValueError("Heartbeat window has no original target role")
-            bindings, window_tasks, window_sessions = [], [], set()
-            object_ids = forbidden | {record["directory_id"]}
-            for sequence, slot in enumerate(record["slots"], 1):
-                if type(slot) is not list or len(slot) != 4 or any(not _hex(value, 32) for value in slot[2:]):
-                    raise ValueError("Heartbeat window has an invalid slot binding")
-                task, session = (_proof_id(value) for value in slot[:2])
-                raw_id, receipt_id = slot[2:]
-                if raw_id == receipt_id or {raw_id, receipt_id} & object_ids or session in window_sessions:
-                    raise PermissionError("Heartbeat window slots alias original objects")
-                object_ids.update((raw_id, receipt_id))
-                window_tasks.append(task)
-                window_sessions.add(session)
-                bindings.append((task, session, (run, sequence, record["directory_id"], raw_id, receipt_id)))
-            if (window_tasks[0], window_tasks[-1]) != (first, last) or window_tasks != sorted(set(window_tasks)):
-                raise PermissionError("Heartbeat window does not preserve its ordered Task identities")
-            yield launch_id, (device, address, record["role"]), bindings
+            target, bindings = _read_writer_window(
+                runtime, root, control, identity, launch_id, first, last,
+            )
+            yield launch_id, target, bindings
 
 
 def _require_window_consumption(runtime, root, control, identity, launch_id, target, bindings):
@@ -316,6 +325,23 @@ def _require_window_consumption(runtime, root, control, identity, launch_id, tar
         if _read_consumed_window(control, pins, _proof_exclusions(runtime, root, control),
                                  prefix=prefix, scope=scope) != len(bindings):
             raise PermissionError("retired Heartbeat evidence omits slots from the consumed window")
+
+
+def read_resident_heartbeat_window(runtime, root, control, *, launch_id, run_id, admissions):
+    """Read an admitted window without scanning unrelated writer files."""
+    first = admissions[0]
+    try:
+        target, bindings = _read_writer_window(
+            runtime, root, control, first, launch_id, first.task_id, admissions[-1].task_id,
+        )
+    except FileNotFoundError:
+        return None
+    expected = [(item.task_id, item.session_id, run_id, number) for number, item in enumerate(admissions, 1)]
+    if (target != (first.device_id, first.address_id, first.role)
+            or [(task, session, *slot[:2]) for task, session, slot in bindings] != expected):
+        raise PermissionError("resident Heartbeat window differs from its original admissions")
+    _require_window_consumption(runtime, root, control, first, launch_id, target, bindings)
+    return tuple(slot[3:] for _, _, slot in bindings)
 
 
 def _read_writer_windows(runtime, root, control, identity, candidates):
