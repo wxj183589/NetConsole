@@ -107,8 +107,9 @@ def test_continuation_can_skip_full_stats_and_use_bounded_reader(monkeypatch):
 
 
 
+@pytest.mark.parametrize("source,kind", [("MESH", "MR_MESH_LINK"), ("MR", "MR_RADIO_STATISTICS")])
 @pytest.mark.parametrize("second_fraction", ("123456789", "123456790"))
-def test_mr_continuation_reads_with_the_held_local_source(monkeypatch, second_fraction):
+def test_mr_continuation_reads_with_the_held_local_source(monkeypatch, second_fraction, source, kind):
     start = "2026-01-01T00:00:00.000Z"
     before = "2026-01-01T01:00:00.000Z"
     timestamps = ("2026-01-01T00:00:01.123456789Z", f"2026-01-01T00:00:01.{second_fraction}Z")
@@ -133,26 +134,119 @@ def test_mr_continuation_reads_with_the_held_local_source(monkeypatch, second_fr
 
     def read_mr_page(*args, source_id, generation_id, cursor, **kwargs):
         assert lease and (source_id, generation_id) == (3, 4)
+        if kwargs["kind"] != kind:
+            return {"items": [], "has_more": False}
         assert cursor is None or cursor == keys[0]
         items = [
             {"received_utc": timestamp, "device_id": "11", "address_id": "22", "role": "PRIMARY",
-             "vehicle_location": {}, "fact": {"outcome": "OBSERVED"},
-             "raw_ref": {"kind": "MR_MESH_LINK", "task_id": str(key[1]), "collection_id": "3"}}
+             "vehicle_location": {}, "fact": {"outcome": "OBSERVED", "radio": 2},
+             "raw_ref": {"kind": kind, "task_id": str(key[1]), "collection_id": "3"}}
             for timestamp, key in zip(timestamps, keys, strict=True) if cursor is None or key > cursor
         ]
         return {"items": items, "has_more": False}
 
     monkeypatch.setattr(composite, "_read_vehicle_mr_history_page", read_mr_page)
-    query = dict(vehicle_id=11, assignment_id=22, received_from=start, received_before=before, sources=("MESH",))
+    query = dict(vehicle_id=11, assignment_id=22, received_from=start, received_before=before, sources=(source,))
     first = composite.query_cross_source_vehicle_quality(runtime, **query, limit=1)
     assert first["next_cursor"] and not lease
+    assert first["stats"][source]["valid_observations"] == 2
     second = composite.query_cross_source_vehicle_quality(
         runtime, **query, limit=1, after=first["next_cursor"], include_stats=False,
     )
     assert not second["next_cursor"] and not lease
     events = first["events"] + second["events"]
-    assert [event["event_id"] for event in events] == [f"mr_mesh_link:{task_id}:3:{ns}" for ns, task_id in keys]
+    assert [event["event_id"] for event in events] == [f"{kind.lower()}:{task_id}:3:{ns}" for ns, task_id in keys]
     assert [event["timestamp_ns"] for event in events] == [str(ns) for ns, _ in keys]
+
+
+@pytest.mark.parametrize("limit", (32, 33, 64))
+def test_radio_continuation_fills_public_page_with_bounded_native_reads(monkeypatch, limit):
+    start = "2026-01-01T00:00:00.000Z"
+    before = "2026-01-01T01:00:00.000Z"
+    stamp = "2026-01-01T00:00:01.123456789Z"
+    received_ns = composite.history_epoch_nanos(stamp)
+    runtime = SimpleNamespace(
+        enrollment=SimpleNamespace(site_id=1), launch_id="a" * 32,
+        hold_site=lambda: nullcontext((None, None, None)),
+        hold_local_source=lambda _site: nullcontext(SimpleNamespace(source_id=3, generation_id=4)),
+    )
+    monkeypatch.setattr(composite, "_read_assignment", lambda *args, **kwargs: {
+        "device_id": 11, "address_id": 22, "role": "PRIMARY",
+        "effective_from": start, "effective_until": None,
+    })
+    reads = []
+    total = 2 * limit + 1
+
+    def read_mr_page(*args, kind, cursor, limit, **kwargs):
+        if kind != "MR_RADIO_STATISTICS":
+            return {"items": [], "has_more": False}
+        after = 0 if cursor is None else cursor[1]
+        reads.append((after, limit))
+        last = min(after + limit, total)
+        return {
+            "items": [{
+                "received_utc": stamp, "device_id": "11", "address_id": "22", "role": "PRIMARY",
+                "vehicle_location": {}, "fact": {"outcome": "OBSERVED", "radio": 2},
+                "raw_ref": {"kind": kind, "task_id": str(task), "collection_id": str(task)},
+            } for task in range(after + 1, last + 1)],
+            "has_more": last < total, "next_cursor": {"received_ns": str(received_ns), "task_id": str(last)},
+        }
+
+    monkeypatch.setattr(composite, "_read_vehicle_mr_history_page", read_mr_page)
+    query = dict(vehicle_id=11, assignment_id=22, received_from=start, received_before=before, sources=("MR",), limit=limit)
+    first = composite.query_cross_source_vehicle_quality(runtime, **query)
+    reads.clear()
+    second = composite.query_cross_source_vehicle_quality(runtime, **query, after=first["next_cursor"], include_stats=False)
+    assert 1 <= len(reads) <= 2 and reads[0][0] == limit and all(0 < size <= 32 for _, size in reads)
+    third = composite.query_cross_source_vehicle_quality(runtime, **query, after=second["next_cursor"], include_stats=False)
+    assert [len(page["events"]) for page in (first, second, third)] == [limit, limit, 1]
+    assert not third["has_more"]
+    assert [int(event["raw_reference"]["task_id"]) for page in (first, second, third) for event in page["events"]] == list(range(1, total + 1))
+
+
+def test_mr_radio_merges_same_timestamp_streams_with_independent_cursors(monkeypatch):
+    start, before = "2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z"
+    stamp = "2026-01-01T00:00:01.123456789Z"
+    ns = composite.history_epoch_nanos(stamp)
+    runtime = SimpleNamespace(
+        enrollment=SimpleNamespace(site_id=1), launch_id="a" * 32,
+        hold_site=lambda: nullcontext((None, None, None)),
+        hold_local_source=lambda _site: nullcontext(SimpleNamespace(source_id=3, generation_id=4)),
+    )
+    monkeypatch.setattr(composite, "_read_assignment", lambda *args, **kwargs: {
+        "device_id": 11, "address_id": 22, "role": "PRIMARY",
+        "effective_from": start, "effective_until": None,
+    })
+    tasks = {"MR_MESH_SWITCH_HISTORY": 4, "MR_CHANNEL_BUSY": 7, "MR_RADIO_STATISTICS": 10}
+    damaged = False
+
+    def read_mr_page(*args, kind, cursor, **kwargs):
+        task = tasks[kind]
+        if cursor is not None:
+            assert cursor == (ns, task)
+            return {"items": [], "has_more": False}
+        if damaged and kind == "MR_CHANNEL_BUSY":
+            raise ValueError("Raw receipt differs")
+        return {"has_more": False, "items": [{
+            "received_utc": stamp, "device_id": "11", "address_id": "22", "role": "PRIMARY",
+            "vehicle_location": {}, "fact": {"outcome": "OBSERVED", "radio": 2},
+            "raw_ref": {"kind": kind, "task_id": str(task), "collection_id": str(task)},
+        }]}
+
+    monkeypatch.setattr(composite, "_read_vehicle_mr_history_page", read_mr_page)
+    query = dict(vehicle_id=11, assignment_id=22, received_from=start, received_before=before, sources=("MR",), limit=1)
+    first = composite.query_cross_source_vehicle_quality(runtime, **query)
+    second = composite.query_cross_source_vehicle_quality(runtime, **query, after=first["next_cursor"], include_stats=False)
+    third = composite.query_cross_source_vehicle_quality(runtime, **query, after=second["next_cursor"], include_stats=False)
+    assert [page["events"][0]["raw_reference"]["kind"] for page in (first, second, third)] == sorted(tasks)
+    assert first["source_status"]["MR"] == {"state": "AVAILABLE", "count": 3}
+    assert not third["has_more"]
+
+    damaged = True
+    partial = composite.query_cross_source_vehicle_quality(runtime, **(query | {"limit": 3}))
+    assert partial["source_status"]["MR"] == {"state": "UNAVAILABLE", "count": 2, "reason": "ValueError"}
+    assert partial["stats"]["MR"]["valid_observations"] == 2
+    assert [event["raw_reference"]["kind"] for event in partial["events"]] == ["MR_MESH_SWITCH_HISTORY", "MR_RADIO_STATISTICS"]
 
 
 def test_stats_keep_unknown_out_of_probe_denominator():

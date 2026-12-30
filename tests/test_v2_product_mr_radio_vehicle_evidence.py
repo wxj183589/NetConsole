@@ -2,8 +2,11 @@
 
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 import json
 from threading import Event
+
+from openpyxl import load_workbook
 
 from netconsole.backend.v2_cross_source_vehicle_quality import _position_evidence
 from netconsole.backend.v2_persistent_vehicle_history import _assignment_status_ns, _read_assignment
@@ -26,6 +29,8 @@ from test_v2_product_trackside_optical_parent_route import route_runtime  # noqa
 _HISTORY = f"{_API}/history-index/{_ROUTE}"
 _DEVICES = f"{_API}/catalog/devices"
 _ASSIGNMENTS = f"{_API}/catalog/rail-base-data/vehicle-assignments"
+_QUALITY = f"{_API}/vehicle-quality/cross-source"
+_EXPORTS = f"{_API}/vehicle-quality/exports"
 
 
 def _stamp(moment):
@@ -49,8 +54,11 @@ def test_radio_counters_preserve_exact_vehicle_time_and_raw_after_address_reuse(
     operator, renderer, env, site = _seed(control_temp, source)
     ids = (device, address)
     target = {"device_id": str(device), "address_id": str(address), "role": "BACKUP", "address": _ADDRESS, "radio": 2}
+    before = _stamp(datetime.now(UTC) + timedelta(hours=1))
     window = {"from_ns": str(history_epoch_millis(start) * 1_000_000),
-              "before_ns": str(history_epoch_millis(_stamp(datetime.now(UTC) + timedelta(hours=1))) * 1_000_000)}
+              "before_ns": str(history_epoch_millis(before) * 1_000_000)}
+    quality_scope = {"vehicle_id": str(old_vehicle), "assignment_id": str(old_assignment),
+                     "received_from": start, "received_before": before}
 
     def query(event, path, *, method="GET", body=None, **params):
         return _request(event, method, path,
@@ -136,6 +144,54 @@ def test_radio_counters_preserve_exact_vehicle_time_and_raw_after_address_reuse(
             assert code == 200 and page["items"] == [expected], page
             code, page = evidence(reopened, (new_device, new_address), outcome)
             assert code == 200 and page["items"] == [], page
+
+        code, quality = query(reopened, _QUALITY, limit=1, sources="MR", **quality_scope)
+        assert code == 200 and quality["has_more"], quality
+        stats = quality["stats"]["MR"]
+        assert (stats["count"], stats["valid_observations"], stats["replies"], stats["no_replies"]) == (2, 1, 0, 0)
+        assert stats["position_evidence"] == {"matched": 0, "ambiguous": 0, "unknown": 2}
+        assert stats["metrics"] == {}
+        code, next_page = query(reopened, _QUALITY, limit=1, sources="MR", after=quality["next_cursor"],
+                                include_stats=False, **quality_scope)
+        assert code == 200 and not next_page["has_more"] and not next_page["stats_complete"], next_page
+        radio = quality["events"] + next_page["events"]
+        for row, expected in zip(radio, (raw_only, observed), strict=True):
+            assert row["event_type"] == "mr_radio_statistics"
+            assert row["timestamp_ns"] == expected["received_ns"]
+            assert row["details"]["radio"] == 2
+            assert row["details"]["vehicle_location"]["vehicle_id"] == encode_id(old_vehicle)
+            assert row["details"]["position_evidence"]["status"] == "UNKNOWN"
+            assert row["observations"] == expected["observations"]
+            ref = row["raw_reference"]
+            assert (ref["task_id"], ref["collection_id"], ref["receipt_sha256"]) == (
+                expected["task_id"], expected["session_id"], expected["raw_receipt_sha256"],
+            )
+        assert [row["outcome"] for row in radio] == ["RAW_ONLY", "OBSERVED"]
+
+        code, new_quality = query(reopened, _QUALITY, sources="MR", **(quality_scope | {
+            "vehicle_id": str(new_vehicle), "assignment_id": str(new_assignment),
+        }))
+        assert code == 200 and new_quality["events"] == [] and new_quality["stats"]["MR"]["count"] == 0, new_quality
+
+        code, submitted = query(reopened, _EXPORTS, method="POST", body=quality_scope | {
+            "device_id": str(device), "address_id": str(address), "role": "BACKUP",
+            "effective_from": start, "effective_until": end, "kind": "CROSS_SOURCE", "request_key": "e" * 32,
+        })
+        assert code == 202, submitted
+        task_path = f"{_EXPORTS}/{submitted['task_id']}"
+        _await(lambda: query(reopened, task_path)[1].get("status") in {"COMPLETED", "FAILED", "CANCELLED"})
+        code, task = query(reopened, task_path)
+        assert code == 200 and task["status"] == "COMPLETED", task
+        artifact = task["artifact_download"]
+        code, payload = _request(reopened, "GET", artifact["api_path"], artifact["query"])
+        assert code == 200, payload
+        with closing(load_workbook(BytesIO(payload), read_only=True)) as workbook:
+            columns, *rows = workbook["跨来源时间轴"].values
+            assert [row[columns.index("事件类型")] for row in rows] == ["mr_radio_statistics"] * 2
+            assert [row[columns.index("实际位置状态")] for row in rows] == ["UNKNOWN"] * 2
+            assert [json.loads(row[columns.index("任务/Raw 证据")]) for row in rows] == [
+                row["raw_reference"] for row in radio
+            ]
         close(child, events)
 
     static = _ReadOnlySite(site, source.site_id, Event())
@@ -158,4 +214,10 @@ def test_radio_counters_preserve_exact_vehicle_time_and_raw_after_address_reuse(
         assert code in (403, 503) and "items" not in page, page
         code, page = evidence(reopened, ids, "RAW_ONLY")
         assert code == 200 and page["items"] == [raw_only], page
+        code, quality = query(reopened, _QUALITY, sources="MR", **quality_scope)
+        assert code == 200 and quality["source_status"]["MR"]["state"] == "UNAVAILABLE", quality
+        assert all(row["raw_reference"]["task_id"] != observed["task_id"] for row in quality["events"])
+        observed_at = radio[1]["timestamp"][:23] + "Z"
+        code, earlier = query(reopened, _QUALITY, sources="MR", **(quality_scope | {"received_before": observed_at}))
+        assert code == 200 and earlier["events"] == radio[:1], earlier
         close(child, events)

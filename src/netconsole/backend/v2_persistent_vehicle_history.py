@@ -347,6 +347,7 @@ def _read_vehicle_mr_history_page(
                     "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
                     "receipt_sha256": item.raw_receipt_sha256,
                     "observations": command["observations"],
+                    **({"radio": command["radio"]} if kind == "MR_RADIO_STATISTICS" else {}),
                 },
                 "raw_ref": {
                     "kind": kind, "task_id": encode_id(item.task_id),
