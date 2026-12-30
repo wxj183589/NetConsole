@@ -24,7 +24,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_collection_history_task, validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins,
+    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins, _exact_task_state,
+    _require_runtime_preparation_scope,
     read_exact_quick_ping_task_state, read_runtime_quick_ping_preparation_page,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import _has_completion_evidence
@@ -188,35 +189,38 @@ def _evidence_path_exists(path):
     return True
 
 
-def _settle_preparation_without_raw(site, root, interrupted_path, identity, launch, row):
+def _require_preparation_without_raw(site, root, origin_path, task, session, held):
+    db = held.enter_context(closing(site._open("history")))
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("BEGIN")
+    _verify_formal_quick_ping_schema(db, "history")
+    _verify_collection_schema(db, "history")
+    if not _has_completion_evidence(db) or any(
+        db.execute(f"SELECT 1 FROM {table} WHERE task_id=? OR session_id=? LIMIT 1", (task, session)).fetchone()
+        for table in ("quick_ping_completion_evidence", "quick_ping_facts", "collection_history_index")
+    ):
+        raise PermissionError("Quick Ping preparation has existing or unconfirmed History evidence")
+
+    capture = site.directory / "raw" / "quick_ping"
+    try:
+        _pin_raw_object(root, capture, held, directory=True)
+    except FileNotFoundError:
+        pass
+    if _evidence_path_exists(capture / f"task-{task}-session-{session}"):
+        raise PermissionError("Quick Ping preparation already has a Raw allocation")
+    if _evidence_path_exists(origin_path) or _evidence_path_exists(_interrupted_path(origin_path)):
+        raise PermissionError("Quick Ping preparation already has CONTROL evidence")
+
+
+def _settle_preparation_without_raw(site, root, origin_path, identity, launch, row):
     task, session, admission_id, source_id, generation_id, device_id, address_id, role = row
     admitted = AdmittedQuickPing(site.site_id, admission_id, task, session)
     target = QuickPingAdmission(site.site_id, admission_id, source_id, generation_id, device_id, address_id, role)
     if (source_id, generation_id) != (identity.source_id, identity.generation_id):
         raise PermissionError("Quick Ping preparation differs from the recovered collector source")
-    if _evidence_path_exists(interrupted_path):
-        raise PermissionError("Quick Ping preparation has interruption evidence without its original proof")
-
     with ExitStack() as held:
-        capture = site.directory / "raw" / "quick_ping"
-        try:
-            _pin_raw_object(root, capture, held, directory=True)
-        except FileNotFoundError:
-            pass
-        else:
-            if _evidence_path_exists(capture / f"task-{task}-session-{session}"):
-                raise PermissionError("Quick Ping preparation already has a Raw allocation")
-        with closing(site._open("history")) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("BEGIN")
-            _verify_formal_quick_ping_schema(db, "history")
-            _verify_collection_schema(db, "history")
-            if not _has_completion_evidence(db) or any(
-                db.execute(f"SELECT 1 FROM {table} WHERE task_id=? OR session_id=? LIMIT 1", (task, session)).fetchone()
-                for table in ("quick_ping_completion_evidence", "quick_ping_facts", "collection_history_index")
-            ):
-                raise PermissionError("Quick Ping preparation has existing or unconfirmed History evidence")
-            return _abandon_preparation_under_held_pins(site, target, admitted, recovered_launch_id=launch)
+        _require_preparation_without_raw(site, root, origin_path, task, session, held)
+        return _abandon_preparation_under_held_pins(site, target, admitted, recovered_launch_id=launch)
 
 
 def recover_verified_writer_quick_ping(runtime):
@@ -252,7 +256,7 @@ def recover_verified_writer_quick_ping(runtime):
                 path = control.canonical_root / _origin_name(site_id, prior, task, session)
                 try:
                     if not _evidence_path_exists(path):
-                        confirmed += _settle_preparation_without_raw(site, root, _interrupted_path(path), identity, prior, row)
+                        confirmed += _settle_preparation_without_raw(site, root, path, identity, prior, row)
                 except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
                     unconfirmed += 1
     return confirmed, unconfirmed
@@ -293,7 +297,7 @@ def _read_interrupted_quick_ping(runtime, site, control, held, identity, launch,
 
 
 def require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, *, admitted_from_ns):
-    """Reconcile the retired plan's Quick Ping Tasks with their original Raw."""
+    """Verify exact retired Quick Ping captures and preparations abandoned before Raw."""
     from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
 
     launch = owner["launch_id"]
@@ -304,6 +308,7 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
     with site.transaction_guard(), runtime.hold_local_source(site) as identity, closing(site._open("tasks")) as db:
         if (identity.source_id, identity.generation_id) != (owner["source_id"], owner["generation_id"]):
             raise PermissionError("retired Quick Ping source generation changed")
+        db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         _verify_formal_quick_ping_schema(db, "tasks")
@@ -311,17 +316,32 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
             raise PermissionError("retired Quick Ping lacks its original Tasks bindings")
         rows = db.execute(
             """SELECT c.task_id,c.session_id,c.device_id,c.address_id,c.role,t.state,o.launch_id,
-                      c.completed_at_ns,c.outcome,c.error_code
+                      c.completed_at_ns,c.outcome,c.error_code,a.admission_id
                FROM collection_admissions c LEFT JOIN tasks t USING(task_id)
                LEFT JOIN quick_ping_runtime_origins o ON o.task_id=c.task_id AND o.session_id=c.session_id
+               LEFT JOIN quick_ping_admissions a ON a.session_id=c.session_id
                WHERE c.operation='QUICK_PING' AND c.source_id=? AND c.generation_id=? AND c.admitted_at_ns>=?""",
             (identity.source_id, identity.generation_id, require_id(admitted_from_ns)),
         )
-        for task, session, device, address, role, state, writer, completed_at, outcome, error_code in rows:
+        for task, session, device, address, role, state, writer, completed_at, outcome, error_code, admission_id in rows:
             if (device, address) not in targets:
                 continue
             if writer != launch:
                 raise PermissionError("retired Quick Ping task differs from the original writer")
+            if state == "PREPARATION_ABANDONED":
+                if admission_id is None:
+                    raise PermissionError("retired Quick Ping preparation lacks its original admission")
+                admitted = AdmittedQuickPing(site.site_id, admission_id, task, session)
+                target = QuickPingAdmission(site.site_id, admission_id, identity.source_id, identity.generation_id,
+                                            device, address, role)
+                if _exact_task_state(db, target, admitted) != state:
+                    raise PermissionError("retired Quick Ping preparation differs from its original Task binding")
+                _require_runtime_preparation_scope(db, target, admitted, launch)
+                origin_path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
+                with ExitStack() as held:
+                    _require_preparation_without_raw(site, root, origin_path, task, session, held)
+                seen.add((device, address))
+                continue
             item = read_collection_history_task(site, task)
             if item is None or (item.session_id, item.operation) != (session, "QUICK_PING"):
                 raise PermissionError("retired Quick Ping lacks its terminal History record")
