@@ -62,6 +62,10 @@ async function save(){
     notice.value=`已登记并独立读回端口 ${port}`;ElMessage.success(notice.value);open.value=false;name.value='';emit('created',port)
   }catch(cause){if(active(site,launch,device,stamp)){
     const detail=apiErrorDetail(cause)
+    if (dispatched && detail.status === 409 && detail.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+      notice.value = '基础资料超过快照容量上限，端口未写入。'
+      return
+    }
     notice.value=detail.status===409&&detail.originalMessage.includes('registered port or recognized alias already exists')?'该端口或已识别的别名已登记，未重复生成。':dispatched?'端口结果未确认，请刷新核对，不要重复提交。':'端口未登记。'
   }}finally{if(active(site,launch,device,stamp))busy.value=false}
 }
@@ -86,6 +90,10 @@ async function saveBatch(){
     notice.value=`已登记并独立读回 ${ports.length} 个端口`;ElMessage.success(notice.value);batchOpen.value=false;batchText.value='';emit('created',ports.join(', '))
   }catch(cause){if(active(site,launch,device,stamp)){
     const error=apiErrorDetail(cause)
+    if (dispatched && error.status === 409 && error.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+      notice.value = '基础资料超过快照容量上限，整批未写入。'
+      return
+    }
     notice.value=error.status===409&&(/duplicate|alias already exists/.test(error.originalMessage))?'存在重复端口或已识别别名，整批未写入。':dispatched?'整批结果未确认，请刷新核对，不要重复提交。':'端口未登记。'
   }}finally{if(active(site,launch,device,stamp))busy.value=false}
 }
