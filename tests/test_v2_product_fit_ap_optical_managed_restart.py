@@ -1,15 +1,22 @@
 """Managed Backend exit with a committed trackside parent cancellation."""
 
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
 from hashlib import sha256
 import http.client
 import json
+import os
 from pathlib import Path
+from queue import Queue
 import sqlite3
-from threading import Event
+import subprocess
+import sys
+from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 from urllib.parse import urlencode
+
+import pytest
 
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector_lease
 from netconsole.application.rail_transit import v2_persistent_ac_resources as ac_raw
@@ -29,6 +36,8 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
 from test_v2_native_launch_lifecycle_child import _HEADERS, _LAUNCH, _process
 from test_v2_product_runtime_ac_resources import _OUTPUTS
+from test_v2_product_quick_ping_native_control import _acl, control_temp
+from test_v2_product_trackside_optical_parent_route import route_runtime
 
 
 class _FixtureHandles:
@@ -135,6 +144,10 @@ def _prepare_trackside(patch, fixture):
     store.save(ac_id, ac_address, configuration)
     store.save(ap_id, ap_address, configuration)
 
+    _patch_transport(patch)
+
+
+def _patch_transport(patch, *, unconfirmed=True):
     @contextmanager
     def optical_transport(slot, *, credential_provider, **_options):
         assert credential_provider(slot.target).target == slot.target
@@ -147,7 +160,8 @@ def _prepare_trackside(patch, fixture):
                     "43       3.31       6.10     -7.55         -6.09\r\n")
 
         yield SimpleNamespace(host="192.0.2.12", send_command_timing=send)
-        raise HostFitApSshCloseUnconfirmed("synthetic close pending", lambda: False)
+        if unconfirmed:
+            raise HostFitApSshCloseUnconfirmed("synthetic close pending", lambda: False)
 
     @contextmanager
     def ac_transport(slot, *, credential_provider, **_options):
@@ -308,3 +322,186 @@ def test_managed_exit_retains_trackside_parent_cancel_and_optical_raw(tmp_path):
         assert process.wait(timeout=15) == 0
         assert json.loads(events.get(timeout=5)) == {"event": "closed"}
     assert _retained_files(directory, control) == retained_with_mismatch
+
+
+def _serve_fixed_trackside(operator, renderer, resources, *, first):
+    from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
+
+    with pytest.MonkeyPatch.context() as patch:
+        _patch_transport(patch, unconfirmed=first)
+        if first:
+            initializer = admission.ProductRuntimeAdmission.__init__
+
+            def seed(runtime, *args, **kwargs):
+                initializer(runtime, *args, **kwargs)
+                (ac_id, ac_address), (ap_id, ap_address) = resources
+                runtime.register_local_source(ap_id, ap_address)
+                store = ssh.ProductSshCredentialStore(runtime)
+                configuration = ssh.SshConfiguration(22, "fixture", "synthetic")
+                store.save(ac_id, ac_address, configuration)
+                store.save(ap_id, ap_address, configuration)
+
+            patch.setattr(admission.ProductRuntimeAdmission, "__init__", seed)
+        return serve_from_parent(
+            sys.stdin, sys.stdout, fixed_operator_directory=operator, bundled_renderer_root=renderer,
+            allow_private_fit_ap_credential=True,
+            product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner),
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
+@pytest.mark.skipif(not hasattr(admission.ProductRuntimeAdmission, "recovered_writer_launch_id"),
+                    reason="requires interrupted Product writer rotation")
+def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime):  # noqa: F811
+    from netconsole.repositories.v2_parent_child_journal import read_parent_children
+    from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
+
+    source, _ = route_runtime
+    ac_id = source.register_device("fixed synthetic AC", kind="ac")
+    ap_id = source.register_device("fixed synthetic trackside AP", kind="fit_ap")
+    source.enroll_fit_ap(ap_id, ac_id)
+    ac_address = source.register_management_address(ac_id, "PRIMARY", "192.0.2.44")
+    ap_address = source.register_management_address(ap_id, "PRIMARY", "192.0.2.12")
+    resources = ((ac_id, ac_address), (ap_id, ap_address))
+    _acl(control_temp)
+    operator = control_temp / "NetConsole-V2-Operator"
+    business = control_temp / "business"
+    renderer = control_temp / "renderer"
+    package = control_temp / "source" / "synthetic-static.json"
+    business.mkdir()
+    package.parent.mkdir()
+    (renderer / "assets").mkdir(parents=True)
+    (renderer / "index.html").write_text("<!doctype html><title>Synthetic</title>", encoding="utf-8")
+    package.write_bytes(source._export_complete_static_snapshot())
+    repo = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env.update(PYTHONPATH=os.pathsep.join((str(repo / "src"), str(repo / "tests"))),
+               NETCONSOLE_RUNTIME_MODE="desktop-development", NETCONSOLE_ALLOW_PRODUCTION_WRITE="0")
+    for key in ("NETCONSOLE_DATA_ROOT", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_STORAGE_MODE", "NETCONSOLE_COLLECTION_MODE"):
+        env.pop(key, None)
+    first_run = (
+        "from pathlib import Path; import sys; "
+        "from netconsole.backend import v2_product_quick_ping_prepare as profile, v2_product_first_run as first; "
+        "profile._windows_operator_directory = lambda: Path(sys.argv[1]); "
+        "first.token_hex = lambda n: 'a' * 32; raise SystemExit(first.main())"
+    )
+    steps = [{"command": "preview-first-import", "package": str(package), "data_parent": str(business)},
+             {"command": "confirm-first-import", "preview_id": "a" * 32}]
+    seeded = subprocess.run([sys.executable, "-B", "-c", first_run, str(operator)],
+                            input="".join(json.dumps(step) + "\n" for step in steps),
+                            env=env, capture_output=True, encoding="utf-8", timeout=20)
+    assert seeded.returncode == 0, seeded.stdout + seeded.stderr
+    selected = read_fixed_catalog_selection(operator)
+    site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
+    base = "/api/v2/integer"
+    parent = base + "/catalog/fit-ap-optical/parent"
+    selection = {"role": "PRIMARY", "ap_name": "fixed synthetic trackside AP"}
+
+    @contextmanager
+    def running(first):
+        entry = (
+            "from pathlib import Path; import sys; "
+            "from test_v2_product_fit_ap_optical_managed_restart import _serve_fixed_trackside; "
+            f"raise SystemExit(_serve_fixed_trackside(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, first={first!r}))"
+        )
+        events = Queue()
+        stderr = control_temp / ("first.log" if first else "successor.log")
+        with stderr.open("w", encoding="utf-8") as out, subprocess.Popen(
+            [sys.executable, "-B", "-c", entry, str(operator), str(renderer)], env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=out, text=True, encoding="utf-8",
+        ) as child:
+            def pump():
+                for line in child.stdout:
+                    events.put(json.loads(line))
+                events.put(None)
+
+            reader = Thread(target=pump, daemon=True)
+            reader.start()
+            try:
+                wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
+                        "session_token": _HEADERS["x-netconsole-session"], "launch_id": "b" * 32}
+                child.stdin.write(json.dumps(wire) + "\n")
+                child.stdin.flush()
+                event = events.get(timeout=25)
+                assert event and event["event"] == "listening", (event, stderr.read_text(encoding="utf-8"))
+                yield child, events, event
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                reader.join(timeout=2)
+
+    def await_state(event, scope, state, *, child_kind=None):
+        deadline = monotonic() + 15
+        while True:
+            status, result = _request(event, "GET", parent + "/status", scope)
+            assert status == 200, result
+            observed = result["status"] if child_kind is None else next(
+                item["state"] for item in result["items"] if item["kind"] == child_kind
+            )
+            if observed == state:
+                return result
+            if monotonic() >= deadline:
+                log = control_temp / ("first.log" if child_kind else "successor.log")
+                pytest.fail(f"{json.dumps(result)}\n{log.read_text(encoding='utf-8')}")
+            sleep(0.025)
+
+    with running(True) as (child, _, event):
+        old_launch = event["launch_id"]
+        scope = {"site_id": str(site.site_id), "requested_launch_id": old_launch}
+        headers = _HEADERS | {"Idempotency-Key": "c" * 32, "Content-Type": "application/json"}
+        name = "synthetic device recorded before interruption"
+        created_status, created = _request(
+            event, "POST", base + "/catalog/devices", scope,
+            {"name": name, "kind": "mr", "org_id": None, "primary_address": "192.0.2.97", "backup_address": None},
+            headers,
+        )
+        assert created_status == 200, created
+        status, started = _request(event, "POST", parent + "/start", scope, selection, headers)
+        assert status == 202, started
+        parent_id = int(started["parent_task_id"])
+        detail_scope = scope | {"parent_task_id": str(parent_id)}
+        await_state(event, detail_scope, "drain_unconfirmed", child_kind="FIT_AP_OPTICAL")
+        assert _request(event, "POST", parent + "/stop", detail_scope)[1]["status"] == "drain_unconfirmed"
+        optical, ac = (
+            next(item.latest_attempt for item in read_parent_children(site, parent_id) if item.identity.child_kind == kind)
+            for kind in ("FIT_AP_OPTICAL", "AC_RESOURCES")
+        )
+        optical_before, raw, receipt = read_collection_raw_evidence(site, optical.owner_task_id)
+        ac_before = read_collection_raw_evidence(site, ac.owner_task_id)
+        child.kill()
+        assert child.wait(timeout=10) != 0
+    control = selected.location.directory
+    assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
+    with running(False) as (child, events, event):
+        scope = scope | {"requested_launch_id": event["launch_id"]}
+        assert scope["requested_launch_id"] != old_launch
+        status, ready = _request(event, "GET", base + "/ready")
+        if status != 200 or not ready["metadata_edit_enabled"]:
+            pytest.fail(f"{json.dumps(ready)}\n{(control_temp / 'successor.log').read_text(encoding='utf-8')}")
+        status, device = _request(event, "GET", base + f"/catalog/devices/{created['device_id']}", scope)
+        assert status == 200 and device["device"]["name"] == name, device
+        restored = await_state(event, scope | {"parent_task_id": str(parent_id)}, "partial")
+        item, = [item for item in restored["items"] if item["kind"] == "FIT_AP_OPTICAL"]
+        assert (item["task_id"], item["session_id"], item["state"], item["fact_count"], item["raw_receipt_sha256"]) == (
+            optical.owner_task_id, optical.owner_session_id, "failed", None, optical_before.raw_receipt_sha256,
+        )
+        assert read_collection_raw_evidence(site, optical.owner_task_id) == (replace(optical_before, outcome="FAILED"), raw, receipt)
+        assert read_collection_raw_evidence(site, ac.owner_task_id) == ac_before
+        assert (control / f"product-native-launch-{old_launch}-retired.json").is_file()
+        state, restarted = _request(
+            event, "POST", parent + "/start", scope, selection, headers | {"Idempotency-Key": "d" * 32},
+        )
+        assert state == 202 and int(restarted["parent_task_id"]) != parent_id, restarted
+        await_state(event, scope | {"parent_task_id": str(restarted["parent_task_id"])}, "completed")
+        unified = {"site_id": str(site.site_id), "launch_id": event["launch_id"]}
+        status, stopped = _request(event, "POST", base + "/unattended/stop", unified)
+        deadline = monotonic() + 5
+        while status == 202 and monotonic() < deadline:
+            sleep(0.025)
+            status, stopped = _request(event, "POST", base + "/unattended/stop", unified)
+        assert (status, stopped["state"]) == (200, "DRAINED"), stopped
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}

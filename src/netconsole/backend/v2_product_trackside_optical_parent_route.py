@@ -24,6 +24,9 @@ from netconsole.application.rail_transit.v2_frozen_static_scope import (
 from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
 )
+from netconsole.backend.v2_product_trackside_optical_recovery import (
+    TRACKSIDE_PARENT_OPERATION, recover_retired_trackside_owners,
+)
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_parent_child_journal import (
     read_parent_children, read_parent_journal, read_unfinished_parent_journals_page,
@@ -32,7 +35,7 @@ from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_sele
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
-_OPERATION = "FIT_AP_OPTICAL_PARENT"
+_OPERATION = TRACKSIDE_PARENT_OPERATION
 _ROLES = {"PRIMARY", "BACKUP"}
 _TERMINAL_STATES = {"SUCCEEDED": "completed", "PARTIAL": "partial", "FAILED": "failed", "CANCELLED": "cancelled"}
 _ARCHIVE_PAGE_SIZE = 20
@@ -407,6 +410,10 @@ def install_persistent_trackside_optical_parent_route(
 
     def recover_unfinished_parents() -> None:
         try:
+            recover_retired_trackside_owners(runtime, unfinished_parents)
+        except (OSError, ValueError, RuntimeError, DatabaseError):
+            _LOG.exception("Unable to recover retired Trackside native owners")
+        try:
             with held_site() as journal_site:
                 for parent in unfinished_parents(journal_site):
                     try:
@@ -473,6 +480,7 @@ def install_persistent_trackside_optical_parent_route(
 
     app.router.add_event_handler("startup", schedule_startup_recovery)
     app.router.add_event_handler("shutdown", drain_dispatch_tasks)
+    app.state.recover_trackside_parents = recover_unfinished_parents
     app.state.request_trackside_parent_shutdown = request_parent_shutdown
 
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)

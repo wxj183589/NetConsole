@@ -391,13 +391,20 @@ def test_start_rejects_closed_catalog_scope_before_creating_parent(route_runtime
     client = _client(site, runtime, monkeypatch, catalog=catalog)
     base = "/api/v2/integer/catalog/fit-ap-optical/parent"
     scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    raw_before = set((site.directory / "raw").rglob("*"))
 
     rejected = client.post(f"{base}/start", params=scope,
                            headers={"Idempotency-Key": "523456789abc123456789abc12345678"}, json={"role": "PRIMARY"})
 
     assert rejected.status_code == 409
-    assert rejected.json()["detail"] == "Static export Catalog scope is no longer active"
-    assert client.get(f"{base}/current", params=scope).json()["status"] == "idle"
+    assert rejected.json()["detail"] == "persistent V2 scope changed"
+    current = client.get(f"{base}/current", params=scope)
+    assert current.status_code == 409
+    assert current.json()["detail"] == "persistent V2 scope changed"
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM parent_task_journals").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+    assert set((site.directory / "raw").rglob("*")) == raw_before
 
 
 def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime, monkeypatch):
