@@ -12,7 +12,9 @@ from netconsole.backend import v2_product_closed_config_upgrade as upgrade
 from netconsole.backend import v2_product_native_launch as launch
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite,TrustedV2CatalogEnrollment
-from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.repositories.v2_config_snapshot_schema import (
+    AC_MESH_LINK_HISTORY_SCHEMA, ac_mesh_link_history_schema_upgrade_needed, require_config_snapshot_schema,
+)
 from netconsole.repositories.v2_product_export_tasks import vehicle_quality_export_schema_ready
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.storage import v2_host_operator_approval as grants
@@ -40,6 +42,16 @@ def prior_closed(monkeypatch,request):
     online_mr = request.param in {"online-mr-primary", "online-mr-additive"}
     reporter_role = request.param in {"reporter-role-primary", "reporter-role-additive"}
     vehicle_quality = request.param in {"vehicle-quality-primary", "vehicle-quality-additive"}
+    ac_mesh = request.param in {"ac-mesh-primary", "ac-mesh-additive"}
+    if ac_mesh:
+        with sqlite3.connect(source.directory / "history.sqlite3") as db:
+            db.execute("DROP TABLE IF EXISTS ac_mesh_link_observations")
+            if request.param == "ac-mesh-additive":
+                db.execute(f._AC_MESH_LINK_DDL)
+                db.execute("INSERT INTO ac_mesh_link_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    11, 12, 1, 13, 14, 15, 16, 100, None, "local", "peer", "00:11:22:33:44:55",
+                    "00:11:22:33:44:56", "UP", -61, 2, 3, "a" * 64,
+                ))
     if vehicle_quality:
         with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
             db.execute("DROP TABLE IF EXISTS product_export_tasks")
@@ -56,7 +68,9 @@ def prior_closed(monkeypatch,request):
         with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
             db.execute("DROP TABLE mr_online_session_rounds")
             db.execute("DROP TABLE mr_online_sessions")
-    if request.param is True or request.param in {"online-mr-additive", "reporter-role-additive", "vehicle-quality-additive"}:
+    if request.param is True or request.param in {
+        "online-mr-additive", "reporter-role-additive", "vehicle-quality-additive", "ac-mesh-additive",
+    }:
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
         (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
@@ -111,10 +125,60 @@ def prior_closed(monkeypatch,request):
                 "MR_ONLINE_SESSION_SCHEMA_V1" if online_mr else
                 "SYSLOG_REPORTER_ROLE_SCHEMA_V1" if reporter_role else
                 "VEHICLE_QUALITY_EXPORT_SCHEMA_V1" if vehicle_quality else
+                AC_MESH_LINK_HISTORY_SCHEMA if ac_mesh else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
     return env,receipt,action
+
+
+@pytest.mark.parametrize(("prior_closed", "interrupt"), [
+    ("ac-mesh-primary", None), ("ac-mesh-additive", None),
+    ("ac-mesh-primary", "lease"), ("ac-mesh-additive", "conflicting-index"),
+], indirect=["prior_closed"])
+def test_ac_mesh_history_upgrade_only_changes_verified_stopped_history(prior_closed, interrupt, monkeypatch):
+    env, receipt, action = prior_closed
+    source = env.source.directory
+    site = _ReadOnlySite(source, receipt.site_id, Event())
+    history = source / "history.sqlite3"
+    target = action.destination.parent / action.destination.name
+    assert action.capability == AC_MESH_LINK_HISTORY_SCHEMA
+    assert ac_mesh_link_history_schema_upgrade_needed(site)
+    assert launch.consume_product_native_launch(env.selection, receipt) == _LAUNCH
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection, receipt, _LAUNCH)
+    if interrupt == "lease":
+        original = upgrade.upgrade_stopped_config_schema
+
+        def expire_before_commit(site, *, backup_root, recheck_stopped, capability):
+            checks = iter((True, False))
+            return original(site, backup_root=backup_root, recheck_stopped=lambda: next(checks), capability=capability)
+
+        monkeypatch.setattr(upgrade, "upgrade_stopped_config_schema", expire_before_commit)
+    with sqlite3.connect(history) as db:
+        prior_rows = db.execute("SELECT * FROM ac_mesh_link_observations").fetchall() if env.selection.additive else []
+        if interrupt == "conflicting-index":
+            db.execute("CREATE INDEX ac_mesh_link_history_range ON ac_mesh_link_observations(ac_id)")
+    db.close()
+    if interrupt == "conflicting-index":
+        with pytest.raises(ValueError, match="range index differs"):
+            ac_mesh_link_history_schema_upgrade_needed(site)
+    before = {path.name: path.read_bytes() for path in source.glob("*.sqlite3")}
+    assert upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action) == (
+        "upgraded" if interrupt is None else "rolled_back"
+    )
+    for name, content in before.items():
+        assert (target / name).read_bytes() == content
+        assert ((source / name).read_bytes() != content) is (name == "history.sqlite3" and interrupt is None)
+    assert (target / "raw/capture.sealed").read_bytes() == (source / "raw/capture.sealed").read_bytes()
+    if interrupt is None:
+        assert not ac_mesh_link_history_schema_upgrade_needed(site)
+        with sqlite3.connect(history) as db:
+            assert db.execute("SELECT * FROM ac_mesh_link_observations").fetchall() == prior_rows
+        db.close()
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
 
 
 @pytest.mark.parametrize("prior_closed", ["vehicle-quality-primary", "vehicle-quality-additive"], indirect=True)

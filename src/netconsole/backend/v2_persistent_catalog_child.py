@@ -69,6 +69,7 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+from netconsole.repositories.v2_config_snapshot_schema import AC_MESH_LINK_HISTORY_SCHEMA
 from netconsole.repositories.v2_persistent_catalog import PersistentCatalogSidecarsPresent
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
@@ -1116,6 +1117,7 @@ def serve_from_parent(
     mr_online_session_schema_upgrade_available = False
     syslog_reporter_role_schema_upgrade_available = False
     vehicle_quality_export_schema_upgrade_available = False
+    ac_mesh_link_history_schema_upgrade_available = False
     copy_reader_scope = None
     product_runtime_directory = ExitStack()
     native_writer = ExitStack()
@@ -1394,11 +1396,9 @@ def serve_from_parent(
                     from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
                     from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
                     from netconsole.repositories.v2_persistent_switch_lldp import _qualify as qualify_switch_lldp
-                    from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac
                     from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as qualify_mr
                     from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as qualify_optical
                     for operation, domain, qualify, coordinator in (
-                        ("AC_MESH_LINK", "history", qualify_ac, ProductRuntimeMeshCoordinator),
                         ("MR_MESH_LINK", "history", qualify_mr, ProductRuntimeMeshCoordinator),
                         ("FIT_AP_OPTICAL", "dynamic", qualify_optical, ProductRuntimeOpticalCoordinator),
                         ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
@@ -1504,6 +1504,26 @@ def serve_from_parent(
             from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
             from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+            from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac_mesh
+            try:
+                with (
+                    runtime_admission.hold_site() as (native_site, _, __),
+                    native_site.transaction_guard(),
+                    closing(native_site._open("history")) as db,
+                ):
+                    qualify_ac_mesh(db, native_site.site_id)
+                runtime_finite_owners["AC_MESH_LINK"] = ProductRuntimeMeshCoordinator(
+                    runtime_admission, "AC_MESH_LINK", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                pass
+            try:
+                ac_mesh_link_history_schema_upgrade_available = config_upgrade_needed(
+                    runtime_admission, AC_MESH_LINK_HISTORY_SCHEMA,
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                pass
             try:
                 with runtime_admission.hold_site() as (native_site,_,__):
                     require_mr_switch_history_schema(native_site)
@@ -1912,7 +1932,8 @@ def serve_from_parent(
                                                "MR_MESH_LINK_CURRENT_SCHEMA_V1":mr_mesh_link_current_schema_upgrade_available,
                                                "MR_ONLINE_SESSION_SCHEMA_V1":mr_online_session_schema_upgrade_available,
                                                "SYSLOG_REPORTER_ROLE_SCHEMA_V1":syslog_reporter_role_schema_upgrade_available,
-                                               "VEHICLE_QUALITY_EXPORT_SCHEMA_V1":vehicle_quality_export_schema_upgrade_available}.get(capability,False)
+                                               "VEHICLE_QUALITY_EXPORT_SCHEMA_V1":vehicle_quality_export_schema_upgrade_available,
+                                               AC_MESH_LINK_HISTORY_SCHEMA:ac_mesh_link_history_schema_upgrade_available}.get(capability,False)
                                     fields={"command","request_id","site_id","launch_id","backup_parent"}
                                     if (not available or not server.started or server.should_exit
                                             or command.keys() not in (fields, fields|{"capability"})
@@ -2164,6 +2185,7 @@ def serve_from_parent(
                 **({"mr_online_session_schema_upgrade":True} if mr_online_session_schema_upgrade_available else {}),
                 **({"syslog_reporter_role_schema_upgrade":True} if syslog_reporter_role_schema_upgrade_available else {}),
                 **({"vehicle_quality_export_schema_upgrade": True} if vehicle_quality_export_schema_upgrade_available else {}),
+                **({"ac_mesh_link_history_schema_upgrade": True} if ac_mesh_link_history_schema_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),

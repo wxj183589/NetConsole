@@ -677,6 +677,7 @@ async function presentPersistentCatalog(
     [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录'],
     [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
     [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],
+    [owned.prepareAcMeshLinkHistorySchemaUpgrade, 'AC Mesh-Link 历史'],
     [owned.prepareMrOnlineSessionSchemaUpgrade, '在线 MR 会话记录'],
     [owned.prepareSyslogReporterRoleSchemaUpgrade, 'WMESH 报告来源角色记录'],
     [owned.prepareVehicleQualityExportSchemaUpgrade, '车辆探测质量报告'],

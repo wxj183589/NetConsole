@@ -13,6 +13,9 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_liv
 from netconsole.repositories.v2_persistent_collection_tasks import _tasks_transaction
 
 
+AC_MESH_LINK_HISTORY_SCHEMA = "AC_MESH_LINK_HISTORY_SCHEMA_V1"
+
+
 def _norm(sql):
     return " ".join(sql.split())
 
@@ -149,6 +152,68 @@ def syslog_reporter_role_schema_upgrade_needed(site):
         return not f._syslog_reporter_role_schema_present(db)
 
 
+def _ac_mesh_link_history_schema(db, site_id):
+    from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify
+
+    if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+        (site_id, "history", f._SCHEMA_VERSION),
+    ]:
+        raise ValueError("AC Mesh-Link History identity mismatch")
+    f._verify_collection_schema(db, "history")
+    objects = {name.casefold(): (kind, owner, sql) for name, kind, owner, sql in db.execute(
+        """SELECT name,type,tbl_name,sql FROM sqlite_schema
+           WHERE name COLLATE NOCASE IN ('ac_mesh_link_observations','ac_mesh_link_history_range')""",
+    )}
+    table = "ac_mesh_link_observations"
+    range_index = objects.get("ac_mesh_link_history_range")
+    if table in objects:
+        _qualify(db, site_id)
+    if range_index is not None and (table not in objects or range_index != ("index", table, f._AC_MESH_HISTORY_RANGE_DDL)):
+        raise ValueError("AC Mesh-Link History range index differs from the V2 contract")
+    return table in objects, range_index is not None
+
+
+def ac_mesh_link_history_schema_upgrade_needed(site):
+    if not site.active() or "history" not in site.domains:
+        raise PermissionError("AC Mesh-Link History lease required")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("BEGIN")
+        return _ac_mesh_link_history_schema(db, site.site_id) != (True, True)
+
+
+def _upgrade_stopped_ac_mesh_link_history_schema(site, *, backup_root, recheck_stopped):
+    if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
+            or "history" not in site.domains or not callable(recheck_stopped)):
+        raise PermissionError("stopped AC Mesh-Link History maintenance required")
+    history = site.directory / "history.sqlite3"
+    backup = backup_root / history.name
+    _verify_stopped_backup(history, backup)
+    if recheck_stopped() is not True:
+        raise PermissionError("stopped AC Mesh-Link History maintenance pin changed")
+    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, timeout=0)) as db, db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("AC Mesh-Link History maintenance requires rollback-format SQLite")
+        db.execute("BEGIN IMMEDIATE")
+        if _digest(history) != _digest(backup):
+            raise PermissionError("stopped AC Mesh-Link History source changed")
+        table, range_index = _ac_mesh_link_history_schema(db, site.site_id)
+        if range_index:
+            raise ValueError("AC Mesh-Link History schema is already ready")
+        if not table:
+            db.execute(f._AC_MESH_LINK_DDL)
+        db.execute(f._AC_MESH_HISTORY_RANGE_DDL)
+        if _ac_mesh_link_history_schema(db, site.site_id) != (True, True):
+            raise ValueError("AC Mesh-Link History schema differs after provisioning")
+        _integrity(db, "main")
+        if recheck_stopped() is not True:
+            raise PermissionError("stopped AC Mesh-Link History maintenance pin changed before commit")
+    if ac_mesh_link_history_schema_upgrade_needed(site):
+        raise RuntimeError("AC Mesh-Link History schema cold verification unconfirmed")
+
+
 def _upgrade_stopped_syslog_reporter_role_schema(site, *, backup_root, recheck_stopped):
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or "history" not in site.domains or not callable(recheck_stopped)):
@@ -213,6 +278,10 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     transaction. Caller must hold native writer exclusion and recheck it before
     commit. A cold verification failure is not resolved by automatic restore.
     """
+    if capability == AC_MESH_LINK_HISTORY_SCHEMA:
+        return _upgrade_stopped_ac_mesh_link_history_schema(
+            site, backup_root=backup_root, recheck_stopped=recheck_stopped,
+        )
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "CONFIG_SAVE_FORCE_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
                           "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1",
