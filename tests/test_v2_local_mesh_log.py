@@ -137,11 +137,14 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 404
 
 
-@pytest.mark.parametrize("native_raw", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="native NTFS Raw"))])
-@pytest.mark.parametrize("interruption", ["STAGING_RAW", "RAW_READY", "PARTIAL_RAW", "NO_RAW"])
-def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw, interruption):  # noqa: F811
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="native NTFS Raw"))])
+def native_raw(request):
+    return request.param
+
+
+@pytest.fixture
+def open_formal_mesh_client(ordinary, monkeypatch, native_raw):  # noqa: F811
     from netconsole.backend import v2_product_local_source
-    from netconsole.backend.v2_product_abrupt_writer_recovery import verify_interrupted_tasks
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.repositories.v2_integer_foundation import _FORMAL_QUICK_PING_SCHEMA
 
@@ -206,6 +209,148 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
             scope = dict(site_id=str(site.site_id), requested_launch_id=owner.launch_id)
             yield client, scope
 
+    return open_client
+
+
+@pytest.mark.parametrize("failure", [OSError, TimeoutError])
+def test_formal_local_mesh_retry_uses_only_the_original_sealed_raw(ordinary, monkeypatch, open_formal_mesh_client, failure):  # noqa: F811
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    site, runtime = ordinary.site, ordinary.runtime
+    headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
+    raw = gzip.compress(_CLOCK + _ACTIVE + _STANDBY + b"\n" * (130 * 1024), compresslevel=0, mtime=1)
+    digest = sha256(raw).hexdigest()
+    history_url = LOCAL_MESH_INSPECT_PATH + "/history"
+
+    def fail_once(*args, **kwargs):
+        raise failure("interrupted after Raw seal")
+
+    with open_formal_mesh_client(runtime) as (client, scope):
+        with monkeypatch.context() as stopping:
+            stopping.setattr(mesh.LocalMeshLogInspection, "analyze_report", fail_once)
+            response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=scope | {
+                "format": "gzip", "source_name": "mr.log.gz", "expected_sha256": digest,
+            }, headers=headers, content=raw)
+        assert response.status_code == (503 if failure is OSError else 408), response.text
+        item, = client.get(history_url, params=scope, headers=headers).json()["items"]
+        assert item["state"] == "RAW_ONLY"
+        assert item["failure_code"] == ("REPORT_FAILED" if failure is OSError else "INTERRUPTED")
+        parse_error = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=scope | {
+            "format": "gzip", "source_name": "bad.gz",
+        }, headers=headers, content=b"not gzip")
+        assert parse_error.status_code == 422
+        invalid, _ = client.get(history_url, params=scope, headers=headers).json()["items"]
+        assert invalid["failure_code"] == "PARSE_FAILED"
+
+    cold = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "d" * 32)
+    binding = {key: item[key] for key in ("raw_sha256", "origin_launch_id", "session_id")}
+    raw_file = site.directory / "raw" / "local_mesh_log" / f"session-{item['session_id']}" / "input.raw"
+    raw_id = raw_file.stat().st_ino
+    original = mesh.LocalMeshLogInspection.analyze_report
+    calls = []
+
+    def count_reports(*args, **kwargs):
+        calls.append(kwargs["evidence"]["task_id"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, "analyze_report", count_reports)
+    with open_formal_mesh_client(cold) as (client, scope):
+        retry_url = f"{history_url}/{item['task_id']}/retry"
+        params = scope | binding
+        assert client.post(retry_url, params=params | {"requested_launch_id": runtime.launch_id}, headers=headers).status_code == 409
+        assert client.post(retry_url, params=params | {"session_id": invalid["session_id"]}, headers=headers).status_code == 404
+        assert client.post(retry_url, params=params | {"raw_sha256": "0" * 64}, headers=headers).status_code == 404
+        assert client.post(retry_url, params=params | {"origin_launch_id": cold.launch_id}, headers=headers).status_code == 404
+        invalid_binding = {key: invalid[key] for key in binding}
+        assert client.post(f"{history_url}/{invalid['task_id']}/retry", params=scope | invalid_binding,
+                           headers=headers).status_code == 404
+
+        raw_file.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        assert client.post(retry_url, params=params, headers=headers).status_code == 503
+        assert calls == []
+        assert client.get(history_url, params=scope, headers=headers).json()["items"] == [invalid, item]
+        raw_file.write_bytes(raw)
+
+        response = client.post(retry_url, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert client.post(retry_url, params=params, headers=headers).json() == response.json()
+        assert calls == [item["task_id"]]
+        finished = response.json()
+        assert (finished["task_id"], finished["session_id"], finished["origin_launch_id"]) == (
+            item["task_id"], item["session_id"], item["origin_launch_id"],
+        )
+        assert finished["source"]["raw_sha256"] == digest
+        assert client.get(f"{history_url}/{item['task_id']}/raw", params=params, headers=headers).content == raw
+    assert raw_file.stat().st_ino == raw_id
+    assert len(list(raw_file.parent.glob("*.json"))) == 1
+    third = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "e" * 32)
+    with open_formal_mesh_client(third) as (client, scope):
+        replayed = client.get(f"{history_url}/{item['task_id']}", params=scope, headers=headers)
+        assert replayed.status_code == 200 and replayed.json() == finished | {"launch_id": third.launch_id}
+        assert len(client.get(history_url, params=scope, headers=headers).json()["items"]) == 2
+        assert calls == [item["task_id"]]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT t.state,s.session_id FROM tasks t JOIN sessions s USING(task_id) ORDER BY t.task_id").fetchall() == [
+            ("COMPLETED", int(item["session_id"])), ("FAILED", int(invalid["session_id"])),
+        ]
+
+
+def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monkeypatch, open_formal_mesh_client):  # noqa: F811
+    runtime = ordinary.runtime
+    headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
+    raw = _CLOCK + _ACTIVE
+    history_url = LOCAL_MESH_INSPECT_PATH + "/history"
+    entered = Event()
+    release = Event()
+
+    def fail_after_sealing(*args, **kwargs):
+        raise OSError("initial report failed")
+
+    def hold_retry(*args, check_active, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        check_active()
+        pytest.fail("shutdown must interrupt the report")
+
+    with open_formal_mesh_client(runtime) as (client, scope):
+        with monkeypatch.context() as stopping:
+            stopping.setattr(mesh.LocalMeshLogInspection, "analyze_report", fail_after_sealing)
+            response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=scope | {
+                "format": "text", "source_name": "mr.log",
+            }, headers=headers, content=raw)
+        assert response.status_code == 503
+        item, = client.get(history_url, params=scope, headers=headers).json()["items"]
+        retry_url = f"{history_url}/{item['task_id']}/retry"
+        params = scope | {key: item[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
+        monkeypatch.setattr(mesh.LocalMeshLogInspection, "analyze_report", hold_retry)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(client.post, retry_url, params=params, headers=headers)
+            try:
+                assert entered.wait(10)
+                assert client.post(retry_url, params=params, headers=headers).status_code == 409
+                client.app.state.request_local_mesh_shutdown()
+                assert not client.app.state.local_mesh_shutdown_drained()
+                assert client.post(retry_url, params=params, headers=headers).status_code == 503
+            finally:
+                release.set()
+            assert request.result(timeout=10).status_code == 503
+        assert client.app.state.local_mesh_shutdown_drained()
+    with closing(ordinary.site._open("tasks")) as tasks, closing(ordinary.site._open("history")) as history:
+        assert tasks.execute("SELECT t.task_id,s.session_id,t.state FROM tasks t JOIN sessions s USING(task_id)").fetchall() == [
+            (int(item["task_id"]), int(item["session_id"]), "FAILED"),
+        ]
+        assert history.execute("SELECT state,failure_code,report_id FROM local_mesh_analyses").fetchall() == [
+            ("RAW_ONLY", "INTERRUPTED", None),
+        ]
+
+
+@pytest.mark.parametrize("interruption", ["STAGING_RAW", "RAW_READY", "PARTIAL_RAW", "NO_RAW"])
+def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw, interruption, open_formal_mesh_client):  # noqa: F811
+    from netconsole.backend.v2_product_abrupt_writer_recovery import verify_interrupted_tasks
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    site, runtime = ordinary.site, ordinary.runtime
+    open_client = open_formal_mesh_client
     headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
     text = _CLOCK + _ACTIVE + _STANDBY + b"\n" * (130 * 1024)
     raw = gzip.compress(text, compresslevel=0, mtime=1)

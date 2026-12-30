@@ -197,17 +197,38 @@ export async function localMeshHistory(scope: MeshScope, signal: AbortSignal, be
   return result
 }
 
+function matchesHistoryAnalysis(result: LocalMeshAnalysisResult, scope: MeshScope, item: LocalMeshHistoryItem) {
+  return validAnalysis(result) && result.site_id === scope.siteId && result.launch_id === scope.launchId
+    && result.task_id === item.task_id && result.session_id === item.session_id && result.origin_launch_id === item.origin_launch_id
+    && result.source.raw_size === item.raw_size && result.source.raw_sha256 === item.raw_sha256
+}
+
 export async function replayLocalMeshHistory(scope: MeshScope, item: LocalMeshHistoryItem, signal: AbortSignal): Promise<LocalMeshAnalysisResult> {
   if (!validTask(item.task_id) || item.state !== 'COMPLETED') throw invalidResult()
   const result = await apiRequest<LocalMeshAnalysisResult & { site_id: string; launch_id: string }>(
     meshPath + '/history/' + item.task_id + '?' + scopeQuery(scope), { signal },
   )
   signal.throwIfAborted()
-  if (!validAnalysis(result) || result.site_id !== scope.siteId || result.launch_id !== scope.launchId
-    || result.task_id !== item.task_id || result.session_id !== item.session_id || result.origin_launch_id !== item.origin_launch_id
-    || result.report_id !== item.report_id || result.source.raw_size !== item.raw_size || result.source.raw_sha256 !== item.raw_sha256) {
-    throw invalidResult()
-  }
+  if (!matchesHistoryAnalysis(result, scope, item) || result.report_id !== item.report_id) throw invalidResult()
+  return result
+}
+
+export function canRetryLocalMeshHistory(item: LocalMeshHistoryItem): boolean {
+  return item.state === 'RAW_ONLY' && (item.failure_code === 'INTERRUPTED' || item.failure_code === 'REPORT_FAILED')
+}
+
+export async function retryLocalMeshHistory(scope: MeshScope, item: LocalMeshHistoryItem, signal: AbortSignal): Promise<LocalMeshAnalysisResult> {
+  if (!canRetryLocalMeshHistory(item) || !validTask(item.task_id) || !validTask(item.session_id)
+    || !reportId.test(item.origin_launch_id) || !sha256.test(item.raw_sha256)) throw invalidResult()
+  const query = scopeQuery(scope)
+  query.set('session_id', item.session_id)
+  query.set('origin_launch_id', item.origin_launch_id)
+  query.set('raw_sha256', item.raw_sha256)
+  const result = await apiRequest<LocalMeshAnalysisResult>(
+    meshPath + '/history/' + item.task_id + '/retry?' + query, { method: 'POST', signal, redirect: 'error' },
+  )
+  signal.throwIfAborted()
+  if (!matchesHistoryAnalysis(result, scope, item)) throw invalidResult()
   return result
 }
 
