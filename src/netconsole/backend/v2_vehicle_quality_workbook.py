@@ -30,9 +30,12 @@ class VehicleQualityReport:
 
 
 def _append_literal(sheet, values):
+    values = list(values)
     sheet.append(values)
-    for cell in sheet[sheet.max_row]:
-        if isinstance(cell.value, str):
+    if not any(isinstance(value, str) and value.startswith(("=", "+", "-", "@")) for value in values):
+        return
+    for cell, value in zip(sheet[sheet.max_row], values):
+        if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
             cell.data_type = "s"
 
 
@@ -120,8 +123,11 @@ def _fill_workbook(book, rows, window, selection):
         ("汇总范围", "按来源、Source 和 Generation 统计已确认归属的探测。未采集时段及无记录的探测不进入统计。"),
     ]:
         _append_literal(scope, [label, value])
+    # Large detail sheets keep the contract-critical header/filter/width
+    # metadata but skip per-cell decorative styles, which otherwise dominates
+    # XLSX generation time and memory at the report row limit.
     for sheet in book.worksheets:
-        apply_standard_sheet_style(sheet)
+        apply_standard_sheet_style(sheet, format_body=sheet.max_row <= 2000)
 
 
 def _fill_cross_source_workbook(book, snapshot):
@@ -183,8 +189,11 @@ def _fill_cross_source_workbook(book, snapshot):
                                  )),
                                  matched.get("device_time_with_offset"), matched.get("event_time_ns"),
                                  json.dumps(mac_evidence, ensure_ascii=False, sort_keys=True) if mac_evidence else None])
+    # Large detail sheets keep the contract-critical header/filter/width
+    # metadata but skip per-cell decorative styles, which otherwise dominates
+    # XLSX generation time and memory at the report row limit.
     for sheet in book.worksheets:
-        apply_standard_sheet_style(sheet)
+        apply_standard_sheet_style(sheet, format_body=sheet.max_row <= 2000)
 
 
 def render_vehicle_quality_report(
