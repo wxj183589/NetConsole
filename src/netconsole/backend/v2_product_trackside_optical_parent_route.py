@@ -29,7 +29,7 @@ from netconsole.backend.v2_product_trackside_optical_recovery import (
 )
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_parent_child_journal import (
-    ResidentOpticalRound, read_parent_children, read_parent_journal, read_resident_optical_cycle,
+    ResidentOpticalRound, TracksideTargetDrainConflict, read_parent_children, read_parent_journal, read_resident_optical_cycle,
     read_unfinished_parent_journals_page, resident_optical_round_launch,
 )
 from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_selection_fingerprint
@@ -336,7 +336,6 @@ def install_persistent_trackside_optical_parent_route(
         request_parent_cancel, resolve_child_drain, admit_parent_child_attempt,
         read_terminal_parent_journal_summaries,
     )
-    _Journal.create_parent_journal = staticmethod(create_parent_journal)
     _Journal.read_parent_children = staticmethod(read_parent_children)
     _Journal.admit_parent_child_attempt = staticmethod(admit_parent_child_attempt)
     _Journal.finish_child_attempt = staticmethod(finish_child_attempt)
@@ -345,7 +344,6 @@ def install_persistent_trackside_optical_parent_route(
     _Journal.request_parent_cancel = staticmethod(request_parent_cancel)
     _Journal.resolve_child_drain = staticmethod(resolve_child_drain)
     router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
-    service = TracksideOpticalParentService(_Journal(), adapters)
     lifetime_lock = Lock()
     lifespan_stopping = Event()
     starts_in_progress = 0
@@ -354,6 +352,15 @@ def install_persistent_trackside_optical_parent_route(
     recovery_task: asyncio.Task | None = None
     startup_recovery_lock = Lock()
     startup_recovery_complete = False
+
+    def create_parent_for_launch(journal_site, **kwargs):
+        with lifetime_lock:
+            current_parent_ids = tuple(owned_parents)
+        return create_parent_journal(journal_site, current_trackside_parent_ids=current_parent_ids, **kwargs)
+
+    journal = _Journal()
+    journal.create_parent_journal = create_parent_for_launch
+    service = TracksideOpticalParentService(journal, adapters)
 
     def stopping():
         return lifespan_stopping.is_set() or launch_stopping()
@@ -663,6 +670,16 @@ def install_persistent_trackside_optical_parent_route(
                 return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except HTTPException:
             raise
+        except TracksideTargetDrainConflict as exc:
+            raise HTTPException(409, detail={
+                "code": "TRACKSIDE_TARGET_DRAIN_UNCONFIRMED",
+                "message": "所选目标的原采集任务尚未确认排空，本次未创建采集任务。",
+                "details": {
+                    "parent_task_id": encode_id(exc.parent_task_id),
+                    "task_id": encode_id(exc.task_id),
+                    "session_id": encode_id(exc.session_id),
+                },
+            }, headers=_NO_STORE) from exc
         except (KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc
         finally:

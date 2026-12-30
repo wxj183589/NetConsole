@@ -973,9 +973,18 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('AC 有多个当前管理地址，请核对设备档案')
     expect(buttons(wrapper, '采集当前组织全部 AP 光衰')).toHaveLength(0)
     expect(top.attributes('disabled')).toBeUndefined()
-    parentApi.start.mockClear()
     await top.trigger('click')
     await flushPromises()
+    const drainConflict = '所选目标的原采集任务尚未确认排空，本次未创建采集任务。'
+    const currentReads = parentApi.current.mock.calls.length
+    parentApi.start.mockRejectedValueOnce(new ApiRequestError(drainConflict, 409, 'TRACKSIDE_TARGET_DRAIN_UNCONFIRMED'))
+    await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="AP 原生批量任务"] [role="status"]').text()).toBe(drainConflict)
+    expect(buttons(wrapper, '采集当前组织全部 AP 光衰')[0].attributes('disabled')).toBeUndefined()
+    expect(button(wrapper, '停止批量采集并排空').attributes('disabled')).toBeDefined()
+    expect(parentApi.current).toHaveBeenCalledTimes(currentReads)
+    parentApi.start.mockClear()
     nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce({ ...page, items: [
       { ...row, link_status: 'UP', switch_rx_power: -3.4, switch_port_observed_at_ns: '110', updated_at: '110' },
     ] })
