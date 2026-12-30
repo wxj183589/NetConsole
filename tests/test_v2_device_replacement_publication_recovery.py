@@ -15,7 +15,7 @@ from threading import Thread
 
 import pytest
 
-from netconsole.backend import v2_product_device_replacement_recovery as recovery
+from netconsole.backend import v2_product_static_publication as recovery
 from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
 from netconsole.storage import v2_catalog_operator_receipt as controls
@@ -35,16 +35,16 @@ _CHILD = dedent("""
 
     from netconsole.backend import v2_persistent_catalog_child as managed
     from netconsole.backend import v2_persistent_catalog_writer as writer
-    from netconsole.backend import v2_product_device_replacement_recovery as recovery
+    from netconsole.backend import v2_product_static_publication as recovery
     from netconsole.backend import v2_product_primary_anchor as anchor
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
 
     mode, arm = sys.argv[3], Path(sys.argv[4])
-    pending = Path(sys.argv[1]) / 'catalog-control' / recovery._PENDING
+    pending = recovery.pending_publication_path(Path(sys.argv[1]) / 'catalog-control', recovery.DEVICE_REPLACEMENT)
     write = writer._write_marker_handle
-    stage = recovery.stage_pending_replacement
-    retire = recovery.retire_pending_replacement
-    recover = recovery.recover_pending_replacement
+    stage = recovery.stage_pending_publication
+    retire = recovery.retire_pending_publication
+    recover = recovery.recover_pending_publication
     publish_generation = writer.PersistentCatalogWriteSession._publish_generation
     publish_lineage = anchor.publish_site_static_successor
 
@@ -84,12 +84,12 @@ _CHILD = dedent("""
             traceback.print_exc()
             raise
 
-    recovery.stage_pending_replacement = stage_then_exit
+    recovery.stage_pending_publication = stage_then_exit
     writer.PersistentCatalogWriteSession._publish_generation = generation_then_exit
     writer._write_marker_handle = write_then_exit
     anchor.publish_site_static_successor = lineage_then_exit
-    recovery.retire_pending_replacement = retire_then_exit
-    recovery.recover_pending_replacement = explain_recovery_failure
+    recovery.retire_pending_publication = retire_then_exit
+    recovery.recover_pending_publication = explain_recovery_failure
     raise SystemExit(managed.serve_from_parent(
         sys.stdin, sys.stdout, fixed_operator_directory=Path(sys.argv[1]), bundled_renderer_root=Path(sys.argv[2]),
         product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner),
@@ -181,7 +181,7 @@ def test_replacement_recovers_only_the_committed_native_generation(product, faul
     initial = receipt()
     site = PersistentIntegerSite(initial.root, initial.site_id)
     control = selection.location.directory
-    pending = control / recovery._PENDING
+    pending = recovery.pending_publication_path(control, recovery.DEVICE_REPLACEMENT)
     marker = initial.root / ".netconsole-v2-persistent"
     enrollment = control / "catalog-enrollment.json"
     base = {"name": "Synthetic replacement", "kind": "switch", "org_id": 1,

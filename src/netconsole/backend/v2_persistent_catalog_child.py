@@ -1186,9 +1186,9 @@ def serve_from_parent(
             recover_static_publication = (product_approval_provider is not None and valid_native_session
                                           and private_credential is None and "return_origin_binding" not in request)
             if recover_static_publication:
-                from netconsole.backend.v2_product_device_replacement_recovery import recover_pending_replacement
+                from netconsole.backend.v2_product_static_publication import recover_pending_publication
 
-                recover_pending_replacement(operator, selection)
+                recover_pending_publication(operator, selection)
             site_id = selection.site_id
             receipt = read_approved_catalog_receipt(
                 selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
@@ -1214,7 +1214,7 @@ def serve_from_parent(
                     if alternative is None:
                         raise ValueError("Catalog site is not in the protected roster")
                     if recover_static_publication:
-                        recover_pending_replacement(operator, ApprovedCatalogSelection(alternative, selected_id, True))
+                        recover_pending_publication(operator, ApprovedCatalogSelection(alternative, selected_id, True))
                     candidate = read_approved_catalog_receipt(
                         alternative, expected_site_id=selected_id, expected_site_schema=_SCHEMA_VERSION, additive=True,
                     )
@@ -1395,6 +1395,7 @@ def serve_from_parent(
             )
             if approved_launch is not None and is_fixed:
                 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+                from netconsole.repositories.v2_persistent_catalog import StaticPublicationUnconfirmed
 
                 try:
                     recovery = ({"recovered_writer_launch_id": recovered_writer_launch_id}
@@ -1404,6 +1405,8 @@ def serve_from_parent(
                         raise PermissionError("runtime Static identity conflicts with current owner")
                     runtime_admission = runtime
                     live_catalog = runtime.live_static_enrollment
+                except StaticPublicationUnconfirmed:
+                    raise
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Missing native guard or unconfirmed storage is a real
                     # prerequisite, never silently authorize a different site.
@@ -1412,6 +1415,7 @@ def serve_from_parent(
         additive_handoff = False
         if product_approval_provider is not None and additive_runtime_selection is not None:
             from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+            from netconsole.repositories.v2_persistent_catalog import StaticPublicationUnconfirmed
             from netconsole.backend.v2_product_launch_rotation import (
                 claim_additive_writer_handoff, persist_additive_handoff_ready, stage_first_additive_runtime_launch,
             )
@@ -1452,6 +1456,8 @@ def serve_from_parent(
                     prior_launch_close_proof_missing = False
                 except PriorLaunchCloseProofMissing:
                     prior_launch_close_proof_missing = True
+                except StaticPublicationUnconfirmed:
+                    raise
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Retain read-only registered Catalog if lifecycle or native
                     # identities cannot prove a writable selected-site runtime.

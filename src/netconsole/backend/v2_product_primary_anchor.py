@@ -151,7 +151,7 @@ def publish_site_static_successor(selection, previous, successor, *, atomic=Fals
         except FileNotFoundError:
             forbidden = {control.file_id, previous.root_file_id}
             if atomic:
-                from netconsole.backend.v2_product_device_replacement_recovery import publish_control_record
+                from netconsole.backend.v2_product_static_publication import publish_control_record
 
                 file_id = publish_control_record(control, path, payload, forbidden)
             else:

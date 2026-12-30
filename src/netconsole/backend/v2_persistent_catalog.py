@@ -3101,7 +3101,11 @@ def open_v2_persistent_catalog(
                 ap_id, controller_id = _id(device_id), _id(ac_id)
                 period = 0 if assignment_period == "0" else _id(assignment_period)
                 if request.method == "GET":
-                    row = read_current_fit_ap_mac_period(catalog.site, ap_id, controller_id, period)
+                    if runtime_admission is None:
+                        row = read_current_fit_ap_mac_period(catalog.site, ap_id, controller_id, period)
+                    else:
+                        with runtime_admission.hold_site() as (site, _, __):
+                            row = read_current_fit_ap_mac_period(site, ap_id, controller_id, period)
                 else:
                     writer = write_scope(site_id, response, metadata=True)
                     if writer is not runtime_metadata:
@@ -3118,9 +3122,9 @@ def open_v2_persistent_catalog(
                         ), fit_ap_mac_periods=True)
                     else:
                         selected_period = _id(payload["period_id"])
-                        row = mutate(writer, lambda current, **_: close_fit_ap_mac_period(
+                        row = mutate(writer, lambda current, before_commit, **_: close_fit_ap_mac_period(
                             current, selected_period, fit_ap_id=ap_id, ac_id=controller_id,
-                            assignment_period=period, evidence_reference=payload["evidence_reference"],
+                            assignment_period=period, evidence_reference=payload["evidence_reference"], before_commit=before_commit,
                         ), fit_ap_mac_periods=True)
             except FitApMacPeriodConflict as exc:
                 raise HTTPException(409, str(exc), headers=_NO_STORE) from None

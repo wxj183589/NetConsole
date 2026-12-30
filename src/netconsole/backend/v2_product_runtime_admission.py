@@ -24,9 +24,12 @@ from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDeskt
 from netconsole.backend.v2_product_local_source import (
     LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile, pin_pending_profile,
 )
+from netconsole.backend.v2_product_static_publication import require_no_pending_publication
 from netconsole.repositories.v2_ac_mesh_runtime_origins import has_ac_mesh_runtime_origin_schema
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
-from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
+from netconsole.repositories.v2_persistent_catalog import (
+    TrustedLiveStaticCatalogEnrollment, require_published_static_extensions,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import require_heartbeat_device_drained
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
@@ -95,7 +98,8 @@ class ProductRuntimeAdmission:
                 raise PermissionError("native runtime site identities alias")
             self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id, RuntimeCollectorGuard(self.enrollment, guard_id, ids[0])), *ids, raw_id)
         self._local_profile_id = None
-        with self.hold_site() as (site, _, __):
+        with self.hold_site() as (site, _, __), site.transaction_guard(), closing(site._open("static")) as db:
+            require_published_static_extensions(site, db, receipt.static_snapshot_sha256)
             try:
                 ac_mesh_origin_schema = has_ac_mesh_runtime_origin_schema(site)
             except (OSError, ValueError, RuntimeError, DatabaseError) as exc:
@@ -274,6 +278,7 @@ class ProductRuntimeAdmission:
             pin_persistent_windows_root(self.enrollment.root) as root,
             ExitStack() as held,
         ):
+            require_no_pending_publication(self._selection.location.directory)
             self._check_root(root)
             with site.transaction_guard():
                 for domain in ("static", "dynamic", "tasks", "history"):
@@ -581,7 +586,7 @@ class ProductRuntimeAdmission:
             self._check_receipt()
             yield
 
-    def accept_static_successor(self, previous, successor, *, replacement_publication=False):
+    def accept_static_successor(self, previous, successor, *, recoverable_publication=False):
         """Renew only the selected fully published and independently re-read generation."""
         from hashlib import sha256
         from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
@@ -617,7 +622,7 @@ class ProductRuntimeAdmission:
                 raise PermissionError("ordinary metadata successor native Static identity differs")
             if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
                 raise PermissionError("ordinary metadata successor Static digest differs")
-            publish_site_static_successor(self._selection, previous, successor, atomic=replacement_publication)
+            publish_site_static_successor(self._selection, previous, successor, atomic=recoverable_publication)
         self._receipt = successor
         self.enrollment = renewed
         guard_id = self.pins.reservation.guard_file_id
