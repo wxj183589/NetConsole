@@ -87,7 +87,7 @@ def test_largest_ac_resident_selection_fits_the_journal_limit():
 
 
 @pytest.mark.parametrize("with_syslog", [False, True])
-def test_resident_switch_intent_requires_original_cycle_and_rejects_cold_recovery(with_syslog):
+def test_resident_switch_intent_requires_exact_recovery_cycle(with_syslog):
     plan = _PLAN | {"syslog_enabled": with_syslog, "switch_targets": [{
         "operation": "SWITCH_LLDP", "device_id": 12, "address_id": 13, "role": "BACKUP", "address": "192.0.2.2",
     }]}
@@ -106,11 +106,28 @@ def test_resident_switch_intent_requires_original_cycle_and_rejects_cold_recover
     with pytest.raises(PermissionError, match="native|switch cycle changed"):
         _verify_transitions([pending, active, request, revoked | {"switch_cycle_id": "f" * 32}])
     claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="f" * 32, plan=plan) | {"switch_cycle_id": "e" * 32}
-    with pytest.raises(PermissionError, match="recoverable prior owner"):
-        _verify_transitions([pending, active, claim])
     intent = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), active["syslog_revision"],
                                 _SOURCE_ID, _GENERATION_ID, _LAUNCH_ID, "2" * 64, switch_cycle_id=cycle)
-    assert not intent.can_recover_in("f" * 32)
+    assert not intent.can_recover_in(_LAUNCH_ID)
+    if with_syslog:
+        with pytest.raises(PermissionError, match="recoverable prior owner"):
+            _verify_transitions([pending, active, claim])
+        assert not intent.can_recover_in("f" * 32)
+    else:
+        resumed = _event("ACTIVE", 4, "3" * 64, launch_id=claim["launch_id"], plan=plan) | {
+            "switch_cycle_id": claim["switch_cycle_id"],
+        }
+        _verify_transitions([pending, active, claim, resumed])
+        assert intent.can_recover_in("f" * 32)
+        with pytest.raises(PermissionError, match="new switch cycle"):
+            _verify_transitions([pending, active, claim | {"switch_cycle_id": cycle}])
+        with pytest.raises(PermissionError, match="recoverable prior owner"):
+            _verify_transitions([pending, claim | {"sequence": 2, "previous_sha256": "1" * 64}])
+        retry = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="7" * 32, plan=plan) | {
+            "switch_cycle_id": "6" * 32,
+        }
+        with pytest.raises(PermissionError, match="recoverable prior owner"):
+            _verify_transitions([pending, active, claim, retry])
 
 
 def test_resident_plan_transition_requires_drain_gated_revocation():
