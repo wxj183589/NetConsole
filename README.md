@@ -126,7 +126,7 @@ Infrastructure & Network Tooling 路线会持续补充更多厂商适配、交�
 
 ## 开发运行
 
-开发目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11.16.0。
+开发目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11.19.0。
 
 ```powershell
 # 1. 创建项目虚拟环境，并安装锁定的开发依赖

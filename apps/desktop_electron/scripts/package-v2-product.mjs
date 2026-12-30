@@ -16,7 +16,8 @@ import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
 
 export const V2_PACKAGER_ROOT_ENV = 'NETCONSOLE_V2_PACKAGER_ROOT'
 export const V2_PNPM_PATH_ENV = 'NETCONSOLE_PNPM_PATH'
-export const V2_PNPM_VERSION = '11.16.0'
+// Keep the packager resolver aligned with the locked CI/development baseline.
+export const V2_PNPM_VERSION = '11.19.0'
 export const WINDOWS_MAX_PATH = 260
 export const V2_PRODUCT_TARGETS = Object.freeze(['portable', 'nsis'])
 export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v3'

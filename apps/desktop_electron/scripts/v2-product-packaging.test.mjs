@@ -167,9 +167,9 @@ test('does not pass pnpm.cmd as a direct Windows executable', async () => {
     assert.deepEqual(invocation.args.slice(0, 4), ['/d', '/s', '/c', 'call'])
     assert.equal(invocation.args[4], pnpm)
     assert.equal(invocation.args[5], '--version')
-    await writeFile(pnpm, '@echo off\r\necho 11.16.0\r\n')
-    assert.equal(execFileSync(invocation.command, invocation.args, { encoding: 'utf8' }).trim(), '11.16.0')
-    assert.equal(V2_PNPM_VERSION, '11.16.0')
+    await writeFile(pnpm, '@echo off\r\necho 11.19.0\r\n')
+    assert.equal(execFileSync(invocation.command, invocation.args, { encoding: 'utf8' }).trim(), '11.19.0')
+    assert.equal(V2_PNPM_VERSION, '11.19.0')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -194,7 +194,7 @@ test('uses the pinned Corepack pnpm when pnpm provides npm_execpath', async () =
       'call',
       join(resolve(process.execPath, '..'), 'corepack.cmd'),
     ])
-    assert.deepEqual(invocation.args.slice(5), ['pnpm@11.16.0', '--version'])
+    assert.deepEqual(invocation.args.slice(5), ['pnpm@11.19.0', '--version'])
   } finally {
     await rm(root, { recursive: true, force: true })
   }

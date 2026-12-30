@@ -127,7 +127,7 @@ The repository does not currently publish a stable installer. Historical Git tag
 
 ## Development
 
-Windows 11, CPython 3.13, Node.js 24 and pnpm 11.16.0 are the development targets.
+Windows 11, CPython 3.13, Node.js 24 and pnpm 11.19.0 are the development targets.
 
 ```powershell
 # 1. Create a virtual environment and install locked Python dependencies
