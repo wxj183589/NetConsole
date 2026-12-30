@@ -29,7 +29,9 @@ from netconsole.backend.v2_persistent_vehicle_history import (
     _read_vehicle_online_mr_round_page,
 )
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
-from netconsole.core.v2_history_index_scope import HistoryIndexCursor, history_epoch_millis, history_utc_millis
+from netconsole.core.v2_history_index_scope import (
+    HistoryIndexCursor, history_epoch_millis, history_epoch_nanos, history_utc_millis,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.services.export.export_job import check_export_cancelled
 
@@ -198,12 +200,15 @@ def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
         for item in page["items"]:
             fact = item["fact"]
             ref = item["raw_ref"]
+            received_ns = history_epoch_nanos(item["received_utc"])
+            if received_ns is None:
+                raise ValueError("verified MR event time is unavailable")
             # MR/MESH facts expose typed observations. Keep the raw observation
             # objects in the response, but calculate no cross-source score.
             events.append(_event(
                 source="MESH" if kind == "MR_MESH_LINK" else "MR",
-                timestamp_ns=_ns_from_utc(item["received_utc"]),
-                event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{item['received_utc']}",
+                timestamp_ns=received_ns,
+                event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{received_ns}",
                 event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
                 details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
                          "role": item["role"], "vehicle_location": item["vehicle_location"],

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,34 @@ def test_global_cursor_round_trip_and_scope_binding():
     assert composite.decode_global_cursor(cursor, scope) == key
     with pytest.raises(ValueError, match="scope"):
         composite.decode_global_cursor(cursor, "b" * 32)
+
+
+def test_native_mr_history_keeps_nanoseconds_in_composite_events(monkeypatch):
+    stamps = ("2026-12-30T01:02:03.123456789Z", "2026-12-30T01:02:03.123456790Z")
+    items = [
+        {
+            "received_utc": stamp, "device_id": "11", "address_id": "22", "role": "BACKUP",
+            "vehicle_location": {"status": "MATCHED", "vehicle_id": "71"},
+            "fact": {"outcome": "OBSERVED", "observations": []},
+            "raw_ref": {"task_id": str(task), "collection_id": str(task + 10)},
+        }
+        for task, stamp in enumerate(stamps, start=1)
+    ]
+    first_ns = composite.history_epoch_nanos(stamps[0])
+
+    def read_page(*args, cursor, **kwargs):
+        if cursor is None:
+            return {"items": items[:1], "has_more": True,
+                    "next_cursor": {"received_ns": str(first_ns), "task_id": "1"}}
+        assert cursor == (first_ns, 1)
+        return {"items": items[1:], "has_more": False, "next_cursor": None}
+
+    monkeypatch.setattr(composite, "_read_vehicle_mr_history_page", read_page)
+    rows = composite._mr_events(None, None, site_id=1, launch_id="a" * 32, vehicle_id=71, assignment_id=72,
+                                 kind="MR_MESH_LINK", start="2026-12-30T01:00:00.000Z",
+                                 before="2026-12-30T02:00:00.000Z", identity=SimpleNamespace(source_id=3, generation_id=4))
+    assert [row["timestamp_ns"] for row in rows] == [str(first_ns), str(first_ns + 1)]
+    assert [row["event_id"] for row in rows] == [f"mr_mesh_link:1:11:{first_ns}", f"mr_mesh_link:2:12:{first_ns + 1}"]
 
 
 def test_stats_keep_unknown_out_of_probe_denominator():
