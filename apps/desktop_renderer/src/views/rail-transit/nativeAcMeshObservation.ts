@@ -11,6 +11,8 @@ import { getNativeMrHistory,type MrHistoryCursor,type MrHistoryTarget } from '..
 
 interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
 interface Observation { received_ns: string; device_clock: string | null; local_ap_name: string; peer_name: string; peer_mac: string; local_mac: string; reported_state: string; rssi: number | null; rx_packets: string; tx_packets: string }
+interface LastVerifiedObservation { task_id: IntegerWireId; session_id: IntegerWireId; received_ns: string; items: Observation[] }
+interface ObservationPage { site_id: string; launch_id: string; device_id: string; address_id: string; source_mode: string; task_state: string; items: Observation[]; last_verified_observation?: LastVerifiedObservation }
 interface AcMeshHistoryFact extends Observation { task_id: string; session_id: string }
 interface AcMeshTaskState { taskId: string; sessionId: string; state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'; outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null; factCount: number | null; rawReceiptSha256: string | null; individualCancelAvailable: boolean }
 export interface NativeAcMeshEvidence { task_id: string | null; session_id: string | null; fact_count: number | null; raw_receipt_sha256: string | null }
@@ -44,6 +46,7 @@ function validCollectionHistoryItem(value: unknown, snapshot: { siteId: string; 
 }
 export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () => boolean) {
   const target = ref<Target>(), observations = ref<Observation[] | null>(null), evidence = ref<NativeAcMeshEvidence | null>(null), error = ref(''), feedback = ref('')
+  const retainedObservation = ref<LastVerifiedObservation>()
   const busy = ref(false), collecting=ref(false),stopping=ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
   const historyItems = ref<V2CollectionHistoryItem[]>([]), historyFacts = ref<AcMeshHistoryFact[]>([]), historyLoading = ref(false)
   const historyPreset=ref<'1h'|'6h'|'24h'|'custom'>('24h'),historyStart=ref(''),historyEnd=ref('')
@@ -138,7 +141,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     stopCollectionPoll();taskRequest?.abort();stopRequest?.abort();taskRequest=stopRequest=undefined
     collecting.value=false;stopping.value=false;taskLoading.value=false
     resetHistoryWindow();generation++; request?.abort(); request = undefined
-    target.value = undefined; observations.value = null; evidence.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
+    target.value = undefined; observations.value = null; retainedObservation.value = undefined; evidence.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
     historyItems.value = []; historyFacts.value = []; historyLoading.value = false; currentTask.value = null; taskLoading.value = false; taskError.value = ''
     recoveryAvailable.value = false
   }
@@ -170,22 +173,29 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     if (!snapshot || !selected) return
     const controller = request = new AbortController()
     try {
-      const page = await apiRequest<{site_id: string; launch_id: string; device_id: string; address_id: string; source_mode: string; task_state: string; items: Observation[]}>(
+      const page = await apiRequest<ObservationPage>(
         '/api/v2/integer/catalog/ac-mesh-link/observations?' + new URLSearchParams({
           site_id: snapshot.siteId, requested_launch_id: snapshot.launchId, device_id: selected.deviceId, address_id: selected.addressId,
         }), { signal: controller.signal, coalesce: false })
       if (!same(snapshot, revision) || controller.signal.aborted) return
+      const retained = page.last_verified_observation
+      const rows = retained?.items ?? page.items
       if (String(page.site_id) !== snapshot.siteId || page.launch_id !== snapshot.launchId
         || String(page.device_id) !== selected.deviceId || String(page.address_id) !== selected.addressId
-        || page.source_mode !== 'ac-mesh-link-verified-observations' || !['NOT_STARTED','ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(page.task_state) || (page.task_state !== 'COMPLETED' && page.items?.length !== 0) || !Array.isArray(page.items) || page.items.length > 256
-        || page.items.some(row => integerQuickPingIdText(row.received_ns) === null
+        || page.source_mode !== 'ac-mesh-link-verified-observations' || !['NOT_STARTED','ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(page.task_state)
+        || !Array.isArray(page.items) || (page.task_state !== 'COMPLETED' && page.items.length !== 0)
+        || (retained !== undefined && (!runtimeMode.value || !retained || page.items.length !== 0 || !Array.isArray(retained.items) || !retained.items.length
+          || [retained.task_id, retained.session_id, retained.received_ns].some(value => evidenceId(value) === null)))
+        || rows.length > 256 || rows.some(row => integerQuickPingIdText(row.received_ns) === null
+          || (retained && row.received_ns !== retained.received_ns)
           || ![row.local_ap_name,row.peer_name,row.peer_mac,row.local_mac,row.reported_state].every(value => typeof value === 'string')
           || !(row.device_clock === null || typeof row.device_clock === 'string')
           || !(row.rssi === null || Number.isSafeInteger(row.rssi))
           || ![row.rx_packets,row.tx_packets].every(value => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value)))) {
         throw new Error('AC Mesh-Link 事实范围无效，未显示数据')
       }
-      observations.value = page.items
+      observations.value = rows
+      retainedObservation.value = retained
       consumed.value = runtimeMode.value ? !["NOT_STARTED","COMPLETED","RAW_ONLY","FAILED","CANCELLED"].includes(page.task_state) : page.task_state !== "ADMITTED"
     } catch (cause) { if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause) }
   }
@@ -406,7 +416,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, evidence, error, feedback, busy, collecting, stopping, loading, canCollect, collect, loadObservations, refreshAfterBatch, runtimeMode,
+  return { target, observations, retainedObservation, evidence, error, feedback, busy, collecting, stopping, loading, canCollect, collect, loadObservations, refreshAfterBatch, runtimeMode,
     controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController,
     historyItems,historyFacts,historyLoading,historyPreset,historyStart,historyEnd,historyPage,historyNext,historyError,historyRangeLabel,nextHistoryPage,previousHistoryPage,loadHistory,currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent,
     loadingRawTaskId, rawError, rawEvidence, loadRaw, refreshReadback }

@@ -17,11 +17,13 @@ from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
 from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationFailed, _is_sqlite_contention
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
     list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 _OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK","mr-channel-busy":"MR_CHANNEL_BUSY"}
 _MAX_ROUNDS=100000
@@ -135,7 +137,7 @@ class ProductMeshCycle:
             self._finalize("failed","WORKER_START_FAILED")
 
     def start(self,cycle_id,target,period,*,reserved=None,gate=None,
-              online_session=None,group_stop=None,on_failure=None):
+              online_session=None,group_stop=None,on_failure=None,resident_ac=False):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
@@ -153,7 +155,7 @@ class ProductMeshCycle:
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
             self._begin(cycle_id,target,period,token,online_session,group_stop)
         try:
-            Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure),
+            Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure,cycle_id if resident_ac else None),
                    name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
@@ -268,7 +270,7 @@ class ProductMeshCycle:
                 if attempt==4:raise
                 sleep(0.05)
 
-    def _run(self,target,period,store,key,token,gate=None,on_failure=None):
+    def _run(self,target,period,store,key,token,gate=None,on_failure=None,resident_ac_cycle_id=None):
         final="stopped"
         failure=None
         device,address=int(target.device_id),int(target.address_id)
@@ -284,6 +286,8 @@ class ProductMeshCycle:
                     with self._lock:
                         if not self._running():break
                         options={} if self._online_session is None else {"online_session":self._online_session}
+                        if resident_ac_cycle_id is not None:
+                            options["resident_ac_round"] = (resident_ac_cycle_id, target.role, target.address)
                         scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio,**options)
                         self._current=(dispatch,owner,target)
                         self._started+=1
@@ -463,10 +467,13 @@ class ProductMeshCycleGroup:
         with self._lock:return all(member.shutdown_drained for member in self._members)
 
     def start_resident(self, cycle_id, targets, period, *, before_dispatch=None):
-        """Publish plan activation after durable session admission and before any round dispatch."""
+        """Publish native plan activation before either Mesh-Link owner can dispatch."""
         if before_dispatch is not None and not callable(before_dispatch):
-            raise ValueError("resident MR activation callback must be callable")
-        self.start(cycle_id, targets, period, persist_online_mr=True, stop_group_on_failure=True,
+            raise ValueError("resident Mesh-Link activation callback must be callable")
+        if self.coordinator.operation not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+            raise ValueError("resident Mesh-Link cycle requires its native AC or MR owner")
+        self.start(cycle_id, targets, period, persist_online_mr=self.coordinator.operation == "MR_MESH_LINK",
+                   stop_group_on_failure=True,
                    _resident=True, _before_dispatch=before_dispatch)
 
     def start(self,cycle_id,target,period,*,persist_online_mr=False,stop_group_on_failure=False,_resident=False,
@@ -515,7 +522,8 @@ class ProductMeshCycleGroup:
                 for member,t,key,token,online_session in zip(members,targets,keys,tokens,sessions,strict=True):
                     member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,
                                  online_session=online_session,
-                                 group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None)
+                                 group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None,
+                                 resident_ac=_resident and self.coordinator.operation == "AC_MESH_LINK")
                     started.append(member)
                 if _before_dispatch is not None:
                     _before_dispatch()
@@ -542,6 +550,27 @@ class ProductMeshCycleGroup:
                 site, launch_id=origin_launch_id, cycle_id=cycle_id,
                 target_ids=target_ids, period_seconds=period_seconds,
             )
+
+    def read_resident_rounds(self, *, origin_launch_id, cycle_id, targets):
+        """Verify old AC Mesh-Link terminal evidence before admitting its replacement."""
+        if self.coordinator.operation != "AC_MESH_LINK":
+            raise ValueError("resident AC Mesh-Link rounds require its native owner")
+        from netconsole.backend.v2_product_runtime_ac_mesh_recovery import require_resident_ac_mesh_round_raw
+
+        runtime = self._slots[0].runtime
+        endpoints = tuple((int(t.device_id), int(t.address_id), t.role, t.address) for t in targets)
+        with runtime.hold_site() as (site, root, _), runtime.hold_local_source(site) as identity:
+            for device, address_id, role, address in endpoints:
+                selected = preview_runtime_target(site, device, address_id)
+                if (selected.kind, selected.role, selected.address) != ("ac", role, address):
+                    raise PermissionError("resident AC Mesh-Link endpoint changed before recovery")
+            evidence = require_resident_ac_mesh_terminal(
+                site, origin_launch_id=origin_launch_id, cycle_id=cycle_id, source_id=identity.source_id,
+                generation_id=identity.generation_id, endpoints=endpoints,
+            )
+            for row in evidence:
+                require_resident_ac_mesh_round_raw(runtime, site, root, row)
+            return tuple(row[1] for row in evidence)
 
     def stop(self,cycle_id=None):
         with self._lock:
