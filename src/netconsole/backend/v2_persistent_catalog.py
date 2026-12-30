@@ -4720,9 +4720,16 @@ def open_v2_persistent_catalog(
                 if terminal_resident is not None and terminal_resident.action != "REVOKED":
                     raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
                 if resident_review is not None:
-                    if selected_resident is None or resident_review != (
-                        resident_action_token(selected_resident[0], selected_resident[3], terminal_resident)
-                    ):
+                    if selected_resident is None:
+                        raise HTTPException(409, "resident plan changed before admission", headers=_NO_STORE)
+                    try:
+                        with runtime_admission.hold_site() as (current, _, __), current.transaction_guard():
+                            current_review = resident_action_token(
+                                current, selected_resident[0], selected_resident[3], terminal_resident,
+                            )
+                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        raise HTTPException(503, "resident plan approval could not be verified", headers=_NO_STORE) from None
+                    if resident_review != current_review:
                         raise HTTPException(409, "resident plan changed before admission", headers=_NO_STORE)
                 elif (terminal_resident is not None and terminal_resident.stop_reason == "PAUSE"
                       and terminal_resident.plan_generation == selected_resident[3]):
@@ -5744,11 +5751,16 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
 
-        def resident_action_token(plan, generation, intent):
+        def resident_action_token(current, plan, generation, intent):
+            import json
+
+            from netconsole.backend.v2_unattended_plan import read_resident_address_role_revisions
             from netconsole.core.v2_unattended_plan_contract import plan_digest
 
             journal_revision = "" if intent is None else intent.record_sha256
-            return sha256(f"{binding['launch_id']}:{generation}:{plan_digest(plan)}:{journal_revision}".encode()).hexdigest()
+            role_revisions = read_resident_address_role_revisions(current, plan)
+            review = (binding["launch_id"], generation, plan_digest(plan), journal_revision, role_revisions)
+            return sha256(json.dumps(review, separators=(",", ":")).encode()).hexdigest()
 
         def read_resident_plan_view():
             from netconsole.backend.v2_product_runtime_resident_plan import (
@@ -5770,6 +5782,9 @@ def open_v2_persistent_catalog(
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         intent = None
                         journal_available = False
+                    token = None
+                    if plan is not None and journal_available:
+                        token = resident_action_token(current, plan, generation, intent)
             except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                 raise HTTPException(503, "saved unattended configuration or lifecycle unavailable", headers=_NO_STORE) from None
 
@@ -5799,7 +5814,7 @@ def open_v2_persistent_catalog(
                 "state": state,
                 "plan_generation": str(generation) if plan is not None else None,
                 "execution": None,
-                "action_token": resident_action_token(plan, generation, intent) if plan is not None and journal_available else None,
+                "action_token": token,
                 "can_pause": (available and not aggregate_start_lock.locked()
                               and state in {"ACTIVE", "STARTING", "PAUSE_PENDING"}),
                 "can_resume": (available and idle and not unresolved and plan is not None and _is_resident_plan(plan)

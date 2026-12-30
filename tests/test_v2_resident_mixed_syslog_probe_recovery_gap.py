@@ -36,7 +36,7 @@ pytest_plugins = ("test_v2_product_runtime_heartbeat",)
 
 
 @pytest.fixture
-def mixed_probe_site(monkeypatch, tmp_path, enrolled):
+def mixed_probe_site(monkeypatch, tmp_path, enrolled, request):
     original, directory, _, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
     )
@@ -51,6 +51,10 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled):
                         pair._publish_approved_empty_pair(*args, **kwargs,
                                                           write_and_flush=lambda path, data: path.write_bytes(data)))
     _use_synthetic_resident_plan_files(monkeypatch)
+    pause_for_role_swap = getattr(request, "param", False)
+    if pause_for_role_swap:
+        with original.metadata_writer().open(runtime=original) as writer:
+            writer.mutate(lambda site: site.register_management_address(44, "BACKUP", "192.0.2.5"))
     dispatched = []
 
     class QuickChild:
@@ -91,10 +95,10 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled):
             owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
             runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
         ) as app, TestClient(app) as client:
-            def call(method, route, **kwargs):
-                return client.request(method, "/api/v2/integer/" + route, params={
-                    "site_id": str(owner.enrollment.site_id), "launch_id": owner.launch_id,
-                }, headers={"x-netconsole-session": "a" * 32}, **kwargs)
+            def call(method, route, *, params=None, **kwargs):
+                scope = {"site_id": str(owner.enrollment.site_id), "launch_id": owner.launch_id}
+                return client.request(method, "/api/v2/integer/" + route, params=scope if params is None else params,
+                                      headers={"x-netconsole-session": "a" * 32}, **kwargs)
 
             yield app, call
 
@@ -153,6 +157,11 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled):
         _wait(lambda: call("GET", "syslog/status").json(),
               lambda state: state["traffic"]["UDP"]["raw_confirmed_records"] == 1)
         _wait(lambda: call("GET", "unattended/status").json()["cycle"], lambda cycle: cycle["rounds_completed"] == 1)
+        if pause_for_role_swap:
+            yield SimpleNamespace(original=original, active=active, call=call, probe_tasks=probe_tasks,
+                                  probe_evidence=probe_evidence, dispatched=dispatched)
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+            return
         _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
     assert_synthetic_syslog_raw_hashes(directory, [message], expected_runs=1)
     initial_dispatch = tuple(dispatched)
@@ -193,11 +202,155 @@ def mixed_probe_site(monkeypatch, tmp_path, enrolled):
                   pytest.raises(PermissionError, match="terminal History record")):
                 terminal(cold, site, root, control, owner, admitted_from_ns=1, allow_unadmitted=True)
 
-    return SimpleNamespace(
+    yield SimpleNamespace(
         original=original, active=active, open_product=open_product, initial_dispatch=initial_dispatch,
         initial_tasks=initial_tasks, probe_tasks=probe_tasks, dispatched=dispatched,
         remove_index=remove_index, verify_missing_index=verify_missing_index, verify_raw_and_facts=verify_raw_and_facts,
     )
+
+
+@pytest.mark.parametrize("mixed_probe_site", [True], ids=["backup-heartbeat"], indirect=True)
+@pytest.mark.parametrize("swap_back", [False, True], ids=["new-role", "restored-role"])
+def test_paused_resident_plan_requires_fresh_review_after_role_swap(mixed_probe_site, monkeypatch, swap_back):
+    from pathlib import Path
+
+    from netconsole.backend import v2_product_primary_anchor as primary_anchor, v2_product_static_publication as publication
+    from netconsole.backend.v2_product_runtime_heartbeat import _SLOT_COUNT
+    from test_v2_persistent_management_address import _role_swap_request
+
+    def identity(handle):
+        return f"{handle.stat().st_ino:032x}"
+
+    create, pin = publication._create_file, publication._pin_raw_object
+
+    def create_record(*args):
+        handle, _ = create(*args)
+        return handle, identity(handle)
+
+    def pin_record(*args, **kwargs):
+        handle, file_id = pin(*args, **kwargs)
+        if not any(text in handle.name for text in ("-static-successor-", "-publication-pending")):
+            return handle, file_id
+        return handle, identity(handle)
+
+    @contextmanager
+    def rename_ticket(control, path):
+        yield path, identity(path)
+
+    monkeypatch.setattr(publication, "_write_marker_handle", Path.write_bytes)
+    monkeypatch.setattr(publication, "_rename_no_replace", Path.rename)
+    monkeypatch.setattr(publication, "_create_file", create_record)
+    monkeypatch.setattr(publication, "_pin_raw_object", pin_record)
+    monkeypatch.setattr(primary_anchor, "_pin_raw_object", pin_record)
+    monkeypatch.setattr(publication, "_rename_ticket", rename_ticket)
+    monkeypatch.setattr(publication, "_move_ticket", Path.rename)
+    fixture = mixed_probe_site
+    runtime, call = fixture.original, fixture.call
+
+    def action(view):
+        return {"expected_revision": view["revision"], "action_token": view["management"]["action_token"]}
+
+    active = call("GET", "unattended/plan").json()
+    assert active["management"]["state"] == "ACTIVE"
+    paused = _wait(lambda: call("POST", "unattended/plan/pause", json=action(active)),
+                   lambda response: response.status_code == 200).json()
+    assert paused["management"]["state"] == "PAUSED"
+    assert runtime.read_resident_plan_intent(include_revoked=True).action == "REVOKED"
+    old_review = action(paused) | {"syslog_revision": fixture.active.syslog_revision}
+    old_tasks = fixture.probe_tasks()
+    old_evidence = fixture.probe_evidence()
+    old_dispatch = tuple(fixture.dispatched)
+    params = {"site_id": str(runtime.enrollment.site_id), "requested_launch_id": runtime.launch_id}
+    endpoint = "catalog/devices/44"
+
+    def swap():
+        roles = call("GET", endpoint + "/management-address-roles", params=params)
+        assert roles.status_code == 200, roles.text
+        result = call("POST", endpoint + "/swap-management-address-roles", params=params,
+                      json=_role_swap_request(roles.json()))
+        assert result.status_code == 200, result.text
+
+    if swap_back:
+        swap()
+    else:
+        from netconsole.backend import v2_persistent_unattended
+
+        parse_start = v2_persistent_unattended.parse_saved_resident_start
+
+        def swap_after_review(*args):
+            swap()
+            return parse_start(*args)
+
+        with monkeypatch.context() as race:
+            race.setattr(v2_persistent_unattended, "parse_saved_resident_start", swap_after_review)
+            stale_at_admission = call("POST", "unattended/plan/resume", json=old_review)
+        assert stale_at_admission.status_code == 409, stale_at_admission.text
+        assert stale_at_admission.json()["detail"] == "resident plan changed before admission"
+        assert fixture.probe_tasks() == old_tasks and tuple(fixture.dispatched) == old_dispatch
+    stale = call("POST", "unattended/plan/resume", json=old_review)
+    assert stale.status_code == 409, stale.text
+    assert fixture.probe_tasks() == old_tasks and tuple(fixture.dispatched) == old_dispatch
+    after = fixture.probe_evidence()
+    assert (after.quick_ping, after.heartbeat, after.raw_hashes) == (
+        old_evidence.quick_ping, old_evidence.heartbeat, old_evidence.raw_hashes,
+    )
+    fresh = call("GET", "unattended/plan").json()
+    target = next(row for row in fresh["plan"]["heartbeat_targets"] if str(row["device_id"]) == "44")
+    assert (str(target["address_id"]), target["role"]) == ("24", "BACKUP")
+    assert fresh["revision"] == paused["revision"] and action(fresh) != action(paused)
+
+    latest = fresh
+    if swap_back:
+        swap()
+        stale = call("POST", "unattended/plan/resume", json=old_review)
+        assert stale.status_code == 409 and fixture.probe_tasks() == old_tasks, stale.text
+        latest = call("GET", "unattended/plan").json()
+        assert action(latest) != action(fresh) and action(latest) != action(paused)
+    reviewed = action(latest) | {"syslog_revision": fixture.active.syslog_revision}
+    resumed = call("POST", "unattended/plan/resume", json=reviewed)
+    assert resumed.status_code == 202, resumed.text
+    assert call("POST", "unattended/plan/resume", json=reviewed).status_code == 409
+    _wait(lambda: call("GET", "unattended/status").json()["cycle"], lambda cycle: cycle["rounds_completed"] == 1)
+    all_tasks = fixture.probe_tasks()
+    assert all_tasks[:len(old_tasks)] == old_tasks
+    new_tasks = all_tasks[len(old_tasks):]
+    completed = [(operation, "COMPLETED") for operation, _ in old_dispatch]
+    unused_slots = _SLOT_COUNT - 1
+    closed_slots = [("HEARTBEAT", "CANCELLED")] * (
+        unused_slots * sum(operation == "HEARTBEAT" for operation, _ in old_dispatch)
+    )
+    assert sorted((row[0], row[3]) for row in new_tasks) == sorted(completed + closed_slots)
+    assert len({row[1] for row in all_tasks}) == len({row[2] for row in all_tasks}) == len(all_tasks)
+    assert sorted(fixture.dispatched[len(old_dispatch):]) == sorted(old_dispatch)
+    evidence = fixture.probe_evidence()
+    assert set(old_evidence.quick_ping).issubset(evidence.quick_ping)
+    assert set(old_evidence.heartbeat).issubset(evidence.heartbeat)
+    assert all(evidence.raw_hashes.get(path) == digest for path, digest in old_evidence.raw_hashes.items())
+    new_heartbeat = set(evidence.heartbeat) - set(old_evidence.heartbeat)
+    assert len(new_heartbeat) == sum(operation == "HEARTBEAT" for operation, _ in old_dispatch)
+    new_runs = {row[0] for row in new_heartbeat}
+    assert len(new_runs) == len(new_heartbeat)
+    role = "PRIMARY" if swap_back else "BACKUP"
+    newest, = (row for row in evidence.current if row[0] == 44 and row[3] in new_runs)
+    new_run = newest[3]
+    assert newest[:5] == (44, 24, role, new_run, "REPLY")
+    if not swap_back:
+        previous, = (row for row in old_evidence.current if row[:3] == (44, 24, "PRIMARY"))
+        assert previous in evidence.current
+    endpoint = "heartbeat/current"
+    target = {"device_id": "44", "address_id": "24", "role": role,
+              "source_id": str(fixture.active.source_id), "generation_id": str(fixture.active.generation_id)}
+    current = call("POST", endpoint, json={"targets": [target]})
+    assert current.status_code == 200, current.text
+    row, = current.json()["current"]
+    assert (row["role"], row["run_id"], row["status"], row["receipt_sha256"]) == (
+        role, new_run, "REPLY", newest[-1],
+    )
+    assert (new_run, int(row["sequence"]), newest[-1]) in new_heartbeat
+    assert row["received_at"] == _STAMP
+    obsolete_role = "BACKUP" if swap_back else "PRIMARY"
+    rejected = call("POST", endpoint, json={"targets": [target | {"role": obsolete_role}]})
+    assert rejected.status_code == 403, rejected.text
 
 
 @pytest.mark.parametrize("operation", ["QUICK_PING", "HEARTBEAT"])
