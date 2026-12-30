@@ -1602,8 +1602,8 @@ def test_global_stop_rechecks_a_switch_plan_published_after_its_first_read(saved
             raise OSError("synthetic first stop write failure")
         return append(runtime, action, **kwargs)
 
-    def read_while_starting(runtime):
-        current = read(runtime)
+    def read_while_starting(runtime, **kwargs):
+        current = read(runtime, **kwargs)
         if publishing.is_set() and not release_start.is_set():
             assert current is None
             release_start.set()
