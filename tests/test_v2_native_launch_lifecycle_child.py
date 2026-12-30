@@ -505,6 +505,7 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows first-run directory admission")
 @pytest.mark.parametrize("case", [
     "fresh", "missing", "abrupt", "abrupt-writer", "abrupt-writer-corrupt", "abrupt-writer-sidecar",
+    "abrupt-writer-edited", "abrupt-writer-edited-unconfirmed",
     "acl", "junction", "pending", "ready-mismatch",
 ])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
@@ -584,6 +585,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
             "session_token": _TOKEN, "launch_id": "b" * 32}
     blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
     interrupted = case.startswith("abrupt-writer")
+    edited = case.startswith("abrupt-writer-edited")
 
     @contextmanager
     def start():
@@ -649,11 +651,28 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                 else:
                     assert not list(control.glob("*-writer.proof"))
                 if interrupted:
+                    if edited:
+                        for number in (1, 2):
+                            with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as conn:
+                                conn.request(
+                                    "POST", f"/api/v2/integer/catalog/devices?site_id=1&requested_launch_id={announced['launch_id']}",
+                                    body=json.dumps({
+                                        "name": f"Synthetic device {number}", "kind": "mr", "org_id": "1",
+                                        "primary_address": f"127.0.0.{number}", "backup_address": None,
+                                    }),
+                                    headers={**_HEADERS, "Content-Type": "application/json"},
+                                )
+                                response = conn.getresponse()
+                                payload = response.read()
+                                assert response.status == 200, payload
                     assert_read_only_start()
                     assert len(list(control.glob("*-writer.proof"))) == 1
                     assert process_identity(pid) == creation_stamp
                     os.kill(pid, signal.SIGTERM)
                     assert child.wait(timeout=15) != 0
+                    if edited:
+                        assert (receipt.root / "1" / "static.sqlite3").read_bytes() != databases[receipt.root / "1" / "static.sqlite3"]
+                        databases = {path: path.read_bytes() for path in databases}
                 else:
                     child.stdin.close()
                     assert child.wait(timeout=15) == 0
@@ -700,6 +719,15 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert_read_only_start()
                     assert path.read_bytes() == compromised
                     assert not retired.exists()
+                elif case == "abrupt-writer-edited-unconfirmed":
+                    first_edge = control / f"primary-static-successor-{receipt.ready_marker_sha256}.json"
+                    edge = json.loads(first_edge.read_bytes())
+                    edge["next_static_sha256"] = "e" * 64
+                    compromised = launch._canonical(edge)
+                    first_edge.write_bytes(compromised)
+                    assert_read_only_start()
+                    assert first_edge.read_bytes() == compromised
+                    assert not retired.exists()
                 elif case == "abrupt-writer-sidecar":
                     sidecar = receipt.root / "1" / "tasks.sqlite3-journal"
                     sidecar.write_bytes(b"synthetic unverified sidecar")
@@ -727,8 +755,9 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                     assert retired.is_file()
                     assert path.read_bytes() == writer_proof
                 assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
-                assert len(list(control.glob("*-consumed.proof"))) == (3 if case == "abrupt-writer" else 1)
-                assert len(list(control.glob("*-closed.proof"))) == (2 if case == "abrupt-writer" else 0)
+                recovered = case in {"abrupt-writer", "abrupt-writer-edited"}
+                assert len(list(control.glob("*-consumed.proof"))) == (3 if recovered else 1)
+                assert len(list(control.glob("*-closed.proof"))) == (2 if recovered else 0)
             else:
                 assert len(list(control.glob("*-consumed.proof"))) == 1
                 assert len(list(control.glob("*-closed.proof"))) == (0 if case == "abrupt" else 1)

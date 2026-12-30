@@ -321,7 +321,7 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                 if len(forbidden) != 3:
                     raise PermissionError("old launch consumption unconfirmed")
                 if interrupted:
-                    if advanced or consumed != native._consumed_bytes(receipt, old, record) or consumed_id in forbidden:
+                    if consumed != native._consumed_bytes(previous, old, record) or consumed_id in forbidden:
                         raise PermissionError("interrupted launch differs from exact consumed generation")
                     _absent(control, closed_path)
                     forbidden.add(consumed_id)
@@ -336,12 +336,20 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                     verify_abrupt_writer, verify_interrupted_tasks,
                 )
                 from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
+                from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
 
-                verify_abrupt_writer(control, receipt, site, held, launch_id=old, consumed=consumed,
+                verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
                                      consumed_id=consumed_id, forbidden=forbidden)
+                current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=True)
+                if forbidden & current_ids:
+                    raise PermissionError("interrupted launch receipt aliases prior launch")
+                forbidden.update(current_ids)
+                verify_primary_static_ancestor(
+                    selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
+                )
                 _verify_pending_config_proofs(control, receipt, held)
                 verify_interrupted_tasks(site)
-            if advanced:
+            if advanced or interrupted:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
                 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 
