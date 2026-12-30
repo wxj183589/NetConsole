@@ -9,7 +9,7 @@ import {
   listOnlineMrCollectors,
   listOnlineMrRawFiles,
 } from '../api/onlineMr'
-import type { OnlineMrSessionDetail } from '../types/onlineMr'
+import type { OnlineMrRawTail, OnlineMrSessionDetail } from '../types/onlineMr'
 
 vi.mock('../api/onlineMr', () => ({
   getCurrentOnlineMrSession: vi.fn(),
@@ -92,6 +92,47 @@ describe('Online MR polling store', () => {
     await store.refreshOverview()
     await store.refreshOverview()
     expect(store.error).toBe('状态刷新失败，请检查主程序服务或当前采集任务。')
+  })
+
+  it('aborts an in-flight overview and ignores its late response after polling stops', async () => {
+    let resolveRequest: ((value: OnlineMrSessionDetail) => void) | undefined
+    let signal: AbortSignal | undefined
+    vi.mocked(getCurrentOnlineMrSession).mockImplementation((requestSignal) => {
+      signal = requestSignal
+      return new Promise((resolve) => { resolveRequest = resolve })
+    })
+    const store = useOnlineMrStore()
+    const pending = store.refreshOverview()
+
+    store.stopPolling()
+    expect(signal?.aborted).toBe(true)
+
+    resolveRequest?.(session)
+    await pending
+    expect(store.current).toBeNull()
+    expect(store.loading).toBe(false)
+  })
+
+  it('aborts raw-tail requests when the raw panel is collapsed', async () => {
+    const resolveRaw: Array<(value: OnlineMrRawTail) => void> = []
+    let signal: AbortSignal | undefined
+    vi.mocked(getOnlineMrRawTail).mockImplementation((_sessionId, _name, _tail, requestSignal) => {
+      signal = requestSignal
+      return new Promise((resolve) => { resolveRaw.push(resolve) })
+    })
+    const store = useOnlineMrStore()
+    await store.refreshOverview()
+    store.setRawExpanded(true)
+    const pending = store.refreshRawTail()
+
+    store.setRawExpanded(false)
+    expect(signal?.aborted).toBe(true)
+
+    for (const resolve of resolveRaw) {
+      resolve({ success: true, name: 'mesh_link', exists: true, lines: ['late'], message: '', size_bytes: 4, modified_at: null, summary: {} })
+    }
+    await pending
+    expect(store.rawTail).toBeNull()
   })
 
   it('keeps the last valid session during transient null responses and clears after confirmation', async () => {

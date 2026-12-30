@@ -159,9 +159,12 @@ describe('Online MR realtime mounted behavior', () => {
     await flushPromises()
 
     expect(collapse.props('modelValue')).toEqual(['logs'])
-    expect(onlineMrApi.getOnlineMrRawTail).toHaveBeenCalledWith('session-1', 'mesh_link')
-    expect(onlineMrApi.getOnlineMrRawTail).toHaveBeenCalledWith('session-1', 'fping_raw')
-    expect(onlineMrApi.getOnlineMrRawTail).toHaveBeenCalledWith('session-1', 'terminal_monitor')
+    const rawCalls = onlineMrApi.getOnlineMrRawTail.mock.calls.map(([sessionId, name]) => [sessionId, name])
+    expect(rawCalls).toEqual(expect.arrayContaining([
+      ['session-1', 'mesh_link'],
+      ['session-1', 'fping_raw'],
+      ['session-1', 'terminal_monitor'],
+    ]))
     expect(onlineMrApi.listRecentOnlineMrSessions).not.toHaveBeenCalled()
     const rawValues = wrapper.findAll('.option-stub').map((item) => item.attributes('data-value'))
     expect(rawValues).toEqual(expect.arrayContaining(['terminal_monitor', 'wireless_status', 'channel_busy', 'switch_history', 'iperf_client', 'fping_samples', 'fping_summary', 'collector_output']))
