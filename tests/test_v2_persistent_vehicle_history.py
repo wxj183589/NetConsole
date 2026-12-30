@@ -183,6 +183,52 @@ def test_quick_ping_history_rejects_a_fact_from_another_exact_identity(monkeypat
         _read_fact(object(), object(), object(), item, kind="QUICK_PING")
 
 
+def test_vehicle_history_page_reuses_one_verified_quick_ping_completion_per_session(monkeypatch):
+    import netconsole.backend.v2_persistent_vehicle_history as history
+
+    assignment_row = assignment(81, 7)
+    target = SimpleNamespace(device_id=21, address_id=23, role="PRIMARY", source_id=31, generation_id=41)
+    probes = tuple(
+        SimpleNamespace(
+            outcome="REPLY", rtt_ms=float(sequence + 1), receipt_sha256=f"{sequence + 1:064x}",
+            received_at=f"2026-12-01T00:0{sequence + 1}:00.000Z",
+        )
+        for sequence in range(3)
+    )
+    items = tuple(
+        SimpleNamespace(
+            task_id=51, collection_id=61, capture_launch_id="b" * 32, sequence=sequence,
+            device_id=21, address_id=23, role="PRIMARY", source_id=31, generation_id=41,
+            received_at=probe.received_at, received_utc=probe.received_at,
+            cursor=lambda: SimpleNamespace(received_utc=probe.received_at, collection_id=61, sequence=sequence),
+        )
+        for sequence, probe in enumerate(probes)
+    )
+    calls = []
+    monkeypatch.setattr(history, "_read_assignment", lambda *args, **kwargs: assignment_row)
+    monkeypatch.setattr(history, "_read_overlapping_assignments", lambda *args, **kwargs: (assignment_row,))
+    monkeypatch.setattr(history, "read_enrolled_history_index", lambda *args, **kwargs: (items, False))
+
+    def read_completion(*args, **kwargs):
+        calls.append((kwargs["task_id"], kwargs["session_id"], kwargs["capture_launch_id"]))
+        return (target, probes, "192.0.2.1"), "NATIVE_CAPTURE"
+
+    monkeypatch.setattr(history, "read_enrolled_quick_ping_completion", read_completion)
+    site = SimpleNamespace(
+        active=lambda: True, domains={"static", "tasks", "history"},
+        transaction_guard=lambda: _Guard(),
+    )
+
+    page = _read_vehicle_history_page(
+        site, object(), object(), site_id=41, launch_id="b" * 32, vehicle_id=7, assignment_id=81,
+        kind="QUICK_PING", received_from="2026-12-01T00:00:00.000Z",
+        received_before="2026-12-02T00:00:00.000Z", cursor=None, limit=32,
+    )
+
+    assert calls == [(51, 61, "b" * 32)]
+    assert [item["fact"]["sequence"] for item in page["items"]] == [0, 1, 2]
+
+
 def test_heartbeat_history_fact_reads_exact_task_binding_and_receipt(monkeypatch):
     import netconsole.backend.v2_persistent_vehicle_history as history
 

@@ -173,14 +173,25 @@ def _history_utc_from_ns(received_ns: int) -> str:
     return f"{value.strftime('%Y-%m-%dT%H:%M:%S')}.{nanos:09d}Z"
 
 
-def _read_fact(site, root, held, item, *, kind: str) -> dict:
+def _read_fact(site, root, held, item, *, kind: str, quick_ping_cache=None) -> dict:
     if kind == "QUICK_PING":
         if item.task_id is None or item.capture_launch_id is None:
             raise ValueError("Quick Ping History item lacks its exact task and capture launch")
-        (target, probes, _address), origin = read_enrolled_quick_ping_completion(
-            site, root, held, task_id=item.task_id, session_id=item.collection_id,
-            capture_launch_id=item.capture_launch_id, include_origin=True,
-        )
+        completion_key = (item.task_id, item.collection_id, item.capture_launch_id)
+        completion = quick_ping_cache.get(completion_key) if quick_ping_cache is not None else None
+        if completion is None:
+            completion = read_enrolled_quick_ping_completion(
+                site, root, held, task_id=item.task_id, session_id=item.collection_id,
+                capture_launch_id=item.capture_launch_id, include_origin=True,
+            )
+            if quick_ping_cache is not None:
+                quick_ping_cache[completion_key] = completion
+        elif not site.active():
+            # The cold completion reader checks the lease on every call. A
+            # page-local cache must retain that boundary when it reuses a
+            # verified completion for another probe in the same session.
+            raise PermissionError("Native vehicle History lease ended during Quick Ping Fact read")
+        (target, probes, _address), origin = completion
         if (target.device_id, target.address_id, target.role, target.source_id, target.generation_id) != (
             item.device_id, item.address_id, item.role, item.source_id, item.generation_id,
         ) or not 0 <= item.sequence < len(probes) or probes[item.sequence].received_at != item.received_at:
@@ -246,8 +257,13 @@ def _read_vehicle_history_page(
             role=assignment["role"], received_from=lower, received_before=upper,
         )
         rows = []
+        # A completed Quick Ping session is immutable and contains all of its
+        # probes. Keep only the bounded sessions represented by this page so
+        # that each session's Raw/Tasks/History proof is cold-read once rather
+        # than once per probe.
+        quick_ping_cache = {} if kind == "QUICK_PING" else None
         for item in items:
-            fact = _read_fact(site, root, held, item, kind=kind)
+            fact = _read_fact(site, root, held, item, kind=kind, quick_ping_cache=quick_ping_cache)
             rows.append({
                 "received_at": item.received_at, "received_utc": item.received_utc,
                 "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
