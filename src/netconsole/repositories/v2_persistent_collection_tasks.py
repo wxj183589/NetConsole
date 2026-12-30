@@ -1661,7 +1661,11 @@ def _require_confirmed_failed_switch_raw(site, item, payload, receipt):
     )
     if verified != item:
         raise PermissionError("failed switch Raw original binding changed")
+    verify_native_switch_raw_receipt(item, payload, receipt)
 
+
+def verify_native_switch_raw_receipt(item, payload, receipt) -> str:
+    """Check the original native switch envelope and return its capture endpoint."""
     metadata = json.loads(receipt)
     if item.operation == "SWITCH_LLDP":
         from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest
@@ -1693,9 +1697,11 @@ def _require_confirmed_failed_switch_raw(site, item, payload, receipt):
             item.site_id, item.source_id, item.generation_id, item.device_id, item.address_id,
             scope.get("approved_address"), vendor=scope.get("vendor", "H3C"),
         )
+        address = target.approved_address
         expected = _receipt(target, item.session_id, payload, item.observed_at_ns)
     if receipt != expected:
         raise PermissionError("failed switch Raw receipt differs from its committed capture")
+    return address
 
 
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
