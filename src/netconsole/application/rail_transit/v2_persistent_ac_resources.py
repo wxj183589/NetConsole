@@ -457,9 +457,10 @@ def read_ac_switch_over_report(site, task_id: int, session_id: int, receipt_sha2
 
 
 def read_ac_connection_observation(
-    site, snapshot: dict, *, mac: str, role: str, address: str,
+    site, snapshot: dict, *, mac: str | None = None, role: str | None = None, address: str | None = None,
+    assignment: tuple[int, int] | None = None,
     verify_raw: Callable[[CollectionHistoryItem, bytes], None] | None = None,
-) -> dict:
+) -> dict | None:
     """Project one connection-record observation from its exact immutable AC snapshot."""
     from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
     from netconsole.core.ap_identity.normalizers import normalize_mac_key
@@ -469,7 +470,9 @@ def read_ac_connection_observation(
 
     result = {key: str(snapshot[key]) for key in ("task_id", "session_id", "observed_at_ns")}
 
-    def unavailable(reason: str) -> dict:
+    def unavailable(reason: str) -> dict | None:
+        if assignment is not None:
+            return None
         return {**result, "record": None, "reason": reason, "raw_receipt_sha256": None, "fact_count": None}
 
     try:
@@ -479,22 +482,30 @@ def read_ac_connection_observation(
     except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
         return unavailable("RAW_EVIDENCE_UNAVAILABLE")
 
-    if capture is None or (capture.role, capture.approved_address) != (role, address):
+    if capture is None or (assignment is None and (capture.role, capture.approved_address) != (role, address)):
         return unavailable("AC_ENDPOINT_UNPROVEN")
 
-    if mac == "000000000000" or int(mac[:2], 16) & 1:
-        return unavailable("AP_IDENTITY_UNPROVEN")
-
     outputs = json.loads(payload)
+    inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
+    assignments = read_observed_fit_ap_assignments(outputs, inventory)
     # The usual address map collapses repeated AP names. Preserve duplicates
     # here so the proof cannot be supplied by the last of two conflicting rows.
     addresses = [entry for line in outputs["display wlan ap all address"].splitlines()
                  for entry in parse_wlan_ap_addresses(line).values()]
+    if assignment is not None:
+        identified = [entry for entry in inventory if assignments.get(_apid(entry.get("apid"))) == assignment]
+        if len(identified) != 1:
+            return None
+        endpoints = [entry for entry in addresses if entry["ap_name"] == identified[0]["ap_name"]]
+        if len(endpoints) != 1:
+            return None
+        mac = normalize_mac_key(endpoints[0].get("ap_mac"))
+    if mac is None or mac == "000000000000" or int(mac[:2], 16) & 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
     matches = [entry for entry in addresses if normalize_mac_key(entry.get("ap_mac")) == mac]
     if len(matches) != 1:
         return unavailable("AP_IDENTITY_UNPROVEN")
     name = matches[0]["ap_name"]
-    inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
     inventory_matches = [entry for entry in inventory if entry.get("ap_name") == name]
     if len(inventory_matches) != 1 or sum(entry.get("ap_name") == name for entry in addresses) != 1:
         return unavailable("AP_IDENTITY_UNPROVEN")
@@ -509,6 +520,13 @@ def read_ac_connection_observation(
     # The verified AC capture can still be saved when it contains no usable record for this AP.
     verified_capture = {**result, "record": None, "raw_receipt_sha256": item.raw_receipt_sha256,
                         "fact_count": item.fact_count}
+    if assignment is not None:
+        verified_capture.update(
+            fit_ap_id=encode_id(assignment[0]), fit_ap_assignment_period=str(assignment[1]), ap_mac=mac,
+            ac_id=encode_id(capture.ac_id), address_id=encode_id(capture.address_id), role=capture.role,
+            address=capture.approved_address, source_id=encode_id(capture.source_id),
+            generation_id=encode_id(capture.generation_id), raw_sha256=snapshot["evidence"],
+        )
     record_status = facts[0].get("connection_record_status")
     if record_status != "observed":
         reason = ("CONNECTION_RECORD_NOT_CAPTURED" if CONNECTION_RECORD_COMMAND not in outputs
@@ -521,11 +539,13 @@ def read_ac_connection_observation(
     if not same_name:
         return {**verified_capture, "reason": "CONNECTION_RECORD_ABSENT"}
     if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
+        if assignment is not None:
+            return {**verified_capture, "reason": "CONNECTION_RECORD_IDENTITY_UNPROVEN"}
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     record = same_name[0]
-    assignment = read_observed_fit_ap_assignments(outputs, inventory).get(apid)
-    if assignment is not None:
-        fit_ap_id, period = assignment
+    original_assignment = assignments.get(apid)
+    if assignment is None and original_assignment is not None:
+        fit_ap_id, period = original_assignment
         verified_capture["fit_ap_id"] = encode_id(fit_ap_id)
         if period:
             verified_capture["fit_ap_assignment_period"] = encode_id(period)

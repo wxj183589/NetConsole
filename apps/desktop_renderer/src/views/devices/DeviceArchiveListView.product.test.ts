@@ -9,7 +9,7 @@ import DeviceDetailView from './DeviceDetailView.vue'
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
   archiveRead:vi.fn(), archiveWrite:vi.fn(), download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
-  taskRequest: vi.fn(), persistedRaw: vi.fn(),
+  taskRequest: vi.fn(), persistedRaw: vi.fn(), taskStatus: vi.fn(),
   legacyGet: vi.fn(), legacyList: vi.fn(), legacyGroups: vi.fn(), legacyTotals: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe, downloadBackendResource: m.download }))
@@ -33,7 +33,7 @@ vi.mock('../../api/v2DeviceInventory', async importOriginal => ({
 }))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw,
-  getV2PersistedTaskRawEvidence: m.persistedRaw,
+  getV2PersistedTaskRawEvidence: m.persistedRaw, readPersistedCollectionTaskStatus: m.taskStatus,
 }))
 vi.mock('./DeviceArchiveMaintenanceDialog.vue', () => ({ default: { template: '<div data-testid="legacy-maintenance"/>' } }))
 
@@ -93,6 +93,7 @@ async function render(focusedSite?:string) {
     ElOption: { props: ['value','label'], template: '<option :value="value">{{label}}</option>' },
     ElInput: { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)" />' },
     ElAlert: { props: ['title'], template: '<p>{{title}}</p>' }, ElTag: true, ElSkeleton: true,
+    ElDialog: { template: '<section><slot /></section>' },
   } } })
   await flushPromises()
   return wrapper
@@ -147,15 +148,36 @@ it('links the exact prior and succeeding ACs from a retired FIT-AP archive', asy
   const oldAc = '9007199254740994'
   const newAc = '9007199254740995'
   const changed = '1797990123456789013'
-  m.taskRequest.mockResolvedValue({
+  const observed = '1797990123456789012'
+  m.taskRequest.mockResolvedValueOnce({
     ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device, next_cursor: null,
     items: [
       { assignment_period: '1', previous_ac_id: oldAc, previous_ac_name: '旧 AC', ac_id: newAc, ac_name: '新 AC',
         effective_from_ns: changed, effective_until_ns: null },
       { assignment_period: '0', previous_ac_id: null, previous_ac_name: null, ac_id: oldAc, ac_name: '旧 AC',
-        effective_from_ns: '1797990123456789012', effective_until_ns: changed },
+        effective_from_ns: observed, effective_until_ns: changed },
     ],
+  }).mockImplementationOnce(async request => {
+    const url = new URL(request, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/catalog/ac-fit-ap-resources/assignment-connection-history')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      site_id: site, requested_launch_id: launch, ac_id: oldAc, fit_ap_id: device, assignment_period: '0',
+      from_ns: String(BigInt(changed) - 86_400_000_000_000n), before_ns: changed, limit: '16',
+    })
+    return { ...scope, model: 'netconsole-v2-fit-ap-assignment-connection-history', schema_version: 1,
+      ac_id: oldAc, fit_ap_id: device, fit_ap_assignment_period: '0', before_ns: changed,
+      from_ns: url.searchParams.get('from_ns'), time_basis: 'VERIFIED_AC_OBSERVATION_NS_BEFORE_EXCLUSIVE',
+      scanned_snapshots: 1, next_cursor: null,
+      observations: [{ ac_id: oldAc, fit_ap_id: device, fit_ap_assignment_period: '0', ap_mac: '001122334455',
+        address_id: backup, address: '192.0.2.56', role: 'BACKUP', source_id: 1, generation_id: 1,
+        task_id: task, session_id: '9', observed_at_ns: observed, reason: null, fact_count: 1,
+        raw_receipt_sha256: digest, raw_sha256: 'b'.repeat(64),
+        record: { ap_name: '原接入点', apid: '8', state: 'Run', ip: '192.0.2.61', device_time: '12-24 10:00:00' } }],
+    }
   })
+  m.taskStatus.mockResolvedValue({ ...scope, operation: 'AC_FIT_AP_RESOURCES', task_id: task, session_id: '9',
+    completed_at_ns: observed, state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 })
+  m.download.mockResolvedValue({ status: 'saved' })
   const wrapper = await render(site)
   try {
     await button(wrapper, '查看 AC 归属历史').trigger('click'); await flushPromises()
@@ -172,6 +194,15 @@ it('links the exact prior and succeeding ACs from a retired FIT-AP archive', asy
     expect(url.pathname).toBe('/api/v2/integer/catalog/devices/' + device + '/fit-ap-controller-history')
     expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: site, requested_launch_id: launch })
     expect(options).toMatchObject({ signal: expect.any(AbortSignal), coalesce: false })
+    await section.findAll('li')[1]!.get('button').trigger('click'); await flushPromises()
+    expect(section.get('[data-testid="ac-fit-ap-connection-history"]').text()).toContain('备用 192.0.2.56 #' + backup)
+    expect(section.text()).toContain('原接入点 / 8')
+    await button(wrapper, '另存当次 AC Raw').trigger('click'); await flushPromises()
+    expect(m.taskStatus).toHaveBeenCalledWith({ siteId: site, launchId: launch }, task, expect.any(AbortSignal))
+    expect(m.download).toHaveBeenCalledWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+      query: { site_id: site, requested_launch_id: launch, session_id: '9', receipt_sha256: digest },
+    }))
     assertNoLegacy()
   } finally { wrapper.unmount() }
 })

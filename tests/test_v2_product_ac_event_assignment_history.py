@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 from threading import Event
 
@@ -7,15 +8,17 @@ from fastapi.testclient import TestClient
 
 from test_v2_product_runtime_ac_resources import (
     _OUTPUTS, DESKTOP_SESSION_HEADER, ProductRuntimeAcResourceCoordinator, ResourceBudget, ResourceSample,
-    RuntimeMode, _ReadOnlySite, admission_module, capture, fixed, ordinary, product, raw,
+    RuntimeMode, _ReadOnlySite, admission_module, capture, fixed, product, raw,
 )
-from test_v2_persistent_fit_ap import enrolled_fit_ap
+from test_v2_product_runtime_ac_resources import ordinary  # noqa: F401
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
 @pytest.mark.parametrize("prior_online", [False, True])
-def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap, monkeypatch, prior_online):
+def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap, monkeypatch, prior_online):  # noqa: F811
     from netmiko.exceptions import ReadTimeout
 
+    from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
     from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
@@ -104,7 +107,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         assert capture.read_capture_fit_ap_identity_periods(json.loads(prior_raw))[fingerprint] == (ap, 0)
 
     replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
-                              "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=0)
+                              "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=0, allow_history_schema=True)
     replace_fit_ap_controller(site, ap, "same name AP", None, ac, "same name AC", None,
                               "192.0.2.44", "192.0.2.45", expected_ac_id=other_ac, expected_assignment_period=1)
     runtime = ordinary.runtime
@@ -221,6 +224,17 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
 
     new_address = change_management_address(site, ac, role="BACKUP", expected_address_id=address,
         expected_address="192.0.2.45", replacement_address="192.0.2.47", allow_period_schema=True)
+    new_endpoint = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "7" * 32)
+    with open_client(new_endpoint) as (owner, client, params):
+        current_scope = params | {"address_id": str(new_address)}
+        endpoint, serial, record_timeout = "192.0.2.47", "UNCONFIRMED", False
+        unconfirmed_task = collect(owner, client, current_scope, "8" * 32)
+        unconfirmed = owner.read_collection_evidence(unconfirmed_task)
+        outputs = json.loads(unconfirmed.payload)
+        assert not capture.read_observed_fit_ap_assignments(outputs, parse_wlan_ap_list(outputs["display wlan ap all"]))
+        serial = "SN-01"
+        replacement_task = collect(owner, client, current_scope, "9" * 32)
+        replacement = owner.read_collection_evidence(replacement_task)
     replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
                               "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=2)
     relocated = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "3" * 32)
@@ -237,6 +251,67 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         other_event, = other_events.json()["events"]
         assert (other_event["apid"], other_event["fit_ap_id"]) == (event["apid"], other_ap)
         assert other_event["previous_observed_at_ns"] == str(other_prior.item.observed_at_ns)
+
+        database_paths = [site.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history")]
+        before_read = [file.read_bytes() for file in database_paths]
+        assignment_path = path + "/assignment-connection-history"
+        assignment_query = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id")} | {
+            "fit_ap_id": str(ap), "assignment_period": "2", "from_ns": str(prior_proof.item.observed_at_ns),
+            "before_ns": str(other_current.item.observed_at_ns + 1),
+        }
+        selected = client.get(assignment_path, params=assignment_query, headers=headers)
+        assert selected.status_code == 200, selected.text
+        selected_page = selected.json()
+        assert selected_page["time_basis"] == "VERIFIED_AC_OBSERVATION_NS_BEFORE_EXCLUSIVE"
+        assert selected_page["scanned_snapshots"] == 6
+        rows = selected_page["observations"]
+        assert [int(row["task_id"]) for row in rows] == [new_task, same_period_task, offline_task, timeout_task, replacement_task]
+        assert [int(row["address_id"]) for row in rows] == [address] * 4 + [new_address]
+        assert {row["role"] for row in rows} == {"BACKUP"}
+        assert {(str(row["fit_ap_id"]), row["fit_ap_assignment_period"]) for row in rows} == {(str(ap), "2")}
+        assert rows[-2]["reason"] == "CONNECTION_RECORD_NOT_CAPTURED" and rows[-2]["record"] is None
+        row = rows[-1]
+        assert (row["address"], row["observed_at_ns"], row["raw_sha256"], row["raw_receipt_sha256"]) == (
+            "192.0.2.47", str(replacement.item.observed_at_ns), sha256(replacement.payload).hexdigest(),
+            replacement.item.raw_receipt_sha256,
+        )
+        raw_query = {key: params[key] for key in ("site_id", "requested_launch_id")} | {
+            "session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"],
+        }
+        archive_raw = client.get(f"/api/v2/integer/tasks/history/{row['task_id']}/raw", params=raw_query, headers=headers)
+        assert archive_raw.status_code == 200 and archive_raw.content == replacement.payload, archive_raw.text
+
+        old_assignment = client.get(assignment_path, params=assignment_query | {"assignment_period": "0"}, headers=headers)
+        assert old_assignment.status_code == 200, old_assignment.text
+        old_ap_observation, = old_assignment.json()["observations"]
+        assert (old_ap_observation["task_id"], old_ap_observation["fit_ap_assignment_period"]) == (str(prior_task), "0")
+        reused_mac = client.get(assignment_path, params=assignment_query | {
+            "ac_id": str(other_ac), "assignment_period": "3",
+        }, headers=headers)
+        assert reused_mac.status_code == 200, reused_mac.text
+        assert reused_mac.json()["scanned_snapshots"] == 2 and reused_mac.json()["observations"] == []
+        empty_with_cursor = client.get(assignment_path, params=assignment_query | {
+            "from_ns": str(unconfirmed.item.observed_at_ns), "limit": "1",
+        }, headers=headers)
+        assert empty_with_cursor.status_code == 200, empty_with_cursor.text
+        incomplete_page = empty_with_cursor.json()
+        assert incomplete_page["observations"] == [] and incomplete_page["scanned_snapshots"] == 1
+        cursor = incomplete_page["next_cursor"]
+        assert int(cursor["task_id"]) == unconfirmed_task
+        successor = client.get(assignment_path, params=assignment_query | {
+            "from_ns": str(unconfirmed.item.observed_at_ns),
+            "after_ns": cursor["observed_at_ns"], "after_task_id": str(cursor["task_id"]), "limit": "1",
+        }, headers=headers)
+        assert successor.status_code == 200, successor.text
+        assert [int(row["task_id"]) for row in successor.json()["observations"]] == [replacement_task]
+        for wrong_scope, expected in (
+            ({"ac_id": str(other_ac)}, 404), ({"fit_ap_id": str(other_ap)}, 404),
+            ({"assignment_period": "3"}, 404), ({"site_id": str(site.site_id + 1)}, 409),
+            ({"requested_launch_id": "7" * 32}, 409), ({"ap_mac": "001122334455"}, 400),
+        ):
+            rejected = client.get(assignment_path, params=assignment_query | wrong_scope, headers=headers)
+            assert rejected.status_code == expected, rejected.text
+        assert [file.read_bytes() for file in database_paths] == before_read
 
         archived = client.get(path + "/history-events", params=params | recent_window, headers=headers)
         assert archived.status_code == 200, archived.text
