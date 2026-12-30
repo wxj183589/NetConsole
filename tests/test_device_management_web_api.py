@@ -733,6 +733,40 @@ def test_health_check_api_submits_one_read_only_batch_and_supports_cancel(tmp_pa
     assert adapter.cancelled == [payload["task_id"]]
 
 
+def test_health_check_pins_backup_only_target_and_rejects_address_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _service, adapter, devices, _facts, mr, _sw = _fixture(tmp_path)
+    mr.primary_address = ""
+    mr.backup_address = "192.0.2.112"
+    devices.update(mr)
+
+    response = client.post(
+        "/api/device-management/health-checks",
+        json={"device_uuids": [str(mr.device_uuid)]},
+    )
+    assert response.status_code == 202
+    job = adapter.jobs[-1]
+    plan = job.params["plans"][0]
+    assert plan["supported"] is True
+    assert plan["target_address"] == "192.0.2.112"
+    assert plan["target_role"] == "backup"
+    assert plan["target_protocol"] == "SSH"
+    assert plan["target_port"] == 22
+
+    mr.backup_address = "192.0.2.113"
+    devices.update(mr)
+    monkeypatch.setattr(
+        "netconsole.services.h3c_collect_service.collect_h3c_device_details",
+        lambda *_args, **_kwargs: pytest.fail("地址漂移后不得打开采集连接"),
+    )
+    result = run_device_health_check(
+        JobContext.from_job(job, should_cancel=lambda: False)
+    )
+    assert result["items"][0]["status"] == "FAILED"
+    assert "采集目标与执行时不一致" in result["items"][0]["message"]
+
+
 def test_health_check_worker_reports_unsupported_without_opening_transport(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

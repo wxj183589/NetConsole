@@ -844,6 +844,10 @@ class DeviceHealthCheckItemDTO(ApiModel):
     device_uuid: str
     device_name: str = ""
     primary_address: str = ""
+    target_address: str = ""
+    target_role: str = ""
+    target_protocol: str = ""
+    target_port: int = 0
     status: Literal[
         "PENDING", "RUNNING", "SUCCESS", "PARTIAL_SUCCESS", "FAILED", "NOT_SUPPORTED", "CANCELLED"
     ] = "PENDING"
