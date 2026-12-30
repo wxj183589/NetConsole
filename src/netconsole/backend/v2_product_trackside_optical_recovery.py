@@ -63,7 +63,11 @@ def recover_retired_trackside_owners(runtime, read_parents):
             return
     with runtime.hold_site(exclusive=True) as (site, root, _):
         for parent in read_parents(site):
-            children = read_parent_children(site, parent.parent_task_id)
+            try:
+                children = read_parent_children(site, parent.parent_task_id)
+            except (KeyError, ValueError):
+                _LOG.exception("Trackside parent recovery unconfirmed parent_task_id=%s", parent.parent_task_id)
+                continue
             for child in children:
                 if child.latest_attempt is None and child.state == "PENDING":
                     if not parent.cancel_intent:

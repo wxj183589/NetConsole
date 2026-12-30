@@ -148,6 +148,89 @@ def test_parent_startup_settles_only_exact_retired_tasks(route_runtime, monkeypa
             assert (history.observed_at_ns, history.raw_receipt_sha256) == (captured, sha256(encoded).hexdigest())
 
 
+def test_damaged_prior_parent_does_not_skip_recovery_of_later_parent(route_runtime, monkeypatch):
+    site, initial_runtime = route_runtime
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    selection = {"role": "PRIMARY"}
+    old_scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    first_headers = {"Idempotency-Key": "c" * 32}
+    second_headers = {"Idempotency-Key": "d" * 32}
+    with closing(_client(site, initial_runtime, monkeypatch)) as first:
+        earlier = first.post(base + "/start", params=old_scope, headers=first_headers, json=selection)
+        later = first.post(base + "/start", params=old_scope, headers=second_headers, json=selection)
+    assert earlier.status_code == later.status_code == 202
+    bad_parent, good_parent = (int(result.json()["parent_task_id"]) for result in (earlier, later))
+    assert bad_parent < good_parent
+    bad_child = next(child for child in read_parent_children(view, bad_parent) if child.identity.child_kind == "SWITCH_LLDP")
+    good_child = next(child for child in read_parent_children(view, good_parent) if child.identity.child_kind == "SWITCH_PORT_INVENTORY")
+    bad_owner, good_owner = (
+        admit_parent_child_attempt(view, parent, child.child_ref, expected_revision=0, source_id=1, generation_id=1).admission
+        for parent, child in ((bad_parent, bad_child), (good_parent, good_child))
+    )
+    with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+        assert db.execute(
+            "UPDATE parent_child_attempts SET owner_session_id=? WHERE owner_task_id=?",
+            (bad_owner.session_id + 1000, bad_owner.task_id),
+        ).rowcount == 1
+    before = read_collection_task(view, bad_owner.task_id), read_parent_journal(view, bad_parent)
+    transition_collection_task(view, good_owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, good_owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    pin = _FixtureHandles()
+    root = SimpleNamespace(api=pin, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                           volume_id=f"{11:016x}", file_id=pin.identity(site.directory.parent).hex())
+    pins = SimpleNamespace(
+        reservation=SimpleNamespace(guard_file_id=pin.identity(site.directory / "guard").hex()),
+        raw_layer_id=pin.identity(site.directory / "raw").hex(),
+        **{f"{name}_file_id": pin.identity(site.directory / f"{name}.sqlite3").hex()
+           for name in ("static", "dynamic", "tasks", "history")},
+    )
+    raw = site.directory / "raw" / f"switch_port_inventory/session-{good_owner.session_id}/1.raw"
+    raw.parent.mkdir(parents=True)
+    captured = time_ns()
+    target = IntegerSwitchPortCapture(site.site_id, good_owner.source_id, good_owner.generation_id,
+                                      good_owner.device_id, good_owner.address_id, "192.0.2.33")
+    payload = _raw_envelope(target, captured, {_capture_commands(target)[0]: "synthetic retained output"})
+    encoded = _receipt(target, good_owner.session_id, payload, captured)
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_bytes(encoded)
+    dynamic_before = (site.directory / "dynamic.sqlite3").read_bytes()
+
+    @contextmanager
+    def held_site(*, exclusive=False):
+        yield view, root, None
+
+    @contextmanager
+    def held_source(held):
+        assert held is view
+        yield SimpleNamespace(source_id=1, generation_id=1)
+
+    runtime = SimpleNamespace(launch_id="b" * 32, recovered_writer_launch_id="a" * 32,
+                              hold_site=held_site, hold_local_source=held_source, pins=pins)
+    adapter = CatalogSwitchParentChildAdapter(SimpleNamespace(_owner=lambda _: SimpleNamespace(_admission=runtime)))
+    adapters = {TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: adapter}
+    new_scope = old_scope | {"requested_launch_id": runtime.launch_id}
+    with _client(site, runtime, monkeypatch, adapters=adapters, launch_id=runtime.launch_id) as restarted:
+        replay = restarted.post(base + "/start", params=new_scope, headers=second_headers, json=selection)
+        assert replay.status_code == 202 and int(replay.json()["parent_task_id"]) == good_parent
+        detail = restarted.get(base + "/status", params=new_scope | {"parent_task_id": str(good_parent)})
+        assert detail.status_code == 200
+        port, = [item for item in detail.json()["items"] if item["kind"] == "SWITCH_PORT_INVENTORY"]
+        assert (port["state"], port["task_id"], port["session_id"]) == ("raw_only", good_owner.task_id, good_owner.session_id)
+        damaged = restarted.get(base + "/status", params=new_scope | {"parent_task_id": str(bad_parent)})
+        assert damaged.status_code == 409
+
+    assert read_collection_task(view, bad_owner.task_id) == before[0]
+    assert read_parent_journal(view, bad_parent) == before[1]
+    assert read_collection_history_task(view, bad_owner.task_id) is None
+    history = read_collection_history_task(view, good_owner.task_id)
+    assert (history.session_id, history.outcome, history.raw_receipt_sha256) == (
+        good_owner.session_id, "RAW_ONLY", sha256(encoded).hexdigest(),
+    )
+    assert read_collection_raw_evidence(view, good_owner.task_id) == (history, payload, encoded)
+    assert (site.directory / "dynamic.sqlite3").read_bytes() == dynamic_before
+
+
 @pytest.mark.parametrize("session_matches", [True, False])
 def test_generic_ac_recovery_defers_trackside_task_even_with_session_conflict(route_runtime, session_matches):  # noqa: F811
     site, _ = route_runtime
