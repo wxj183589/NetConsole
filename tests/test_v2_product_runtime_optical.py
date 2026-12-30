@@ -111,19 +111,19 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
                 pass
             return self.open_checked(path, stack)
 
-    def native(file_id):
+    def native(file_id, path):
         return SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_kw: None),
-                               file_id=file_id, volume_id=enrollment.approved_root_volume_id)
+                               file_id=file_id, volume_id=enrollment.approved_root_volume_id, canonical_root=path)
 
     @contextmanager
     def root_pin(path):
         assert path == enrollment.root
-        yield native(enrollment.approved_root_file_id)
+        yield native(enrollment.approved_root_file_id, path)
 
     @contextmanager
     def protected(path):
         assert path == control_dir
-        yield native(identity(control_dir).hex())
+        yield native(identity(control_dir).hex(), path)
 
     @contextmanager
     def reserve(reservation, *, approved_static_file_id, **_kw):
