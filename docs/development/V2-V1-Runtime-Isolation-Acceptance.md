@@ -38,6 +38,8 @@ Product 和 Catalog 跳过项要求显式 Windows 原生 CONTROL 启用与一次
 
 ## Windows 制品与运行验收
 
+E204 分别从 `4765014ef7bf959c616476ca1781c2f998db3d4a`、`31c0fa82938c8de0a446943240f576d9e9718b3a` 和 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 启动固定 Product Backend 模块，并以原生 Windows CONTROL、合成四库和独立局点运行。三个源码版本各 **1 PASS**。每版完成首次和冷启动、认证 readiness、正式整数 Catalog 读取和正常子进程退出。每次加载的 390 个 NetConsole 模块集合一致，退役名单零命中。观测到 Static、Dynamic、Tasks、History 分别 71、40、95、58 次 SQLite 打开，路径和四库文件身份均匹配，未观察到 ATTACH 或未批准 SQLite 打开，关闭后 `quick_check` 全部通过。启动探针首次尝试在 SQLite 初始化前启用审计钩子导致自身失败，另一次在用例结束后遇到夹具文件占用。只有正常退出的最终探针批次计为通过，最新证据 `E204-gatec-product-runtime/0f1db80a1-source-product-tip-02/summary.json`。该结果支持源码 Product Backend 运行边界，当前同源正式包、GUI 和真实资产验收保持待验。[正式 Product child](../../src/netconsole/backend/v2_persistent_product_child.py)
+
 G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 2026-12-30 独立回读 GitHub `nc-v2@50f8c680a0727e6ead1bccb31ac4f30935255dae`。受查的 Workspace 候选和构建报告均未提供绑定该回读提交的正式可交互制品。以下 Windows 验收证据绑定各自的来源提交。
 
 | 范围 | 状态 | 复核结果 |
