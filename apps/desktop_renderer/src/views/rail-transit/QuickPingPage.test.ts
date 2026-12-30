@@ -382,6 +382,7 @@ describe('QuickPingPage', () => {
     ['FAILED_UNCONFIRMED','DISPATCH_CLAIMED','CANCELLATION_TASK_READBACK_UNCONFIRMED','已停止，取消结果未确认'],
     ['CANCELLED','PREPARATION_ABANDONED','OWNER_STOPPED','已取消'],
     ['CANCELLED','CANCELLED','OWNER_STOPPED','已取消'],
+    ['FAILED','FAILED','QUICK_PING_NATIVE_DEADLINE','采集超时'],
   ])('renders owned batch stop %s with persisted state %s',async(state,persisted_state,reason,label)=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:false,quick_ping_batch_supported:true,quick_ping_batch_admission:false})
@@ -391,7 +392,7 @@ describe('QuickPingPage', () => {
     const later={device_id:11,address_id:33,role:null,address:null,state:'NOT_STARTED',admission:'NOT_SUBMITTED',
       task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:'WAITING_FOR_SHARED_SLOT'}
     nativeApi.batchStatus.mockResolvedValue({...base,status:'running',items:[active,later]})
-    nativeApi.batchStop.mockResolvedValue({...base,status:'cancelled',items:[
+    nativeApi.batchStop.mockResolvedValue({...base,status:state==='FAILED'?'partial':'cancelled',items:[
       {...active,state,persisted_state,raw_records:persisted_state==='PREPARATION_ABANDONED'?0:1,reason},
       {...later,reason:'STOPPED_BEFORE_ADMISSION'},
     ]})

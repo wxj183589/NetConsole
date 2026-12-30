@@ -178,7 +178,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   if (quickPing) rows.push({
     taskId: String(quickPing.task_id), sessionId: String(quickPing.session_id), label: 'Quick Ping',
     state: quickPing.persisted_state,
-    result: quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
+    result: quickPing.persisted_state === 'FAILED' ? '失败' : quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
     factCount: quickPing.verified_facts, rawReceiptSha256: quickPing.raw_receipt_sha256,
     replayRaw: false,
   })
@@ -187,7 +187,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       || (task.native_outcome === 'CANCELLED' && !['PREPARATION_ABANDONED','CANCELLED'].includes(task.state))
     rows.push({
       taskId: String(task.task_id), sessionId: String(task.session_id), operation: task.operation, label: 'Quick Ping',
-      state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome === 'CANCELLED' ? '已取消' : task.native_outcome,
+      state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome === 'CANCELLED' ? '已取消' : task.native_outcome === 'FAILED' ? '失败' : task.native_outcome,
       factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
       replayRaw: false, cancelable: task.individual_cancel_available,
     })
@@ -226,7 +226,7 @@ const v2TaskStatus = computed(() => {
   if (!task) return 'UNKNOWN'
   if (task.persisted_state === 'ADMITTED') return 'QUEUED'
   if (task.persisted_state === 'DISPATCH_CLAIMED') return 'RUNNING'
-  if (task.persisted_state === 'PREPARATION_ABANDONED') return 'FAILED'
+  if (task.persisted_state === 'PREPARATION_ABANDONED' || task.persisted_state === 'FAILED') return 'FAILED'
   return task.fact_evidence === 'VERIFIED' ? 'COMPLETED' : 'WARNING'
 })
 const v2TaskStatusLabel = computed(() => ({

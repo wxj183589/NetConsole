@@ -443,6 +443,7 @@ def test_product_start_discloses_only_exact_task_scope_and_witness_status(
         request_stop=lambda: True,
         release_after_confirmed_exit=lambda: next(confirmations),
         take_recovered_stop=lambda: None,
+        take_recovered_timeout=lambda: None,
     )
 
     def create_application():

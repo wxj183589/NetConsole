@@ -2102,11 +2102,13 @@ def open_v2_persistent_catalog(
         def quick_ping_status_payload() -> dict[str, object]:
             payload: dict[str, object] = {
                 **binding,
-                "status": quick_ping_state.lower(),
+                "status": "failed" if quick_ping_state == "TIMED_OUT" else quick_ping_state.lower(),
                 "facts": quick_ping_facts,
                 "raw_records": quick_ping_raw_records,
                 "drain_unconfirmed": quick_ping_state == "DRAIN_UNCONFIRMED",
             }
+            if quick_ping_state == "TIMED_OUT":
+                payload["reason"] = "QUICK_PING_NATIVE_DEADLINE"
             if quick_ping_task_id is not None:
                 payload["task_id"] = encode_id(quick_ping_task_id)
             if quick_ping_session_id is not None:
@@ -2123,10 +2125,13 @@ def open_v2_persistent_catalog(
                 return True
             try:
                 confirmed = application.release_after_confirmed_exit() is True
-                if (confirmed and type(application) is IntegerQuickPingDesktopApplication
-                        and application.retry_stop_finalization()):
-                    quick_ping_state = "CANCELLED"
+                if type(application) is IntegerQuickPingDesktopApplication:
                     quick_ping_raw_records = application.raw_records
+                if confirmed and type(application) is IntegerQuickPingDesktopApplication:
+                    if application.settle_timeout():
+                        quick_ping_state = "TIMED_OUT"
+                    elif application.retry_stop_finalization():
+                        quick_ping_state = "CANCELLED"
             except Exception:
                 return False
             if confirmed:
@@ -2314,7 +2319,7 @@ def open_v2_persistent_catalog(
                         quick_ping_state = "DRAIN_UNCONFIRMED"
                         if runtime_admission is not None and selected is not None:
                             collection_scheduler.park_device(f"{site.site_id}:{selected[0]}", application)
-                    elif quick_ping_state == "CANCELLED":
+                    elif quick_ping_state in {"CANCELLED", "TIMED_OUT"}:
                         error = None
                     quick_ping_done.set()
             if not drain_confirmed:
@@ -2416,7 +2421,8 @@ def open_v2_persistent_catalog(
                     abandon_persistent_quick_ping_preparation(prepared,admitted)
                     state=reader.task_state()
                 result={"task_id":encode_id(admitted.task_id),"session_id":encode_id(admitted.session_id),"operation":"QUICK_PING",
-                        "state":state,"native_outcome":quick_ping_state,"individual_cancel_available":active}
+                        "state":state,"native_outcome":"FAILED" if quick_ping_state=="TIMED_OUT" else quick_ping_state,
+                        "individual_cancel_available":active}
                 return {**result,"drain":"DRAIN_PENDING" if active else "DRAINED"}
 
         def batch_scope(site_id, requested_launch, response):

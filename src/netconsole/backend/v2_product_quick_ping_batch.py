@@ -118,7 +118,7 @@ class ProductQuickPingBatch:
             state=read_persisted_quick_ping_task_state(approval)
         else:
             state=row.persisted_state
-        if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","CANCELLED","PREPARATION_ABANDONED"}:
+        if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","CANCELLED","FAILED","PREPARATION_ABANDONED"}:
             raise PermissionError("Quick Ping persisted task unavailable")
         job=catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
         return {"task_id":encode_id(row.task_id),"session_id":encode_id(row.session_id),"operation":"QUICK_PING",
@@ -211,6 +211,7 @@ class ProductQuickPingBatch:
         try:
             if application.release_after_confirmed_exit() is not True:
                 return
+            application.settle_timeout()
             if pending_cancel is None:
                 pending_cancel = application.take_recovered_stop()
                 if pending_cancel is not None:
@@ -227,13 +228,15 @@ class ProductQuickPingBatch:
             return
         with self._lock:
             self._active.pop(key)
-            if pending_cancel is None:
+            if persisted == "FAILED":
+                row.state, row.reason = "FAILED", "QUICK_PING_NATIVE_DEADLINE"
+            elif pending_cancel is None:
                 row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
             else:
                 row.state, row.reason = "CANCELLED", "OWNER_STOPPED"
                 row._pending_cancel = None
             if not self._active and not self._running and self._state == "DRAIN_UNCONFIRMED":
-                self._state = self._result_state() if pending_cancel is not None else settled_state
+                self._state = self._result_state() if pending_cancel is not None or persisted == "FAILED" else settled_state
 
     def shutdown_drained(self):
         if not self._drain_lock.acquire(blocking=False):
@@ -512,13 +515,25 @@ class ProductQuickPingBatch:
                                 else:
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
                         persisted = None
-                        if drained and row._pending_cancel is None:
+                        if drained and application.timeout_pending:
+                            try:
+                                application.settle_timeout()
+                            except OperationalError:
+                                # Retain the same owner and proof until the Tasks write can finish.
+                                pass
+                        timeout_pending = application.timeout_pending
+                        if drained and row._pending_cancel is None and not timeout_pending:
                             persisted = self._record_persisted(
                                 application, row, retry_cancel=stopped if row.state == "RUNNING" else None,
                             )
-                        if not drained or row._pending_cancel is not None:
+                        if not drained or row._pending_cancel is not None or timeout_pending:
                             self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
-                            reason = "CANCELLATION_TASK_READBACK_UNCONFIRMED" if drained else "NATIVE_EXIT_UNCONFIRMED"
+                            if not drained:
+                                reason = "NATIVE_EXIT_UNCONFIRMED"
+                            elif timeout_pending:
+                                reason = "TIMEOUT_TASK_READBACK_UNCONFIRMED"
+                            else:
+                                reason = "CANCELLATION_TASK_READBACK_UNCONFIRMED"
                             self._update(row, state="DRAIN_UNCONFIRMED", reason=reason)
                             if not drained:
                                 self.request_stop()
@@ -546,8 +561,11 @@ class ProductQuickPingBatch:
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
                                 self._active.pop((row.device_id,row.address_id), None)
-                    if native_failed and stopped is None and drained:
-                        self._update(row,state="FAILED_UNCONFIRMED",reason="NATIVE_OWNER_FAILED")
+                    if native_failed and stopped is None and drained and row.state != "DRAIN_UNCONFIRMED":
+                        if row.persisted_state == "FAILED":
+                            self._update(row, state="FAILED", reason="QUICK_PING_NATIVE_DEADLINE")
+                        else:
+                            self._update(row, state="FAILED_UNCONFIRMED", reason="NATIVE_OWNER_FAILED")
             if cancellation_verified:
                 self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
             elif durable_readback:
@@ -557,5 +575,6 @@ class ProductQuickPingBatch:
         except Exception:
             # The after-owner identity verification also matters. Preserve
             # task/session and raw/fact counts even if it now fails closed.
-            pending_drain = not drained or row._pending_cancel is not None
+            pending_drain = (not drained or row._pending_cancel is not None
+                             or type(application) is IntegerQuickPingDesktopApplication and application.timeout_pending)
             self._update(row,state="DRAIN_UNCONFIRMED" if pending_drain else "FAILED_UNCONFIRMED",reason="NATIVE_SCOPE_UNCONFIRMED")

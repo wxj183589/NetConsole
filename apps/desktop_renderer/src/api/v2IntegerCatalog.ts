@@ -219,6 +219,7 @@ export interface IntegerQuickPingStart {
   session_id?: IntegerWireId
   facts?: number
   completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
+  reason?: 'QUICK_PING_NATIVE_DEADLINE'
 }
 
 export interface IntegerQuickPingStatus extends IntegerQuickPingStart {
@@ -398,7 +399,7 @@ export interface IntegerQuickPingBatchItem {
   address_id: IntegerWireId
   role: 'PRIMARY' | 'BACKUP' | null
   address: string | null
-  state: 'NOT_STARTED' | 'QUEUED' | 'PREPARING' | 'ADMITTING' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED_UNCONFIRMED' | 'DRAIN_UNCONFIRMED'
+  state: 'NOT_STARTED' | 'QUEUED' | 'PREPARING' | 'ADMITTING' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED' | 'FAILED_UNCONFIRMED' | 'DRAIN_UNCONFIRMED'
   admission: string
   task_id: IntegerWireId | null
   session_id: IntegerWireId | null

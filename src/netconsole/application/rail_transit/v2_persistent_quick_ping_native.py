@@ -15,7 +15,8 @@ from time import monotonic
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import TrustedQuickPingDispatchApproval
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
-    BoundedQuickPingRawRun, QuickPingStopped, _BoundedQuickPingOwner, _ProvenQuickPingPrelaunchRejection,
+    BoundedQuickPingRawRun, QuickPingStopped, QuickPingTimedOut, _BoundedQuickPingOwner,
+    _ProvenQuickPingPrelaunchRejection, _QuickPingNativeDeadline,
 )
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_process, resolve_fping_v5_paths
 from netconsole.core.runtime_environment import runtime_mode
@@ -155,11 +156,11 @@ class _FiniteNativeChild:
         while True:
             left = self._deadline - monotonic()
             if left <= 0:
-                raise TimeoutError("finite fping did not reach EOF by deadline")
+                raise _QuickPingNativeDeadline("finite fping did not reach EOF by deadline")
             try:
                 item = self._pending.get(timeout=left)
             except Empty:
-                raise TimeoutError("finite fping did not reach EOF by deadline") from None
+                raise _QuickPingNativeDeadline("finite fping did not reach EOF by deadline") from None
             if item is _EOF:
                 self._eof = True
                 return
@@ -284,6 +285,9 @@ class WindowsDesktopQuickPingAdapter:
 
     def take_recovered_stop(self) -> QuickPingStopped | None:
         return self._owner.take_recovered_stop()
+
+    def take_recovered_timeout(self) -> QuickPingTimedOut | None:
+        return self._owner.take_recovered_timeout()
 
 
 class WindowsDetachedQuickPingTrial:

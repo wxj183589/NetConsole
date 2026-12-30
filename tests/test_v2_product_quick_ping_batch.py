@@ -131,6 +131,121 @@ def test_direct_quick_ping_stop_settles_original_prelaunch_task(monkeypatch, tmp
             ]
 
 
+@pytest.mark.parametrize("entry", ["direct", "batch"])
+@pytest.mark.parametrize("fault", ["verified-prefix", "empty-prefix", "damaged-receipt", "busy-after-commit", "unproven-exit"])
+def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, enrolled, entry, fault):
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    payload = b"one original probe before the native deadline\n"
+    launches = []
+    busy = fault == "busy-after-commit"
+    exit_confirmed = fault != "unproven-exit"
+    finish_collection_task = facts.finish_collection_task
+
+    def settle(*args, **kwargs):
+        finish_collection_task(*args, **kwargs)
+        if busy:
+            error = sqlite3.OperationalError("injected SQLITE_BUSY after Quick Ping deadline commit")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+
+    monkeypatch.setattr(facts, "finish_collection_task", settle)
+
+    class Child:
+        def records(self):
+            if fault != "empty-prefix":
+                yield payload, "2026-12-28T12:00:00.000+00:00", 100
+            if fault == "damaged-receipt":
+                receipt, = (leaf / "raw" / "quick_ping").glob("*/1.receipt")
+                receipt.write_bytes(b"{}")
+            raise runner._QuickPingNativeDeadline("injected Quick Ping output deadline")
+
+        def finish(self):
+            return -1 if exit_confirmed else None
+
+        def request_stop(self):
+            pass
+
+    def spawn(*args):
+        launches.append(args)
+        return Child()
+
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    target = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    route = base + ("quick-ping/batch" if entry == "batch" else "quick-ping")
+    request = {"targets": [target]} if entry == "batch" else target
+    expected_failure = fault in {"verified-prefix", "busy-after-commit", "unproven-exit"}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=target).status_code == 200
+        original_current = (leaf / "dynamic.sqlite3").read_bytes()
+        needs_retry = busy or not exit_confirmed
+        try:
+            result = client.post(route + "/start", params=scope, headers=headers, json=request)
+            assert result.status_code == (200 if entry == "batch" or fault == "verified-prefix" else 503), result.text
+            status = client.get(route + "/status", params=scope, headers=headers).json()
+            observed = status["items"][0] if entry == "batch" else status
+            task, session = int(observed["task_id"]), int(observed["session_id"])
+            assert observed["raw_records"] == (0 if fault == "empty-prefix" else 1)
+            folder = leaf / "raw" / "quick_ping" / f"task-{task}-session-{session}"
+            original_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
+            assert original_raw["1.raw"] == (b"" if fault == "empty-prefix" else payload)
+            exact_task = {**scope, "session_id": str(session), "operation": "QUICK_PING"}
+            if needs_retry:
+                assert status["status"] == "drain_unconfirmed"
+                if not exit_confirmed:
+                    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+                        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == ("DISPATCH_CLAIMED",)
+        finally:
+            busy = False
+            exit_confirmed = True
+        if needs_retry:
+            stop = client.post(base + f"unattended/tasks/{task}/cancel", params=exact_task, headers=headers)
+            assert stop.status_code == 200 and stop.json()["drain"] == "DRAINED", stop.text
+            status = client.get(route + "/status", params=scope, headers=headers).json()
+        if entry == "batch":
+            assert status["status"] == "partial"
+            assert status["items"][0]["state"] == ("FAILED" if expected_failure else "FAILED_UNCONFIRMED")
+        else:
+            assert status["status"] == "failed"
+            assert status.get("reason") == ("QUICK_PING_NATIVE_DEADLINE" if expected_failure else None)
+        tasks = client.get(base + "unattended/tasks", params=scope, headers=headers)
+        assert tasks.status_code == 200, tasks.text
+        expected_state = "FAILED" if expected_failure else "DISPATCH_CLAIMED"
+        if entry == "batch":
+            row, = [row for row in tasks.json()["quick_ping_batch_tasks"] if int(row["task_id"]) == task]
+            assert (int(row["session_id"]), row["state"], row["individual_cancel_available"]) == (session, expected_state, False)
+        else:
+            evidence = tasks.json()["quick_ping_task"]
+            assert evidence["status"] == "READ"
+            assert evidence["task"] == {
+                "task_id": task, "session_id": session, "persisted_state": expected_state,
+                "fact_evidence": "NOT_COMPLETED", "verified_facts": None,
+            }
+        assert {path.name: path.read_bytes() for path in folder.iterdir()} == original_raw
+        assert (leaf / "dynamic.sqlite3").read_bytes() == original_current
+        assert owned.collector_guard_drained and len(launches) == 1
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == (expected_state,)
+            assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (task,)).fetchone() == (
+                "QUICK_PING_NATIVE_DEADLINE" if expected_failure else None,
+            )
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            assert db.execute("SELECT session_id, outcome, fact_count FROM collection_history_index WHERE task_id=?", (task,)).fetchall() == (
+                [(session, "FAILED", None)] if expected_failure else []
+            )
+            assert db.execute("SELECT COUNT(*) FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone() == (0,)
+
 @pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
     pytest.param(False, False, False, id="raw-preflight-exact-task-stop"),
     pytest.param(True, False, False, id="dispatch-claim-exact-task-stop"),
@@ -703,6 +818,9 @@ def test_parked_quick_ping_release_requires_both_proofs_and_is_retryable(blocked
 
         def take_recovered_stop(self):
             return None
+
+        def settle_timeout(self):
+            return False
 
     application = Application()
     batch._active = {(11, 22): (application, row)}
