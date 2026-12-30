@@ -73,7 +73,8 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
         self._pending_no_raw_index: _PendingLldpNoRawIndex | None = None
         self._index_recovered_at: int | None = None
         self._initialize_runtime_drain()
-        super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
+        self._receipt = runtime._receipt
+        super().__init__(runtime._selection, self._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchLldpCredential(runtime.launch_id, binding.slot),
                          budget=budget, sample=sample)
         self._last_task_id = binding.admission.task_id
@@ -86,13 +87,15 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
     def _hold_grant(self, selection, receipt, launch_id):
         from netconsole.backend.v2_product_local_source import hold_profile
         runtime = self._runtime_admission
-        if (selection, receipt, launch_id) != (runtime._selection, runtime._receipt, runtime.launch_id):
+        if (selection, receipt, launch_id) != (runtime._selection, self._receipt, runtime.launch_id):
             raise PermissionError("runtime LLDP launch changed")
         request = self._runtime_binding.slot.request
         with runtime.hold_identity(), hold_profile(runtime) as (_, __, identity, file_id):
             if (identity is None or identity.state != "COMMITTED" or file_id != runtime._local_profile_id
                     or (identity.source_id, identity.generation_id) != (request.source_id, request.generation_id)):
                 raise PermissionError("runtime LLDP local source profile changed")
+            if receipt != runtime._receipt:
+                raise RuntimeSwitchTargetChanged("runtime LLDP prepared Catalog approval changed")
             yield self._runtime_binding
 
     @contextmanager
