@@ -123,6 +123,33 @@ export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?
   return value
 }
 
+export async function registerDiscoveredFitAp(
+  scope: FitApResourceScope, current: FitApResourceCurrent,
+  endpoint: { role: 'PRIMARY' | 'BACKUP'; address: string },
+  ap: { name: string; address: string; mac: string; serial: string },
+): Promise<{ status: 'registered' | 'already_registered'; device_id: IntegerWireId; address_id: IntegerWireId }> {
+  const params = new URLSearchParams({ site_id: exactId(scope.siteId), requested_launch_id: scope.launchId })
+  if (current.status !== 'observed' || current.launch_id !== scope.launchId || exactId(current.site_id) !== exactId(scope.siteId)
+    || exactId(current.ac_id) !== exactId(scope.acId) || exactId(current.address_id) !== exactId(scope.addressId)) {
+    throw new Error('FIT-AP 登记观测范围已变更')
+  }
+  const result = await apiRequest<{
+    site_id: IntegerWireId; launch_id: string; status: 'registered' | 'already_registered';
+    device_id: IntegerWireId; address_id: IntegerWireId;
+  }>(`/api/v2/integer/catalog/ac-fit-ap-resources/register?${params}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ac_id: exactId(scope.acId), address_id: exactId(scope.addressId), ...endpoint,
+      source_id: exactId(current.source_id), generation_id: exactId(current.generation_id),
+      observed_at_ns: current.observed_at_ns, evidence: current.evidence,
+      ap_name: ap.name, ap_ip: ap.address, ap_mac: ap.mac, serial_number: ap.serial,
+    }),
+  })
+  if (exactId(result.site_id) !== exactId(scope.siteId) || result.launch_id !== scope.launchId
+    || !['registered', 'already_registered'].includes(result.status)) throw new Error('FIT-AP 登记回读未确认')
+  return { status: result.status, device_id: exactId(result.device_id), address_id: exactId(result.address_id) }
+}
+
 export async function getFitApResourceDetail(
   scope: FitApResourceScope & { fitApId: IntegerWireId }, current?: FitApResourceCurrent, signal?: AbortSignal,
 ): Promise<FitApResourceDetail> {

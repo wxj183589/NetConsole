@@ -123,32 +123,46 @@ def add_fit_ap_mac_period(
     allow_mac_period_schema: bool = False, before_commit=None,
 ) -> FitApMacPeriod:
     """Register an operator-verified interval with the exact FIT-AP controller scope."""
-    key = require_fit_ap_mac("AP_CHASSIS_MAC", mac)
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        recorded = require_id(time_ns())
-        start = recorded if effective_from_ns is None else effective_from_ns
-        period = FitApMacPeriod(1, fit_ap_id, ac_id, assignment_period, vendor, key,
-                               start, effective_until_ns, evidence_reference, recorded, None, None)
-        _require_assignment(db, period)
-        if not fit_ap_mac_period_schema_present(db):
-            if not allow_mac_period_schema:
-                raise FitApMacPeriodSchemaRequired()
-            db.execute(FIT_AP_MAC_PERIODS_DDL)
-        if db.execute(
-            """SELECT 1 FROM fit_ap_mac_periods WHERE (mac=? OR fit_ap_id=?)
-               AND (? IS NULL OR effective_from_ns<?) AND (effective_until_ns IS NULL OR effective_until_ns>?) LIMIT 1""",
-            (key, fit_ap_id, effective_until_ns, effective_until_ns, start),
-        ).fetchone() is not None:
-            raise FitApMacPeriodConflict("FIT-AP physical MAC evidence overlaps existing evidence")
-        cursor = db.execute(
-            """INSERT INTO fit_ap_mac_periods(fit_ap_id,ac_id,assignment_period,vendor,mac,
-                   effective_from_ns,effective_until_ns,evidence_reference,recorded_at_ns) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (fit_ap_id, ac_id, assignment_period, vendor, key, start, effective_until_ns,
-             evidence_reference, recorded),
+        period = insert_fit_ap_mac_period(
+            db, fit_ap_id, ac_id, assignment_period=assignment_period, vendor=vendor, mac=mac,
+            effective_from_ns=effective_from_ns, effective_until_ns=effective_until_ns,
+            evidence_reference=evidence_reference, allow_mac_period_schema=allow_mac_period_schema,
         )
         _preflight(site, db, before_commit)
-        return _read_period(db, cursor.lastrowid)
+        return period
+
+
+def insert_fit_ap_mac_period(
+    db, fit_ap_id: int, ac_id: int, *, assignment_period: int, vendor: str, mac: str,
+    effective_from_ns: int | None, effective_until_ns: int | None, evidence_reference: str,
+    allow_mac_period_schema: bool,
+) -> FitApMacPeriod:
+    """Insert into a caller's Static transaction after checking the associated AP."""
+    key = require_fit_ap_mac("AP_CHASSIS_MAC", mac)
+    recorded = require_id(time_ns())
+    start = recorded if effective_from_ns is None else effective_from_ns
+    period = FitApMacPeriod(1, fit_ap_id, ac_id, assignment_period, vendor, key,
+                           start, effective_until_ns, evidence_reference, recorded, None, None)
+    _require_assignment(db, period)
+    if not fit_ap_mac_period_schema_present(db):
+        if not allow_mac_period_schema:
+            raise FitApMacPeriodSchemaRequired()
+        db.execute(FIT_AP_MAC_PERIODS_DDL)
+    if db.execute(
+        """SELECT 1 FROM fit_ap_mac_periods WHERE (mac=? OR fit_ap_id=?)
+           AND (? IS NULL OR effective_from_ns<?) AND (effective_until_ns IS NULL OR effective_until_ns>?) LIMIT 1""",
+        (key, fit_ap_id, effective_until_ns, effective_until_ns, start),
+    ).fetchone() is not None:
+        raise FitApMacPeriodConflict("FIT-AP physical MAC evidence overlaps existing evidence")
+    cursor = db.execute(
+        """INSERT INTO fit_ap_mac_periods(fit_ap_id,ac_id,assignment_period,vendor,mac,
+               effective_from_ns,effective_until_ns,evidence_reference,recorded_at_ns) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (fit_ap_id, ac_id, assignment_period, vendor, key, start, effective_until_ns,
+         evidence_reference, recorded),
+    )
+    return _read_period(db, cursor.lastrowid)
 
 
 def close_fit_ap_mac_period(

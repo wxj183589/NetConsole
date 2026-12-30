@@ -475,7 +475,19 @@ class PersistentCatalogWriteSession:
                     publication_options["before_commit"] = before_commit
                 try:
                     try:
-                        if device_organization_periods:
+                        if fit_ap_controller_history and fit_ap_mac_periods:
+                            try:
+                                result = operation(self.site, allow_history_schema=False,
+                                                   allow_mac_period_schema=False, **publication_options)
+                            except (FitApControllerHistorySchemaRequired, FitApMacPeriodSchemaRequired):
+                                controller_history_approved = not controller_history_before
+                                mac_periods_approved = not mac_periods_before
+                                if not (controller_history_approved or mac_periods_approved):
+                                    raise
+                                self._backup_before_device_metadata(marker_raw, receipt_raw, extension="fit-ap-discovery")
+                                result = operation(self.site, allow_history_schema=controller_history_approved,
+                                                   allow_mac_period_schema=mac_periods_approved, **publication_options)
+                        elif device_organization_periods:
                             result = operation(self.site, allow_organization_period_schema=False, **publication_options)
                         elif fit_ap_controller_history:
                             result = operation(self.site, allow_history_schema=False)

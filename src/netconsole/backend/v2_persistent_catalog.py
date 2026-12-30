@@ -1382,6 +1382,10 @@ def open_v2_persistent_catalog(
         ))
 
         runtime_metadata = runtime_admission if write_session is None and runtime_admission is not None else None
+        if runtime_metadata is not None:
+            from netconsole.backend.v2_persistent_fit_ap_discovery import install_fit_ap_discovery_registration
+
+            install_fit_ap_discovery_registration(app, runtime=runtime_metadata, active=site.active)
 
         def metadata_ready():
             if runtime_metadata is None or not site.active():

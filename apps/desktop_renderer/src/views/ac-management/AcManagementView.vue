@@ -36,7 +36,7 @@ import { canRequestV2NativeCollection, fitApOpticalSelection, requestV2NativeCol
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApResourceDetail, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
+import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApResourceDetail, getFitApUnauthenticatedCurrent, registerDiscoveredFitAp } from '../../api/v2FitApResources'
 import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
@@ -330,6 +330,42 @@ const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.stat
   radio1:nativeReportedRadio(item,1),radio2:nativeReportedRadio(item,2),radio3:nativeReportedRadio(item,3),
 })))
 const nativeAcResourceBusy = ref(false)
+const nativeApRegistrationBusy = ref(false)
+const nativeApRegistrationAvailable = computed(() => Boolean(nativeScope.value)
+  && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('ac-fit-ap-resources') === true)
+
+async function registerNativeObservedAp(ap: { name: string; address: string; mac: string; serial: string }) {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const endpoint = nativeAcResourceAddress.value
+  const current = nativeAcResourceCurrent.value
+  if (!scope || !controller || !endpoint || !current || current.status !== 'observed' || !nativeApRegistrationAvailable.value
+    || nativeApRegistrationBusy.value || nativeAcResourceBusy.value || nativeAcResourceCollectionBusy.value
+    || (endpoint.role !== 'PRIMARY' && endpoint.role !== 'BACKUP') || !connectionHistoryMac(ap.mac)
+    || [ap.name, ap.address, ap.serial].includes('—')) return
+  const key = nativeKey.value
+  const stillCurrent = () => nativeKey.value === key && nativeController.value === controller
+    && nativeAcResourceAddress.value === endpoint && nativeAcResourceCurrent.value === current
+  nativeApRegistrationBusy.value = true
+  try {
+    if (!await confirm({ type: 'WARNING', title: '登记发现的 FIT-AP', confirmText: '确认登记',
+      message: '核对当前局点的 AC「' + controller.name + '」及管理地址 ' + endpoint.address
+        + '。登记 AP「' + ap.name + '」，管理地址 ' + ap.address + '，物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。',
+    }) || !stillCurrent()) return
+    const result = await registerDiscoveredFitAp(
+      { ...scope, acId: controller.device_id, addressId: endpoint.address_id }, current,
+      { role: endpoint.role, address: endpoint.address }, ap,
+    )
+    if (!stillCurrent()) return
+    ElMessage.success(result.status === 'registered' ? 'FIT-AP 已登记' : '此 FIT-AP 已登记')
+    await loadNativeAp(controller)
+  } catch {
+    if (stillCurrent()) ElMessage.warning('登记未确认。请刷新 AC 快照和设备档案，核对该 AP 的地址、MAC 及归属。')
+  } finally {
+    nativeApRegistrationBusy.value = false
+  }
+}
+
 const nativeAcResourceError = ref('')
 const nativeAcResourceCollectionBusy = ref(false)
 const nativeAcResourceCollectionError = ref('')
@@ -2437,6 +2473,10 @@ function formatBytes(value: number): string {
                   <el-button v-if="connectionHistoryMac(item.mac) && nativeAcResourceAddress" link type="primary"
                     data-testid="native-ac-fit-ap-connection-history-open" :aria-label="item.name + ' 连接记录历史'"
                     @click="openNativeConnectionHistory(item.mac, item.name)">连接记录历史</el-button>
+                  <el-button v-if="nativeApRegistrationAvailable && connectionHistoryMac(item.mac) && item.address !== '—' && item.serial !== '—'" link type="primary"
+                    :disabled="nativeApRegistrationBusy || nativeAcResourceBusy || nativeAcResourceCollectionBusy"
+                    data-testid="native-ac-fit-ap-register" :aria-label="item.name + ' 登记 FIT-AP'"
+                    @click="registerNativeObservedAp(item)">登记 FIT-AP</el-button>
                 </td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
                 <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
                 <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>

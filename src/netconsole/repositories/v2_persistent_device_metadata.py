@@ -69,6 +69,31 @@ def validate_device_metadata_values(vendor,model,serial):
     return tuple(_text(value) for value in (vendor,model,serial))
 
 
+def save_confirmed_device_metadata(db, device_id, *, values, expected_updated_at_ns):
+    """Save confirmed archive facts inside the caller's protected Static transaction."""
+    _device(db,device_id,writing=True)
+    prior=_record(db,device_id)
+    if (None if prior is None else prior.updated_at_ns) != expected_updated_at_ns:
+        raise DeviceMetadataConflict("archive metadata changed; reread committed data")
+    if prior is None and all(v is None for v in values):
+        raise ValueError("no confirmed device metadata to save")
+    stamp=require_id(time_ns())
+    if prior is not None and stamp <= prior.updated_at_ns:
+        raise DeviceMetadataConflict("device metadata clock or revision changed")
+    if not _table(db):
+        db.execute(foundation._DEVICE_METADATA_DDL)
+        _table(db)
+    db.execute("""INSERT INTO device_metadata(device_id,vendor,model,serial,source,updated_at_ns)
+                VALUES(?,?,?,?, 'USER_CONFIRMED',?)
+                ON CONFLICT(device_id) DO UPDATE SET vendor=excluded.vendor,model=excluded.model,
+                serial=excluded.serial,source=excluded.source,updated_at_ns=excluded.updated_at_ns""",
+               (device_id,*values,stamp))
+    expected=DeviceArchiveMetadata(*values,"USER_CONFIRMED",stamp)
+    if _record(db,device_id)!=expected:
+        raise RuntimeError("device archive metadata failed transactional readback")
+    return expected
+
+
 def write_device_metadata(site,device_id,*,vendor,model,serial,expected_updated_at_ns):
     """Only the protected runtime Catalog writer may invoke on a persistent site.
 
@@ -86,26 +111,9 @@ def write_device_metadata(site,device_id,*,vendor,model,serial,expected_updated_
             raise ValueError("device metadata requires V2 rollback Static")
         db.execute("BEGIN IMMEDIATE")
         try:
-            _device(db,device_id,writing=True)
-            prior=_record(db,device_id)
-            if (None if prior is None else prior.updated_at_ns) != expected_updated_at_ns:
-                raise DeviceMetadataConflict("archive metadata changed; reread committed data")
-            if prior is None and all(v is None for v in values):
-                raise ValueError("no confirmed device metadata to save")
-            stamp=require_id(time_ns())
-            if prior is not None and stamp <= prior.updated_at_ns:
-                raise DeviceMetadataConflict("device metadata clock or revision changed")
-            if not _table(db):
-                db.execute(foundation._DEVICE_METADATA_DDL)
-                _table(db)
-            db.execute("""INSERT INTO device_metadata(device_id,vendor,model,serial,source,updated_at_ns)
-                        VALUES(?,?,?,?, 'USER_CONFIRMED',?)
-                        ON CONFLICT(device_id) DO UPDATE SET vendor=excluded.vendor,model=excluded.model,
-                        serial=excluded.serial,source=excluded.source,updated_at_ns=excluded.updated_at_ns""",
-                       (device_id,*values,stamp))
-            expected=DeviceArchiveMetadata(*values,"USER_CONFIRMED",stamp)
-            if _record(db,device_id)!=expected:
-                raise RuntimeError("device archive metadata failed transactional readback")
+            expected = save_confirmed_device_metadata(
+                db, device_id, values=values, expected_updated_at_ns=expected_updated_at_ns,
+            )
             if isinstance(site, foundation.PersistentIntegerSite):
                 site._export_complete_static_snapshot(connection=db)
             db.commit()

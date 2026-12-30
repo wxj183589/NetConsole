@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   getLocalOpticalHistory: vi.fn(),
   getNativeAcWebTarget: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
+  registerDiscoveredFitAp: vi.fn(),
   getNativeFitApResourceDetail: vi.fn(),
   getNativeConnectionHistory: vi.fn(),
   getNativeUnauthenticated:vi.fn(),
@@ -74,6 +75,7 @@ vi.mock('../../api/v2FitApOptical', () => ({
 vi.mock('../../api/v2FitApResources', () => ({
   getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent,
   getFitApResourceDetail: mocks.getNativeFitApResourceDetail, getFitApUnauthenticatedCurrent: mocks.getNativeUnauthenticated,
+  registerDiscoveredFitAp: mocks.registerDiscoveredFitAp,
 }))
 vi.mock('../../api/v2AcFitApConnectionHistory', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2AcFitApConnectionHistory')>(),
@@ -789,6 +791,39 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     for(const value of ['WA6624X','SN-01','default','R/M','运行(主)','1:00:00','状态 Up · 信道 149 · 带宽 40 · 利用率 27 · 发送功率 17 · 客户端 0',
       '状态 Down · 信道 36 · 带宽 20 · 利用率 0 · 发送功率 12 · 客户端 0','状态 Up · 信道 52 · 带宽 80 · 利用率 11 · 发送功率 18 · 客户端 4']) {
       expect(observation.text()).toContain(value)
+    }
+    const register = wrapper.get('[data-testid="native-ac-fit-ap-register"]')
+    const registrationMessage = vi.spyOn(ElMessage, 'success').mockImplementation(() => ({ close: () => undefined }))
+    try {
+      mocks.registerDiscoveredFitAp.mockReset()
+      mocks.confirm.mockReset().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+      await register.trigger('click'); await flushPromises()
+      expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+        message: expect.stringContaining('192.0.2.9。登记 AP「TEST AP」，管理地址 192.0.2.41，物理 MAC 00:11:22:33:44:55，序列号 SN-01。'),
+      }))
+      expect(mocks.registerDiscoveredFitAp).not.toHaveBeenCalled()
+      expect(registrationMessage).not.toHaveBeenCalled()
+
+      let confirmReadback!: (result: { status: string; device_id: string; address_id: string }) => void
+      mocks.registerDiscoveredFitAp.mockReturnValueOnce(new Promise(resolve => { confirmReadback = resolve }))
+      const inventoryReads = mocks.getInventoryDetail.mock.calls.length
+      await register.trigger('click'); await flushPromises()
+      await register.trigger('click'); await flushPromises()
+      expect(mocks.registerDiscoveredFitAp).toHaveBeenCalledExactlyOnceWith(
+        { ...scope, acId: ac.device_id, addressId: 99 }, refreshedResourceCurrent,
+        { role: 'BACKUP', address: '192.0.2.9' },
+        expect.objectContaining({ name: 'TEST AP', address: '192.0.2.41', mac: '00:11:22:33:44:55', serial: 'SN-01' }),
+      )
+      expect(registrationMessage).not.toHaveBeenCalled()
+      expect(mocks.getInventoryDetail).toHaveBeenCalledTimes(inventoryReads)
+      mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
+      confirmReadback({ status: 'registered', device_id: '9007199254740998', address_id: '101' })
+      await flushPromises()
+      expect(registrationMessage).toHaveBeenCalledWith('FIT-AP 已登记')
+      expect(mocks.getInventoryDetail).toHaveBeenCalledTimes(inventoryReads + 1)
+    } finally {
+      registrationMessage.mockRestore()
+      mocks.confirm.mockReset()
     }
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
