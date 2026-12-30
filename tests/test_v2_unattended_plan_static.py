@@ -225,6 +225,144 @@ def test_dedicated_plan_survives_static_round_trip_and_exact_catalog_drift(admit
         assert reassigned["state"] == "UNAVAILABLE" and reassigned["reason"] == "AC_ASSIGNMENT_CHANGED"
 
 
+def test_maximum_mixed_dedicated_plan_saves_exports_and_reopens(admitted, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import v2_static_catalog_import as importer
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_unattended_plan import endpoint_plan_wire, optical_plan_wire
+    from netconsole.core.v2_unattended_plan_contract import (
+        AC_MESH_PLAN_FIELD, AC_MESH_WIRE_FIELD, DEDICATED_PLAN_TABLE, OPTICAL_PLAN_FIELD,
+    )
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+
+    owner, site_id = admitted.owner, admitted.site.site_id
+
+    def create_targets(site):
+        def endpoint(name, kind, suffix):
+            device_id = site.register_device(name, kind=kind)
+            address = f"192.0.2.{suffix}"
+            address_id = site.register_management_address(device_id, "PRIMARY", address)
+            return {"device_id": device_id, "address_id": address_id, "role": "PRIMARY", "address": address}
+
+        former = endpoint("Former controller", "ac", 30)
+        controller = endpoint("Optical controller", "ac", 31)
+        optical = []
+        for position in range(32):
+            ap = endpoint(f"Trackside AP {position}", "fit_ap", position + 100)
+            site.enroll_fit_ap(ap["device_id"], (controller if position else former)["device_id"])
+            optical.append(ap | {"ac_id": controller["device_id"], "ac_address_id": controller["address_id"],
+                                 "ac_address": controller["address"]})
+        mesh = [endpoint("Mesh controller B", "ac", 33), endpoint("Mesh controller A", "ac", 32)]
+        return optical, mesh, former, controller
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        optical, mesh, former, controller = session.mutate(create_targets)
+        session.mutate(lambda site, **options: replace_fit_ap_controller(
+            site, optical[0]["device_id"], "Trackside AP 0", None, controller["device_id"], "Optical controller", None,
+            controller["address"], None, expected_ac_id=former["device_id"], expected_assignment_period=0, **options,
+        ), fit_ap_controller_history=True)
+    initial = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": False,
+               "period_seconds": 5, OPTICAL_PLAN_FIELD: [optical_plan_wire(row) for row in optical]}
+    mixed = initial | {AC_MESH_WIRE_FIELD: [endpoint_plan_wire(row) for row in mesh]}
+    save_path = "/api/v2/integer/unattended/plan"
+    snapshot_path = "/api/v2/integer/static-snapshot"
+    headers = {"x-netconsole-session": "a" * 32}
+    params = {"site_id": str(site_id), "launch_id": owner.launch_id}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        payload = {"plan": initial, "expected_revision": None, "syslog_revision": None}
+        single = client.put(save_path, params=params, headers=headers, json=payload)
+        assert single.status_code == 200, single.text
+        payload.update(plan=mixed, expected_revision=single.json()["revision"])
+        previous = client.get(snapshot_path, params={"site_id": str(site_id)}, headers=headers)
+        assert previous.status_code == 200, previous.text
+        previous_snapshot = preflight_static_snapshot(previous.content, expected_site_id=site_id)
+        assert len(previous_snapshot.records[DEDICATED_PLAN_TABLE]) == 32
+        files = [*admitted.site.directory.glob("*.sqlite3"), admitted.marker, admitted.receipt_path]
+        before = {path: path.read_bytes() for path in files}
+        before_receipt = owner.static_receipt
+        with monkeypatch.context() as limits:
+            limits.setattr(foundation, "_STATIC_EXPORT_BYTES", len(previous.content))
+            rejected = client.put(save_path, params=params, headers=headers, json=payload)
+            assert rejected.status_code == 409, rejected.text
+            assert rejected.json()["detail"]["code"] == "STATIC_SNAPSHOT_CAPACITY_EXCEEDED", rejected.text
+            assert all(path.read_bytes() == raw for path, raw in before.items())
+            assert owner.static_receipt == before_receipt
+        saved = client.put(save_path, params=params, headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        saved_plan = saved.json()["plan"]
+        expected_rows = optical + mesh
+        actual_rows = saved_plan[OPTICAL_PLAN_FIELD] + saved_plan[AC_MESH_WIRE_FIELD]
+        assert [(int(row["device_id"]), row["state"]) for row in actual_rows] == [
+            (row["device_id"], "READY") for row in expected_rows
+        ]
+        assert client.put(save_path, params=params | {"site_id": str(site_id + 1)}, headers=headers, json=payload).status_code == 409
+        snapshot = client.get(snapshot_path, params={"site_id": str(site_id)}, headers=headers)
+        assert snapshot.status_code == 200, snapshot.text
+
+    assert all(path.read_bytes() == raw for path, raw in before.items() if path.name in {
+        "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3",
+    })
+    validated = preflight_static_snapshot(snapshot.content, expected_site_id=site_id)
+    assert validated.schema == 24
+    assert validated.records["fit_ap_controller_transitions"] == previous_snapshot.records["fit_ap_controller_transitions"]
+    targets = validated.records[DEDICATED_PLAN_TABLE]
+    assert [(row["operation"], row["position"]) for row in targets] == [
+        ("AC_MESH_LINK", 0), ("AC_MESH_LINK", 1), *[("FIT_AP_OPTICAL", i) for i in range(32)],
+    ]
+    malformed = json.loads(snapshot.content)
+    records = malformed["records"][DEDICATED_PLAN_TABLE]
+    records[2:3] = [records[1] | {"position": 2}]
+    with pytest.raises(ValueError, match="dedicated target position"):
+        preflight_static_snapshot(json.dumps(malformed, sort_keys=True, separators=(",", ":")).encode(), expected_site_id=site_id)
+    with pytest.raises(ValueError, match="different site"):
+        preflight_static_snapshot(snapshot.content, expected_site_id=site_id + 1)
+
+    inbox, restored_root = tmp_path / "approved-inbox", tmp_path / "restored"
+    inbox.mkdir()
+    restored_root.mkdir()
+    filename = f"NetConsole-V2-Static-{site_id}.json"
+    (inbox / filename).write_bytes(snapshot.content)
+    pin = bootstrap.IntegerPersistentBootstrapPin("17" * 8, "31" * 16, site_id, sha256(snapshot.content).hexdigest())
+
+    @contextmanager
+    def hold_inbox(path):
+        assert path == inbox
+        yield SimpleNamespace(canonical_root=path, volume_id=pin.root_volume_id, file_id="61" * 16, api=admitted.Native(), acl=admitted.Acl())
+
+    monkeypatch.setattr(importer, "pin_operator_private_windows_profile", hold_inbox)
+    monkeypatch.setattr(bootstrap.IntegerPersistentBootstrapOperator, "_reject_test_promotion", staticmethod(lambda: None))
+    preview = importer.preview_approved_static_snapshot(restored_root, pin, inbox=inbox, inbox_volume_id=pin.root_volume_id,
+                                                       inbox_file_id="61" * 16, filename=filename)
+    assert preview.unattended_plan_dedicated_targets == 34 and preview.snapshot_sha256 == pin.static_snapshot_sha256
+    assert not list(restored_root.iterdir())
+    restored = foundation.initialize_integer_site_from_snapshot(restored_root, site_id, snapshot.content)
+    upgraded_root = tmp_path / "upgraded"
+    upgraded_root.mkdir()
+    upgraded = foundation.initialize_integer_site_from_snapshot(upgraded_root, site_id, previous.content)
+    package = upgrade.create_static_upgrade(previous.content, snapshot.content, site_id=site_id)
+    assert upgrade.apply_static_upgrade(upgraded, package, expected_base=sha256(previous.content).hexdigest()) == {
+        "unattended_plan_changes": 1,
+    }
+    reopened = ProductRuntimeAdmission(admitted.selection, admitted.admission().static_receipt, "b" * 32)
+    with reopened.hold_site() as (live, _, __):
+        live_plan = read_unattended_plan(live)
+        assert live_plan[OPTICAL_PLAN_FIELD] == optical and live_plan[AC_MESH_PLAN_FIELD] == mesh
+        assert read_unattended_plan(restored) == read_unattended_plan(upgraded) == live_plan
+        assert export_static_catalog(live, site_id=site_id) == snapshot.content
+        assert writer._static_snapshot(restored) == writer._static_snapshot(upgraded) == snapshot.content
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        restored_plan = client.get(save_path, params=params | {"launch_id": reopened.launch_id}, headers=headers)
+        assert restored_plan.status_code == 200, restored_plan.text
+        assert restored_plan.json()["plan"] == saved_plan
+
+
 @pytest.mark.parametrize("with_assignment_period", [False, True])
 def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted, monkeypatch, with_assignment_period):
     owner=admitted.owner
