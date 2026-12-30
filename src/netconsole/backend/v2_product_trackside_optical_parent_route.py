@@ -347,12 +347,16 @@ def install_persistent_trackside_optical_parent_route(
     router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
     service = TracksideOpticalParentService(_Journal(), adapters)
     lifetime_lock = Lock()
+    lifespan_stopping = Event()
     starts_in_progress = 0
     dispatch_tasks: set[asyncio.Task] = set()
     owned_parents: set[int] = set()
     recovery_task: asyncio.Task | None = None
     startup_recovery_lock = Lock()
     startup_recovery_complete = False
+
+    def stopping():
+        return lifespan_stopping.is_set() or launch_stopping()
 
     @contextmanager
     def held_site():
@@ -381,7 +385,7 @@ def install_persistent_trackside_optical_parent_route(
     def guard(request: Request, response: Response, requested_site: str, requested_launch_id: str) -> None:
         _guard(request, response, site, launch_id, requested_site, requested_launch_id)
 
-    def execute_pending(journal_site, parent, start_revision):
+    def execute_pending(journal_site, parent, start_revision, *, stop_requested):
         request_sequence = 0
 
         def next_request_id() -> str:
@@ -391,7 +395,7 @@ def install_persistent_trackside_optical_parent_route(
             return value
 
         final, _ = service.start_pending(
-            journal_site, parent, parent.restore_scope(), request_id_factory=next_request_id,
+            journal_site, parent, parent.restore_scope(), request_id_factory=next_request_id, stopping=stop_requested,
         )
         if final.aggregate_state in _TERMINAL_STATES:
             with lifetime_lock:
@@ -403,9 +407,9 @@ def install_persistent_trackside_optical_parent_route(
         try:
             with held_site() as journal_site:
                 parent = read_parent_journal(journal_site, parent_task_id)
-                if parent.site_id != journal_site.site_id or launch_stopping():
+                if parent.site_id != journal_site.site_id or stopping():
                     return
-                execute_pending(journal_site, parent, start_revision)
+                execute_pending(journal_site, parent, start_revision, stop_requested=stopping)
         except Exception:
             # The durable parent and owner attempt remain the source of truth.
             # Startup recovery reconciles exact admitted owners without replay.
@@ -452,7 +456,7 @@ def install_persistent_trackside_optical_parent_route(
         nonlocal recovery_task
         # Do not delay application readiness on potentially slow native-owner reads.
         with lifetime_lock:
-            if not launch_stopping():
+            if not stopping():
                 recovery_task = asyncio.create_task(asyncio.to_thread(recover_unfinished_parents))
 
     def request_parent_shutdown() -> None:
@@ -470,7 +474,7 @@ def install_persistent_trackside_optical_parent_route(
         with lifetime_lock:
             if starts_in_progress or dispatch_tasks or (recovery_task is not None and not recovery_task.done()):
                 return False
-        if not launch_stopping():
+        if not stopping():
             return True
         drained = True
         with held_site() as journal_site:
@@ -528,18 +532,21 @@ def install_persistent_trackside_optical_parent_route(
             if next(unfinished_parents(journal_site, include_current_resident=True), None) is not None:
                 raise PermissionError("direct Trackside parent has not drained")
 
-    def run_resident_optical(intent, round_number, stopping):
+    def run_resident_optical(intent, round_number, round_stopping):
         from netconsole.core.v2_unattended_plan_contract import OPTICAL_PLAN_FIELD
         from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
 
+        def stop_requested():
+            return stopping() or round_stopping()
+
         with held_site() as journal_site:
-            if stopping():
+            if stop_requested():
                 return None
             scope, children = preflight_resident_optical(journal_site, intent.plan[OPTICAL_PLAN_FIELD])
             binding = ResidentOpticalRound(intent.optical_cycle_id, round_number, launch_id, intent.record_sha256,
                                            intent.source_id, intent.generation_id)
             with journal_site.transaction_guard():
-                if stopping() or runtime.read_resident_plan_intent() != intent:
+                if stop_requested() or runtime.read_resident_plan_intent() != intent:
                     return None
                 if read_unattended_plan(journal_site) != intent.plan:
                     raise PermissionError("saved resident optical plan changed before round admission")
@@ -547,9 +554,9 @@ def install_persistent_trackside_optical_parent_route(
                                         scope=scope, children=children, resident_round=binding)
                 with lifetime_lock:
                     owned_parents.add(parent.parent_task_id)
-            if stopping():
+            if stop_requested():
                 return service.cancel(journal_site, parent.parent_task_id)
-            return execute_pending(journal_site, parent, parent.revision)
+            return execute_pending(journal_site, parent, parent.revision, stop_requested=stop_requested)
 
     def stop_resident_optical(intent):
         with held_site() as journal_site:
@@ -591,6 +598,11 @@ def install_persistent_trackside_optical_parent_route(
             dispatch_tasks.discard(task)
 
     async def drain_dispatch_tasks() -> None:
+        lifespan_stopping.set()
+        try:
+            await asyncio.to_thread(request_parent_shutdown)
+        except Exception:
+            _LOG.exception("Unable to record Trackside parent cancellation during shutdown")
         with lifetime_lock:
             workers = tuple(dispatch_tasks)
             if recovery_task is not None:
@@ -615,12 +627,12 @@ def install_persistent_trackside_optical_parent_route(
             raise HTTPException(422, detail={"code": "INVALID_ADDRESS_ROLE", "message": "role must be PRIMARY or BACKUP"})
         if not re.fullmatch(r"[0-9a-f]{32}", idempotency_key):
             raise HTTPException(422, detail="Idempotency-Key must be lowercase hex32")
-        if launch_stopping():
+        if stopping():
             raise HTTPException(409, detail="persistent V2 launch is stopping")
         if recovery_task is not None:
             await asyncio.shield(recovery_task)
         with lifetime_lock:
-            if launch_stopping():
+            if stopping():
                 raise HTTPException(409, detail="persistent V2 launch is stopping")
             starts_in_progress += 1
         try:

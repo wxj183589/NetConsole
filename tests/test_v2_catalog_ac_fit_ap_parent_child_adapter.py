@@ -20,7 +20,7 @@ class _Coordinator:
         self.native_prepared = SimpleNamespace(request_id=kwargs["request_id"], owner=owner)
         return self.native_prepared
 
-    def dispatch_parent_child(self, prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested):
         self.dispatched = prepared
         return self.evidence
 
@@ -180,7 +180,7 @@ def test_adapter_releases_retained_owner_after_later_terminal_read():
     adapter = CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")
     prepared = _prepare(adapter, "AC_FIT_AP_RESOURCES")
 
-    def interrupted_dispatch(_prepared):
+    def interrupted_dispatch(_prepared, *, stop_requested):
         raise RuntimeError("dispatch interrupted")
 
     coordinator.dispatch_parent_child = interrupted_dispatch

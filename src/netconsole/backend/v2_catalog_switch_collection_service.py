@@ -149,7 +149,8 @@ class CatalogSwitchCollectionService:
                 with self._lock:
                     self._fixed_devices.remove(device_id)
 
-    def _run(self, owner, device_id, address_id, dispatch_id, *, connection_hold_stop=None):
+    def _run(self, owner, device_id, address_id, dispatch_id, *, connection_hold_stop=None,
+             admission_active=lambda: True, prepare_connection=None):
         return run_native_finite_ssh_collection(
             self.scheduler,
             site=self.site,
@@ -159,6 +160,8 @@ class CatalogSwitchCollectionService:
             dispatch_id=dispatch_id,
             runtime_owner=owner,
             connection_hold_stop=connection_hold_stop,
+            admission_active=admission_active,
+            prepare_connection=prepare_connection,
         )
 
     def recover(self, operation, device_id, address_id, dispatch_id):

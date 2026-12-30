@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from contextlib import closing, contextmanager
 from hashlib import sha256
-from threading import Event
+from threading import Event, Timer, current_thread
 from time import monotonic, sleep, time_ns
 from types import SimpleNamespace
 
@@ -32,7 +32,7 @@ from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalC
 from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
 from netconsole.backend.v2_product_trackside_optical_parent_route import install_persistent_trackside_optical_parent_route
 from netconsole.core.runtime_mode import RuntimeMode
-from netconsole.core.v2_collection_resources import ResourceSample
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 from netconsole.repositories.v2_parent_child_journal import read_parent_journal
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -95,6 +95,191 @@ def optical_parent(request, ordinary, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ac_approval, "open_native_ac_resource_ssh_session", ac_transport)
     monkeypatch.setattr(ProductRuntimeAcResourceCoordinator, "__init__", with_disk_space)
     return request.getfixturevalue("catalog_parent"), ac_id, ap_address
+
+
+@pytest.mark.parametrize(("operation", "action"), [
+    (operation, action)
+    for operation in ("AC_FIT_AP_RESOURCES", "FIT_AP_OPTICAL", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")
+    for action in ("release", "parent_stop", "launch_stop", "disk_stop", "lifespan_stop")
+] + [
+    ("FIT_AP_OPTICAL", "ac_current_changed"),
+    ("SWITCH_PORT_INVENTORY", "credential_revoked"),
+    ("SWITCH_LLDP", "credential_revoked"),
+])
+def test_parent_preserves_original_child_under_connection_pressure(ordinary, optical_parent, monkeypatch, operation, action):
+    from netconsole.application.rail_transit import v2_persistent_switch_ports as port_commands
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_switch_lldp_approval as lldp_approval
+    from netconsole.backend import v2_product_switch_ports_approval as port_approval
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from test_v2_ground_switch_cycle import _use_native_fixture
+    from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
+    from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+
+    product, ac_id, _ = optical_parent
+    site, runtime = product.site, ordinary.runtime
+    budget = ResourceBudget()
+    normal = decide_pressure(ResourceSample(budget.disk_soft_bytes + 1), budget)
+    limited = decide_pressure(ResourceSample(budget.disk_soft_bytes + 1, open_connections=budget.max_connections), budget)
+    disk_stop = decide_pressure(ResourceSample(budget.disk_reserve_bytes), budget)
+    arming, submitted, worker_blocked, waiting, released = Event(), Event(), Event(), Event(), Event()
+    connections = []
+
+    if operation.startswith("SWITCH_"):
+        site.set_syslog_settings()
+        write_device_metadata(site, product.switch, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+        ssh.ProductSshCredentialStore(runtime).save(product.switch, product.switch_address,
+                                                  ssh.SshConfiguration(22, "fixture", "synthetic"))
+        _use_native_fixture(monkeypatch)
+        port_outputs = dict(zip(port_commands._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+
+        def switch_transport(owner_operation):
+            @contextmanager
+            def session(slot, *, credential_provider, **_kwargs):
+                assert credential_provider(slot).slot is slot
+                output = (lambda _command, **_options: (_HEADER + _ROW + _END).decode()) if owner_operation == "SWITCH_LLDP" else (
+                    lambda command, **_options: port_outputs[command]
+                )
+                yield SimpleNamespace(host=slot.approved_address, send_command_timing=output)
+            return session
+
+        for name, module in (("SWITCH_PORT_INVENTORY", port_approval), ("SWITCH_LLDP", lldp_approval)):
+            monkeypatch.setattr(product.owners[name], "_sample", lambda: ResourceSample(budget.disk_soft_bytes + 1))
+            monkeypatch.setattr(module, "open_native_switch_ssh_session", switch_transport(name))
+        device_id = product.switch
+        selector = {"role": "PRIMARY"}
+        transport_module, transport_name = (
+            lldp_approval if operation == "SWITCH_LLDP" else port_approval, "open_native_switch_ssh_session",
+        )
+    else:
+        device_id = ac_id if operation == "AC_FIT_AP_RESOURCES" else ordinary.ap
+        selector = {"role": "PRIMARY", "ap_name": "same name AP"}
+        transport_module, transport_name = (
+            (ac_approval, "open_native_ac_resource_ssh_session") if operation == "AC_FIT_AP_RESOURCES"
+            else (optical_approval, "open_native_fit_ap_ssh_session")
+        )
+    transport = getattr(transport_module, transport_name)
+
+    @contextmanager
+    def tracked_transport(slot, **kwargs):
+        connections.append(slot)
+        with transport(slot, **kwargs) as session:
+            yield session
+
+    scheduler = ordinary.coordinator.batch.scheduler
+    submit = scheduler.submit
+    job_id = catalog_collection_job_id(operation, site.site_id, device_id)
+
+    def track_submit(job, *args, **kwargs):
+        if job == job_id and arming.is_set():
+            submitted.set()
+        return submit(job, *args, **kwargs)
+
+    def pressure(_probe):
+        if released.is_set():
+            return disk_stop if action == "disk_stop" else normal
+        if submitted.is_set() and current_thread().name.startswith("v2-collection-"):
+            worker_blocked.set()
+        elif worker_blocked.is_set():
+            waiting.set()
+        return limited if worker_blocked.is_set() else normal
+
+    monkeypatch.setattr(transport_module, transport_name, tracked_transport)
+    monkeypatch.setattr(scheduler, "submit", track_submit)
+    monkeypatch.setattr(catalog.CatalogRuntimeResourceProbe, "__call__", pressure)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    child_kind = "AC_RESOURCES" if operation == "AC_FIT_AP_RESOURCES" else operation
+
+    def start(client, key):
+        response = client.post(base + "/start", params=product.parent_scope, json=selector,
+                               headers=product.headers | {"Idempotency-Key": key * 32})
+        assert response.status_code == 202, response.text
+        return product.parent_scope | {"parent_task_id": response.json()["parent_task_id"]}
+
+    def selected_child(body):
+        return next(item for item in body["items"] if item["kind"] == child_kind and int(item["target_id"]) == device_id)
+
+    def status(client, scope):
+        response = client.get(base + "/status", params=scope, headers=product.headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def wait_until(read, done):
+        deadline = monotonic() + 8
+        while True:
+            result = read()
+            if done(result):
+                return result
+            assert monotonic() < deadline, result
+            sleep(0.02)
+
+    fallback = Timer(8, released.set)
+    fallback.daemon = True
+    try:
+        with TestClient(product.app) as client:
+            try:
+                first = start(client, "a")
+                terminal = {"completed", "partial", "failed", "cancelled"}
+                previous = selected_child(wait_until(lambda: status(client, first), lambda body: body["status"] in terminal))
+                assert previous["state"] == "observed"
+                assert len(connections) == 1
+                with runtime.hold_site() as (native, _, __):
+                    previous_raw = read_collection_raw_evidence(native, int(previous["task_id"]))
+                arming.set()
+                scope = start(client, "b")
+                assert waiting.wait(5), status(client, scope)
+                original = selected_child(status(client, scope))
+                task_id, session_id = int(original["task_id"]), int(original["session_id"])
+                with runtime.hold_site() as (native, _, __):
+                    admitted = read_collection_task(native, task_id)
+                    assert (admitted.session_id, admitted.operation, admitted.state) == (session_id, operation, "ADMITTED")
+                    assert read_collection_history_task(native, task_id) is None
+                assert len(connections) == 1
+                assert scheduler.job_state(job_id) is None
+
+                if action == "parent_stop":
+                    stop = client.post(base + "/stop", params=scope, headers=product.headers)
+                    assert stop.status_code == 200, stop.text
+                elif action == "launch_stop":
+                    wait_until(lambda: client.post("/api/v2/integer/unattended/stop", params=product.stop_scope,
+                                                  headers=product.headers), lambda response: response.status_code == 200)
+                elif action == "lifespan_stop":
+                    fallback.start()
+                else:
+                    if action == "ac_current_changed":
+                        with closing(site._open("dynamic", writable=True)) as db, db:
+                            assert db.execute("DELETE FROM fit_ap_resource_current WHERE ac_id=?", (ac_id,)).rowcount == 1
+                    if action == "credential_revoked":
+                        store = ssh.ProductSshCredentialStore(runtime)
+                        credential = store.status(product.switch, product.switch_address)
+                        store.reset(product.switch, product.switch_address, expected_scope=credential["scope_key"])
+                    released.set()
+                if action != "lifespan_stop":
+                    settled = selected_child(wait_until(lambda: status(client, scope), lambda body: body["status"] in terminal))
+                    assert (int(settled["task_id"]), int(settled["session_id"])) == (task_id, session_id)
+            except BaseException:
+                released.set()
+                raise
+    finally:
+        fallback.cancel()
+
+    if action == "lifespan_stop":
+        assert not released.is_set(), "lifespan waited for the fixture to restore connection capacity"
+    with runtime.hold_site() as (native, _, __):
+        assert read_collection_raw_evidence(native, int(previous["task_id"])) == previous_raw
+        journal = read_parent_journal(native, int(scope["parent_task_id"]))
+        assert journal.aggregate_state in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"}
+        latest = read_collection_history_task(native, task_id)
+        assert latest.session_id == session_id and latest.operation == operation
+        if action in {"ac_current_changed", "credential_revoked"}:
+            reason = ("parent_ac_current_changed_before_dispatch" if action == "ac_current_changed"
+                      else "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE")
+            assert latest.outcome == "FAILED"
+            assert _require_raw_tasks_history_binding(native, latest) == reason
+        else:
+            assert latest.outcome == ("OBSERVED" if action == "release" else "CANCELLED")
+        assert (latest.raw_receipt_sha256 is not None) == (action == "release")
+        assert len(connections) == (2 if action == "release" else 1)
 
 
 def test_product_archive_replays_original_optical_history_and_raw_after_restart(ordinary, optical_parent):  # noqa: F811
@@ -323,8 +508,8 @@ def test_parent_optical_preserves_exact_drain_receipt(ordinary, optical_parent, 
     if view == "cold":
         dispatch = coordinator.dispatch_parent_child
 
-        def lose_parent_result(prepared):
-            dispatch(prepared)
+        def lose_parent_result(prepared, **kwargs):
+            dispatch(prepared, **kwargs)
             raise RuntimeError("synthetic interruption before parent journals child evidence")
 
         monkeypatch.setattr(coordinator, "dispatch_parent_child", lose_parent_result)

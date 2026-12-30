@@ -946,13 +946,11 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             self._prepared[request_id] = prepared
             return prepared
 
-    def dispatch_parent_child(self, prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested=lambda: False, ac_current_is_usable=None):
         """Dispatch only the exact FIT-AP owner mounted by parent-child prepare."""
         from netconsole.backend.v2_product_optical_batch import OpticalGroupTarget
         from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
-        from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
-        from netconsole.core.v2_collection_scheduler import ScheduleAdmission
-        from time import monotonic
+        from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, run_catalog_collection
         if self.batch is None:
             raise RuntimeError("optical parent child requires the shared collection scheduler")
         with self._lock:
@@ -964,14 +962,13 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         target=OpticalGroupTarget(str(device_id),str(address_id),str(target_binding.ac_id),target_binding.role,owner._runtime_binding.slot.target.approved_address)
         store=ProductSshCredentialStore(self._admission)
         key,_=self.batch._credential_key(store,target)
-        if not self.batch.lease_active():
-            raise PermissionError("optical parent child lease unavailable")
         scheduler = self.batch.scheduler
         site_id = self._admission.enrollment.site_id
         device_key = f"{site_id}:{device_id}"
-        deadline=monotonic()+_QUEUE_START_SECONDS
-        def run(stop):
-            if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
+
+        def run():
+            if ac_current_is_usable is not None and not ac_current_is_usable():
+                owner.reject_before_dispatch("parent_ac_current_changed_before_dispatch")
                 return False
             try:
                 if self.batch._credential_key(store, target)[0] != key:
@@ -998,12 +995,16 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             finally:
                 if owner._drain_stack is not None:
                     scheduler.park_device(device_key, owner)
-        admission,future=scheduler.submit(catalog_collection_job_id(self.operation,site_id,device_id),
-            device_key,run,estimated_raw_bytes=_RAW_LIMIT,
-            dependency_keys=(f"{site_id}:{target_binding.ac_id}",),owner_token=owner)
-        if admission!=ScheduleAdmission.ACCEPTED or future is None:
-            raise RuntimeError("optical parent child scheduler admission rejected")
-        future.result(timeout=_QUEUE_START_SECONDS+120)
+
+        try:
+            run_catalog_collection(
+                scheduler, operation=self.operation, site_id=site_id, device_id=device_id,
+                lease_active=lambda: self.batch.lease_active() and not stop_requested(),
+                run=run, owner_token=owner, connection_hold_stop=owner._stop, exclusive=False,
+                dependency_keys=(f"{site_id}:{target_binding.ac_id}",),
+            )
+        except CatalogCollectionNotStarted:
+            owner.request_shutdown()
         evidence = self._parent_child_evidence(owner)
         admission = owner._runtime_binding.admission
         if (evidence.task_id, evidence.session_id, evidence.device_id, evidence.address_id, evidence.role) != (

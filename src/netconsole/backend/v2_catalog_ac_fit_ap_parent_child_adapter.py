@@ -110,13 +110,18 @@ class CatalogAcFitApParentChildAdapter:
                     self._prepared.pop(key, None)
                     self._identities.pop(key, None)
 
-    def dispatch_parent_child(self, prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested=lambda: False, ac_current_is_usable=None):
         if type(prepared) is not PreparedAcFitApChild or prepared.coordinator is not self._coordinator:
             raise PermissionError("exact prepared AC/FIT-AP child required")
         with self._lock:
             if self._prepared.get((prepared.task_id, prepared.session_id)) is not prepared:
                 raise PermissionError("prepared AC/FIT-AP child identity changed")
-        evidence = self._coordinator.dispatch_parent_child(prepared.native_prepared)
+        dispatch_options = {"stop_requested": stop_requested}
+        if ac_current_is_usable is not None:
+            if self._child_kind != "FIT_AP_OPTICAL":
+                raise PermissionError("AC Current dependency applies to FIT-AP optical children")
+            dispatch_options["ac_current_is_usable"] = ac_current_is_usable
+        evidence = self._coordinator.dispatch_parent_child(prepared.native_prepared, **dispatch_options)
         self._verify_evidence(
             evidence, prepared.task_id, prepared.session_id, prepared.operation,
             expected_identity=self._identity(prepared),

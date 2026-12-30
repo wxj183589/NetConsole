@@ -73,7 +73,7 @@ def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None, launch_i
 
     from netconsole.backend import v2_product_trackside_optical_parent_route as route
 
-    def no_dispatch(self, native_site, parent, scope, *, request_id_factory):
+    def no_dispatch(self, native_site, parent, scope, *, request_id_factory, stopping):
         return parent, ()
 
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", no_dispatch)
@@ -98,7 +98,7 @@ def catalog_parent(ordinary, monkeypatch):  # noqa: F811
     line = site.register_organization("Parent lifecycle line", "line")
     site.register_site_profile("Parent lifecycle site", line)
     switch = site.register_device("Parent lifecycle switch", kind="switch")
-    site.register_management_address(switch, "PRIMARY", "192.0.2.193")
+    switch_address = site.register_management_address(switch, "PRIMARY", "192.0.2.193")
 
     @contextmanager
     def live_scope(_enrollment, **_options):
@@ -130,6 +130,7 @@ def catalog_parent(ordinary, monkeypatch):  # noqa: F811
         ) as app:
             yield SimpleNamespace(
                 app=app, site=site, ac_owner=owners["AC_FIT_AP_RESOURCES"], headers={DESKTOP_SESSION_HEADER: token},
+                switch=switch, switch_address=switch_address, owners=owners,
                 stop_scope={"site_id": str(site.site_id), "launch_id": runtime.launch_id},
                 parent_scope={"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id},
                 open_product=open_product,
@@ -968,7 +969,7 @@ def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
     entered = Event()
     release = Event()
 
-    def slow_dispatch(self, journal_site, parent, scope, *, request_id_factory):
+    def slow_dispatch(self, journal_site, parent, scope, *, request_id_factory, stopping):
         entered.set()
         assert release.wait(timeout=5)
         return parent, ()

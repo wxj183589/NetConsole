@@ -677,13 +677,11 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                     if self._prepared.get(request_id) is item:
                         del self._prepared[request_id]
 
-    def dispatch_parent_child(self,prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested=lambda: False):
         """Dispatch only the exact owner mounted by parent-child prepare."""
         from netconsole.backend.v2_product_ac_resource_batch import AcResourceBatchTarget
         from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
-        from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT
-        from netconsole.core.v2_collection_scheduler import ScheduleAdmission
-        from time import monotonic
+        from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, run_catalog_collection
         if self.batch is None:
             raise RuntimeError("AC parent child requires the shared collection scheduler")
         with self._lock:
@@ -695,15 +693,11 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         target=AcResourceBatchTarget(str(device_id),str(address_id),capture.role,capture.approved_address)
         store=ProductSshCredentialStore(self._admission)
         key,_=self.batch._credential_key(store,target)
-        if not self.batch.lease_active():
-            raise PermissionError("AC parent child credential or lease unavailable")
         scheduler = self.batch.scheduler
         site_id = self._admission.enrollment.site_id
         device_key = f"{site_id}:{device_id}"
-        deadline=monotonic()+_QUEUE_START_SECONDS
-        def run(stop):
-            if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
-                return False
+
+        def run():
             if self.batch._credential_key(store,target)[0]!=key:
                 raise PermissionError("AC parent child credential changed before dispatch")
             config=store.resolve(device_id,address_id,expected_scope=key)
@@ -720,11 +714,15 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             finally:
                 if owner._parked_guard is not None:
                     owner.park_batch_reservation(scheduler, device_key)
-        admission,future=scheduler.submit(catalog_collection_job_id(self.operation,site_id,device_id),
-            device_key,run,estimated_raw_bytes=_RAW_LIMIT,owner_token=owner)
-        if admission!=ScheduleAdmission.ACCEPTED or future is None:
-            raise RuntimeError("AC parent child scheduler admission rejected")
-        future.result(timeout=_QUEUE_START_SECONDS+120)
+
+        try:
+            run_catalog_collection(
+                scheduler, operation=self.operation, site_id=site_id, device_id=device_id,
+                lease_active=lambda: self.batch.lease_active() and not stop_requested(),
+                run=run, owner_token=owner, connection_hold_stop=owner._stop, exclusive=False,
+            )
+        except CatalogCollectionNotStarted:
+            owner.request_shutdown()
         evidence = self._parent_child_evidence(owner)
         if (evidence.task_id,evidence.session_id,evidence.device_id,evidence.address_id,evidence.role)!=(
             owner._runtime_binding.admission.task_id,owner._runtime_binding.admission.session_id,device_id,address_id,

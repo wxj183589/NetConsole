@@ -552,7 +552,8 @@ def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_
 
 
 def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, address_id, dispatch_id,
-                                 runtime_owner=None, fixed_owner=None, connection_hold_stop=None):
+                                 runtime_owner=None, fixed_owner=None, connection_hold_stop=None,
+                                 admission_active=lambda: True, prepare_connection=None):
     """Shared verified finite SSH route; exact private owner and fence."""
     if (runtime_owner is None) == (fixed_owner is None):
         raise PermissionError("one exact finite SSH owner required")
@@ -561,11 +562,13 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
 
     def lease_active():
         # An exact task cancel also ends its connection wait before launch.
-        return site.active() and (
+        return site.active() and admission_active() and (
             connection_hold_stop is None or exact_owner is None or not exact_owner._stop.is_set()
         )
 
     def capture():
+        if prepare_connection is not None:
+            prepare_connection()
         if runtime_owner is not None:
             try:
                 return runtime_owner.run(device_id,address_id,dispatch_id=dispatch_id)

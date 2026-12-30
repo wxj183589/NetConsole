@@ -6,7 +6,7 @@ atomic owner admission.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
@@ -251,7 +251,8 @@ class ParentOwnedChildAdapter(Protocol):
         self, *, parent_task_id: int, child_ref: str, scope: object, identity: object,
         request_id: str, admit: object,
     ) -> object: ...
-    def dispatch_parent_child(self, prepared: object) -> ParentChildEvidence: ...
+    def dispatch_parent_child(self, prepared: object, *, stop_requested: Callable[[], bool],
+                              ac_current_is_usable: Callable[[], bool] | None = None) -> ParentChildEvidence: ...
     def read_parent_child(self, task_id: int, session_id: int) -> ParentChildEvidence | object: ...
     def cancel_parent_child(self, task_id: int, session_id: int) -> bool: ...
     def cancel_unstarted_parent_child(self, task_id: int, session_id: int) -> ParentChildEvidence | object: ...
@@ -287,11 +288,15 @@ class TracksideOpticalParentService:
             **({"resident_round": resident_round} if resident_round is not None else {}),
         )
 
-    def start_pending(self, site, parent, scope: object, *, request_id_factory):
+    def start_pending(self, site, parent, scope: object, *, request_id_factory, stopping=lambda: False):
         """Admit then dispatch each still-pending exact child of a persisted parent."""
         if parent.site_id != site.site_id or parent.restore_scope() != scope:
             raise ValueError("parent scope or site differs from its durable journal")
         current = self._repository.read_parent_journal(site, parent.parent_task_id)
+
+        def stop_requested():
+            return stopping() or self._repository.read_parent_journal(site, parent.parent_task_id).cancel_intent
+
         results = []
         # Journal order is based on content hashes. Move AC refreshes ahead
         # of their dependent FIT-AP work while keeping the remaining order.
@@ -299,6 +304,8 @@ class TracksideOpticalParentService:
         children = sorted(children, key=lambda item: item.identity.child_kind != TracksideOpticalChildKind.AC_RESOURCES)
         failures: list[tuple[str, Exception]] = []
         for child in children:
+            if stopping():
+                self._ensure_cancel_intent(site, parent.parent_task_id)
             current = self._repository.read_parent_journal(site, parent.parent_task_id)
             if current.cancel_intent and child.state == "PENDING":
                 current = self._settle_pending_child(site, current, child.child_ref)
@@ -354,7 +361,15 @@ class TracksideOpticalParentService:
                 raise ValueError("owner preparation did not perform exactly one atomic admission")
             try:
                 if preparation_error is None:
-                    evidence = adapter.dispatch_parent_child(prepared)
+                    if kind is TracksideOpticalChildKind.FIT_AP_OPTICAL:
+                        evidence = adapter.dispatch_parent_child(
+                            prepared, stop_requested=stop_requested,
+                            ac_current_is_usable=lambda: self._fit_ap_ac_current_is_usable(
+                                site, parent.parent_task_id, scope, child,
+                            ),
+                        )
+                    else:
+                        evidence = adapter.dispatch_parent_child(prepared, stop_requested=stop_requested)
                 else:
                     # Preparation can fail after the exact owner commits its failure.
                     owner = admitted[0].admission

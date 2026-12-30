@@ -229,7 +229,9 @@ class _FakeAdapter:
         admit(2, 3)
         return object()
 
-    def dispatch_parent_child(self, prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested, ac_current_is_usable=None):
+        if ac_current_is_usable is not None:
+            assert ac_current_is_usable()
         self.dispatched += 1
         return self.evidence
 
@@ -314,7 +316,7 @@ def test_parent_dispatch_failure_does_not_strand_independent_pending_child():
             return self.parent
 
     class _DispatchFailureAdapter(_FakeAdapter):
-        def dispatch_parent_child(self, prepared):
+        def dispatch_parent_child(self, prepared, *, stop_requested):
             self.dispatched += 1
             raise OSError("native dispatch failed after exact admission")
 

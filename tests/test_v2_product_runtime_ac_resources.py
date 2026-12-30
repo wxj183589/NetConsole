@@ -193,6 +193,7 @@ def test_ac_parent_child_dispatch_revalidates_saved_credential_after_queue(monke
     owner = SimpleNamespace(
         _runtime_binding=SimpleNamespace(admission=admission, slot=SimpleNamespace(capture=capture)),
         pending=SimpleNamespace(scope={"scope": "exact"}),
+        _stop=Event(),
     )
     prepared = SimpleNamespace(request_id="a" * 32, device_id=9, address_id=10, owner=owner)
     coordinator._prepared[prepared.request_id] = prepared
