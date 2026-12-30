@@ -1,5 +1,7 @@
 """Bounded formal Quick Ping owner seam. No concrete fping adapter registered."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -20,11 +22,15 @@ from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_ro
 
 _RUN_SECONDS = 5.0
 _COMPLETE_OWNED_RUN = object()
-_OWNER_CONFIRMED_STOP = object()
+_OWNER_CONFIRMED_TERMINATION = object()
 
 
 class _ProvenQuickPingPrelaunchRejection(ValueError):
     """Trusted native adapter confirms the process launch was never attempted."""
+
+
+class _QuickPingNativeDeadline(TimeoutError):
+    """The owned native output stream did not reach EOF by its deadline."""
 
 
 class _FiniteOwnedChild(Protocol):
@@ -61,26 +67,33 @@ def _owner_confirmed_exit_status(run: object) -> int | None:
 
 
 @dataclass(frozen=True, slots=True)
-class _StoppedQuickPingDispatch:
+class _TerminalQuickPingDispatch:
     claim: ClaimedQuickPingDispatch
     receipts: tuple[PersistentQuickPingRawReceipt, ...]
     _owner_proof: object | None = field(default=None, init=False, repr=False, compare=False)
 
 
-def _owned_cancel_evidence(error: object) -> _StoppedQuickPingDispatch | None:
-    if type(error) is QuickPingStopped:
-        evidence = error._dispatch
-        if type(evidence) is _StoppedQuickPingDispatch and evidence._owner_proof is _OWNER_CONFIRMED_STOP:
-            return evidence
+def _owned_terminal_evidence(error: QuickPingStopped | QuickPingTimedOut) -> _TerminalQuickPingDispatch | None:
+    evidence = error._dispatch
+    if type(evidence) is _TerminalQuickPingDispatch and evidence._owner_proof is _OWNER_CONFIRMED_TERMINATION:
+        return evidence
     return None
 
 
-def _confirmed_stop(message, claim, receipts):
+def _owned_cancel_evidence(error: object) -> _TerminalQuickPingDispatch | None:
+    return _owned_terminal_evidence(error) if type(error) is QuickPingStopped else None
+
+
+def _confirmed_dispatch(claim, receipts):
     # Only used before any spawn or after finish confirms the owned child exited.
-    evidence = _StoppedQuickPingDispatch(claim, tuple(receipts))
-    object.__setattr__(evidence, "_owner_proof", _OWNER_CONFIRMED_STOP)
+    evidence = _TerminalQuickPingDispatch(claim, tuple(receipts))
+    object.__setattr__(evidence, "_owner_proof", _OWNER_CONFIRMED_TERMINATION)
+    return evidence
+
+
+def _confirmed_stop(message, claim, receipts):
     error = QuickPingStopped(message)
-    error._dispatch = evidence
+    error._dispatch = _confirmed_dispatch(claim, receipts)
     return error
 
 
@@ -110,7 +123,8 @@ class _BoundedQuickPingOwner:
         self._used = False
         self._stop_requested = False
         self._finished = False
-        self._late_stop: _StoppedQuickPingDispatch | None = None
+        self._late_stop: _TerminalQuickPingDispatch | None = None
+        self._late_timeout: _TerminalQuickPingDispatch | None = None
         self._lock = Lock()
         self._received = 0
 
@@ -159,6 +173,14 @@ class _BoundedQuickPingOwner:
             self._late_stop = None
         return _confirmed_stop("Quick Ping stopped after delayed exit confirmation", evidence.claim, evidence.receipts)
 
+    def take_recovered_timeout(self) -> QuickPingTimedOut | None:
+        with self._lock:
+            evidence = self._late_timeout
+            if evidence is None or not self._finished:
+                return None
+            self._late_timeout = None
+        return QuickPingTimedOut(_confirmed_dispatch(evidence.claim, evidence.receipts))
+
     def run(
         self, spawn: Callable[[str, int, float], _FiniteOwnedChild], *, allow_unreachable: bool = False,
     ) -> BoundedQuickPingRawRun:
@@ -206,6 +228,7 @@ class _BoundedQuickPingOwner:
             raise
         receipts = []
         records_drained = False
+        deadline_error = None
         stop_error: Exception | None = None
         try:
             with self._lock:
@@ -229,6 +252,8 @@ class _BoundedQuickPingOwner:
                 with self._lock:
                     self._received = len(receipts)
             records_drained = True
+        except _QuickPingNativeDeadline as error:
+            deadline_error = error
         finally:
             status = None
             try:
@@ -238,7 +263,9 @@ class _BoundedQuickPingOwner:
                     # A cleanup error can leave the original child and its Raw awaiting the next stop.
                     with self._lock:
                         if records_drained and self._stop_requested and stop_error is None:
-                            self._late_stop = _StoppedQuickPingDispatch(claim, tuple(receipts))
+                            self._late_stop = _TerminalQuickPingDispatch(claim, tuple(receipts))
+                        elif deadline_error is not None and receipts and stop_error is None:
+                            self._late_timeout = _TerminalQuickPingDispatch(claim, tuple(receipts))
             if type(status) is not int:
                 error = RuntimeError("Quick Ping child exit unconfirmed; reservation held")
                 if stop_error is not None:
@@ -252,6 +279,10 @@ class _BoundedQuickPingOwner:
             self._child = None
         if stop_error is not None:
             raise stop_error
+        if deadline_error is not None:
+            if not receipts:
+                raise deadline_error
+            raise QuickPingTimedOut(_confirmed_dispatch(claim, receipts)) from deadline_error
         if stop_requested:
             raise _confirmed_stop("Quick Ping stopped before Raw capture completed", claim, receipts)
         # The pinned single-target fping uses 1 for an unreachable host. Only
@@ -265,12 +296,20 @@ class _BoundedQuickPingOwner:
         return proven
 
 
+class QuickPingTimedOut(TimeoutError):
+    """The bounded native stream timed out and its owner confirmed exit."""
+
+    def __init__(self, dispatch: _TerminalQuickPingDispatch):
+        super().__init__("Quick Ping native output did not reach EOF by deadline")
+        self._dispatch = dispatch
+
+
 class QuickPingStopped(RuntimeError):
     """The operator stopped the owned native capture before natural EOF."""
 
     def __init__(self, message: str):
         super().__init__(message)
-        self._dispatch: _StoppedQuickPingDispatch | None = None
+        self._dispatch: _TerminalQuickPingDispatch | None = None
         self._unclaimed_start: TrustedQuickPingDispatchApproval | None = None
 
     def confirms_unclaimed_start(self, approval: TrustedQuickPingDispatchApproval) -> bool:

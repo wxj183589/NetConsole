@@ -184,6 +184,7 @@ function exactNativeScope(scope: { siteId: string; launchId: string }): boolean 
 }
 
 function nativeStatusLabel(status: IntegerQuickPingStatus): string {
+  if (status.status === 'failed' && status.reason === 'QUICK_PING_NATIVE_DEADLINE') return '采集超时'
   if (status.status === 'running') return '检测中'
   if (status.status === 'completed') return status.completion_witness === 'PERSISTED' ? '已完成' : '已完成，结果待确认'
   if (status.status === 'cancelled') return '已取消'
@@ -645,8 +646,9 @@ function assertBatch(result:IntegerQuickPingBatch,scope:{siteId:string;launchId:
       || typeof result.drain_unconfirmed!=='boolean' || !Array.isArray(result.items) || result.items.length>64
       || new Set(result.items.map(r=>batchKey(r.device_id,r.address_id))).size!==result.items.length
       || result.items.some(r=>!integerQuickPingIdText(r.device_id)||!integerQuickPingIdText(r.address_id)
-        || !['NOT_STARTED','QUEUED','PREPARING','ADMITTING','RUNNING','COMPLETED','CANCELLED','FAILED_UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(r.state)
+        || !['NOT_STARTED','QUEUED','PREPARING','ADMITTING','RUNNING','COMPLETED','CANCELLED','FAILED','FAILED_UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(r.state)
         || r.state==='NOT_STARTED' && (r.task_id!==null||r.session_id!==null)
+        || r.state==='FAILED' && (!integerQuickPingIdText(r.task_id)||!integerQuickPingIdText(r.session_id)||r.persisted_state!=='FAILED'||r.facts!==null)
         || r.raw_receipt_sha256!==undefined && r.raw_receipt_sha256!==null
           && (typeof r.raw_receipt_sha256!=='string' || !/^[0-9a-f]{64}$/i.test(r.raw_receipt_sha256))
         || r.state==='COMPLETED' && (!integerQuickPingIdText(r.task_id)||!integerQuickPingIdText(r.session_id)||r.persisted_state!=='COMPLETED'||r.facts!==3
@@ -673,7 +675,8 @@ function batchStateLabel({state,admission,reason,persisted_state}:IntegerQuickPi
     ||(state==='FAILED_UNCONFIRMED'&&reason==='CANCELLATION_TASK_READBACK_UNCONFIRMED')) return '已停止，取消结果未确认'
   if(state==='NOT_STARTED'&&admission==='RESOURCE_STOP') return '未启动：存储资源不足或未确认'
   if(state==='NOT_STARTED'&&admission==='RESOURCE_HOLD') return '未启动：资源暂不可用'
-  const labels:Record<string,string>={NOT_STARTED:'未启动',QUEUED:'等待调度',PREPARING:'准备检测',ADMITTING:'建立任务',RUNNING:'检测中',COMPLETED:'已完成',CANCELLED:'已取消',FAILED_UNCONFIRMED:'失败，待核对',DRAIN_UNCONFIRMED:'停止未确认'}
+  if(state==='FAILED'&&reason==='QUICK_PING_NATIVE_DEADLINE') return '采集超时'
+  const labels:Record<string,string>={NOT_STARTED:'未启动',QUEUED:'等待调度',PREPARING:'准备检测',ADMITTING:'建立任务',RUNNING:'检测中',COMPLETED:'已完成',CANCELLED:'已取消',FAILED:'失败',FAILED_UNCONFIRMED:'失败，待核对',DRAIN_UNCONFIRMED:'停止未确认'}
   return labels[state]||'状态待确认'
 }
 function scheduleBatchPoll(scope:{siteId:string;launchId:string},generation:number):void {
@@ -856,8 +859,8 @@ async function startNative(): Promise<void> {
       return
     }
     if (started.status === 'failed') {
-      nativeState.value = '失败'
-      nativeError.value = '检测已结束但未成功完成，结果未确认。'
+      nativeState.value = nativeStatusLabel(started)
+      nativeError.value = started.reason === 'QUICK_PING_NATIVE_DEADLINE' ? '已保留原始证据。' : '检测已结束但未成功完成，结果未确认。'
       return
     }
     if (started.status !== 'completed') throw new Error('Quick Ping 未完成')
@@ -935,8 +938,8 @@ async function stopNative(): Promise<void> {
         nativeState.value = nativeStatusLabel(stopped)
       }
     } else if (stopped.status === 'failed') {
-      nativeState.value = '失败'
-      nativeError.value = '检测已结束但未成功完成，结果未确认。'
+      nativeState.value = nativeStatusLabel(stopped)
+      nativeError.value = stopped.reason === 'QUICK_PING_NATIVE_DEADLINE' ? '已保留原始证据。' : '检测已结束但未成功完成，结果未确认。'
     } else {
       nativeState.value = '停止未确认'
       nativeError.value = '停止尚未确认完成，请重试停止检测或使用统一排空。'

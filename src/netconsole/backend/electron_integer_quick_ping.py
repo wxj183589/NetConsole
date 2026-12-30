@@ -15,13 +15,13 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     PublishedQuickPingCompletion, TrustedQuickPingFactsApproval, TrustedQuickPingPreparationApproval,
-    _is_sqlite_busy, abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping,
+    _is_sqlite_busy, abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping, finish_timed_out_quick_ping,
     publish_verified_quick_ping_completion,
     read_published_quick_ping_facts,
     require_ready_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import WindowsDesktopQuickPingAdapter
-from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
+from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped, QuickPingTimedOut
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
@@ -66,6 +66,7 @@ class IntegerQuickPingDesktopApplication:
         self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
         self._run = None
         self._pending_stop: QuickPingStopped | None = None
+        self._pending_timeout: QuickPingTimedOut | None = None
 
     @property
     def approval(self) -> TrustedQuickPingFactsApproval:
@@ -80,6 +81,9 @@ class IntegerQuickPingDesktopApplication:
             require_ready_quick_ping_facts(self._approval)
             try:
                 self._run = self._adapter.run()
+            except QuickPingTimedOut as timed_out:
+                self._pending_timeout = timed_out
+                raise
             except QuickPingStopped as stopped:
                 if finalize_stop:
                     try:
@@ -110,6 +114,24 @@ class IntegerQuickPingDesktopApplication:
         self._pending_stop = None
         return True
 
+    @property
+    def timeout_pending(self) -> bool:
+        return self._pending_timeout is not None
+
+    def settle_timeout(self) -> bool:
+        timed_out = self._pending_timeout
+        if timed_out is None:
+            return False
+        try:
+            finish_timed_out_quick_ping(self._approval, timed_out)
+        except (OSError, RuntimeError, TypeError, ValueError, SQLiteError) as error:
+            if isinstance(error, OperationalError) and _is_sqlite_busy(error):
+                raise
+            self._pending_timeout = None
+            return False
+        self._pending_timeout = None
+        return True
+
     def take_recovered_stop(self) -> QuickPingStopped | None:
         return self._adapter.take_recovered_stop()
 
@@ -130,7 +152,13 @@ class IntegerQuickPingDesktopApplication:
 
     def release_after_confirmed_exit(self) -> bool:
         adapter = getattr(self, "_adapter", None)
-        return True if adapter is None else adapter.release_after_confirmed_exit()
+        if adapter is None:
+            return True
+        if not adapter.release_after_confirmed_exit():
+            return False
+        if self._pending_timeout is None:
+            self._pending_timeout = adapter.take_recovered_timeout()
+        return True
 
 
 class IntegerQuickPingTestApplication:

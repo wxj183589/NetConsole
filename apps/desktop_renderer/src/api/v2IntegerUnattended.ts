@@ -290,7 +290,7 @@ export async function stopIntegerUnattendedFinitePlan(scope:IntegerUnattendedSco
 export interface IntegerUnattendedTaskEvidence {
   task_id: IntegerWireId
   session_id: IntegerWireId
-  persisted_state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'COMPLETED' | 'PREPARATION_ABANDONED'
+  persisted_state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'COMPLETED' | 'FAILED' | 'PREPARATION_ABANDONED'
   fact_evidence: 'NOT_COMPLETED' | 'UNCONFIRMED' | 'VERIFIED'
   verified_facts: 3 | null
   raw_receipt_sha256?: string | null
@@ -302,7 +302,7 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
   optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;
     preparation?:{batch_id:string;address:string;role:'PRIMARY'|'BACKUP';terminal_unconfirmed:boolean;recovery_available:boolean}}>
-  quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'CANCELLED'|'PREPARATION_ABANDONED';native_outcome:string;fact_count?:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
+  quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'CANCELLED'|'FAILED'|'PREPARATION_ABANDONED';native_outcome:string;fact_count?:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
   quick_ping_task: {
     status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
     task: IntegerUnattendedTaskEvidence | null
@@ -365,7 +365,7 @@ export async function getIntegerUnattendedTasks(
         task.individual_cancel_available||task.fact_count!==null||task.raw_receipt_sha256!=null||
         !(task.state==='FAILED'&&task.outcome==='FAILED'||task.state==='ADMITTED'&&task.outcome===null&&task.preparation.terminal_unconfirmed)||
         (task.preparation.recovery_available&&!task.preparation.terminal_unconfirmed))))))throw new Error('FIT-AP 光衰持久任务范围未确认')
-  if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','CANCELLED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
+  if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','CANCELLED','FAILED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
   const evidence = result.quick_ping_task
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
     || !['NOT_BOUND', 'NOT_AUTHORIZED', 'BUSY', 'UNAVAILABLE', 'READ'].includes(evidence.status)
@@ -376,7 +376,7 @@ export async function getIntegerUnattendedTasks(
   const task = evidence.task
   if (task !== null && (!task || integerQuickPingIdText(task.task_id) === null
     || integerQuickPingIdText(task.session_id) === null
-    || !['ADMITTED', 'DISPATCH_CLAIMED', 'COMPLETED', 'PREPARATION_ABANDONED'].includes(task.persisted_state)
+    || !['ADMITTED', 'DISPATCH_CLAIMED', 'COMPLETED', 'FAILED', 'PREPARATION_ABANDONED'].includes(task.persisted_state)
     || (task.persisted_state === 'COMPLETED'
       ? !['VERIFIED', 'UNCONFIRMED'].includes(task.fact_evidence) : task.fact_evidence !== 'NOT_COMPLETED')
     || task.verified_facts !== (task.fact_evidence === 'VERIFIED' ? 3 : null))) {
@@ -429,7 +429,7 @@ export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task
     `/api/v2/integer/unattended/tasks/${encodeURIComponent(task.taskId)}/cancel?${query}`,{method:'POST',signal,coalesce:false})
   if(String(result.site_id)!==siteId||result.launch_id!==scope.launchId||String(result.task_id)!==task.taskId||String(result.session_id)!==task.sessionId||result.operation!==task.operation
     ||!['DRAINED','DRAIN_PENDING'].includes(result.drain)||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED','PREPARATION_ABANDONED'].includes(result.state)
-    ||result.drain==='DRAINED'&&!(task.operation==='QUICK_PING'?['DISPATCH_CLAIMED','COMPLETED','CANCELLED','PREPARATION_ABANDONED']:['COMPLETED','RAW_ONLY','FAILED','CANCELLED']).includes(result.state))throw new Error('单任务退出结果未确认')
+    ||result.drain==='DRAINED'&&!(task.operation==='QUICK_PING'?['DISPATCH_CLAIMED','COMPLETED','CANCELLED','FAILED','PREPARATION_ABANDONED']:['COMPLETED','RAW_ONLY','FAILED','CANCELLED']).includes(result.state))throw new Error('单任务退出结果未确认')
   return result
 }
 
