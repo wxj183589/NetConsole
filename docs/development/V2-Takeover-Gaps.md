@@ -52,6 +52,7 @@
 | 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A；C/D/E/F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
 | Static 写入原子性 | B180 已在 `v2_integer_foundation.py` 的正式单台新增、同组织改名和补录备地址复现超容量后才返回 409，导致 Static 或持久标识已变化 | Static 快照容量和地址身份契约 | B（B180） | 正式入口拒绝时 Static、持久标识和采集目标均无变化；合法重试成功并在冷启后精确回读 |
 | 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | B 核验四库；E/B 核验回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
+| MR＋Heartbeat 恢复认领后、激活前 | A160 在 `v2_product_runtime_resident_plan` 和 `v2_online_mr_sessions` 的衔接处复现。中间写者保存 `RECOVERY_CLAIM` 后、写入 `ACTIVE` 前强退，MR Session 为 `RUNNING` 且无轮次，也未创建 Heartbeat 窗口或任务。第三写者核证两任退出，仍以 `RESIDENT_MR_RECOVERY_UNCONFIRMED` 拒绝续采。Windows 受管证据为 `7ff51c335-claim-b001/{claim,cold}.json` | 受管写者谱系与原计划认领记录 | A（A160），F 核证窗口边界 | 原计划与已退出写者精确匹配后结算无轮次的 MR Session，无虚构 Tasks、Facts 或 History；原 Raw 与有效 Current 可回读，后继组合可续采并停采，缺谱系或冲突证据时仍拒绝新派发 |
 | 公共全局无人值守 | `v2_product_runtime_resident_plan` 和各源恢复器仍有未覆盖的同时运行和故障窗口。MR＋Heartbeat 已验证中间写者激活后双强退恢复及证据不全拒绝 | 共用调度及受管写者谱系，源级关闭与回执校验 | A/F，G 验收 | 组合正常停机、部分准入、原写者和中间写者连续强退后均以原身份安全结算；坏 Raw 或缺谱系拒绝续采，保留已有证据；停止后二次冷启无重复派发、历史和连接 |
 
 AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有相应隔离证据。当前记录的共用生命周期、历史消费者和集成缺口按公共项推进。普通缺陷按实际影响跟踪，例如两次早期 AC 首轮 `UNCONFIRMED` 仍缺异常栈。大规模吞吐、低配性能和长稳单列验收。真实设备与现场数据、Electron 实机和 Windows 安装环境沿用对应阶段证据。
