@@ -395,6 +395,15 @@ def require_retired_resident_heartbeat_terminal(runtime, site, root, control, ow
     if (not _hex(prior_writer, 32) or prior_writer == runtime.launch_id
             or not runtime.is_recovered_writer(prior_writer)):
         raise PermissionError("resident Heartbeat recovery requires the exact retired writer")
+    _require_retired_resident_heartbeat_evidence(
+        runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns, allow_unadmitted=allow_unadmitted,
+    )
+
+
+def _require_retired_resident_heartbeat_evidence(runtime, site, root, control, owner, *, admitted_from_ns,
+                                                allow_unadmitted=False):
+    """Check terminal evidence after the caller has verified the exact writer's retirement."""
+    prior_writer = owner["launch_id"]
     targets = {(item["device_id"], item["address_id"]) for item in owner["plan"]["heartbeat"]}
     admitted_from_ns = require_id(admitted_from_ns)
     checked, seen_targets = set(), set()

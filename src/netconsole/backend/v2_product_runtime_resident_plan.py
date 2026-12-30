@@ -463,6 +463,43 @@ def _require_pending_syslog_recovery(runtime, site, root, data_held, control, he
             _require_retired_close(runtime, control, held, launch_id)
 
 
+def _require_retired_mixed_syslog_probes(runtime, site, root, data_held, control, held, records, index):
+    from netconsole.backend.v2_product_runtime_heartbeat_recovery import _require_retired_resident_heartbeat_evidence
+    from netconsole.backend.v2_product_runtime_quick_ping_recovery import _require_retired_resident_quick_ping_evidence
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_archive
+
+    # Syslog may start on a claim, but probes start only after ACTIVE. An
+    # unactivated successor cannot replace the original probe admissions.
+    while records[index]["action"] == "RECOVERY_CLAIM":
+        index -= 1
+    owner = records[index]
+    pending = records[index - 1] if owner["action"] == "ACTIVE" else owner
+    launch_id = owner["launch_id"]
+    if (owner["action"] not in {"START_PENDING", "ACTIVE"} or pending["action"] not in _PENDING_ACTIONS
+            or pending["launch_id"] != launch_id or launch_id == runtime.launch_id or not _same_intent(pending, owner)):
+        raise PermissionError("resident Syslog probes require an exact retired writer and its original admission")
+    admitted_from_ns = pending["created_at_ns"]
+    if not runtime.is_recovered_writer(launch_id):
+        try:
+            _require_retired_close(runtime, control, held, launch_id)
+        except FileNotFoundError:
+            # A later launch can reverify the published retirement proof for
+            # the original interrupted listener after a successor claim.
+            run_id = _owned_syslog_run(runtime, control, held, owner, pending)
+            if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
+                raise
+            if not require_resident_syslog_archive(runtime, site, root, data_held, control, held,
+                                                   {**owner, _SWITCH_SYSLOG_RUN_ID: run_id},
+                                                   admitted_from_ns=admitted_from_ns):
+                raise
+    if owner["plan"]["quick_ping"]:
+        _require_retired_resident_quick_ping_evidence(runtime, site, root, control, owner,
+                                                     admitted_from_ns=admitted_from_ns, allow_unadmitted=True)
+    if owner["plan"]["heartbeat"]:
+        _require_retired_resident_heartbeat_evidence(runtime, site, root, control, owner,
+                                                     admitted_from_ns=admitted_from_ns, allow_unadmitted=True)
+
+
 def _owned_syslog_run(runtime, control, held, owner, pending):
     if owner["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(owner["plan"]):
         return _read_claim_syslog_run(runtime, control, held, owner)
@@ -991,6 +1028,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     has_optical = bool(plan.get(OPTICAL_PLAN_FIELD))
     dedicated = has_optical or bool(plan.get(AC_MESH_PLAN_FIELD))
     mixed_dedicated = is_combined_dedicated_plan(plan)
+    mixed_syslog_probes = _is_mixed_syslog_probe_plan(plan) and not (has_switches or dedicated)
     if switch_syslog_run_id is not None:
         if action != "ACTIVE" or not _uses_bound_syslog_listener(plan):
             raise ValueError("resident Syslog run requires an active bound Syslog plan")
@@ -1047,6 +1085,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 _require_resident_terminal(runtime, site, root, control, held, latest, pending=pending)
             elif _is_probe_only_periodic_plan(latest["plan"]):
                 _require_periodic_probe_recovery(runtime, site, root, control, held, records)
+            if mixed_syslog_probes:
+                _require_retired_mixed_syslog_probes(runtime, site, root, data_held, control, held, records, len(records) - 1)
         if action == "ACTIVE" and plan["mr_mesh_link"]:
             from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 
@@ -1129,6 +1169,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                     require_resident_syslog_archive(runtime, site, root, data_held, control, held,
                                                     {**owner, _SWITCH_SYSLOG_RUN_ID: run_id},
                                                     admitted_from_ns=admitted_from_ns)
+                if mixed_syslog_probes and (owner["launch_id"] != runtime.launch_id or owner["action"] == "RECOVERY_CLAIM"):
+                    _require_retired_mixed_syslog_probes(runtime, site, root, data_held, control, held, records, len(records) - 2)
             else:
                 owner_launch = owner["launch_id"]
                 if _is_periodic_probe_plan(latest["plan"]) and owner_launch != runtime.launch_id:
