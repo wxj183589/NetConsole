@@ -111,6 +111,128 @@ def test_mr_mesh_plan_requires_mr_identity_and_exports_exact_mesh_targets(admitt
         with pytest.raises(ValueError):save_unattended_plan(site,invalid,plan_digest(plan))
 
 
+@pytest.mark.parametrize("existing_plan", [False, True])
+def test_mr_radio_plan_publishes_static_once_and_survives_reopen_and_first_import(admitted, tmp_path, existing_plan):
+    from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+    from netconsole.core.v2_static_snapshot_validation import (
+        DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA,
+    )
+    from netconsole.repositories.v2_persistent_collector_source import _validate
+    from netconsole.repositories.v2_persistent_management_address import change_management_address
+
+    owner, site = admitted.owner, admitted.site
+    old_plan = None
+    with owner.metadata_writer().open(runtime=owner) as session:
+        mr = session.mutate(lambda current: current.save_device("MR fixture", kind="mr", org_id=admitted.line,
+                                                                primary_address="192.0.2.88"))
+        if existing_plan:
+            ac = session.mutate(lambda current: current.save_device("AC fixture", kind="ac", org_id=admitted.line,
+                                                                    primary_address="192.0.2.87"))
+            with closing(site._open("static")) as db:
+                ac_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ac,)).fetchone()
+            old_plan = {"site_id": site.site_id, "syslog_enabled": False, "period_seconds": 5, "quick_ping": [],
+                        "heartbeat": [], "mr_mesh_link": [], "ac_mesh_link": [{"device_id": ac,
+                        "address_id": ac_address, "role": "PRIMARY", "address": "192.0.2.87"}]}
+            session.mutate(lambda current: save_unattended_plan(current, old_plan, None),
+                           unattended_plan=True, unattended_dedicated_plan=True)
+
+    with closing(site._open("static")) as db:
+        address_id, role, address = db.execute(
+            "SELECT address_id,role,address FROM management_addresses WHERE device_id=?", (mr,),
+        ).fetchone()
+    target = {"device_id": mr, "address_id": address_id, "role": role, "address": address, "radio": 2}
+    plan = {"site_id": site.site_id, "syslog_enabled": False, "period_seconds": 5, "quick_ping": [],
+            "heartbeat": [], "mr_mesh_link": [], "mr_radio_statistics": [target]}
+    expected = plan_digest(old_plan) if existing_plan else None
+    old_snapshot = writer._static_snapshot(site)
+    assert json.loads(old_snapshot)["schema"] == (DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if existing_plan else 4)
+    old_receipt = owner.static_receipt
+    previous = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+    static = site.directory / "static.sqlite3"
+    invalid = plan | {"mr_radio_statistics": [target | {"device_id": admitted.device}]}
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        for draft, revision, message in ((plan, "1" * 64, "changed"), (invalid, expected, "endpoint unavailable")):
+            with pytest.raises(ValueError, match=message):
+                session.mutate(lambda current: save_unattended_plan(current, draft, revision),
+                               unattended_plan=True, unattended_mr_radio_plan=True)
+        assert static.read_bytes() == previous[static] and owner.static_receipt == old_receipt
+        assert session.mutate(lambda current: save_unattended_plan(current, plan, expected),
+                              unattended_plan=True, unattended_mr_radio_plan=True) == plan
+    extension = "unattended-mr-radio-plan" if existing_plan else "unattended-plan"
+    backup = admitted.control / f"{extension}-before-{site.site_id}-{old_receipt.ready_marker_sha256}.sqlite3"
+    assert backup.read_bytes() == previous[static]
+    assert all(path.read_bytes() == data for path, data in previous.items() if path != static)
+    snapshot = writer._static_snapshot(site)
+    preflight = preflight_static_snapshot(snapshot, expected_site_id=site.site_id)
+    assert preflight.schema == MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA
+    assert preflight.records["unattended_plan_mr_radio_targets"] == (target,)
+    assert ("unattended_plan_dedicated_targets" in preflight.records) is existing_plan
+    assert owner.static_receipt.static_snapshot_sha256 == sha256(snapshot).hexdigest()
+    with pytest.raises(ValueError, match="save MR radio plans through the native unattended plan workspace"):
+        upgrade.create_static_upgrade(old_snapshot, snapshot, site_id=site.site_id)
+
+    for name, content, saved in (("old", old_snapshot, old_plan), ("mr-radio", snapshot, plan)):
+        root = tmp_path / name
+        root.mkdir()
+        replica = foundation.initialize_integer_site_from_snapshot(root, site.site_id, content)
+        assert read_unattended_plan(replica) == saved
+        assert writer._static_snapshot(replica) == content
+        with closing(replica._open("static")) as db:
+            _validate(db, site.site_id, "static")
+
+    reopened = admitted.admission()
+    with reopened.hold_site() as (scope, _, __):
+        assert read_unattended_plan(scope) == plan
+        assert snapshot == export_static_catalog(scope, site_id=site.site_id)
+        reviewed, = reviewed_unattended_plan(scope, plan, schema_ready=True)["plan"]["mr_radio_targets"]
+        assert reviewed["state"] == "READY" and reviewed["radio"] == target["radio"]
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        if existing_plan:
+            replacement_id = session.mutate(lambda current, **options: change_management_address(
+                current, mr, role=role, expected_address_id=address_id, expected_address=address,
+                replacement_address="192.0.2.90", **options,
+            ), management_address_periods=True)
+            assert replacement_id != address_id
+        else:
+            assert session.mutate(lambda current: current.retire_device(mr))
+    with reopened.hold_site() as (scope, _, __):
+        assert read_unattended_plan(scope) == plan
+        reviewed, = reviewed_unattended_plan(scope, plan, schema_ready=True)["plan"]["mr_radio_targets"]
+        assert reviewed["state"] == "UNAVAILABLE"
+        assert reviewed["reason"] == ("ADDRESS_CLOSED" if existing_plan else "TARGET_RETIRED")
+    assert all(path.read_bytes() == data for path, data in previous.items() if path != static)
+
+
+def test_static_upgrade_applies_ordinary_additions_and_refuses_mr_radio_plan_changes(admitted, tmp_path):
+    site_id = admitted.site.site_id
+    root = tmp_path / "mr-radio-source"
+    root.mkdir()
+    source = foundation.initialize_integer_site_from_snapshot(root, site_id, writer._static_snapshot(admitted.site))
+    mr = source.register_device("MR fixture", kind="mr")
+    address = "192.0.2.89"
+    address_id = source.register_management_address(mr, "PRIMARY", address)
+    target = {"device_id": mr, "address_id": address_id, "role": "PRIMARY", "address": address, "radio": 1}
+    plan = {"site_id": site_id, "syslog_enabled": False, "period_seconds": 5, "quick_ping": [], "heartbeat": [],
+            "mr_mesh_link": [], "mr_radio_statistics": [target]}
+    save_unattended_plan(source, plan, None)
+    base = writer._static_snapshot(source)
+    source.register_device("Ordinary new device", kind="switch")
+    expanded = writer._static_snapshot(source)
+    package = upgrade.create_static_upgrade(base, expanded, site_id=site_id)
+    replica_root = tmp_path / "mr-radio-replica"
+    replica_root.mkdir()
+    replica = foundation.initialize_integer_site_from_snapshot(replica_root, site_id, base)
+    assert upgrade.apply_static_upgrade(replica, package, expected_base=sha256(base).hexdigest()) == {"devices": 1}
+    assert writer._static_snapshot(replica) == expanded
+    assert read_unattended_plan(replica) == plan
+
+    for revised in (plan | {"mr_radio_statistics": [target | {"radio": 2}]}, plan | {"period_seconds": 6}):
+        save_unattended_plan(source, revised, plan_digest(read_unattended_plan(source)))
+        with pytest.raises(ValueError, match="save MR radio plans through the native unattended plan workspace"):
+            upgrade.create_static_upgrade(base, writer._static_snapshot(source), site_id=site_id)
+
+
 def test_switch_plan_survives_static_export_import_upgrade_and_first_source_gate(admitted, tmp_path):
     from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
     from netconsole.core.v2_static_snapshot_validation import SWITCH_UNATTENDED_SNAPSHOT_SCHEMA

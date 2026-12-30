@@ -16,7 +16,9 @@ from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, DEDICATED_PLAN_TABLE, SWITCH_PLAN_FIELD, dedicated_plan_targets
+from netconsole.core.v2_unattended_plan_contract import (
+    AC_PLAN_FIELD, DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE, SWITCH_PLAN_FIELD, dedicated_plan_targets,
+)
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
@@ -26,7 +28,7 @@ from netconsole.repositories.v2_persistent_fit_ap_mac_periods import FIT_AP_MAC_
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_MESH_PROJECTION,
-    _STATIC_UNATTENDED_DEDICATED_PROJECTION, _STATIC_UNATTENDED_SWITCH_PROJECTION,
+    _STATIC_UNATTENDED_DEDICATED_PROJECTION, _STATIC_UNATTENDED_MR_RADIO_PROJECTION, _STATIC_UNATTENDED_SWITCH_PROJECTION,
     _ac_plan_schema_present, _dedicated_plan_schema_present, _switch_plan_schema_present,
     _create_unattended_plan_schema, _unattended_schema_present, _replace_plan, _read_plan, _validate_target_pairs,
 )
@@ -53,7 +55,8 @@ def _projections(snapshot):
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
             +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
             +_STATIC_UNATTENDED_PLAN_PROJECTIONS+_STATIC_UNATTENDED_MESH_PROJECTION+_STATIC_UNATTENDED_AC_PROJECTION
-            +_STATIC_UNATTENDED_SWITCH_PROJECTION+_STATIC_UNATTENDED_DEDICATED_PROJECTION+foundation._STATIC_ENGINEERING_PROJECTIONS
+            +_STATIC_UNATTENDED_SWITCH_PROJECTION+_STATIC_UNATTENDED_DEDICATED_PROJECTION
+            +_STATIC_UNATTENDED_MR_RADIO_PROJECTION+foundation._STATIC_ENGINEERING_PROJECTIONS
             +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS+DEVICE_REPLACEMENT_PROJECTIONS
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
@@ -75,6 +78,11 @@ def _row_key(table,row,columns):
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
+    radio_targets = previous.records.get(MR_RADIO_PLAN_TABLE)
+    if radio_targets != following.records.get(MR_RADIO_PLAN_TABLE) or (
+        radio_targets and previous.records["unattended_plan_options"] != following.records["unattended_plan_options"]
+    ):
+        raise ValueError("save MR radio plans through the native unattended plan workspace")
     if previous.records.get("fit_ap_assignment_periods") != following.records.get("fit_ap_assignment_periods"):
         raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
     if previous.records.get("fit_ap_controller_transitions") != following.records.get("fit_ap_controller_transitions"):

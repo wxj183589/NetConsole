@@ -103,12 +103,14 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         from netconsole.repositories.v2_persistent_unattended_plan import (
-            DEDICATED_PLAN_TABLE, _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
+            DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE, _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL,
+            _MR_RADIO_TARGET_DDL, _SWITCH_TARGETS_DDL,
         )
         optional["unattended_plan_mesh_targets"]=_MESH_TARGETS_DDL
         optional["unattended_plan_ac_targets"]=_AC_TARGETS_DDL
         optional["unattended_plan_switch_targets"] = _SWITCH_TARGETS_DDL
         optional[DEDICATED_PLAN_TABLE] = _DEDICATED_TARGETS_DDL
+        optional[MR_RADIO_PLAN_TABLE] = _MR_RADIO_TARGET_DDL
     expected = _expected_tables(domain)
     if domain == "history" and _syslog_reporter_role_schema_present(db):
         if db.execute(
@@ -121,6 +123,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
         from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
         from netconsole.repositories.v2_switch_runtime_origins import switch_runtime_origin_schema_ready
+        from netconsole.repositories.v2_mr_runtime_dispatch_origins import _radio_cycle_schema, _resident_cycle_schema
         try:
             if "product_export_tasks" in tables and _check_product_export_tasks_schema(db):
                 expected.add("product_export_tasks")
@@ -142,6 +145,10 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("mr_channel_busy_dispatch_radios")
             if _mr_radio_statistics_dispatch_radio_schema_ready(db):
                 expected.add("mr_radio_statistics_dispatch_radios")
+            if _radio_cycle_schema(db):
+                expected.add("mr_radio_statistics_cycle_rounds")
+            if _resident_cycle_schema(db):
+                expected.add("mr_radio_statistics_resident_cycles")
             if _ground_switch_dispatch_origin_schema_ready(db):
                 expected.add("ground_switch_dispatch_origins")
             if _ground_switch_cycle_origin_schema_ready(db):

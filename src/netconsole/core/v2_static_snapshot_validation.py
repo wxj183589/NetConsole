@@ -16,9 +16,10 @@ from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD, AC_MESH_TARGET_LIMIT, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE,
-    DEDICATED_TARGET_LIMIT, OPERATIONS,
+    DEDICATED_TARGET_LIMIT, MR_RADIO_PLAN_FIELD, MR_RADIO_PLAN_TABLE, MR_RADIO_TARGET_FIELDS, OPERATIONS,
     OPTICAL_PLAN_FIELD, OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, SWITCH_PLAN_FIELD, dedicated_plan_targets,
-    validate_unattended_ac_target, validate_unattended_plan, validate_unattended_switch_targets,
+    validate_unattended_ac_target, validate_unattended_mr_radio_targets, validate_unattended_plan,
+    validate_unattended_switch_targets,
 )
 
 MAX_SNAPSHOT_ROWS = 50_000
@@ -50,6 +51,7 @@ DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA = 22
 FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA = 23
 DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA = 24
 FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA = 25
+MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA = 26
 FIT_AP_CONTROLLER_TRANSITION_FIELDS = (
     "transition_id", "fit_ap_id", "assignment_period", "previous_ac_id", "ac_id", "effective_from_ns",
 )
@@ -286,6 +288,11 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
         if type(position) is not int or not 0 <= position < limit:
             raise ValueError("invalid unattended dedicated target position")
         return row | {key: _nullable_id(row[key], f"{table}.{key}") for key in OPTICAL_TARGET_IDS}
+    if table == MR_RADIO_PLAN_TABLE:
+        target, = validate_unattended_mr_radio_targets([row | {
+            key: _id(row[key], f"{table}.{key}") for key in ("device_id", "address_id")
+        }])
+        return target
     if table == "organizations":
         return {
             "org_id": _id(row["org_id"], "organizations.org_id"),
@@ -458,7 +465,7 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 def _parse_records(
     records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
     device_organization_periods: bool = False, fit_ap_controller_history: bool = False,
-    dedicated_plan: bool = False, fit_ap_mac_periods: bool = False,
+    dedicated_plan: bool = False, fit_ap_mac_periods: bool = False, mr_radio_plan: bool = False,
 ) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
@@ -578,6 +585,10 @@ def _parse_records(
         if "unattended_plan_options" not in tables:
             raise ValueError("dedicated unattended targets require the saved plan extension")
         tables[DEDICATED_PLAN_TABLE] = DEDICATED_PLAN_FIELDS
+    if mr_radio_plan:
+        if "unattended_plan_options" not in tables:
+            raise ValueError("MR radio targets require the saved plan extension")
+        tables[MR_RADIO_PLAN_TABLE] = MR_RADIO_TARGET_FIELDS
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -590,6 +601,8 @@ def _parse_records(
             raise ValueError("vehicle operating scope exceeds its reference limit")
         if table == DEDICATED_PLAN_TABLE and len(rows) > DEDICATED_TARGET_LIMIT:
             raise ValueError("dedicated unattended plan exceeds its target limit")
+        if table == MR_RADIO_PLAN_TABLE and len(rows) > 1:
+            raise ValueError("MR radio plan exceeds its target limit")
         total += len(rows)
         if total > MAX_SNAPSHOT_ROWS:
             raise ValueError("Static snapshot exceeds its total record limit")
@@ -602,7 +615,8 @@ def _parse_records(
                    else (item["position"],) if table in {"unattended_plan_mesh_targets", "unattended_plan_ac_targets", "unattended_plan_switch_targets"}
                    else (require_id(item["fit_ap_id"]), require_id(item["segment_id"]))
                    if table == "fit_ap_segments" else tuple(item[field] for field in fields)
-                   if table in VEHICLE_OPERATING_SCOPE_FIELDS else (require_id(item[_TABLE_ID_FIELD[table]]),))
+                   if table in VEHICLE_OPERATING_SCOPE_FIELDS else (item["device_id"],) if table == MR_RADIO_PLAN_TABLE
+                   else (require_id(item[_TABLE_ID_FIELD[table]]),))
             if key <= previous:
                 raise ValueError(f"{table} IDs must be unique and ascending")
             previous = key
@@ -911,8 +925,9 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         ac_targets = records.get("unattended_plan_ac_targets", ())
         switch_targets = records.get("unattended_plan_switch_targets", ())
         dedicated_targets = dedicated_plan_targets(records.get(DEDICATED_PLAN_TABLE, ()))
+        radio_targets = records.get(MR_RADIO_PLAN_TABLE, ())
         if not options:
-            if targets or ac_targets or switch_targets or dedicated_targets:
+            if targets or ac_targets or switch_targets or dedicated_targets or radio_targets:
                 raise ValueError("unattended plan targets require saved options")
         elif len(options)!=1 or options[0]["site_id"]!=site_id:
             raise ValueError("unattended plan site scope differs")
@@ -967,6 +982,13 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
                         raise ValueError("dedicated unattended plan device/address binding differs")
             # A later retirement is visible as unavailable at runtime, never
             # an implicit reassignment or a reason to discard a saved target.
+            if radio_targets:
+                target, = radio_targets
+                address = addresses_by_id.get(target["address_id"], {})
+                if (devices.get(target["device_id"], {}).get("kind") != "mr"
+                        or address.get("device_id") != target["device_id"]):
+                    raise ValueError("unattended MR radio device/address binding differs")
+                plan[MR_RADIO_PLAN_FIELD] = list(radio_targets)
             validate_unattended_plan(plan)
 
     if "vehicle_operating_stations" in records:
@@ -1029,7 +1051,9 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     controller_history_schema = schema_value == FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA
     dedicated_plan_schema = schema_value == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
     mac_period_schema = schema_value == FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA
-    has_extended_schema = scope_schema or period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema
+    radio_plan_schema = schema_value == MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA
+    has_extended_schema = (scope_schema or period_schema or controller_history_schema or dedicated_plan_schema
+                           or mac_period_schema or radio_plan_schema)
     fields = {"kind", "schema", "site_id", "records"}
     if has_extended_schema:
         fields.add("base_schema")
@@ -1055,14 +1079,15 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(
         root["records"], base_schema,
-        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema)
+        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema or radio_plan_schema)
                                                 and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys())),
-        device_organization_periods=period_schema or ((controller_history_schema or dedicated_plan_schema or mac_period_schema)
+        device_organization_periods=period_schema or ((controller_history_schema or dedicated_plan_schema or mac_period_schema or radio_plan_schema)
                                                       and "device_organization_periods" in root["records"]),
-        fit_ap_controller_history=controller_history_schema or ((dedicated_plan_schema or mac_period_schema)
+        fit_ap_controller_history=controller_history_schema or ((dedicated_plan_schema or mac_period_schema or radio_plan_schema)
                                                                 and "fit_ap_controller_transitions" in root["records"]),
-        dedicated_plan=dedicated_plan_schema or (mac_period_schema and DEDICATED_PLAN_TABLE in root["records"]),
-        fit_ap_mac_periods=mac_period_schema,
+        dedicated_plan=dedicated_plan_schema or ((mac_period_schema or radio_plan_schema) and DEDICATED_PLAN_TABLE in root["records"]),
+        fit_ap_mac_periods=mac_period_schema or (radio_plan_schema and "fit_ap_mac_periods" in root["records"]),
+        mr_radio_plan=radio_plan_schema,
     )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)

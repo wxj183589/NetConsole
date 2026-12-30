@@ -17,6 +17,7 @@ def test_plan_exact_roundtrip_revisions_and_no_authority():
     plan,previous,syslog=parse_saved_unattended_write({"plan":raw,"expected_revision":None,"syslog_revision":"b"*64})
     assert plan.payload()==raw and previous is None and syslog=="b"*64
     assert plan.revision(8)==parse_saved_unattended_plan(raw).revision(8)
+    assert plan.revision(8) == "d945966d8c08897e734415a8065a756d0f736b6d65e4a455a1a7ca96a4687794"
     assert plan.revision(8)!=plan.revision(9)
     assert plan.revision(8)!=parse_saved_unattended_plan(raw|{"period_seconds":8}).revision(8)
     assert plan.revision(8)!=parse_saved_unattended_plan(raw|{"quick_ping_targets":list(reversed(raw["quick_ping_targets"]))}).revision(8)
@@ -46,6 +47,28 @@ def test_mr_mesh_saved_selection_has_bounded_distinct_mr_devices_and_five_second
     for mutation in ({"period_seconds":4},{"mr_mesh_targets":[{"device_id":"11","address_id":"21"}]*2},
         {"mr_mesh_targets":[{"device_id":str(i+11),"address_id":str(i+21)} for i in range(3)]}):
         with pytest.raises(ValueError):parse_saved_unattended_plan(valid|mutation)
+
+
+def test_mr_radio_saved_selection_preserves_exact_endpoint_and_radio():
+    target = {"device_id": "9007199254740993", "address_id": "21", "role": "BACKUP",
+              "address": "2001:db8::1", "radio": 3}
+    raw = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": False,
+           "period_seconds": 5, "mr_radio_targets": [target]}
+    plan, previous, syslog = parse_saved_unattended_write({
+        "plan": raw, "expected_revision": None, "syslog_revision": None,
+    })
+    assert plan.payload() == raw and previous is None and syslog is None
+    assert plan.repository_payload(8)["mr_radio_statistics"] == [target | {
+        "device_id": 9007199254740993, "address_id": 21,
+    }]
+    for invalid in ({"radio": True}, {"radio": 0}, {"radio": 4}, {"device_id": 9007199254740993},
+                    {"address_id": "021"}, {"address": "2001:0db8::1"}, {"address": "ff02::1"}):
+        with pytest.raises(ValueError):
+            parse_saved_unattended_plan(raw | {"mr_radio_targets": [target | invalid]})
+    for invalid in ({"mr_radio_targets": [target, target]}, {"period_seconds": 4}, {"period_seconds": 3601},
+                    {"syslog": True}, {"quick_ping_targets": [{"device_id": "1", "address_id": "2"}]}):
+        with pytest.raises(ValueError):
+            parse_saved_unattended_plan(raw | invalid)
 
 
 @pytest.mark.parametrize("expected,syslog",[("x", "b"*64),(None,None),(None,"b"*64+"\n")])
