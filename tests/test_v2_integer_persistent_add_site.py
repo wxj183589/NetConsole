@@ -152,6 +152,9 @@ def test_additive_site_reuses_four_stores_without_touching_primary(prepared):
         bootstrap.foundation._verify_formal_heartbeat_schema(db)
         assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute(
+            "SELECT sql FROM sqlite_schema WHERE name IN ('ac_mesh_link_observations','ac_mesh_link_history_range') ORDER BY name",
+        ).fetchall() == [(bootstrap.foundation._AC_MESH_HISTORY_RANGE_DDL,), (bootstrap.foundation._AC_MESH_LINK_DDL,)]
     ready_bytes = receipt.marker.read_bytes()
     assert hashlib.sha256(ready_bytes).hexdigest() == receipt.ready_marker_sha256
     assert json.loads(ready_bytes) == {
@@ -305,20 +308,25 @@ def test_candidate_needs_independent_root_and_different_site(prepared):
     with pytest.raises(ValueError, match="approved primary root"):
         bootstrap.IntegerPersistentAddSitePin(pin.primary, foreign, pin.primary_ready_marker_sha256)
 
-def test_inconsistent_staged_database_cannot_get_receipt(prepared, monkeypatch):
+@pytest.mark.parametrize(("corrupt_sql", "error"), [
+    ("UPDATE site_meta SET site_id = site_id + 1", "failed its foundation verification"),
+    ("DROP INDEX ac_mesh_link_history_range", "missing AC Mesh-Link History"),
+])
+def test_inconsistent_staged_database_cannot_get_receipt(prepared, monkeypatch, corrupt_sql, error):
     root, pin, before = prepared
     real_build = bootstrap.foundation._build_integer_site
 
     def build_then_corrupt(stage, site_id, *, snapshot, include_formal_quick_ping,
-                           include_formal_syslog, include_formal_heartbeat):
-        assert include_formal_quick_ping and include_formal_syslog and include_formal_heartbeat
+                           include_formal_syslog, include_formal_heartbeat, include_formal_ac_mesh):
+        assert all((include_formal_quick_ping, include_formal_syslog, include_formal_heartbeat, include_formal_ac_mesh))
         real_build(stage, site_id, snapshot=snapshot, include_formal_quick_ping=include_formal_quick_ping,
-                   include_formal_syslog=include_formal_syslog, include_formal_heartbeat=include_formal_heartbeat)
+                   include_formal_syslog=include_formal_syslog, include_formal_heartbeat=include_formal_heartbeat,
+                   include_formal_ac_mesh=include_formal_ac_mesh)
         with closing(sqlite3.connect(stage / "history.sqlite3")) as db, db:
-            db.execute("UPDATE site_meta SET site_id = ?", (site_id + 1,))
+            db.execute(corrupt_sql)
 
     monkeypatch.setattr(bootstrap.foundation, "_build_integer_site", build_then_corrupt)
-    with pytest.raises(ValueError, match="failed its foundation verification"):
+    with pytest.raises(ValueError, match=error):
         bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
     assert not (root / "2").exists()
     [stage] = list(root.glob(".2.netconsole-v2-persistent-*"))

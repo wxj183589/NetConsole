@@ -572,6 +572,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let mrOnlineSessionSchemaUpgrade = false
   let syslogReporterRoleSchemaUpgrade = false
   let vehicleQualityExportSchemaUpgrade = false
+  let acMeshLinkHistorySchemaUpgrade = false
   let configUpgradeRequest
   let importSiteId
   let importPreview
@@ -747,6 +748,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           capability==='MR_ONLINE_SESSION_SCHEMA_V1'?mrOnlineSessionSchemaUpgrade:
           capability==='SYSLOG_REPORTER_ROLE_SCHEMA_V1'?syslogReporterRoleSchemaUpgrade:
           capability==='VEHICLE_QUALITY_EXPORT_SCHEMA_V1'?vehicleQualityExportSchemaUpgrade:
+          capability==='AC_MESH_LINK_HISTORY_SCHEMA_V1'?acMeshLinkHistorySchemaUpgrade:
           capability==='CONFIG_SAVE_FORCE_SCHEMA_V1'?configSaveForceSchemaUpgrade:
           capability==='DEVICE_DIAGNOSTIC_SCHEMA_V1'?deviceDiagnosticSchemaUpgrade:
           capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
@@ -1471,6 +1473,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               vehicleQualityExportSchemaUpgrade = true
             }
+            if (msg.ac_mesh_link_history_schema_upgrade !== undefined) {
+              if (surface !== 'product' || msg.ac_mesh_link_history_schema_upgrade !== true || copyReadonly) {
+                throw new Error('Invalid AC Mesh-Link History upgrade capability')
+              }
+              acMeshLinkHistorySchemaUpgrade = true
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -1811,7 +1819,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(mrOnlineSessionSchemaUpgrade ? {prepareMrOnlineSessionSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_ONLINE_SESSION_SCHEMA_V1')} : {}),
             ...(syslogReporterRoleSchemaUpgrade ? {prepareSyslogReporterRoleSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'SYSLOG_REPORTER_ROLE_SCHEMA_V1')} : {}),
             ...(vehicleQualityExportSchemaUpgrade ? {prepareVehicleQualityExportSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'VEHICLE_QUALITY_EXPORT_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||deviceDiagnosticSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade||mrOnlineSessionSchemaUpgrade||syslogReporterRoleSchemaUpgrade||vehicleQualityExportSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            ...(acMeshLinkHistorySchemaUpgrade ? {prepareAcMeshLinkHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'AC_MESH_LINK_HISTORY_SCHEMA_V1')} : {}),
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||deviceDiagnosticSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade||mrOnlineSessionSchemaUpgrade||syslogReporterRoleSchemaUpgrade||vehicleQualityExportSchemaUpgrade||acMeshLinkHistorySchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

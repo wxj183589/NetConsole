@@ -167,8 +167,12 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
                 assert db.execute("SELECT org_id FROM organization_retirements").fetchall()==[(blank,)]
         from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
         assert read_unattended_plan(site)==(saved_plan if has_plan else None)
-        for domain in ("dynamic","tasks","history"):
+        for domain in ("dynamic","tasks"):
             with closing(site._open(domain)):pass
+        with closing(site._open("history")) as db:
+            assert db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name IN ('ac_mesh_link_observations','ac_mesh_link_history_range') ORDER BY name",
+            ).fetchall() == [(foundation._AC_MESH_HISTORY_RANGE_DDL,), (foundation._AC_MESH_LINK_DDL,)]
         if empty:
             from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
