@@ -67,9 +67,12 @@ class RunDriver:
         return size
 
     def read_snapshot(self, handle, size):
-        assert self.handles[handle] is False
+        assert handle in self.handles
         self.operations.append(("open-read", handle.name))
         return handle.read_bytes()[:size]
+
+    def rewind(self, handle):
+        assert handle in self.handles
 
     def snapshot_chunks(self, handle, length):
         assert handle in self.handles

@@ -115,7 +115,8 @@ def test_native_control_one_use_no_data_open(control_temp):  # noqa: F811
     assert len(list(control.glob("*.proof"))) == 1 and not receipt.root.exists()
 
 
-@pytest.mark.parametrize("case", ["approved", "missing", "additive", "occupied", "occupied-guess"])
+@pytest.mark.parametrize("case", ["approved", "missing", "additive", "occupied", "occupied-guess",
+                                  "writer-conflict", "unknown-process"])
 def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tmp_path, case):
     from contextlib import contextmanager, nullcontext
     from io import StringIO
@@ -133,6 +134,11 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
         stage(f.control, launch_record(f.receipt))
     if case.startswith("occupied"):
         assert launch.consume_product_native_launch(f.selection, f.receipt) == _LAUNCH
+    writer_path = f.control / f"product-native-launch-{_LAUNCH}-writer.proof"
+    if case == "writer-conflict":
+        writer_path.write_bytes(b"incomplete prior writer proof")
+    if case == "unknown-process":
+        monkeypatch.setattr(launch, "process_identity", lambda _pid: "unknown")
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: selection)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_kw: f.receipt)
@@ -141,7 +147,8 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     def synthetic_data_root(candidate):
         assert candidate == f.receipt.root
         yield SimpleNamespace(
-            canonical_root=candidate, volume_id=f.receipt.root_volume_id,
+            canonical_root=candidate, api=f.driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+            volume_id=f.receipt.root_volume_id,
             file_id=f.receipt.root_file_id,
         )
 
@@ -231,4 +238,8 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
         assert close_path.read_bytes() == launch._closed_bytes(
             f.receipt, _LAUNCH, json.loads((f.control / launch._FILENAME).read_bytes()), consumed,
         )
+    elif case == "writer-conflict":
+        assert writer_path.read_bytes() == b"incomplete prior writer proof"
+    else:
+        assert not writer_path.exists()
     assert not f.invoked

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -99,7 +100,8 @@ def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False)
         def synthetic_data_root(candidate):
             assert candidate == f.receipt.root
             yield SimpleNamespace(
-                canonical_root=candidate, volume_id=f.receipt.root_volume_id,
+                canonical_root=candidate, api=f.driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                volume_id=f.receipt.root_volume_id,
                 file_id=f.receipt.root_file_id,
             )
         mp.setattr(storage, "pin_persistent_windows_root", synthetic_data_root)
@@ -217,7 +219,8 @@ def _serve_reopened_fixture(folder: Path, active=False):
         def synthetic_data_root(candidate):
             assert candidate == receipt.root
             yield SimpleNamespace(
-                canonical_root=candidate, volume_id=receipt.root_volume_id, file_id=receipt.root_file_id,
+                canonical_root=candidate, api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                volume_id=receipt.root_volume_id, file_id=receipt.root_file_id,
             )
         mp.setattr(storage, "pin_persistent_windows_root", synthetic_data_root)
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: selection)
@@ -489,11 +492,13 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows first-run directory admission")
-@pytest.mark.parametrize("case", ["fresh", "missing", "abrupt", "acl", "junction", "pending", "ready-mismatch"])
+@pytest.mark.parametrize("case", ["fresh", "missing", "abrupt", "abrupt-writer", "acl", "junction", "pending", "ready-mismatch"])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
     from netconsole.backend.v2_product_first_run import verify_first_run_completion
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.services.ground_unattended.quick_ping_ownership import process_identity
     from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+    from netconsole.storage.v2_windows_capture_probe import _Win32
     from test_v2_product_quick_ping_native_control import _acl
 
     operator = control_temp / "NetConsole-V2-Operator"
@@ -553,9 +558,10 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     databases = {path: path.read_bytes() for path in (receipt.root / "1").glob("*.sqlite3")}
     assert len(databases) == 4
     cold = (
-        "from pathlib import Path; import sys; "
+        "from pathlib import Path; import json, os, sys; "
         "from netconsole.backend.v2_persistent_catalog_child import serve_from_parent; "
         "from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner; "
+        "print(json.dumps({'pid': os.getpid()}), flush=True); "
         "raise SystemExit(serve_from_parent(sys.stdin, sys.stdout, fixed_operator_directory=Path(sys.argv[1]), "
         "bundled_renderer_root=Path(sys.argv[2]), allow_private_fit_ap_credential=True, "
         "product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner)))"
@@ -563,7 +569,9 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
             "session_token": _TOKEN, "launch_id": "b" * 32}
     blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
-    try:
+
+    @contextmanager
+    def start():
         with subprocess.Popen([sys.executable, "-B", "-c", cold, str(operator), str(renderer)], env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
             events = Queue()
@@ -577,34 +585,79 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
             try:
                 child.stdin.write(json.dumps(wire) + "\n")
                 child.stdin.flush()
-                announced = events.get(timeout=20)
-                if blocked:
-                    assert announced == {"event": "startup-blocked"}
-                    assert child.wait(timeout=8) == 1
-                else:
-                    assert announced["event"] == "listening"
-                    connection = http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)
-                    try:
-                        connection.request("GET", "/api/v2/integer/ready", headers=_HEADERS)
-                        response = connection.getresponse()
-                        assert response.status == 200
-                        ready = json.loads(response.read())
-                        assert (ready["status"], ready["launch_id"]) == ("ready", announced["launch_id"])
-                        assert ready.get("launch_fallback_reason") == (
-                            "PRIOR_LAUNCH_CLOSE_PROOF_MISSING" if case == "abrupt" else None
-                        )
-                        if case == "abrupt":
-                            assert ready["write_enabled"] is False
-                    finally:
-                        connection.close()
-                    child.stdin.close()
-                    assert child.wait(timeout=15) == 0
-                    assert events.get(timeout=5) == {"event": "closed"}
+                pid = events.get(timeout=20)["pid"]
+                yield child, events, pid, events.get(timeout=20)
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=5)
                 reader.join(timeout=2)
+
+    def assert_ready(announced, *, read_only):
+        assert announced["event"] == "listening"
+        with closing(http.client.HTTPConnection("127.0.0.1", announced["port"], timeout=5)) as connection:
+            connection.request("GET", "/api/v2/integer/ready", headers=_HEADERS)
+            response = connection.getresponse()
+            assert response.status == 200
+            ready = json.loads(response.read())
+        assert (ready["status"], ready["launch_id"]) == ("ready", announced["launch_id"])
+        assert ready.get("launch_fallback_reason") == ("PRIOR_LAUNCH_CLOSE_PROOF_MISSING" if read_only else None)
+        if read_only:
+            assert ready["write_enabled"] is False
+            assert ready["metadata_edit_enabled"] is False
+
+    def assert_read_only_start():
+        with start() as (child, events, _, announced):
+            assert announced["launch_id"] == wire["launch_id"]
+            assert_ready(announced, read_only=True)
+            child.stdin.close()
+            assert child.wait(timeout=15) == 0
+            assert events.get(timeout=5) == {"event": "closed"}
+
+    try:
+        with start() as (child, events, pid, announced):
+            if blocked:
+                assert announced == {"event": "startup-blocked"}
+                assert child.wait(timeout=8) == 1
+            else:
+                assert_ready(announced, read_only=case == "abrupt")
+                if case != "abrupt":
+                    path = control / f"product-native-launch-{announced['launch_id']}-writer.proof"
+                    assert path.is_file()
+                    creation_stamp = process_identity(pid)
+                    assert creation_stamp.isdecimal() and int(creation_stamp) > 0
+                    with pin_operator_private_windows_profile(control) as pin, ExitStack() as held:
+                        with pytest.raises(OSError) as in_use:
+                            launch._pin_raw_object(pin, path, held)
+                        assert in_use.value.winerror == 32
+                else:
+                    assert not list(control.glob("*-writer.proof"))
+                if case == "abrupt-writer":
+                    assert_read_only_start()
+                    assert len(list(control.glob("*-writer.proof"))) == 1
+                    assert process_identity(pid) == creation_stamp
+                    os.kill(pid, signal.SIGTERM)
+                    assert child.wait(timeout=15) != 0
+                else:
+                    child.stdin.close()
+                    assert child.wait(timeout=15) == 0
+                    assert events.get(timeout=5) == {"event": "closed"}
+                if case != "abrupt":
+                    writer_proof = path.read_bytes()
+                    consumed = control / f"product-native-launch-{announced['launch_id']}-consumed.proof"
+                    with ExitStack() as held:
+                        _, site = _Win32().open_checked(receipt.root / "1", held, directory=True)
+                    with pin_operator_private_windows_profile(control) as pin, ExitStack() as held:
+                        _, consumed_id = launch._pin_raw_object(pin, consumed, held)
+                    assert json.loads(writer_proof) == {
+                        "kind": "netconsole-v2-product-native-launch-writer", "schema": 1,
+                        "site_id": "1", "launch_id": announced["launch_id"],
+                        "control_volume_id": selection.location.volume_id, "control_file_id": selection.location.file_id,
+                        "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
+                        "site_file_id": bytes(site.file_id).hex(),
+                        "consumed_file_id": consumed_id, "consumed_sha256": sha256(consumed.read_bytes()).hexdigest(),
+                        "pid": pid, "process_creation_stamp": creation_stamp,
+                    }
 
         if blocked:
             assert not list(control.glob("*-consumed.proof"))
@@ -621,7 +674,10 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
             with pin_operator_private_windows_profile(runtime):
                 pass
             assert len(list(control.glob("*-consumed.proof"))) == 1
-            assert len(list(control.glob("*-closed.proof"))) == (0 if case == "abrupt" else 1)
+            assert len(list(control.glob("*-closed.proof"))) == (0 if case in {"abrupt", "abrupt-writer"} else 1)
+            if case == "abrupt-writer":
+                assert_read_only_start()
+                assert path.read_bytes() == writer_proof
     finally:
         if case == "junction" and runtime.is_junction():
             runtime.rmdir()
