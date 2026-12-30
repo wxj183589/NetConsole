@@ -113,12 +113,13 @@ class IntegerPersistentBootstrapOperator:
                     _verify_staging_directory(admission, stage)
                     foundation._build_integer_site(
                         stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
-                        include_formal_heartbeat=True, include_formal_ac_mesh=True,
+                        include_formal_heartbeat=True, include_formal_ac_mesh=True, include_formal_mr_mesh=True,
                     )
                     stage_id, guard_id = _provision_fresh_collector_guard(admission, stage)
                     _verify_built_site(
                         stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
-                        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_collector_guard=True,
+                        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True,
+                        require_collector_guard=True,
                     )
                     _verify_staging_directory(admission, stage)
                     _rename_no_replace(stage, target)
@@ -218,6 +219,7 @@ class IntegerPersistentAddSiteOperator:
             foundation._build_integer_site(
                 stage, site_id, snapshot=snapshot, include_formal_quick_ping=True,
                 include_formal_syslog=True, include_formal_heartbeat=True, include_formal_ac_mesh=True,
+                include_formal_mr_mesh=True,
             )
             # Fresh additive sites provision the same empty local exclusion
             # guard as a fresh primary; no collector approval is conferred.
@@ -225,7 +227,7 @@ class IntegerPersistentAddSiteOperator:
             _verify_built_site(
                 stage, site_id, require_formal_quick_ping=True,
                 require_formal_syslog=True, require_formal_heartbeat=True, require_formal_ac_mesh=True,
-                require_collector_guard=True,
+                require_formal_mr_mesh=True, require_collector_guard=True,
             )
             ready_bytes = _additive_ready_bytes(self._pin)
             marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
@@ -490,7 +492,8 @@ def _verify_published_site(
         raise ValueError("published V2 collector guard differs from approved stage")
     _verify_built_site(
         folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
-        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_collector_guard=True,
+        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True,
+        require_collector_guard=True,
     )
 
 
@@ -577,7 +580,8 @@ def _restore_incomplete_marker(
 
 def _verify_built_site(
     folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
-    require_formal_heartbeat: bool = False, require_formal_ac_mesh: bool = False, require_collector_guard: bool = False,
+    require_formal_heartbeat: bool = False, require_formal_ac_mesh: bool = False,
+    require_formal_mr_mesh: bool = False, require_collector_guard: bool = False,
 ) -> None:
     safe_path(folder)
     expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
@@ -612,6 +616,16 @@ def _verify_built_site(
 
                 if _ac_mesh_link_history_schema(connection, site_id) != (True, True):
                     raise ValueError("fresh V2 site is missing AC Mesh-Link History")
+            if require_formal_mr_mesh and domain == "history":
+                from netconsole.repositories.v2_config_snapshot_schema import _mr_mesh_history_schema
+
+                if _mr_mesh_history_schema(connection, site_id) != (True, True):
+                    raise ValueError("fresh V2 site is missing MR Mesh-Link History")
+            if require_formal_mr_mesh and domain == "dynamic":
+                from netconsole.repositories.v2_config_snapshot_schema import _mr_mesh_current_present
+
+                if not _mr_mesh_current_present(connection, site_id):
+                    raise ValueError("fresh V2 site is missing MR Mesh-Link Dynamic Current")
             if domain == "tasks":
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 if not _check_product_export_tasks_schema(connection):

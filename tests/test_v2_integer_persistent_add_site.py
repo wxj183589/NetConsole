@@ -311,17 +311,14 @@ def test_candidate_needs_independent_root_and_different_site(prepared):
 @pytest.mark.parametrize(("corrupt_sql", "error"), [
     ("UPDATE site_meta SET site_id = site_id + 1", "failed its foundation verification"),
     ("DROP INDEX ac_mesh_link_history_range", "missing AC Mesh-Link History"),
+    ("DROP INDEX mr_mesh_link_history_range", "missing MR Mesh-Link History"),
 ])
 def test_inconsistent_staged_database_cannot_get_receipt(prepared, monkeypatch, corrupt_sql, error):
     root, pin, before = prepared
     real_build = bootstrap.foundation._build_integer_site
 
-    def build_then_corrupt(stage, site_id, *, snapshot, include_formal_quick_ping,
-                           include_formal_syslog, include_formal_heartbeat, include_formal_ac_mesh):
-        assert all((include_formal_quick_ping, include_formal_syslog, include_formal_heartbeat, include_formal_ac_mesh))
-        real_build(stage, site_id, snapshot=snapshot, include_formal_quick_ping=include_formal_quick_ping,
-                   include_formal_syslog=include_formal_syslog, include_formal_heartbeat=include_formal_heartbeat,
-                   include_formal_ac_mesh=include_formal_ac_mesh)
+    def build_then_corrupt(stage, site_id, **options):
+        real_build(stage, site_id, **options)
         with closing(sqlite3.connect(stage / "history.sqlite3")) as db, db:
             db.execute(corrupt_sql)
 

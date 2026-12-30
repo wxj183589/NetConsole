@@ -17,7 +17,7 @@ from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_c
 from netconsole.repositories.v2_config_snapshot_schema import (
     AC_MESH_LINK_HISTORY_SCHEMA, ac_mesh_link_history_schema_upgrade_needed,
     _base_admission_sql, _digest, require_config_snapshot_schema, require_device_diagnostic_schema, require_mr_switch_history_schema,
-    require_quick_ping_history_schema, require_channel_busy_schema, require_mr_mesh_current_schema,
+    require_quick_ping_history_schema, require_channel_busy_schema, mr_mesh_current_schema_upgrade_needed,
     require_online_mr_session_schema, upgrade_stopped_config_schema, config_save_force_schema_upgrade_needed,
     online_mr_session_schema_upgrade_needed, require_config_save_force_schema,
     syslog_reporter_role_schema_upgrade_needed,
@@ -76,49 +76,28 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
     if capability == "MR_ONLINE_SESSION_SCHEMA_V1":
         with runtime.hold_site() as (site, _, __):
             return online_mr_session_schema_upgrade_needed(site)
+    if capability == "MR_MESH_LINK_CURRENT_SCHEMA_V1":
+        with runtime.hold_site() as (site, _, __):
+            return mr_mesh_current_schema_upgrade_needed(site)
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
-                          "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1"}:
         raise ValueError("unrecognized native maintenance capability")
     switch=capability=="MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping=capability=="QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy=capability=="MR_CHANNEL_BUSY_SCHEMA_V1"
     device_diagnostic=capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1"
-    mr_mesh_current=capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1"
     require_schema=(require_quick_ping_history_schema if quick_ping else
                     require_mr_switch_history_schema if switch else
                     require_channel_busy_schema if channel_busy else
                     require_device_diagnostic_schema if device_diagnostic else
-                    require_mr_mesh_current_schema if mr_mesh_current else require_config_snapshot_schema)
+                    require_config_snapshot_schema)
     with runtime.hold_site() as (site,_,__):
         try:
             require_schema(site)
         except ValueError:
             from contextlib import closing
             from netconsole.repositories import v2_integer_foundation as f
-            if mr_mesh_current:
-                require_config_snapshot_schema(site)
-                with site.transaction_guard(),ExitStack() as held:
-                    with closing(site._open("history")) as history:
-                        table=history.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_observations'").fetchone()
-                        index=history.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_mesh_link_history_range'").fetchone()
-                    with closing(site._open("dynamic")) as dynamic:
-                        meta=dynamic.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall()
-                        current=dynamic.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_current'").fetchone()
-                        current_objects=dynamic.execute(
-                            "SELECT type,name FROM sqlite_schema WHERE name='mr_mesh_link_current' OR tbl_name='mr_mesh_link_current'",
-                        ).fetchall()
-                    if meta!=[(site.site_id,"dynamic",f._SCHEMA_VERSION)]:
-                        raise ValueError("prior MR Mesh-Link Dynamic identity unavailable")
-                    if table is not None and " ".join(table[0].split())!=" ".join(f._MR_MESH_LINK_DDL.split()):
-                        raise ValueError("prior MR Mesh-Link History schema differs")
-                    if index is not None and " ".join(index[0].split())!=" ".join(f._MR_MESH_HISTORY_RANGE_DDL.split()):
-                        raise ValueError("prior MR Mesh-Link History index differs")
-                    if table is None and index is not None:
-                        raise ValueError("partial MR Mesh-Link History schema")
-                    if current is not None or current_objects:
-                        raise ValueError("partial MR Mesh-Link Dynamic Current schema")
-                return True
             if channel_busy:
                 with site.transaction_guard(), closing(site._open("tasks")) as db:
                     row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'").fetchone()
@@ -454,27 +433,30 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
 
                         upgrade_stopped_vehicle_quality_export_schema(site, backup_root=result.directory, recheck_stopped=recheck)
                     elif action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1":
-                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
-                        require_mr_mesh_current_schema(site)
-                        from netconsole.backend.v2_product_runtime_mr_history import _verified_command
-                        from netconsole.repositories.v2_persistent_mr_mesh_link import (
-                            backfill_mr_mesh_current_from_verified_command, read_mr_mesh_current_backfill_candidates,
+                        current_created = upgrade_stopped_config_schema(
+                            site, backup_root=result.directory, recheck_stopped=recheck, capability=action.capability,
                         )
-                        candidates, bounded = read_mr_mesh_current_backfill_candidates(site)
                         verified = unavailable = 0
-                        for item in candidates:
-                            try:
-                                command = _verified_command(site, root, item)
-                                observations = tuple((
-                                    row.get("peer_name"), row.get("peer_mac"), row.get("bssid"), row.get("interface"),
-                                    row.get("reported_link_state"), row.get("rssi"), row.get("radio_mode"),
-                                    row.get("reported_online_time"),
-                                ) for row in command["observations"])
-                                backfill_mr_mesh_current_from_verified_command(site, item, observations)
-                                verified += 1
-                            except (PermissionError, ValueError, TypeError, LookupError, OSError, RuntimeError, DatabaseError):
-                                unavailable += 1
-                        current_backfill={"verified":verified,"unavailable":unavailable,"bounded":bounded}
+                        bounded = False
+                        if current_created:
+                            from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+                            from netconsole.repositories.v2_persistent_mr_mesh_link import (
+                                backfill_mr_mesh_current_from_verified_command, read_mr_mesh_current_backfill_candidates,
+                            )
+                            candidates, bounded = read_mr_mesh_current_backfill_candidates(site)
+                            for item in candidates:
+                                try:
+                                    command = _verified_command(site, root, item)
+                                    observations = tuple((
+                                        row.get("peer_name"), row.get("peer_mac"), row.get("bssid"), row.get("interface"),
+                                        row.get("reported_link_state"), row.get("rssi"), row.get("radio_mode"),
+                                        row.get("reported_online_time"),
+                                    ) for row in command["observations"])
+                                    backfill_mr_mesh_current_from_verified_command(site, item, observations)
+                                    verified += 1
+                                except (PermissionError, ValueError, TypeError, LookupError, OSError, RuntimeError, DatabaseError):
+                                    unavailable += 1
+                        current_backfill = {"verified": verified, "unavailable": unavailable, "bounded": bounded}
                     else:
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck)
                         require_config_snapshot_schema(site)
