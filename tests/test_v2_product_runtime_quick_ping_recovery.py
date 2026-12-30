@@ -16,6 +16,7 @@ from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page
 from netconsole.repositories.v2_persistent_quick_ping_admission import _claim_dispatch_under_held_pins
+from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping, resolve_runtime_target
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
 
@@ -107,3 +108,79 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
             else:
                 with pytest.raises(PermissionError, match="no matching verified probe"):
                     read_interrupted_quick_ping_raw(restarted, site, root, **query)
+
+
+@pytest.mark.parametrize("case", ("exact", "legacy", "missing", "foreign_launch", "shared_conflict",
+                                   "history_conflict", "raw_allocation", "claimed"))
+def test_retired_quick_ping_preparation_requires_exact_unused_origin(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    with owned.hold_site() as (site, _, __), owned.hold_local_source(site) as source:
+        target = resolve_runtime_target(site, 11, 22, source_id=source.source_id, generation_id=source.generation_id)
+        request, admitted = admit_runtime_quick_ping(
+            site, target, runtime_launch_id=None if case == "legacy" else owned.launch_id,
+        )
+        if case == "claimed":
+            _claim_dispatch_under_held_pins(site, request, admitted, target.address)
+        if case == "exact":
+            _, active = admit_runtime_quick_ping(site, target, runtime_launch_id=successor.launch_id)
+
+    folder = leaf / "raw" / "quick_ping" / f"task-{admitted.task_id}-session-{admitted.session_id}"
+    if case == "raw_allocation":
+        folder.mkdir(parents=True)
+        (folder / "1.raw").write_bytes(b"retained partial allocation")
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+        if case == "legacy":
+            assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_runtime_origins'").fetchone() is None
+        else:
+            assert db.execute(
+                "SELECT launch_id FROM quick_ping_runtime_origins WHERE task_id=? AND session_id=?",
+                (admitted.task_id, admitted.session_id),
+            ).fetchone() == (owned.launch_id,)
+        if case == "missing":
+            db.execute("DELETE FROM quick_ping_runtime_origins")
+        if case == "foreign_launch":
+            db.execute("UPDATE quick_ping_runtime_origins SET launch_id=?", ("e" * 32,))
+        if case == "shared_conflict":
+            db.execute("UPDATE collection_admissions SET address_id=address_id+1")
+    if case == "history_conflict":
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+            db.execute(
+                """INSERT INTO collection_history_index(task_id,session_id,site_id,operation,source_id,generation_id,
+                       device_id,address_id,role,observed_at_ns,outcome) VALUES (?, ?, ?, 'QUICK_PING', ?, ?, ?, ?, ?, 1, 'CANCELLED')""",
+                (admitted.task_id, admitted.session_id, admitted.site_id, request.source_id, request.generation_id,
+                 request.device_id, request.address_id, request.role),
+            )
+    if case == "exact":
+        peer = leaf.parent / str(admitted.site_id + 1)
+        peer.mkdir()
+        peer_tasks = peer / "tasks.sqlite3"
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, closing(sqlite3.connect(peer_tasks)) as other:
+            db.backup(other)
+            with other:
+                other.execute("UPDATE site_meta SET site_id=?", (admitted.site_id + 1,))
+        peer_before = peer_tasks.read_bytes()
+    assert recover_verified_writer_quick_ping(successor) == (0, 0)
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id",
+                        property(lambda instance: owned.launch_id if instance is successor else None))
+    pending = int(case in {"shared_conflict", "history_conflict", "raw_allocation", "claimed"})
+    assert recover_verified_writer_quick_ping(successor) == (int(case == "exact"), pending)
+    assert recover_verified_writer_quick_ping(successor) == (0, pending)
+
+    expected_state = {"exact": "PREPARATION_ABANDONED", "claimed": "DISPATCH_CLAIMED"}.get(case, "ADMITTED")
+    expected_rows = [(admitted.task_id, admitted.session_id, expected_state)]
+    if case == "exact":
+        expected_rows.append((active.task_id, active.session_id, "ADMITTED"))
+        assert peer_tasks.read_bytes() == peer_before
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT task_id,session_id,state FROM tasks JOIN sessions USING(task_id) ORDER BY task_id").fetchall() == expected_rows
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (int(case == "history_conflict"),)
+        assert db.execute("SELECT count(*) FROM quick_ping_facts").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM quick_ping_completion_evidence").fetchone() == (0,)
+    assert not list(control.glob("quick-ping-runtime-*.proof"))
+    if case == "raw_allocation":
+        assert (folder / "1.raw").read_bytes() == b"retained partial allocation"
+    else:
+        assert not folder.parent.exists()

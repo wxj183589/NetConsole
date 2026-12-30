@@ -17,11 +17,13 @@ from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import _verify_collection_schema, _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_collection_history_task,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, QuickPingAdmission, read_exact_quick_ping_task_state,
+    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins,
+    read_exact_quick_ping_task_state, read_runtime_quick_ping_preparation_page,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import _has_completion_evidence
 from netconsole.storage.v2_catalog_operator_receipt import _hex
@@ -176,12 +178,51 @@ def _settle_origin(runtime, site, root, control, path, identity, launch, task, s
         return True
 
 
+def _evidence_path_exists(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _settle_preparation_without_raw(site, root, interrupted_path, identity, launch, row):
+    task, session, admission_id, source_id, generation_id, device_id, address_id, role = row
+    admitted = AdmittedQuickPing(site.site_id, admission_id, task, session)
+    target = QuickPingAdmission(site.site_id, admission_id, source_id, generation_id, device_id, address_id, role)
+    if (source_id, generation_id) != (identity.source_id, identity.generation_id):
+        raise PermissionError("Quick Ping preparation differs from the recovered collector source")
+    if _evidence_path_exists(interrupted_path):
+        raise PermissionError("Quick Ping preparation has interruption evidence without its original proof")
+
+    with ExitStack() as held:
+        capture = site.directory / "raw" / "quick_ping"
+        try:
+            _pin_raw_object(root, capture, held, directory=True)
+        except FileNotFoundError:
+            pass
+        else:
+            if _evidence_path_exists(capture / f"task-{task}-session-{session}"):
+                raise PermissionError("Quick Ping preparation already has a Raw allocation")
+        with closing(site._open("history")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            _verify_formal_quick_ping_schema(db, "history")
+            _verify_collection_schema(db, "history")
+            if not _has_completion_evidence(db) or any(
+                db.execute(f"SELECT 1 FROM {table} WHERE task_id=? OR session_id=? LIMIT 1", (task, session)).fetchone()
+                for table in ("quick_ping_completion_evidence", "quick_ping_facts", "collection_history_index")
+            ):
+                raise PermissionError("Quick Ping preparation has existing or unconfirmed History evidence")
+            return _abandon_preparation_under_held_pins(site, target, admitted, recovered_launch_id=launch)
+
+
 def recover_verified_writer_quick_ping(runtime):
     """Settle the former worker's original Tasks without certifying observed Facts."""
     prior = getattr(runtime, "recovered_writer_launch_id", None)
     if prior is None:
         return 0, 0
-    if not _hex(prior, 32) or prior == runtime.launch_id:
+    if not _hex(prior, 32) or prior in {runtime.launch_id, "0" * 32}:
         raise PermissionError("Quick Ping requires a distinct proven prior writer")
     site_id = runtime.enrollment.site_id
     pattern = re.compile(rf"quick-ping-runtime-site-{site_id}-launch-{prior}-task-([1-9][0-9]{{0,18}})-session-([1-9][0-9]{{0,18}})-origin.proof")
@@ -200,6 +241,18 @@ def recover_verified_writer_quick_ping(runtime):
                                             identity, prior, task, session)
             except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
                 unconfirmed += 1
+
+        after_task = 0
+        while page := read_runtime_quick_ping_preparation_page(site, prior, after_task):
+            after_task = page[-1][0]
+            for row in page:
+                task, session = row[:2]
+                path = control.canonical_root / _origin_name(site_id, prior, task, session)
+                try:
+                    if not _evidence_path_exists(path):
+                        confirmed += _settle_preparation_without_raw(site, root, _interrupted_path(path), identity, prior, row)
+                except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
+                    unconfirmed += 1
     return confirmed, unconfirmed
 
 

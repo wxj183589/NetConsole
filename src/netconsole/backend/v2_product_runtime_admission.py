@@ -479,7 +479,7 @@ class ProductRuntimeAdmission:
             target = resolve_runtime_target(site, device_id, address_id,
                                             source_id=identity.source_id, generation_id=identity.generation_id)
             _require_history_schema(site)
-            request, admitted = admit_runtime_quick_ping(site, target)
+            request, admitted = admit_runtime_quick_ping(site, target, runtime_launch_id=self.launch_id)
         scope = TrustedQuickPingApproval(p.reservation, p.tasks_file_id, request)
         preparation = TrustedQuickPingPreparationApproval(scope, p.static_file_id, p.history_file_id, target.address)
         dispatch = TrustedQuickPingDispatchApproval(scope, admitted, target.address)

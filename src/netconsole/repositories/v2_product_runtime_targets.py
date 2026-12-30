@@ -47,7 +47,7 @@ def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: 
     return target
 
 
-def admit_runtime_quick_ping(site, target: RuntimeCollectionTarget):
+def admit_runtime_quick_ping(site, target: RuntimeCollectionTarget, *, runtime_launch_id: str | None = None):
     """Allocate a never-reused local admission while the native site guard is held."""
     with site.transaction_guard():
         with site.transaction_guard(), closing(site._open("tasks")) as db:
@@ -58,7 +58,9 @@ def admit_runtime_quick_ping(site, target: RuntimeCollectionTarget):
             site.site_id, next_id, target.source_id, target.generation_id,
             target.device_id, target.address_id, target.role,
         )
-        return request, _admit_under_held_pins(site, request, approved_address=target.address)
+        return request, _admit_under_held_pins(
+            site, request, approved_address=target.address, runtime_launch_id=runtime_launch_id,
+        )
 
 def preview_runtime_target(site, device_id: int, address_id: int):
     require_id(device_id)

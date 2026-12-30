@@ -15,7 +15,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,_MR_SWITCH_HISTORY_FACTS_DDL,
     _DEVICE_ENGINEERING_DDL,
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
-    _ac_resource_batch_origin_schema_ready, _optical_batch_origin_schema_ready,
+    _ac_resource_batch_origin_schema_ready, _optical_batch_origin_schema_ready, _quick_ping_runtime_origin_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
     _ground_switch_ac_round_schema_ready,
     _mr_channel_busy_dispatch_radio_schema_ready, _mr_runtime_dispatch_origin_schema_ready,
@@ -116,6 +116,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         try:
             if "product_export_tasks" in tables and _check_product_export_tasks_schema(db):
                 expected.add("product_export_tasks")
+            if _quick_ping_runtime_origin_schema_ready(db):
+                expected.add("quick_ping_runtime_origins")
             if _config_read_runtime_origin_schema_ready(db):
                 expected.add("config_read_runtime_origins")
             if _ac_resource_batch_origin_schema_ready(db):

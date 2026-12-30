@@ -17,11 +17,14 @@ from netconsole.repositories.v2_integer_foundation import (
     _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
     _QUICK_PING_ADMISSION_DDL,
     _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+    _quick_ping_runtime_origin_schema_ready,
+    _verify_collection_schema,
     _verify_formal_quick_ping_schema,
     _with_config_save_force,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,15 +128,19 @@ def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 def _admit_under_held_pins(
     site: _ReadOnlySite, request: QuickPingAdmission, *, approved_address: str | None = None,
+    runtime_launch_id: str | None = None,
 ) -> AdmittedQuickPing:
-    return _admit_many_under_held_pins(site, ((request, approved_address),))[0]
+    return _admit_many_under_held_pins(site, ((request, approved_address),), runtime_launch_id=runtime_launch_id)[0]
 
 
 def _admit_many_under_held_pins(
-    site: _ReadOnlySite, requests: tuple[tuple[QuickPingAdmission, str | None], ...],
+    site: _ReadOnlySite, requests: tuple[tuple[QuickPingAdmission, str | None], ...], *,
+    runtime_launch_id: str | None = None,
 ) -> tuple[AdmittedQuickPing, ...]:
     if not site.active() or not requests:
         raise ValueError("Quick Ping batch admission requires an active site and at least one target")
+    if runtime_launch_id is not None and (not _hex(runtime_launch_id, 32) or runtime_launch_id == "0" * 32):
+        raise ValueError("Quick Ping admission requires a valid runtime launch identity")
     admission_ids = tuple(request.admission_id for request, _ in requests)
     if len(set(admission_ids)) != len(admission_ids):
         raise ValueError("Quick Ping batch admission IDs must be unique")
@@ -144,6 +151,8 @@ def _admit_many_under_held_pins(
         if current is None or (approved_address is not None and str(ip_address(current)) != approved_address):
             raise ValueError("approved Quick Ping target or address is not current in this site")
     with _admission_transaction(site) as db:
+        if runtime_launch_id is not None:
+            _quick_ping_runtime_origin_schema_ready(db, create=True)
         for admission_id in admission_ids:
             if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (admission_id,)).fetchone():
                 raise ValueError("Quick Ping approval was already consumed")
@@ -186,6 +195,11 @@ def _admit_many_under_held_pins(
                     ) VALUES (?,?,'QUICK_PING',?,?,?,?,?,?)""",
                     (task_id,session_id,request.source_id,request.generation_id,request.device_id,
                      request.address_id,request.role,require_id(time_ns())),
+                )
+            if runtime_launch_id is not None:
+                db.execute(
+                    "INSERT INTO quick_ping_runtime_origins(task_id,session_id,launch_id) VALUES (?,?,?)",
+                    (task_id, session_id, runtime_launch_id),
                 )
             admitted.append(AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id))
     return tuple(admitted)
@@ -237,8 +251,54 @@ def _exact_task_state(db, request: QuickPingAdmission, admitted: AdmittedQuickPi
     return row[0]
 
 
+def read_runtime_quick_ping_preparation_page(site: _ReadOnlySite, launch_id: str, after_task_id: int):
+    """Read bounded candidates with a durable origin belonging to this site's retired launch."""
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        if not _quick_ping_runtime_origin_schema_ready(db):
+            return []
+        return db.execute(
+            """SELECT o.task_id,o.session_id,a.admission_id,s.source_id,s.generation_id,a.device_id,a.address_id,a.role
+               FROM quick_ping_runtime_origins o JOIN tasks t ON t.task_id=o.task_id
+               LEFT JOIN sessions s ON s.session_id=o.session_id AND s.task_id=o.task_id
+               LEFT JOIN quick_ping_admissions a ON a.session_id=s.session_id
+               WHERE o.launch_id=? AND o.task_id>? AND t.state IN ('ADMITTED','DISPATCH_CLAIMED')
+               ORDER BY o.task_id LIMIT 128""",
+            (launch_id, after_task_id),
+        ).fetchall()
+
+
+def _require_runtime_preparation_scope(db, request, admitted, launch_id):
+    if not _quick_ping_runtime_origin_schema_ready(db) or db.execute(
+        "SELECT session_id,launch_id FROM quick_ping_runtime_origins WHERE task_id=?", (admitted.task_id,),
+    ).fetchone() != (admitted.session_id, launch_id):
+        raise ValueError("Quick Ping preparation origin differs from the retired launch")
+    if db.execute("SELECT session_id FROM sessions WHERE task_id=? LIMIT 2", (admitted.task_id,)).fetchall() != [
+        (admitted.session_id,),
+    ]:
+        raise ValueError("Quick Ping preparation has conflicting Task sessions")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collection_admissions'").fetchone() is None:
+        return
+    _verify_collection_schema(db, "tasks")
+    rows = db.execute(
+        """SELECT task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,
+                  COALESCE(started_at_ns,completed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,
+                           receipt_file_id,raw_locator,error_code) IS NULL
+           FROM collection_admissions WHERE task_id=? OR session_id=?""",
+        (admitted.task_id, admitted.session_id),
+    ).fetchall()
+    if rows != [(
+        admitted.task_id, admitted.session_id, "QUICK_PING", request.source_id, request.generation_id,
+        request.device_id, request.address_id, request.role, 1,
+    )]:
+        raise ValueError("Quick Ping preparation has missing or conflicting shared admission evidence")
+
+
 def _abandon_preparation_under_held_pins(
-    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing,
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, *,
+    recovered_launch_id: str | None = None,
 ) -> bool:
     _require_task_site(site, request, admitted)
     with _admission_transaction(site) as db:
@@ -247,6 +307,8 @@ def _abandon_preparation_under_held_pins(
             return False
         if state != "ADMITTED":
             raise ValueError("Quick Ping can only abandon the exact unclaimed preparation")
+        if recovered_launch_id is not None:
+            _require_runtime_preparation_scope(db, request, admitted, recovered_launch_id)
         if db.execute(
             "UPDATE tasks SET state='PREPARATION_ABANDONED' WHERE task_id=? AND state='ADMITTED'",
             (admitted.task_id,),

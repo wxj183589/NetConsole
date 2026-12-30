@@ -547,6 +547,11 @@ _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
     generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
     CHECK((source_id IS NULL AND generation_id IS NULL) OR (source_id IS NOT NULL AND generation_id IS NOT NULL))
 ) STRICT"""
+_QUICK_PING_RUNTIME_ORIGINS_DDL = """CREATE TABLE quick_ping_runtime_origins (
+    task_id INTEGER PRIMARY KEY CHECK(task_id > 0) REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0) REFERENCES sessions(session_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*' AND launch_id <> '00000000000000000000000000000000')
+) STRICT"""
 _CONFIG_READ_RUNTIME_ORIGINS_DDL = """CREATE TABLE config_read_runtime_origins (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
     session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
@@ -750,6 +755,12 @@ def _collection_contract(connection, schema, table, previous, current, *extended
     ).fetchone()
     return next((ddl for ddl in (previous, current, *extended)
                  if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
+
+
+def _quick_ping_runtime_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    return _finite_batch_origin_schema_ready(
+        db, "quick_ping_runtime_origins", _QUICK_PING_RUNTIME_ORIGINS_DDL, "ordinary Quick Ping origin", create=create,
+    )
 
 
 def _config_read_runtime_origin_schema_ready(db: sqlite3.Connection) -> bool:
@@ -1478,6 +1489,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "sessions": "SELECT 1 FROM sessions LIMIT 1",
         "collection_admissions": "SELECT 1 FROM collection_admissions LIMIT 1",
         "quick_ping_admissions": "SELECT 1 FROM quick_ping_admissions LIMIT 1",
+        "quick_ping_runtime_origins": "SELECT 1 FROM quick_ping_runtime_origins LIMIT 1",
         # Additive V2 parent/child journals are permitted only while empty.
         # Older Tasks stores may not have these tables, so they are proof
         # entries rather than required schema objects.
@@ -1596,6 +1608,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         if store == "tasks":
             try:
+                _quick_ping_runtime_origin_schema_ready(db)
                 _config_read_runtime_origin_schema_ready(db)
                 _mr_runtime_dispatch_origin_schema_ready(db)
                 _mr_channel_busy_dispatch_radio_schema_ready(db)
