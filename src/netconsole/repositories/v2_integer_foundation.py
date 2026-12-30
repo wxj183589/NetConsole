@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
+    DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
@@ -40,7 +40,8 @@ from netconsole.repositories.v2_persistent_management_address import (
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
-    _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_SWITCH_PROJECTION, _ac_plan_schema_present, _switch_plan_schema_present,
+    DEDICATED_PLAN_TABLE, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_DEDICATED_PROJECTION,
+    _STATIC_UNATTENDED_SWITCH_PROJECTION, _ac_plan_schema_present, _dedicated_plan_schema_present, _switch_plan_schema_present,
 )
 
 _SCHEMA_VERSION = 3
@@ -1566,6 +1567,8 @@ def _require_unused_address_correction(
         ("unattended_plan_mesh_targets", "address_id", address_ids),
         ("unattended_plan_ac_targets", "address_id", address_ids),
         ("unattended_plan_switch_targets", "address_id", address_ids),
+        (DEDICATED_PLAN_TABLE, "address_id", address_ids),
+        (DEDICATED_PLAN_TABLE, "ac_address_id", address_ids),
         ("vehicle_device_address_assignments", "address_id", address_ids),
     ):
         if table != "source_device_bindings" and static.execute(
@@ -2011,9 +2014,13 @@ class IntegerSite:
             has_controller_history = fit_ap_controller_history_schema_present(db)
             if has_controller_history:
                 projections += FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
-            if has_vehicle_scope or has_device_org_periods or has_controller_history:
+            has_dedicated_plan = _dedicated_plan_schema_present(db)
+            if has_dedicated_plan:
+                projections += _STATIC_UNATTENDED_DEDICATED_PROJECTION
+            if has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan:
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
+                schema = (DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
+                          else FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
                           else DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
                           else VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA)
             else:
@@ -2024,7 +2031,8 @@ class IntegerSite:
                     append(b",")
                 append(canonical(table))
                 append(b":[")
-                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets", *VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
+                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments", "unattended_plan_targets",
+                                                           DEDICATED_PLAN_TABLE, *VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
                 with closing(db.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?", (remaining + 1,),
                 )) as cursor:
@@ -2991,7 +2999,8 @@ def _build_integer_site(
                 if "unattended_plan_options" in snapshot.records:
                     _create_unattended_plan_schema(connection, include_mesh="unattended_plan_mesh_targets" in snapshot.records,
                                                    include_ac="unattended_plan_ac_targets" in snapshot.records,
-                                                   include_switch="unattended_plan_switch_targets" in snapshot.records)
+                                                   include_switch="unattended_plan_switch_targets" in snapshot.records,
+                                                   include_dedicated=DEDICATED_PLAN_TABLE in snapshot.records)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
@@ -2999,6 +3008,7 @@ def _build_integer_site(
                     + _STATIC_UNATTENDED_MESH_PROJECTION
                     + _STATIC_UNATTENDED_AC_PROJECTION
                     + _STATIC_UNATTENDED_SWITCH_PROJECTION
+                    + _STATIC_UNATTENDED_DEDICATED_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS

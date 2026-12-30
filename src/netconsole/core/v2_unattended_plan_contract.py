@@ -12,9 +12,11 @@ SWITCH_PLAN_FIELD = "switch_targets"
 OPTICAL_PLAN_FIELD = "fit_ap_optical_targets"
 AC_MESH_PLAN_FIELD = "ac_mesh_link"
 AC_MESH_WIRE_FIELD = "ac_mesh_targets"
+DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
 OPTICAL_TARGET_LIMIT = 32
 OPTICAL_TARGET_IDS = ("device_id", "address_id", "ac_id", "ac_address_id")
 OPTICAL_TARGET_FIELDS = (*OPTICAL_TARGET_IDS, "role", "address", "ac_address")
+DEDICATED_PLAN_FIELDS = ("operation", "position", *OPTICAL_TARGET_FIELDS)
 _OPTIONAL_SOURCES = {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD}
 SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
@@ -113,6 +115,26 @@ def validate_unattended_ac_mesh_targets(targets):
     ):
         raise ValueError("AC Mesh-Link requires distinct usable AC management endpoints")
     return selected
+
+
+def dedicated_plan_targets(rows):
+    """Read persisted ordered targets shared by Static and snapshot consumers."""
+    result = {}
+    for row in rows:
+        operation = row["operation"]
+        target = {key: row[key] for key in OPTICAL_TARGET_FIELDS}
+        if operation == "FIT_AP_OPTICAL":
+            field = OPTICAL_PLAN_FIELD
+        elif operation == "AC_MESH_LINK" and all(target[key] is None for key in ("ac_id", "ac_address_id", "ac_address")):
+            field = AC_MESH_PLAN_FIELD
+            target = {key: value for key, value in target.items() if value is not None}
+        else:
+            raise ValueError("unattended dedicated target operation differs")
+        selected = result.setdefault(field, [])
+        if row["position"] != len(selected):
+            raise ValueError("unattended dedicated target positions are not continuous")
+        selected.append(target)
+    return result
 
 
 def validate_unattended_plan(plan):
