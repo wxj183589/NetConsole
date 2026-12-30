@@ -11,6 +11,7 @@ from netconsole.backend.v2_product_runtime_resident_plan import (
     _canonical,
     _read_claim_syslog_run,
     _read_history,
+    _same_intent,
     _uses_bound_syslog_listener,
 )
 from netconsole.backend.v2_product_runtime_syslog_history import (
@@ -53,6 +54,15 @@ def _decode_cursor(cursor, site_id, generation):
 def _owners(runtime, control, held, records):
     for index, record in enumerate(records):
         if record["action"] == "ACTIVE":
+            prior = records[index - 1]
+            if ("switch_syslog_run_id" not in record and _uses_bound_syslog_listener(record["plan"])
+                    and prior["action"] in _PENDING_ACTIONS and prior["launch_id"] == record["launch_id"]
+                    and _same_intent(prior, record)):
+                run_id = _read_claim_syslog_run(runtime, control, held, prior)
+                if run_id is not None:
+                    # Syslog-only activations may retain the listener in the claim only.
+                    yield {**record, "switch_syslog_run_id": run_id}
+                    continue
             yield record
         elif (record["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(record["plan"])
               and (index + 1 == len(records) or records[index + 1]["action"] != "ACTIVE")):
@@ -125,6 +135,8 @@ def _wire_item(owner, source, unit, tasks, *, current):
         task["completed_at_ns"] is not None for task in tasks
     ):
         completed = max(int(task["completed_at_ns"]) for task in tasks)
+    reasons = {task["failure_reason"] for task in tasks if task["state"] != "COMPLETED"}
+    failure_reason = next(iter(reasons)) if len(reasons) == 1 else None
     return {
         "execution_key": f"{owner['sequence']}.{source}.{unit.key}",
         "plan_generation": str(owner.get("plan_generation", 1)),
@@ -132,7 +144,7 @@ def _wire_item(owner, source, unit, tasks, *, current):
         "source": source, "round_number": unit.round_number, "run_id": unit.run_id,
         "parent_task_id": unit.parent_task_id, "state": state,
         "started_at_ns": None if started is None else str(started),
-        "completed_at_ns": None if completed is None else str(completed), "failure_reason": None,
+        "completed_at_ns": None if completed is None else str(completed), "failure_reason": failure_reason,
         "tasks": tasks,
     }
 
@@ -214,7 +226,7 @@ def list_resident_plan_executions(runtime, *, plan_generation=None, cursor=None,
                   if plan_generation is None or record.get("plan_generation", 1) == plan_generation]
         for owner in reversed(owners):
             sequence = owner["sequence"]
-            current = owner == records[-1] and owner["launch_id"] == runtime.launch_id
+            current = sequence == records[-1]["sequence"] and owner["launch_id"] == runtime.launch_id
             for number, source in enumerate(_SOURCES):
                 if last is not None and (sequence, -number) > (last[0], -last[1]):
                     continue
