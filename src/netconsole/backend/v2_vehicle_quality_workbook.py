@@ -160,18 +160,29 @@ def _fill_cross_source_workbook(book, snapshot):
                         (row.get("position_evidence") or {}).get("ambiguous", 0),
                         (row.get("position_evidence") or {}).get("unknown", 0)])
     detail.append(["事件时间 UTC", "时间语义", "来源", "事件类型", "状态", "结果", "RTT (ms)",
-                   "实际位置状态", "位置证据说明", "事件 ID", "设备 ID", "地址 ID", "任务/Raw 证据"])
+                   "实际位置状态", "位置证据说明", "事件 ID", "设备 ID", "地址 ID", "任务/Raw 证据",
+                   "位置 AP ID", "位置区间 ID", "区间起端站点 ID", "区间终端站点 ID", "报告事件时间（原偏移）",
+                   "报告事件时间（Unix 纳秒）", "位置 MAC 有效期证据"])
     rows = snapshot.get("rows", [])
     for item in rows:
         details = item.get("details") or {}
-        position = details.get("position_evidence") or {}
+        supplied_position = details.get("position_evidence")
+        position = supplied_position if isinstance(supplied_position, dict) else {}
+        matched = position if position.get("status") == "MATCHED" else {}
+        mac_evidence = matched.get("mac_evidence")
         ref = item.get("raw_reference") or {}
         _append_literal(detail, [item.get("timestamp"), item.get("time_semantic"), item.get("source"),
                                  item.get("event_type"), item.get("state"), item.get("outcome"),
                                  item.get("rtt_ms"), position.get("status", "UNKNOWN"),
                                  position.get("reason", ""), item.get("event_id"),
                                  details.get("device_id"), details.get("address_id"),
-                                 json.dumps(ref, ensure_ascii=False, sort_keys=True)])
+                                 json.dumps(ref, ensure_ascii=False, sort_keys=True),
+                                 *(str(value) if value is not None else None for value in (
+                                     matched.get("ap_device_id"), matched.get("segment_id"),
+                                     matched.get("from_station_id"), matched.get("to_station_id"),
+                                 )),
+                                 matched.get("device_time_with_offset"), matched.get("event_time_ns"),
+                                 json.dumps(mac_evidence, ensure_ascii=False, sort_keys=True) if mac_evidence else None])
     for sheet in book.worksheets:
         apply_standard_sheet_style(sheet)
 

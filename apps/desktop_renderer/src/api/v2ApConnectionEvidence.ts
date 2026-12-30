@@ -27,6 +27,7 @@ export interface ApConnectionEvent {
   reporter_vehicle_location?:VehicleHistoryLocation
   reported_switch_vehicle?:{status:'UNKNOWN'}|{status:'MATCHED';vehicle_id:IntegerWireId;fleet_code:string;
     effective_from:string;effective_until:string|null}
+  position_evidence?:unknown
   reported_switch_position?:{status:'UNKNOWN';reason:keyof typeof switchPositionReasons}
   raw_session_id:IntegerWireId;raw_stream_id:IntegerWireId;run_id:IntegerWireId;segment_id:IntegerWireId;sequence:IntegerWireId
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
@@ -78,6 +79,7 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
   const kind=events[row?.reported_event_type]
   const vehicle=row?.reporter_vehicle_location
   const position=row?.reported_switch_position
+  const eventPosition=row?.position_evidence as Record<string,unknown>|undefined
   const switchVehicle=row?.reported_switch_vehicle
   const expectedApReportedState=kind==='AP_ONLINE'?'RUN':kind==='AP_OFFLINE'?'IDLE':null
   if(!row||integerQuickPingIdText(row.site_id)!==target.siteId||integerQuickPingIdText(row.device_id)!==target.deviceId||
@@ -99,6 +101,11 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
         switchVehicle.status!=='UNKNOWN')))||
     (position!==undefined&&(!position||row.reported_event_type!=='MESH_ACTIVELINK_SWITCH'||position.status!=='UNKNOWN'||
       !Object.hasOwn(switchPositionReasons,position.reason)||(position.reason==='SWITCH_UNCONFIRMED')!==(row.event_kind===null)))||
+    (eventPosition!==undefined&&(!eventPosition||row.reported_event_type!=='MESH_ACTIVELINK_SWITCH'||
+      (eventPosition.status==='MATCHED'&&(row.origin!=='NATIVE_CAPTURE'||row.event_kind!=='ACTIVE_LINK_SWITCH'||
+        eventPosition.time_basis!=='DEVICE_REPORTED'||eventPosition.received_ns!==row.received_ns||
+        eventPosition.device_time_with_offset!==row.device_time_with_offset||switchVehicle?.status!=='MATCHED'||
+        eventPosition.vehicle_id!==switchVehicle.vehicle_id||eventPosition.fleet_code!==switchVehicle.fleet_code))))||
     !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
     (row.evidence_state==='PARSED'&&expectedApReportedState!==null&&row.ap_reported_state!==expectedApReportedState)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||

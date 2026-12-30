@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,ref,shallowRef,watch} from 'vue'
-import {apConnectionEventDownloadRequest,readApConnectionEvents,readApConnectionRaw,switchPositionReasons,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
+import {apConnectionEventDownloadRequest,readApConnectionEvents,readApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
 import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
 import {downloadBackendResource,getPlatformAdapter} from '../../platform/runtime'
 import {t} from '../../i18n/runtime'
-import {nativeWmeshMac,wmeshReceivedUtc} from './nativeWmeshHistory'
+import {nativeWmeshMac,wmeshEventPosition,wmeshReceivedUtc} from './nativeWmeshHistory'
 
 const props=defineProps<{target:MrHistoryTarget}>()
 const rows=ref<ApConnectionEvent[]|null>(null),page=ref(1),scanned=ref(0),next=ref<ApConnectionCursor|null>(null)
@@ -21,6 +21,9 @@ const visibleRows=computed(()=>{
   return current.filter(row=>(macField.value==='PEER'?[row.peer_mac,row.previous_peer_mac]:
     [row.peer_radio_mac,row.previous_peer_radio_mac]).some(value=>nativeWmeshMac(value)===mac))
 })
+const positionedRows=computed(()=>visibleRows.value.map(row=>({
+  row,position:wmeshEventPosition(row.position_evidence,row.reported_switch_position),
+})))
 interface LocatedEvent {row:ApConnectionEvent;target:MrHistoryTarget;after?:ApConnectionCursor}
 const reconnect=shallowRef<{start:LocatedEvent;end?:LocatedEvent;ambiguous?:'REPORT'|'DEVICE_TIME';reportTimeUnconfirmed?:boolean}|null>(null)
 const reconnectEndpoints=computed(()=>{
@@ -220,7 +223,7 @@ onBeforeUnmount(reset)
         </template>
       </div>
     </article>
-    <article v-for="row in visibleRows" :key="rowKey(row)" data-testid="ap-connection-row">
+    <article v-for="{row,position} in positionedRows" :key="rowKey(row)" data-testid="ap-connection-row">
       <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
       <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
       <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址 ·
@@ -228,9 +231,9 @@ onBeforeUnmount(reset)
         实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
       <p v-if="row.reporter_vehicle_location">接收时车辆归属：{{row.reporter_vehicle_location.fleet_code ?? '未确认'}}</p>
       <p v-if="row.reported_switch_vehicle?.status==='MATCHED'">报告时间对应车辆：{{row.reported_switch_vehicle.fleet_code}}</p>
-      <p v-if="row.reported_switch_position">事件位置未确认 · {{switchPositionReasons[row.reported_switch_position.reason]}}</p>
+      <p v-if="position">{{position.summary}}<template v-if="position.reasonLabel"> · {{position.reasonLabel}}</template></p>
       <p v-if="row.reported_event_type.startsWith('APMGR_')">设备报告 AP 名称：{{row.ap_name||'未记录'}}；设备报告状态：{{row.ap_reported_state||'未记录'}}。历史 AP 整数身份未确认。</p>
-      <p v-else>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
+      <p v-else>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。<span v-if="position?.status!=='MATCHED'">AP 身份未确认。</span></p>
       <p v-if="!row.reported_event_type.startsWith('APMGR_')">报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
       <el-button v-if="row.event_kind==='LINK_DOWN'&&reconnectPeer(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findConnectionInterval(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
       <el-button v-if="row.event_kind==='AP_ONLINE'&&row.ap_name?.trim()" data-testid="ap-interval-find" :disabled="loading" @click="findConnectionInterval(row)">查找同来源 AP 下线报告</el-button>

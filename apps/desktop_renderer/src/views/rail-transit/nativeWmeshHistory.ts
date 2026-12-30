@@ -1,4 +1,5 @@
-import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { switchPositionReasons, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import { syslogHistoryNs, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage, IntegerSyslogHistoryScope, IntegerSyslogHistoryScopeDiscovery } from '../../api/v2IntegerSyslog'
 
@@ -117,6 +118,46 @@ export function wmeshReceivedUtc(receivedNs: string): string {
   const ns = BigInt(receivedNs)
   const wholeSeconds = ns / 1_000_000_000n
   return new Date(Number(wholeSeconds * 1000n)).toISOString().replace(/\.000Z$/, `.${String(ns % 1_000_000_000n).padStart(9, '0')}Z`)
+}
+
+const eventPositionReasons: Readonly<Record<string, string>> = {
+  ...switchPositionReasons,
+  NATIVE_SWITCH_PROVENANCE_UNAVAILABLE: '缺少本机采集的切换证据',
+  VEHICLE_ADDRESS_ASSIGNMENT_AMBIGUOUS: '报告地址的车辆归属存在冲突',
+  EVENT_TIME_ASSIGNMENT_OUTSIDE_SELECTION: '报告时间的车辆归属超出所选有效期',
+  DESTINATION_MESH_MAC_UNAVAILABLE: '缺少切入端 MESH MAC 证据',
+  FIT_AP_RADIO_PERIOD_UNAVAILABLE: '缺少切入端 Radio 的有效期证据',
+  FIT_AP_RADIO_AMBIGUOUS: '切入端 Radio 对应多个 AP',
+  FIT_AP_SEGMENT_PERIOD_UNAVAILABLE: '缺少 AP 的区间有效期证据',
+  FIT_AP_SEGMENT_PERIOD_OVERLAP: 'AP 的区间有效期重叠',
+  INVALID_EVENT_POSITION_EVIDENCE: '事件位置证据不完整',
+}
+
+function unresolvedWmeshEventPosition(status: 'UNKNOWN' | 'AMBIGUOUS', reason: string) {
+  return { status, reason, location: null, eventTime: null, macPeriod: null,
+    summary: status === 'AMBIGUOUS' ? '事件位置冲突' : '事件位置未确认',
+    reasonLabel: Object.hasOwn(eventPositionReasons, reason) ? eventPositionReasons[reason] : reason }
+}
+
+export function wmeshEventPosition(value: unknown, fallback?: ApConnectionEvent['reported_switch_position']) {
+  if (!value || typeof value !== 'object' || !('status' in value)) {
+    return fallback ? unresolvedWmeshEventPosition(fallback.status, fallback.reason) : null
+  }
+  const { status, reason, ap_device_id, segment_id, from_station_id, to_station_id, event_time_ns, mac_evidence } = value as Record<string, unknown>
+  if ((status === 'UNKNOWN' || status === 'AMBIGUOUS') && typeof reason === 'string' && reason.trim()) {
+    return unresolvedWmeshEventPosition(status, reason)
+  }
+  if (status !== 'MATCHED' || typeof reason !== 'string' || !reason.trim()
+    || !isWireId(ap_device_id) || !isWireId(segment_id) || !isWireId(from_station_id) || !isWireId(to_station_id)
+    || typeof event_time_ns !== 'string' || syslogHistoryNs(event_time_ns) === null
+    || !mac_evidence || typeof mac_evidence !== 'object' || !('period_id' in mac_evidence) || !isWireId(mac_evidence.period_id)) {
+    return unresolvedWmeshEventPosition('UNKNOWN', 'INVALID_EVENT_POSITION_EVIDENCE')
+  }
+  const location = `AP ${ap_device_id} · 区间 ${segment_id}（端站 ${from_station_id} / ${to_station_id}）`
+  const eventTime = wmeshReceivedUtc(event_time_ns)
+  const macPeriod = String(mac_evidence.period_id)
+  const summary = `已核证事件位置：${location} · 报告事件时间 UTC ${eventTime} · MAC 有效期 ID ${macPeriod}`
+  return { status, reason, location, eventTime, macPeriod, summary, reasonLabel: null }
 }
 
 /** A bounded extract of the already displayed records, not a full history export.
