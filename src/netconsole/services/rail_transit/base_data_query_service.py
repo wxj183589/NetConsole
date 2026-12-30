@@ -1472,7 +1472,7 @@ class RailTransitBaseDataQueryService:
     def list_relations(
         self, site_id: str, *, query: str = "", page: int = 1, page_size: int = 50
     ) -> RailTransitRelationPageDTO:
-        links = self._all_current_mesh_links(site_id)
+        links = self.mesh_query.list_all_current_links(site_id)
         items = [
             RailTransitRelationDTO(
                 mr_id=item.mr_device_id or item.mr_id,
@@ -1492,35 +1492,6 @@ class RailTransitBaseDataQueryService:
             items = [item for item in items if needle in f"{item.mr_name} {item.ap_name} {item.station} {item.section}".casefold()]
         selected, current, size = self._page(items, page, page_size)
         return RailTransitRelationPageDTO(items=selected, total=len(items), page=current, page_size=size)
-
-    def _all_current_mesh_links(self, site_id: str) -> list[Any]:
-        """Read every current MESH link without silently truncating at one page.
-
-        ``AcMeshLinkQueryService`` deliberately caps a response page at 200
-        rows.  Base-data relation consumers need the complete relation set
-        before applying their own query/page, otherwise a valid link after the
-        first 200 rows disappears from the relation page and AP runtime
-        projection.  Keep the pagination at this consumer boundary so the
-        public MESH query contract and its stable ordering remain unchanged.
-        """
-        links: list[Any] = []
-        page = 1
-        page_size = 200
-        try:
-            while True:
-                result = self.mesh_query.list_current_links(
-                    site_id, page=page, page_size=page_size,
-                )
-                batch = list(getattr(result, "items", ()) or ())
-                links.extend(batch)
-                total = max(len(links), int(getattr(result, "total", len(links))))
-                returned_size = max(1, int(getattr(result, "page_size", page_size)))
-                if not batch or len(links) >= total or len(batch) < returned_size:
-                    break
-                page += 1
-        except (OSError, ValueError, sqlite3.Error, TypeError):
-            return []
-        return links
 
     def known_locations(self, site_id: str) -> tuple[set[str], set[str]]:
         points = self._all_points(site_id, include_runtime=False)
@@ -1550,11 +1521,11 @@ class RailTransitBaseDataQueryService:
             except (OSError, ValueError, sqlite3.Error):
                 pass
             try:
-                for link in self._all_current_mesh_links(site_id):
+                for link in self.mesh_query.list_all_current_links(site_id):
                     for key in (self._mac_key(link.peer_ap_mac), link.peer_ap_name.casefold()):
                         if key:
                             links_by_ap[key].append(link)
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error, TypeError):
                 pass
         result: list[TracksideApDTO] = []
         identity_query: ApIdentityQueryService | None = None

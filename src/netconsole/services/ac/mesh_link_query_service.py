@@ -254,6 +254,25 @@ class AcMeshLinkQueryService:
         items.sort(key=lambda item: self._link_sort_key(item, sort_by), reverse=sort_order == "desc")
         return self._page_links(items, page, page_size)
 
+    def list_all_current_links(self, site_id: str) -> list[AcMeshLinkRecordDTO]:
+        """Read one complete current snapshot for internal relation consumers."""
+        db_path = self._snapshot_db_path(site_id)
+        if not db_path.is_file():
+            return []
+        with closing(self._connect(db_path)) as conn:
+            # Keep the selected snapshot and its links together even during retention cleanup.
+            conn.execute("BEGIN")
+            row = self._snapshot_row(conn, None)
+            if row is None:
+                return []
+            raw_rows = self._snapshot_link_rows(conn, int(row["id"]))
+        if not raw_rows:
+            return []
+        snapshot = self._snapshot_dto(site_id, dict(row), self._device_rows(site_id))
+        items = self._link_rows(site_id, snapshot=snapshot, raw_rows=raw_rows)
+        items.sort(key=lambda item: self._link_sort_key(item, "mr_name"))
+        return items
+
     def current_links_for_fit_ap(
         self, site_id: str, *, controller_id: str, ap_id: str,
     ) -> list[AcMeshLinkRecordDTO]:
@@ -949,11 +968,7 @@ class AcMeshLinkQueryService:
             with closing(self._connect(db_path)) as conn:
                 if not self._table_exists(conn, "vehicle_mr_online_links"):
                     return []
-                rows = conn.execute(
-                    "SELECT * FROM vehicle_mr_online_links WHERE snapshot_id = ? ORDER BY id",
-                    (snapshot.id,),
-                ).fetchall()
-            raw_rows = [dict(row) for row in rows]
+                raw_rows = self._snapshot_link_rows(conn, snapshot.id)
         if preloaded is None:
             devices = self._mr_devices(site_id)
             identity_query = ApIdentityQueryService(
@@ -1290,22 +1305,33 @@ class AcMeshLinkQueryService:
         if not db_path.is_file():
             return None
         with closing(self._connect(db_path)) as conn:
-            if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
-                return None
-            clause = "WHERE snapshot.id = ?" if snapshot_id is not None else ""
-            params = (int(snapshot_id),) if snapshot_id is not None else ()
-            row = conn.execute(
-                f"""
-                SELECT snapshot.*, session.ac_device_id, session.ac_name
-                FROM vehicle_mr_online_snapshots snapshot
-                LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
-                {clause}
-                ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
-                         snapshot.id DESC LIMIT 1
-                """,
-                params,
-            ).fetchone()
+            row = self._snapshot_row(conn, snapshot_id)
         return self._snapshot_dto(site_id, dict(row), self._device_rows(site_id)) if row else None
+
+    def _snapshot_row(self, conn: sqlite3.Connection, snapshot_id: int | None) -> sqlite3.Row | None:
+        if not self._table_exists(conn, "vehicle_mr_online_snapshots"):
+            return None
+        clause = "WHERE snapshot.id = ?" if snapshot_id is not None else ""
+        params = (int(snapshot_id),) if snapshot_id is not None else ()
+        return conn.execute(
+            f"""
+            SELECT snapshot.*, session.ac_device_id, session.ac_name
+            FROM vehicle_mr_online_snapshots snapshot
+            LEFT JOIN vehicle_mr_online_sessions session ON session.session_id = snapshot.session_id
+            {clause}
+            ORDER BY COALESCE(NULLIF(snapshot.local_time, ''), snapshot.created_at) DESC,
+                     snapshot.id DESC LIMIT 1
+            """,
+            params,
+        ).fetchone()
+
+    @staticmethod
+    def _snapshot_link_rows(conn: sqlite3.Connection, snapshot_id: int) -> list[dict[str, object]]:
+        rows = conn.execute(
+            "SELECT * FROM vehicle_mr_online_links WHERE snapshot_id = ? ORDER BY id",
+            (snapshot_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def _snapshot_dto(
         self,
