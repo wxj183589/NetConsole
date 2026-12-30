@@ -18,7 +18,9 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 )
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
+    AC_MESH_PLAN_FIELD,
     AC_PLAN_FIELD,
+    OPTICAL_PLAN_FIELD,
     SWITCH_OPERATIONS,
     SWITCH_PLAN_FIELD,
     is_unattended_switch_ac_plan,
@@ -38,6 +40,9 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MR_CYCLE = "mr_cycle"
 _SWITCH_CYCLE_ID = "switch_cycle_id"
+_OPTICAL_CYCLE_ID = "optical_cycle_id"
+_AC_MESH_CYCLE_ID = "ac_mesh_cycle_id"
+_DEDICATED_CYCLES = ((OPTICAL_PLAN_FIELD, _OPTICAL_CYCLE_ID), (AC_MESH_PLAN_FIELD, _AC_MESH_CYCLE_ID))
 _SWITCH_SYSLOG_RUN_ID = "switch_syslog_run_id"
 _FIELDS = {
     "kind", "schema", "site_id", "root_volume_id", "root_file_id", "static_file_id",
@@ -61,6 +66,8 @@ class ResidentPlanIntent:
     switch_cycle_id: str | None = None
     switch_syslog_run_id: int | None = None
     previous_sha256: str | None = None
+    optical_cycle_id: str | None = None
+    ac_mesh_cycle_id: str | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
@@ -74,6 +81,8 @@ class ResidentPlanIntent:
 
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_run_id=None) -> bool:
+    if any(plan.get(field) for field, _ in _DEDICATED_CYCLES):
+        return action == "ACTIVE" or action in _PENDING_ACTIONS
     if plan.get(SWITCH_PLAN_FIELD):
         if _is_mixed_syslog_probe_plan(plan):
             return action in _PENDING_ACTIONS or action == "ACTIVE" and switch_syslog_run_id is not None
@@ -166,7 +175,8 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
         record = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("resident plan event is not valid canonical JSON") from exc
-    if (type(record) is not dict or set(record) - {_MR_CYCLE, _SWITCH_CYCLE_ID, _SWITCH_SYSLOG_RUN_ID} != _FIELDS
+    if (type(record) is not dict or set(record) - {_MR_CYCLE, _SWITCH_CYCLE_ID, _SWITCH_SYSLOG_RUN_ID,
+                                                  _OPTICAL_CYCLE_ID, _AC_MESH_CYCLE_ID} != _FIELDS
             or _canonical(record) != raw):
         raise ValueError("resident plan event scope or schema differs")
     if (any(type(record[key]) is not type(value) or record[key] != value
@@ -194,6 +204,11 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
             or _SWITCH_CYCLE_ID in record and (type(record[_SWITCH_CYCLE_ID]) is not str
                 or _HEX32.fullmatch(record[_SWITCH_CYCLE_ID]) is None)):
         raise ValueError("resident plan requires an exact native switch cycle binding")
+    for source, cycle_key in _DEDICATED_CYCLES:
+        if ((cycle_key in record) != bool(plan.get(source)) or cycle_key in record and (
+            type(record[cycle_key]) is not str or _HEX32.fullmatch(record[cycle_key]) is None
+        )):
+            raise ValueError("resident plan requires an exact dedicated-source cycle binding")
     if _SWITCH_SYSLOG_RUN_ID in record:
         if record["action"] != "ACTIVE" or not _uses_bound_syslog_listener(plan):
             raise ValueError("resident Syslog run requires an active bound Syslog plan")
@@ -303,6 +318,8 @@ def _verify_transitions(records: list[dict]) -> None:
                 raise PermissionError("resident plan recovery claim lacks a recoverable prior owner")
             if _SWITCH_CYCLE_ID in record and record[_SWITCH_CYCLE_ID] == previous.get(_SWITCH_CYCLE_ID):
                 raise PermissionError("resident switch recovery requires a new switch cycle")
+            if any(key in record and record[key] == previous.get(key) for _, key in _DEDICATED_CYCLES):
+                raise PermissionError("resident dedicated-source recovery requires a new cycle")
             if binding is not None or previous_binding is not None:
                 if (binding is None or previous_binding is None or binding["targets"] != previous_binding["targets"]
                         or binding["cycle_id"] == previous_binding["cycle_id"]):
@@ -321,6 +338,8 @@ def _verify_transitions(records: list[dict]) -> None:
                 raise PermissionError("resident MR cycle changed during its lifecycle")
             if record.get(_SWITCH_CYCLE_ID) != previous.get(_SWITCH_CYCLE_ID):
                 raise PermissionError("resident switch cycle changed during its lifecycle")
+            if any(record.get(key) != previous.get(key) for _, key in _DEDICATED_CYCLES):
+                raise PermissionError("resident dedicated-source cycle changed during its lifecycle")
         previous = record
 
 
@@ -348,7 +367,8 @@ def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
                               record["syslog_revision"], record["source_id"], record["generation_id"],
                               record["launch_id"], sha256(_canonical(record)).hexdigest(),
                               record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), syslog_run_id,
-                              previous_sha256=record["previous_sha256"])
+                              previous_sha256=record["previous_sha256"], optical_cycle_id=record.get(_OPTICAL_CYCLE_ID),
+                              ac_mesh_cycle_id=record.get(_AC_MESH_CYCLE_ID))
 
 
 def _require_retired_close(runtime, control, held, launch_id):
@@ -498,10 +518,23 @@ def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
         _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
 
 
-def _require_resident_terminal(runtime, site, control, held, owner):
+def _require_resident_terminal(runtime, site, root, control, held, owner):
     retired = owner["launch_id"] != runtime.launch_id
     if retired:
         _require_retired_close(runtime, control, held, owner["launch_id"])
+    if owner["plan"].get(OPTICAL_PLAN_FIELD):
+        from netconsole.backend.v2_product_runtime_resident_optical import require_resident_optical_terminal
+
+        require_resident_optical_terminal(runtime, site, root, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
+    if owner["plan"].get(AC_MESH_PLAN_FIELD):
+        from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
+
+        require_resident_ac_mesh_terminal(
+            site, origin_launch_id=owner["launch_id"], cycle_id=owner[_AC_MESH_CYCLE_ID],
+            source_id=owner["source_id"], generation_id=owner["generation_id"],
+            endpoints=tuple(tuple(row[key] for key in ("device_id", "address_id", "role", "address"))
+                            for row in owner["plan"][AC_MESH_PLAN_FIELD]),
+        )
     if owner["plan"].get(AC_PLAN_FIELD):
         from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
 
@@ -574,6 +607,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     if (mr_targets is not None) != (starting and bool(plan["mr_mesh_link"])):
         raise ValueError("resident MR admission requires frozen native endpoints")
     has_switches = bool(plan.get(SWITCH_PLAN_FIELD))
+    has_optical = bool(plan.get(OPTICAL_PLAN_FIELD))
+    dedicated = has_optical or bool(plan.get(AC_MESH_PLAN_FIELD))
     if switch_syslog_run_id is not None:
         if action != "ACTIVE" or not _uses_bound_syslog_listener(plan):
             raise ValueError("resident Syslog run requires an active bound Syslog plan")
@@ -581,8 +616,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     if ((switch_cycle_id is not None) != (has_switches and starting)
             or switch_cycle_id is not None and (type(switch_cycle_id) is not str or _HEX32.fullmatch(switch_cycle_id) is None)):
         raise ValueError("resident plan requires an exact native switch cycle binding")
-    if has_switches and action != "START_PENDING" and prior is None:
-        raise PermissionError("resident switch transition requires the exact prior event")
+    if (has_switches or dedicated) and action != "START_PENDING" and prior is None:
+        raise PermissionError("resident transition requires the exact prior event")
     with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
           runtime.hold_local_source(site) as source,
           _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
@@ -621,8 +656,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                     require_resident_syslog_archive(runtime, site, root, data_held, control, held,
                                                     {**latest, _SWITCH_SYSLOG_RUN_ID: run_id},
                                                     admitted_from_ns=(pending or latest)["created_at_ns"])
-            elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link"):
-                _require_resident_terminal(runtime, site, control, held, latest)
+            elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link") or dedicated:
+                _require_resident_terminal(runtime, site, root, control, held, latest)
         if action == "ACTIVE" and plan["mr_mesh_link"]:
             from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 
@@ -655,8 +690,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             owner = records[-2]
             if has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
                 _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
-            elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches:
-                _require_resident_terminal(runtime, site, control, held, owner)
+            elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
+                _require_resident_terminal(runtime, site, root, control, held, owner)
                 if has_switches:
                     from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_terminal
 
@@ -711,6 +746,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             event[_MR_CYCLE] = binding
         if switch_cycle_id is not None:
             event[_SWITCH_CYCLE_ID] = switch_cycle_id
+        for source_key, cycle_key in _DEDICATED_CYCLES:
+            if plan.get(source_key):
+                event[cycle_key] = token_hex(16) if starting else latest[cycle_key]
         if switch_syslog_run_id is not None:
             from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_allocation
 
@@ -724,6 +762,17 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raw = _canonical(event)
         if len(raw) > _LIMIT:
             raise ValueError("resident plan event exceeds storage bound")
+        if dedicated and action == "ACTIVE":
+            from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
+
+            if read_unattended_plan(site) != plan:
+                raise PermissionError("resident plan changed before activation")
+        if has_optical and action == "ACTIVE":
+            from netconsole.repositories.v2_parent_child_journal import ResidentOpticalRound, open_resident_optical_cycle
+
+            open_resident_optical_cycle(site, ResidentOpticalRound(
+                event[_OPTICAL_CYCLE_ID], 1, runtime.launch_id, sha256(raw).hexdigest(), source_id, generation_id,
+            ))
         location = runtime._selection.location
         stage = location.directory / f"{_PREFIX}-{runtime.enrollment.site_id}-.stage-{token_hex(12)}.json"
         final = location.directory / _filename(runtime.enrollment.site_id, event["sequence"])
@@ -744,4 +793,5 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 raise PermissionError("resident plan event publication readback differs")
     return ResidentPlanIntent(action, event["sequence"], plan, digest, syslog_revision, source_id, generation_id,
                               runtime.launch_id, sha256(raw).hexdigest(), binding, switch_cycle_id, switch_syslog_run_id,
-                              previous_sha256=event["previous_sha256"])
+                              previous_sha256=event["previous_sha256"], optical_cycle_id=event.get(_OPTICAL_CYCLE_ID),
+                              ac_mesh_cycle_id=event.get(_AC_MESH_CYCLE_ID))
