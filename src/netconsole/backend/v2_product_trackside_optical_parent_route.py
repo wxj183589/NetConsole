@@ -19,7 +19,7 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from pydantic import BaseModel, ConfigDict, Field
 
 from netconsole.application.rail_transit.v2_frozen_static_scope import (
-    FrozenStaticScopeSnapshot, capture_frozen_static_scope,
+    FrozenStaticScopeSnapshot, capture_frozen_static_scope, current_snapshot_addresses,
 )
 from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
@@ -93,7 +93,7 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool, static_r
 
 
 def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed: set[int] | None,
-              ac_addresses: Mapping[int, tuple[str, str]], preview_fingerprint: str | None):
+              ac_addresses: Mapping[int, list[int]], preview_fingerprint: str | None):
     fit_targets = [target for target in scope.targets if target.kind == "fit_ap"]
     switches = [] if ap_name else [target for target in scope.targets if target.kind == "switch"]
     if allowed is not None:
@@ -136,17 +136,24 @@ def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed:
         if len(target.addresses) != 1 or target.ac_id is None or target.ac_state != "ready":
             continue
         address = target.addresses[0]
-        ac_address_pair = ac_addresses.get(int(target.ac_id))
-        if ac_address_pair is None:
+        ac_id = int(target.ac_id)
+        candidates = ac_addresses.get(ac_id)
+        if not candidates:
             # An AP management address is never valid evidence for its AC.
             continue
-        dispatched_aps.append((int(target.device_id), int(target.ac_id), int(address.address_id), address.address))
-        ac_address_id, _ac_address = ac_address_pair
-        key = (int(target.ac_id), int(ac_address_id), address.role)
+        if len(candidates) != 1:
+            raise HTTPException(422, detail={
+                "code": "AC_OPTICAL_ADDRESS_AMBIGUOUS",
+                "message": "所选 AP 对应的 AC 在该地址角色下有多个当前管理地址，请核对设备档案",
+                "details": {"ac_id": encode_id(ac_id), "role": address.role},
+            })
+        ac_address_id = candidates[0]
+        dispatched_aps.append((int(target.device_id), ac_id, int(address.address_id), address.address))
+        key = (ac_id, ac_address_id, address.role)
         if key not in ac_seen:
             ac_seen.add(key)
-            result.append({"child_kind": TracksideOpticalChildKind.AC_RESOURCES.value, "scope_target_id": int(target.device_id), "target_id": int(target.ac_id), "resource_id": None, "address_id": int(ac_address_id), "address_role": address.role})
-        result.append({"child_kind": TracksideOpticalChildKind.FIT_AP_OPTICAL.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": int(target.ac_id), "address_id": int(address.address_id), "address_role": address.role})
+            result.append({"child_kind": TracksideOpticalChildKind.AC_RESOURCES.value, "scope_target_id": int(target.device_id), "target_id": ac_id, "resource_id": None, "address_id": ac_address_id, "address_role": address.role})
+        result.append({"child_kind": TracksideOpticalChildKind.FIT_AP_OPTICAL.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": ac_id, "address_id": int(address.address_id), "address_role": address.role})
     if preview_fingerprint is not None and (
         not 1 <= len(dispatched_aps) <= 1000
         or trackside_ap_selection_fingerprint(dispatched_aps) != preview_fingerprint
@@ -165,16 +172,15 @@ def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed:
         )
     return tuple(ParentChildIdentity(**item) for item in result)
 
-def _ac_addresses(site, role: str, static_revision: str) -> dict[int, tuple[str, str]]:
+def _ac_addresses(site, role: str, static_revision: str) -> dict[int, list[int]]:
     raw = export_static_catalog(site, site_id=site.site_id)
     if sha256(raw).hexdigest() != static_revision:
         raise HTTPException(409, detail={"code": "STATIC_SCOPE_DRIFT", "message": "基础资料在冻结范围后发生变化，请重新启动"})
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
-    candidates: dict[int, list[tuple[str, str]]] = {}
-    for row in preflight.records.get("management_addresses", ()):
-        if row["role"] == role:
-            candidates.setdefault(int(row["device_id"]), []).append((str(row["address_id"]), str(row["address"])))
-    return {device_id: values[0] for device_id, values in candidates.items() if len(values) == 1}
+    candidates: dict[int, list[int]] = {}
+    for row in current_snapshot_addresses(preflight, role=role):
+        candidates.setdefault(row["device_id"], []).append(row["address_id"])
+    return candidates
 
 
 class _Journal:
