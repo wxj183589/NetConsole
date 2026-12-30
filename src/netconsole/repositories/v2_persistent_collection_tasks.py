@@ -403,6 +403,7 @@ def finish_collection_task(
     receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
     observed_at_ns: int | None = None, advance_task_state: bool = True,
     config_facts: tuple[tuple[str, str, int, int], ...] | None = None, config_raw_sha256: str | None = None,
+    wait_for_readers: bool = False,
 ) -> None:
     prepared = _prepare_collection_finish(
         site, admission, outcome=outcome, fact_count=fact_count,
@@ -411,7 +412,7 @@ def finish_collection_task(
         observed_at_ns=observed_at_ns, advance_task_state=advance_task_state,
         config_facts=config_facts, config_raw_sha256=config_raw_sha256,
     )
-    with _tasks_history_transaction(site) as db:
+    with _tasks_history_transaction(site, wait_for_readers=wait_for_readers) as db:
         _commit_collection_finish(db, site, admission, **prepared)
 
 
@@ -716,7 +717,9 @@ def finish_native_syslog_observed_batch(site, entries: tuple[NativeSyslogRawFina
     return tuple(completed)
 
 
-def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission, *, confirmed_at_ns: int) -> int:
+def confirm_collection_drain(
+    site: _ReadOnlySite, admission: CollectionAdmission, *, confirmed_at_ns: int, wait_for_readers: bool = False,
+) -> int:
     """Trusted owner proved a previously uncertain actual native SSH exit.
 
     Resolve only that exact failed task. Preserve Raw references and the
@@ -727,7 +730,7 @@ def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission
     _require_admission_identity(site, admission)
     confirmed_at_ns = _positive(confirmed_at_ns, "confirmed_at_ns")
     prefix = _HOST_CLOSE_CONFIRMED_PREFIX
-    with _tasks_history_transaction(site) as db:
+    with _tasks_history_transaction(site, wait_for_readers=wait_for_readers) as db:
         _require_committed_admission(db, admission)
         current = db.execute(
             """SELECT t.state,ca.outcome,ca.completed_at_ns,ca.fact_count,

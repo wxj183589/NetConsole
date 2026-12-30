@@ -26,7 +26,50 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 from test_v2_product_trackside_optical_parent_route import _SWITCH_ID, route_runtime  # noqa: F401
 
 
-def _serve_switch(operator, renderer, resources, *, first, operation, window):
+def _force_recovery_commit_reader(patch, *, release_on_busy):
+    from netconsole.backend import v2_product_runtime_switch_recovery as recovery
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    recover = recovery._recover_task
+    commit = tasks._commit_collection_transaction
+
+    def commit_with_reader(db, site, scope, *, wait_for_readers):
+        path = site.directory / "tasks.sqlite3"
+        attempts = 0
+
+        class CommitObserver:
+            @property
+            def in_transaction(self):
+                return db.in_transaction
+
+            def execute(self, sql):
+                nonlocal attempts
+                try:
+                    return db.execute(sql)
+                except sqlite3.OperationalError as error:
+                    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    attempts += 1
+                    if release_on_busy and reader.in_transaction:
+                        reader.rollback()
+                    raise
+
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as reader:
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT domain FROM site_meta").fetchone() == ("tasks",)
+            try:
+                commit(CommitObserver(), site, scope, wait_for_readers=wait_for_readers)
+            finally:
+                assert attempts >= (1 if release_on_busy else 2)
+
+    def recover_with_reader(*args):
+        with pytest.MonkeyPatch.context() as reader_patch:
+            reader_patch.setattr(tasks, "_commit_collection_transaction", commit_with_reader)
+            return recover(*args)
+
+    patch.setattr(recovery, "_recover_task", recover_with_reader)
+
+
+def _serve_switch(operator, renderer, resources, *, first, operation, window, reader_lock=None):
     from netconsole.application.rail_transit import v2_persistent_switch_lldp, v2_persistent_switch_port_capture
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _write_marker_handle
     from netconsole.backend.v2_product_runtime_switch_lldp import RuntimeSwitchLldpOwner
@@ -38,6 +81,8 @@ def _serve_switch(operator, renderer, resources, *, first, operation, window):
         _park_until_exit(operator.parent / "switch-sealed")
 
     with pytest.MonkeyPatch.context() as patch:
+        if reader_lock is not None:
+            _force_recovery_commit_reader(patch, release_on_busy=reader_lock == "release")
         if first and window == "sealed":
             patch.setattr(owner, "_record_close_failure", park)
         if first and window in {"unsealed", "partial-receipt"}:
@@ -103,12 +148,12 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
     site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
 
     @contextmanager
-    def running(operation, window, *, first=False):
+    def running(operation, window, *, first=False, reader_lock=None):
         entry = (
             "from pathlib import Path; import sys; "
             "from test_v2_product_standalone_switch_managed_restart import _serve_switch; "
             f"raise SystemExit(_serve_switch(Path(sys.argv[1]), Path(sys.argv[2]), {((_SWITCH_ID, address),)!r}, "
-            f"first={first!r}, operation={operation!r}, window={window!r}))"
+            f"first={first!r}, operation={operation!r}, window={window!r}, reader_lock={reader_lock!r}))"
         )
         events = Queue()
         stderr = control_temp / ("first.log" if first else "successor.log")
@@ -148,11 +193,19 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
     ("SWITCH_PORT_INVENTORY", "switch-port-inventory", "x-netconsole-switch-port-request"),
     ("SWITCH_LLDP", "switch-lldp", "x-netconsole-switch-request"),
 ])
-@pytest.mark.parametrize(("window", "expected"), [
-    ("drain", "FAILED"), ("sealed", "RAW_ONLY"), ("unsealed", "FAILED"),
-    ("partial-receipt", "FAILED"), ("prepared", "CANCELLED"), ("damaged", "DRAIN_UNCONFIRMED"),
+@pytest.mark.parametrize(("window", "expected", "reader_lock"), [
+    pytest.param("drain", "FAILED", None, id="drain-FAILED"),
+    pytest.param("sealed", "RAW_ONLY", None, id="sealed-RAW_ONLY"),
+    pytest.param("unsealed", "FAILED", None, id="unsealed-FAILED"),
+    pytest.param("partial-receipt", "FAILED", None, id="partial-receipt-FAILED"),
+    pytest.param("prepared", "CANCELLED", None, id="prepared-CANCELLED"),
+    pytest.param("damaged", "DRAIN_UNCONFIRMED", None, id="damaged-DRAIN_UNCONFIRMED"),
+    pytest.param("partial-receipt", "FAILED", "release", id="partial-receipt-reader-released"),
+    pytest.param("partial-receipt", "RUNNING", "hold", id="partial-receipt-reader-held"),
 ])
-def test_standalone_switch_recovers_after_managed_writer_exits(fixed_switch, operation, route_name, dispatch_header, window, expected):
+def test_standalone_switch_recovers_after_managed_writer_exits(
+    fixed_switch, operation, route_name, dispatch_header, window, expected, reader_lock,
+):
     running, site, address, marker = fixed_switch
     base = "/api/v2/integer"
     route = f"{base}/catalog/{route_name}"
@@ -250,12 +303,20 @@ def test_standalone_switch_recovers_after_managed_writer_exits(fixed_switch, ope
     if window == "damaged":
         raw = bytes([raw[0] ^ 1]) + raw[1:]
         raw_path_on_disk.write_bytes(raw)
-    with running(operation, window) as (child, events, event):
+    with running(operation, window, reader_lock=reader_lock) as (child, events, event):
         task = read_collection_task(site, old.task_id)
-        assert (task.state, task.outcome, task.session_id) == (expected, expected, old.session_id), task
+        outcome = None if expected == "RUNNING" else expected
+        assert (task.state, task.outcome, task.session_id) == (expected, outcome, old.session_id), task
         assert task.fact_count is None
         assert (raw_path_on_disk.read_bytes(), receipt_path.read_bytes()) == (raw, receipt)
+        if reader_lock is not None:
+            assert task.raw_receipt_sha256 is None
+            assert [(item.session_id, item.outcome) for item in history() if item.task_id == old.task_id] == (
+                [] if reader_lock == "hold" else [(old.session_id, "FAILED")]
+            )
+        raw_status = 404 if reader_lock == "hold" else 409
         if window in {"drain", "sealed"}:
+            raw_status = 200
             recovered, body, index = read_collection_raw_evidence(site, old.task_id)
             assert (body, index) == (raw, receipt)
             assert recovered.fact_count is None
@@ -265,9 +326,9 @@ def test_standalone_switch_recovers_after_managed_writer_exits(fixed_switch, ope
             assert _request(event, "GET", raw_path, scope(event) | identity | {"session_id": "99999"})[0] == 409
             assert _request(event, "GET", raw_path, scope(event) | identity | {"receipt_sha256": "0" * 64})[0] == 409
         else:
-            assert _request(event, "GET", raw_path, scope(event) | identity)[0] == 409
+            assert _request(event, "GET", raw_path, scope(event) | identity)[0] == raw_status
         assert current(event) == previous
-        if window == "damaged":
+        if window == "damaged" or reader_lock == "hold":
             count = len(admissions())
             assert prepare(child, events, event, "9" * 32)["status"] == "failed"
             assert len(admissions()) == count
@@ -284,8 +345,6 @@ def test_standalone_switch_recovers_after_managed_writer_exits(fixed_switch, ope
 
     with running(operation, window) as (child, events, event):
         assert (history(), admissions()) == final
-        assert _request(event, "GET", raw_path, scope(event) | identity)[0] == (
-            200 if window in {"drain", "sealed"} else 409
-        )
+        assert _request(event, "GET", raw_path, scope(event) | identity)[0] == raw_status
         assert read_collection_task(site, old.task_id) == task
         close(child, events)
