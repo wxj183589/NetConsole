@@ -191,7 +191,7 @@ def _evidence_path_exists(path):
     return True
 
 
-def _require_preparation_without_raw(site, root, origin_path, task, session, held):
+def _require_preparation_without_history(site, task, session, held):
     db = held.enter_context(closing(site._open("history")))
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("BEGIN")
@@ -203,6 +203,9 @@ def _require_preparation_without_raw(site, root, origin_path, task, session, hel
     ):
         raise PermissionError("Quick Ping preparation has existing or unconfirmed History evidence")
 
+
+def _require_preparation_without_raw(site, root, origin_path, task, session, held):
+    _require_preparation_without_history(site, task, session, held)
     capture = site.directory / "raw" / "quick_ping"
     try:
         _pin_raw_object(root, capture, held, directory=True)
@@ -298,12 +301,55 @@ def _read_interrupted_quick_ping(runtime, site, control, held, identity, launch,
     return record, admitted, target, receipts
 
 
-def require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, *, admitted_from_ns):
-    """Verify exact retired Quick Ping captures and preparations abandoned before Raw."""
+def _require_no_orphaned_quick_ping_origins(runtime, site, control, identity, db, launch, targets, origins_ready):
+    if origins_ready:
+        orphans = db.execute(
+            """SELECT a.device_id,a.address_id,s.source_id,s.generation_id
+               FROM quick_ping_runtime_origins o
+               LEFT JOIN sessions s ON s.session_id=o.session_id AND s.task_id=o.task_id
+               LEFT JOIN quick_ping_admissions a ON a.session_id=o.session_id
+               LEFT JOIN collection_admissions c
+                 ON c.task_id=o.task_id AND c.session_id=o.session_id AND c.operation='QUICK_PING'
+                 AND c.source_id=s.source_id AND c.generation_id=s.generation_id
+                 AND c.device_id=a.device_id AND c.address_id=a.address_id AND c.role=a.role
+               WHERE o.launch_id=? AND c.task_id IS NULL""",
+            (launch,),
+        )
+        for device, address, source, generation in orphans:
+            # Only the common admission records the time. Without it a matching
+            # origin cannot be excluded from the plan's admission interval.
+            if None in (device, address, source, generation) or (
+                (device, address) in targets and (source, generation) == (identity.source_id, identity.generation_id)
+            ):
+                raise PermissionError("retired Quick Ping origin lacks its original collection admission")
+
+    pattern = re.compile(rf"quick-ping-runtime-site-{site.site_id}-launch-{launch}-task-([1-9][0-9]{{0,18}})-"
+                         r"session-([1-9][0-9]{0,18})-(?:origin|interrupted)[.]proof")
+    with scandir(control.canonical_root) as entries:
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if match is None:
+                continue
+            task, session = (require_id(int(value)) for value in match.groups())
+            if db.execute(
+                "SELECT 1 FROM collection_admissions WHERE task_id=? AND session_id=? AND operation='QUICK_PING'",
+                (task, session),
+            ).fetchone():
+                continue
+            path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
+            with ExitStack() as held:
+                _, _, target, _, _ = _read_origin(runtime, control, path, held, identity, launch, task, session)
+            if (target.device_id, target.address_id) in targets:
+                raise PermissionError("retired Quick Ping CONTROL origin lacks its original collection admission")
+
+
+def require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, *, admitted_from_ns,
+                                                 allow_unadmitted=False):
+    """Verify the retired writer's original Quick Ping admissions and terminal evidence."""
     from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
 
     launch = owner["launch_id"]
-    if launch == runtime.launch_id or not runtime.is_recovered_writer(launch):
+    if not _hex(launch, 32) or launch == runtime.launch_id or not runtime.is_recovered_writer(launch):
         raise PermissionError("resident Quick Ping requires the exact retired writer")
     targets = {(row["device_id"], row["address_id"]) for row in owner["plan"]["quick_ping"]}
     seen = set()
@@ -314,21 +360,23 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         _verify_formal_quick_ping_schema(db, "tasks")
-        if not _quick_ping_runtime_origin_schema_ready(db):
+        origins_ready = _quick_ping_runtime_origin_schema_ready(db)
+        if not origins_ready and not allow_unadmitted:
             raise PermissionError("retired Quick Ping lacks its original Tasks bindings")
         rows = db.execute(
-            """SELECT c.task_id,c.session_id,c.device_id,c.address_id,c.role,t.state,o.launch_id,
+            """SELECT c.task_id,c.session_id,c.device_id,c.address_id,c.role,t.state,
                       c.completed_at_ns,c.outcome,c.error_code,a.admission_id
                FROM collection_admissions c LEFT JOIN tasks t USING(task_id)
-               LEFT JOIN quick_ping_runtime_origins o ON o.task_id=c.task_id AND o.session_id=c.session_id
                LEFT JOIN quick_ping_admissions a ON a.session_id=c.session_id
                WHERE c.operation='QUICK_PING' AND c.source_id=? AND c.generation_id=? AND c.admitted_at_ns>=?""",
             (identity.source_id, identity.generation_id, require_id(admitted_from_ns)),
         )
-        for task, session, device, address, role, state, writer, completed_at, outcome, error_code, admission_id in rows:
+        for task, session, device, address, role, state, completed_at, outcome, error_code, admission_id in rows:
             if (device, address) not in targets:
                 continue
-            if writer != launch:
+            if not origins_ready or db.execute(
+                "SELECT session_id,launch_id FROM quick_ping_runtime_origins WHERE task_id=?", (task,),
+            ).fetchone() != (session, launch):
                 raise PermissionError("retired Quick Ping task differs from the original writer")
             if state == "PREPARATION_ABANDONED":
                 if admission_id is None:
@@ -341,7 +389,19 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
                 _require_runtime_preparation_scope(db, target, admitted, launch)
                 origin_path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
                 with ExitStack() as held:
-                    _require_preparation_without_raw(site, root, origin_path, task, session, held)
+                    if allow_unadmitted and _evidence_path_exists(origin_path):
+                        # A native preflight stop can abandon after reserving the complete empty allocation.
+                        _require_preparation_without_history(site, task, session, held)
+                        record, prepared, selected, _, _ = _read_origin(
+                            runtime, control, origin_path, held, identity, launch, task, session,
+                        )
+                        if (prepared, selected) != (admitted, target) or _evidence_path_exists(_interrupted_path(origin_path)):
+                            raise PermissionError("retired Quick Ping preparation differs from its original allocation")
+                        receipts, _, _ = _verified_probe_receipts(site, root, held, record, admitted, target)
+                        if receipts:
+                            raise PermissionError("retired Quick Ping preparation contains probe evidence")
+                    else:
+                        _require_preparation_without_raw(site, root, origin_path, task, session, held)
                 seen.add((device, address))
                 continue
             item = read_collection_history_task(site, task)
@@ -356,6 +416,10 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
                     target, probes, _ = observation
                     if origin != "NATIVE_CAPTURE" or (item.outcome, item.fact_count) != ("OBSERVED", len(probes)):
                         raise PermissionError("retired Quick Ping completion requires its native capture")
+                elif state == "CANCELLED" and allow_unadmitted and error_code is None:
+                    _, target, _, _, _ = _read_verified_quick_ping_native_terminal(
+                        runtime, site, root, control, held, identity, launch, item, outcome="CANCELLED", error_code=None,
+                    )
                 elif state == "CANCELLED":
                     if (completed_at, outcome, error_code) != (
                         item.observed_at_ns, "CANCELLED", "QUICK_PING_WRITER_INTERRUPTED",
@@ -368,6 +432,10 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
                     verified, _, _ = _verified_probe_receipts(site, root, held, record, admitted, target)
                     if verified != receipts:
                         raise PermissionError("retired Quick Ping interruption differs from its verified Raw")
+                elif state == "FAILED" and error_code == "QUICK_PING_NATIVE_DEADLINE":
+                    _, target, _, _, _ = _read_verified_quick_ping_native_terminal(
+                        runtime, site, root, control, held, identity, launch, item, outcome="FAILED", error_code=error_code,
+                    )
                 else:
                     raise PermissionError("retired Quick Ping lacks a verified terminal Task")
                 if (target.source_id, target.generation_id, target.device_id, target.address_id, target.role) != (
@@ -375,8 +443,10 @@ def require_retired_resident_quick_ping_terminal(runtime, site, root, control, o
                 ):
                     raise PermissionError("retired Quick Ping terminal evidence differs from the selected target")
             seen.add((device, address))
-    if seen != targets:
-        raise PermissionError("retired Quick Ping lacks terminal evidence for the complete target selection")
+        if allow_unadmitted:
+            _require_no_orphaned_quick_ping_origins(runtime, site, control, identity, db, launch, targets, origins_ready)
+        elif seen != targets:
+            raise PermissionError("retired Quick Ping lacks terminal evidence for the complete target selection")
 
 
 def add_interrupted_quick_ping_receipts(runtime, site, rows):
@@ -472,40 +542,57 @@ def read_failed_quick_ping_history(runtime, site, root, held, *, launch, task, s
     item = read_collection_history_task(site, task)
     if item is None or (item.operation, item.outcome) != ("QUICK_PING", "FAILED"):
         return None
-    if (item.session_id != session or not _hex(launch, 32) or any(value is not None for value in (
-            item.fact_count, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
-    ))):
+    if item.session_id != session or not _hex(launch, 32):
         raise PermissionError("Quick Ping deadline History identity differs")
     with hold_profile(runtime) as (control, _, identity, file_id):
         if (identity is None or identity.state != "COMMITTED" or file_id != runtime._local_profile_id
                 or (item.source_id, item.generation_id) != (identity.source_id, identity.generation_id)):
             raise PermissionError("Quick Ping deadline source generation differs")
-        path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
-        try:
-            record, admitted, target, _, _ = _read_origin(runtime, control, path, held, identity, launch, task, session)
-        except FileNotFoundError:
-            raise PermissionError("Quick Ping deadline capture origin unavailable") from None
-        _require_failed_quick_ping_terminal(site, item, admitted, target, launch)
-        _require_enrolled_history_target(site, target.device_id, target.address_id, target.role)
-        receipts, payload, received_times = _verified_probe_receipts(site, root, held, record, admitted, target,
+        address, target, receipts, payload, received_times = _read_verified_quick_ping_native_terminal(
+            runtime, site, root, control, held, identity, launch, item, outcome="FAILED", error_code="QUICK_PING_NATIVE_DEADLINE",
             selected_sequence=None if probe_sequence is None else probe_sequence + 1,
         )
-    if not receipts or (probe_sequence is not None and (
+    if probe_sequence is not None and (
             not 0 <= probe_sequence < min(3, len(receipts))
             or receipts[probe_sequence]["receipt_sha256"] != receipt_sha256 or payload is None
-    )):
+    ):
         raise PermissionError("Quick Ping deadline has no matching verified Raw receipt")
     raw_receipts = [
         {"sequence": sequence, "received_at": received_times[sequence], "receipt_sha256": receipt["receipt_sha256"]}
         for sequence, receipt in enumerate(receipts[:3])
     ]
-    return target, record["address"], raw_receipts, payload
+    return target, address, raw_receipts, payload
 
 
-def _require_failed_quick_ping_terminal(site, item, admitted, target, launch):
+def _read_verified_quick_ping_native_terminal(runtime, site, root, control, held, identity, launch, item, *,
+                                              outcome, error_code, selected_sequence=None):
+    kind = "deadline" if outcome == "FAILED" else "cancellation"
+    if (item.operation, item.outcome) != ("QUICK_PING", outcome) or any(value is not None for value in (
+            item.fact_count, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
+    )):
+        raise PermissionError(f"Quick Ping {kind} History identity differs")
+    task, session = item.task_id, item.session_id
+    path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
+    if outcome == "CANCELLED" and _evidence_path_exists(_interrupted_path(path)):
+        raise PermissionError("Quick Ping cancellation conflicts with writer interruption evidence")
+    try:
+        record, admitted, target, _, _ = _read_origin(runtime, control, path, held, identity, launch, task, session)
+    except FileNotFoundError:
+        raise PermissionError(f"Quick Ping {kind} capture origin unavailable") from None
+    _require_quick_ping_native_terminal_binding(site, item, admitted, target, launch, error_code=error_code, kind=kind)
+    _require_enrolled_history_target(site, target.device_id, target.address_id, target.role)
+    receipts, payload, received_times = _verified_probe_receipts(
+        site, root, held, record, admitted, target, selected_sequence=selected_sequence,
+    )
+    if outcome == "FAILED" and not receipts:
+        raise PermissionError("Quick Ping deadline has no matching verified Raw receipt")
+    return record["address"], target, receipts, payload, received_times
+
+
+def _require_quick_ping_native_terminal_binding(site, item, admitted, target, launch, *, error_code, kind):
     identity = (target.source_id, target.generation_id, target.device_id, target.address_id, target.role)
     if (item.source_id, item.generation_id, item.device_id, item.address_id, item.role) != identity:
-        raise PermissionError("Quick Ping deadline History target differs from its origin")
+        raise PermissionError(f"Quick Ping {kind} History target differs from its origin")
     with site.transaction_guard(), closing(site._open("tasks")) as db, closing(site._open("history")) as history:
         for connection in (db, history):
             connection.execute("PRAGMA trusted_schema=OFF")
@@ -517,8 +604,8 @@ def _require_failed_quick_ping_terminal(site, item, admitted, target, launch):
             "SELECT session_id,launch_id FROM quick_ping_runtime_origins WHERE task_id=?", (admitted.task_id,),
         ).fetchone() != (admitted.session_id, launch) or db.execute(
             "SELECT session_id FROM sessions WHERE task_id=? LIMIT 2", (admitted.task_id,),
-        ).fetchall() != [(admitted.session_id,)] or _exact_task_state(db, target, admitted) != "FAILED"):
-            raise PermissionError("Quick Ping deadline original Task, Session or launch differs")
+        ).fetchall() != [(admitted.session_id,)] or _exact_task_state(db, target, admitted) != item.outcome):
+            raise PermissionError(f"Quick Ping {kind} original Task, Session or launch differs")
         rows = db.execute(
             """SELECT task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,
                       completed_at_ns,outcome,error_code,
@@ -526,12 +613,12 @@ def _require_failed_quick_ping_terminal(site, item, admitted, target, launch):
                FROM collection_admissions WHERE task_id=? OR session_id=?""", (admitted.task_id, admitted.session_id),
         ).fetchall()
         if rows != [(admitted.task_id, admitted.session_id, "QUICK_PING", *identity,
-                     item.observed_at_ns, "FAILED", "QUICK_PING_NATIVE_DEADLINE", 1)]:
-            raise PermissionError("Quick Ping deadline Tasks and History terminal records differ")
+                     item.observed_at_ns, item.outcome, error_code, 1)]:
+            raise PermissionError(f"Quick Ping {kind} Tasks and History terminal records differ")
         if (not _has_completion_evidence(history) or history.execute(
             "SELECT 1 FROM quick_ping_completion_evidence WHERE session_id=? OR task_id=?",
             (admitted.session_id, admitted.task_id),
         ).fetchone() or history.execute(
-            "SELECT 1 FROM quick_ping_facts WHERE session_id=?", (admitted.session_id,),
+            "SELECT 1 FROM quick_ping_facts WHERE session_id=? OR task_id=?", (admitted.session_id, admitted.task_id),
         ).fetchone()):
-            raise PermissionError("Quick Ping deadline conflicts with completion evidence")
+            raise PermissionError(f"Quick Ping {kind} conflicts with completion evidence")
