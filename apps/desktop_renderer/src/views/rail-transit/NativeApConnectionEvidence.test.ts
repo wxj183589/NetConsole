@@ -39,6 +39,7 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
   const unlocated={...old,sequence:36,reporter_role_evidence:'BACKUP',
     reporter_vehicle_location:{status:'UNLOCATED',vehicle_id:null,fleet_code:null}}
   m.api.mockResolvedValue({...header,items:[{...row(sha),reporter_role_evidence:'PRIMARY',
+    reported_switch_position:{status:'UNKNOWN',reason:'DEVICE_TIME_UNAVAILABLE'},
     reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},old,unlocated],
     scanned_count:3,has_more:false,next_cursor:null})
   const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
@@ -49,6 +50,7 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
     expect(rows[0]!.text()).toContain('当前目录备用地址')
     expect(rows[0]!.text()).toContain('采集时报告地址：主用')
     expect(rows[0]!.text()).toContain('接收时车辆归属：Train-71')
+    expect(rows[0]!.text()).toContain('事件位置未确认 · 设备报告时间缺少有效 UTC 偏移')
     expect(rows[0]!.text()).toContain('AP 身份未确认')
     expect(rows[1]!.text()).toContain('采集时地址角色未核证')
     expect(rows[1]!.text()).not.toContain('接收时车辆归属')
@@ -65,6 +67,9 @@ it.each([
   {reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},
   {reporter_role_evidence:'PRIMARY',reporter_vehicle_location:{status:'MATCHED',vehicle_id:'0',fleet_code:'Train-71'}},
   {reporter_role_evidence:'PRIMARY',reporter_vehicle_location:{status:'UNLOCATED',vehicle_id:null,fleet_code:'Train-71'}},
+  {reported_switch_position:{status:'MATCHED',reason:'DEVICE_TIME_UNAVAILABLE'}},
+  {reported_switch_position:{status:'UNKNOWN',reason:'SWITCH_UNCONFIRMED'}},
+  {reported_switch_position:{status:'UNKNOWN',reason:'NOT_SUPPORTED'}},
 ])('rejects reporter role or vehicle data without exact native WMESH evidence',async(change)=>{
   m.api.mockResolvedValue({...header,items:[{...row('a'.repeat(64)),...change}],scanned_count:1,has_more:false,next_cursor:null})
   await expect(readApConnectionEvents(target,{signal:new AbortController().signal})).rejects.toThrow()

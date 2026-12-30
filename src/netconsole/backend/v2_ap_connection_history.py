@@ -10,6 +10,9 @@ from sqlite3 import DatabaseError
 
 from fastapi import HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_ap_connection_evidence import (
+    describe_wmesh_switch_position, project_verified_syslog_ap_connection,
+)
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
 from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrolled_syslog_page
@@ -127,8 +130,6 @@ def install_ap_connection_history(app, runtime, *, lease_active):
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
-
             with runtime.hold_site() as (site, root, _held):
                 _require_enrolled_history_target(site, device, address, role)
                 rows, more, origins, events, originals, collections = read_held_enrolled_syslog_page(
@@ -173,6 +174,8 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     label = labels.get(key)
                     item["source_catalog_name"] = label
                     item["source_catalog_name_state"] = "CURRENT_STATIC_REGISTRATION" if label is not None else "UNAVAILABLE"
+                    if raw_selection is None and item["reported_event_type"] == "MESH_ACTIVELINK_SWITCH":
+                        item["reported_switch_position"] = describe_wmesh_switch_position(item)
                 if more and not rows:
                     raise ValueError("empty AP History continuation")
                 if not site.active():

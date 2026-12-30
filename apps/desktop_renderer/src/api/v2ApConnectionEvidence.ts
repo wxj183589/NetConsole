@@ -12,11 +12,19 @@ export interface ApConnectionCursor {
 const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH',
   APMGR_AP_ONLINE:'AP_ONLINE',APMGR_AP_OFFLINE:'AP_OFFLINE',
   APMGR_LOG_ONLINE:'AP_ONLINE',APMGR_LOG_OFFLINE:'AP_OFFLINE'} as const
+export const switchPositionReasons = {
+  SWITCH_UNCONFIRMED: '主链路切换报告未确认',
+  DEVICE_TIME_UNAVAILABLE: '设备报告时间缺少有效 UTC 偏移',
+  PEER_RADIO_UNAVAILABLE: '未核证切入端 Radio MAC',
+  REPORTER_VEHICLE_UNCONFIRMED: '未核证报告地址的车辆归属',
+  EVENT_TIME_ASSOCIATIONS_UNAVAILABLE: '缺少事件时点的车辆归属与 Radio 有效期证据',
+} as const
 export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
   reporter_role_evidence?:'PRIMARY'|'BACKUP'
   reporter_vehicle_location?:VehicleHistoryLocation
+  reported_switch_position?:{status:'UNKNOWN';reason:keyof typeof switchPositionReasons}
   raw_session_id:IntegerWireId;raw_stream_id:IntegerWireId;run_id:IntegerWireId;segment_id:IntegerWireId;sequence:IntegerWireId
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
   raw_locator:string;raw_sha256:string;segment_receipt_sha256:string;raw_bytes:number;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN'
@@ -66,6 +74,7 @@ function query(target:MrHistoryTarget,after?:ApConnectionCursor){
 function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,before:bigint){
   const kind=events[row?.reported_event_type]
   const vehicle=row?.reporter_vehicle_location
+  const position=row?.reported_switch_position
   const expectedApReportedState=kind==='AP_ONLINE'?'RUN':kind==='AP_OFFLINE'?'IDLE':null
   if(!row||integerQuickPingIdText(row.site_id)!==target.siteId||integerQuickPingIdText(row.device_id)!==target.deviceId||
     integerQuickPingIdText(row.address_id)!==target.addressId||row.current_catalog_role!==target.role||row.historical_role!==null||
@@ -78,6 +87,8 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
     (vehicle!==undefined&&(!row.reporter_role_evidence||!vehicle||(vehicle.status==='MATCHED'
       ? !id(vehicle.vehicle_id)||typeof vehicle.fleet_code!=='string'||!vehicle.fleet_code.trim()
       : vehicle.status!=='UNLOCATED'||vehicle.vehicle_id!==null||vehicle.fleet_code!==null)))||
+    (position!==undefined&&(!position||row.reported_event_type!=='MESH_ACTIVELINK_SWITCH'||position.status!=='UNKNOWN'||
+      !Object.hasOwn(switchPositionReasons,position.reason)||(position.reason==='SWITCH_UNCONFIRMED')!==(row.event_kind===null)))||
     !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
     (row.evidence_state==='PARSED'&&expectedApReportedState!==null&&row.ap_reported_state!==expectedApReportedState)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||
