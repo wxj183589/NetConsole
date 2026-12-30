@@ -3,23 +3,47 @@ import { describe, expect, it, vi } from 'vitest'
 import { enforceV2ProductRoute } from './v2ProductGuard'
 
 const route = (name: string, title = '设备档案', query: Record<string,string> = {}) => ({ name, meta: { title }, query, hash: '' }) as never
+const retiredRoutes = [
+  { name: 'mesh-analysis', path: 'rail-transit/mesh-analysis', feature: '轨道交通 / MR 原始 MESH 日志分析' },
+  { name: 'ac-extensions', path: 'ac-management/extensions', feature: '无线管理 / AP 扩展信息' },
+  { name: 'device-diagnostic-downloads', path: 'device-files/diagnostics', feature: '设备诊断下载' },
+]
 
 describe('V2 product route guard', () => {
-  it('registers only a redirect for the old MESH address in the V2 build profile', async () => {
+  it('registers redirects for retired pages in the V2 build profile', async () => {
     vi.stubEnv('MODE', 'v2-product')
     vi.resetModules()
     try {
       const { appRoutes } = await import('./routes')
       const children = appRoutes[0].children!
-      const retired = children.find(record => record.name === 'mesh-analysis')
-      expect(retired).toMatchObject({
-        path: 'rail-transit/mesh-analysis',
-        redirect: { name: 'v2-product-unavailable', query: { feature: '轨道交通 / MR 原始 MESH 日志分析' } },
-      })
-      expect(retired).not.toHaveProperty('component')
+      for (const { name, path, feature } of retiredRoutes) {
+        const retired = children.find(record => record.name === name)
+        expect(retired).toMatchObject({
+          path,
+          redirect: { name: 'v2-product-unavailable', query: { feature } },
+        })
+        expect(retired).not.toHaveProperty('component')
+      }
       expect(children.find(record => record.name === 'v2-mr-log-preview')).toMatchObject({
         path: 'rail-transit/mr-log-preview', component: expect.any(Function),
       })
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
+  it.each(['test', 'development'])('registers the mature page components in %s mode', async mode => {
+    vi.stubEnv('MODE', mode)
+    vi.resetModules()
+    try {
+      const { appRoutes } = await import('./routes')
+      const children = appRoutes[0].children!
+      for (const { name, path } of retiredRoutes) {
+        const record = children.find(candidate => candidate.name === name)
+        expect(record).toMatchObject({ path, component: expect.any(Function) })
+        expect(record).not.toHaveProperty('redirect')
+      }
     } finally {
       vi.unstubAllEnvs()
       vi.resetModules()
@@ -31,7 +55,7 @@ describe('V2 product route guard', () => {
       'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
       'ground-unattended-replay', 'rail-history-v2', 'online-mr-realtime', 'online-mr-analysis', 'site-storage', 'tasks', 'system-settings', 'runtime-self-check', 'tools-traffic', 'tools-wireless-scan', 'device-file-manager',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    for (const name of ['device-detail', 'tasks-backup']) {
+    for (const name of ['device-detail', 'tasks-backup', 'ac-extensions', 'device-diagnostic-downloads']) {
       expect(enforceV2ProductRoute(route(name), true)).toEqual({
         name: 'v2-product-unavailable', query: { feature: '设备档案' },
       })

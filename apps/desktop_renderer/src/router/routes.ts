@@ -16,7 +16,12 @@ export const appRoutes: RouteRecordRaw[] = [
       { path: 'ac-management', name: 'ac-controllers', component: () => import('../views/ac-management/WirelessWorkbenchView.vue'), meta: { navigationId: 'ac.controllers', featureId: 'module.ac', moduleId: 'ac', title: '无线管理', tabTitle: '无线管理', desktopOnly: false, workspace: { cache: false } } },
       { path: 'ac-management/fit-aps', name: 'ac-fit-aps', redirect: (to) => ({ name: 'ac-controllers', query: to.query, hash: to.hash }), meta: { moduleId: 'ac', title: '无线管理', desktopOnly: false, hiddenRoute: true } },
       { path: 'ac-management/optical', name: 'ac-optical', redirect: { name: 'ac-controllers' }, meta: { moduleId: 'ac', title: '无线管理', desktopOnly: false, hiddenRoute: true } },
-      { path: 'ac-management/extensions', name: 'ac-extensions', component: () => import('../views/ac-management/AcWebParityView.vue'), meta: { navigationId: 'ac.extensions', featureId: 'capability.ac.extensions', moduleId: 'ac', title: '无线管理 / AP 扩展信息', tabTitle: 'AP 扩展信息', desktopOnly: false } },
+      {
+        path: 'ac-management/extensions', name: 'ac-extensions', meta: { navigationId: 'ac.extensions', featureId: 'capability.ac.extensions', moduleId: 'ac', title: '无线管理 / AP 扩展信息', tabTitle: 'AP 扩展信息', desktopOnly: false },
+        ...(import.meta.env.MODE === 'v2-product'
+          ? { redirect: { name: 'v2-product-unavailable', query: { feature: '无线管理 / AP 扩展信息' } } }
+          : { component: () => import('../views/ac-management/AcWebParityView.vue') }),
+      },
       { path: 'ac-management/mesh-links', name: 'ac-mesh-links', redirect: (to) => ({ name: 'ground-unattended', query: to.query }), meta: { moduleId: 'rail', title: '轨道交通 / 地面无人值守', desktopOnly: false, hiddenRoute: true } },
       { path: 'ac/mesh-link-monitor', name: 'ac-mesh-link-monitor-legacy', redirect: (to) => ({ name: 'ground-unattended', query: to.query }), meta: { moduleId: 'rail', title: '轨道交通 / 地面无人值守', desktopOnly: false, hiddenRoute: true } },
       { path: 'rail-transit/infrastructure', name: 'rail-transit-infrastructure', component: () => import('../views/rail-transit/RailTransitInfrastructureView.vue'), meta: { navigationId: 'rail.infrastructure', featureId: 'module.rail_infrastructure', moduleId: 'rail', title: '轨道交通 / 组织结构', tabTitle: '组织结构', desktopOnly: false } },
@@ -41,7 +46,12 @@ export const appRoutes: RouteRecordRaw[] = [
       { path: 'rail-transit/history-v2', name: 'rail-history-v2', component: () => import('../views/rail-transit/RailHistoryV2View.vue'), meta: { navigationId: 'rail.history-v2', moduleId: 'rail', title: '轨道交通 / 无线通信历史', tabTitle: '无线通信历史', desktopOnly: false, workspace: { identity: 'singleton', cache: true, allowDuplicate: false } } },
       { path: 'config-center', name: 'config-collection', component: () => import('../views/config-collection/ConfigCollectionEntry.vue'), meta: { navigationId: 'files.config-collection', featureId: 'module.config_collection', moduleId: 'config_collection', title: '配置采集中心', tabTitle: '配置采集中心', desktopOnly: false } },
       { path: 'device-files', name: 'device-file-downloads', redirect: (to) => ({ name: 'device-file-manager', query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : (typeof to.query.device_uuid === 'string' && to.query.device_uuid ? 'sftp' : 'downloads') }, hash: to.hash }), meta: { moduleId: 'files', title: '文件管理', desktopOnly: false, hiddenRoute: true } },
-      { path: 'device-files/diagnostics', name: 'device-diagnostic-downloads', component: () => import('../views/file-management/DeviceDiagnosticDownloadView.vue'), meta: { navigationId: 'files.device-diagnostics', featureId: 'capability.devices.collect', moduleId: 'files', title: '设备诊断下载', tabTitle: '设备诊断下载', desktopOnly: false } },
+      {
+        path: 'device-files/diagnostics', name: 'device-diagnostic-downloads', meta: { navigationId: 'files.device-diagnostics', featureId: 'capability.devices.collect', moduleId: 'files', title: '设备诊断下载', tabTitle: '设备诊断下载', desktopOnly: false },
+        ...(import.meta.env.MODE === 'v2-product'
+          ? { redirect: { name: 'v2-product-unavailable', query: { feature: '设备诊断下载' } } }
+          : { component: () => import('../views/file-management/DeviceDiagnosticDownloadView.vue') }),
+      },
       { path: 'file-manager', name: 'device-file-manager', component: () => import('../views/file-management/FileManagerEntry.vue'), meta: { navigationId: 'files.manager', featureId: 'module.file_management', moduleId: 'files', title: '文件管理', tabTitle: '文件管理', desktopOnly: false, workspace: { identity: 'singleton', cache: true, allowDuplicate: false } } },
       { path: 'file-management', redirect: (to) => ({ name: 'device-file-manager', query: { ...to.query, view: typeof to.query.view === 'string' ? to.query.view : 'downloads' }, hash: to.hash }), meta: { moduleId: 'files', title: '文件管理', desktopOnly: false, hiddenRoute: true } },
       { path: 'tools/traffic', name: 'tools-traffic', component: () => import('../views/network-tools/TrafficEntry.vue'), meta: { navigationId: 'tools.traffic', featureId: 'network_tools.traffic', moduleId: 'tools', title: '网络服务 / 流量测试', tabTitle: '流量测试', desktopOnly: false } },
