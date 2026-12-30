@@ -8,11 +8,13 @@ from sqlite3 import DatabaseError
 from netconsole.application.rail_transit.v2_config_snapshot_capture import IntegerConfigSnapshotTarget
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_config_snapshot import (
     _CONFIG_READ_TARGETS, config_read_runtime_scope_digest,
 )
 from netconsole.repositories.v2_config_read_runtime_origins import (
-    ConfigReadRuntimeOrigin, cancel_unstarted_config_read_origin, read_unstarted_config_read_origins,
+    ConfigReadRuntimeOrigin, cancel_unstarted_config_read_origin, has_pending_config_read_tasks,
+    read_unstarted_config_read_origins,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
@@ -76,8 +78,13 @@ def _recover_origin(runtime, site, root, control, origin):
 def recover_prior_config_read_tasks(runtime, operation):
     location = runtime._selection.location
     try:
-        with (runtime.hold_site(exclusive=True) as (site, root, _), runtime.hold_local_source(site) as source,
-              _protected_profile(location.directory) as control):
+        with runtime.hold_site(exclusive=True) as (site, root, _), ExitStack() as stack:
+            if runtime._local_profile_id is None:
+                with hold_profile(runtime) as (_, _, identity, _):
+                    if identity is None and not has_pending_config_read_tasks(site, operation):
+                        return
+            source = stack.enter_context(runtime.hold_local_source(site))
+            control = stack.enter_context(_protected_profile(location.directory))
             if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
                 raise PermissionError("configuration read CONTROL identity changed")
             after_task_id = 0
