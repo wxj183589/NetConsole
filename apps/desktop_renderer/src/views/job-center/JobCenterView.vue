@@ -151,6 +151,7 @@ type V2TaskRow = {
   label: string
   state: string
   result: string
+  resultCode: string
   factCount?: number | null
   rawReceiptSha256?: string | null
   replayRaw: boolean
@@ -181,6 +182,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     taskId: String(quickPing.task_id), sessionId: String(quickPing.session_id), label: 'Quick Ping',
     state: quickPing.persisted_state,
     result: quickPing.persisted_state === 'FAILED' ? '失败' : quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
+    resultCode: quickPing.persisted_state === 'FAILED' ? 'FAILED' : quickPing.fact_evidence === 'VERIFIED' ? 'OBSERVED' : quickPing.fact_evidence === 'UNCONFIRMED' ? 'UNCONFIRMED' : 'NOT_COMPLETED',
     factCount: quickPing.verified_facts, rawReceiptSha256: quickPing.raw_receipt_sha256,
     replayRaw: false,
   })
@@ -190,6 +192,7 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     rows.push({
       taskId: String(task.task_id), sessionId: String(task.session_id), operation: task.operation, label: 'Quick Ping',
       state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome === 'CANCELLED' ? '已取消' : task.native_outcome === 'FAILED' ? '失败' : task.native_outcome,
+      resultCode: unconfirmed ? 'UNCONFIRMED' : task.native_outcome,
       factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
       replayRaw: false, cancelable: task.individual_cancel_available,
     })
@@ -199,13 +202,14 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
     rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,
       label:'FIT-AP 光衰'+(preparation?` · ${preparation.address}（${preparation.role==='BACKUP'?'备用':'主用'}）`:''),
       state:task.state,result:preparation?(preparation.terminal_unconfirmed?'准备失败，原任务结束待确认':'准备失败，未执行采集'):task.outcome||'NOT_COMPLETED',
+      resultCode:preparation?(preparation.terminal_unconfirmed?'UNCONFIRMED':'PREPARATION_ABANDONED'):task.outcome||'NOT_COMPLETED',
       factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,
       replayRaw:!preparation&&canReadCurrentRaw(task),
       cancelable:!preparation&&task.individual_cancel_available,
       unmountedPreparation:!!preparation,opticalRecoveryBatchId:preparation?.recovery_available?preparation.batch_id:undefined})
   }
-  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
-  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
+  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',resultCode:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
+  for(const task of snapshot.mesh_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:(task.operation==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link')+' · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',resultCode:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:canReadCurrentRaw(task),cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
       if((task.operation==='MR_MESH_LINK'||task.operation==='AC_MESH_LINK')&&snapshot.mesh_tasks!==undefined)continue
@@ -213,12 +217,27 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
       if(task.operation==='SWITCH_PORT_INVENTORY'&&snapshot.switch_port_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation==='MR_MESH_SWITCH_HISTORY'?'MR 主链路切换记录':task.operation==='MR_CHANNEL_BUSY'?'MR 信道忙闲':task.operation==='MR_RADIO_STATISTICS'?'MR 射频统计': task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
-      state: task.state, result: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
+      state: task.state, result: task.outcome || 'NOT_COMPLETED', resultCode: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
       replayRaw:canReadCurrentRaw(task),
     })
     }
   }
   return rows
+})
+const v2TaskOutcomeSummary = computed(() => {
+  const summary = { total: v2TaskRows.value.length, success: 0, failed: 0, cancelled: 0, skipped: 0, partial: 0, unconfirmed: 0, pending: 0 }
+  for (const row of v2TaskRows.value) {
+    const state = row.state.toUpperCase()
+    const code = row.resultCode.toUpperCase()
+    if (state === 'FAILED' || code === 'FAILED' || code === 'FAILED_UNCONFIRMED') summary.failed++
+    else if (state === 'CANCELLED' || code === 'CANCELLED') summary.cancelled++
+    else if (state === 'PREPARATION_ABANDONED' || code === 'PREPARATION_ABANDONED' || code === 'NOT_STARTED') summary.skipped++
+    else if (state === 'PARTIAL' || code === 'PARTIAL') summary.partial++
+    else if (code === 'RAW_ONLY' || code === 'UNCONFIRMED' || code === 'DRAIN_UNCONFIRMED') summary.unconfirmed++
+    else if (code === 'OBSERVED' || code === 'COMPLETED') summary.success++
+    else summary.pending++
+  }
+  return summary
 })
 const v2RawDownloading = ref(''),v2RawNotice=ref('')
 let v2RawEpoch=0
@@ -905,6 +924,16 @@ function residentProgressLabel(task: TaskItem): string {
               Syslog 当前运行仅展示最近 128 条任务，共 {{ v2Snapshot.other_runs.find(run=>run.owner==='syslog')?.tasks_total_count }} 条；完整记录请使用历史查询。
             </p>
             <p v-if="v2RawNotice" data-testid="v2-current-raw-notice" role="status">{{v2RawNotice}}</p>
+            <div v-if="v2TaskRows.length" data-testid="v2-task-outcome-summary" aria-label="当前任务结果摘要" class="v2-task-outcome-summary">
+              <strong>当前后端已返回 {{ v2TaskOutcomeSummary.total }} 个任务</strong>
+              <span>成功 {{ v2TaskOutcomeSummary.success }}</span>
+              <span>失败 {{ v2TaskOutcomeSummary.failed }}</span>
+              <span>取消 {{ v2TaskOutcomeSummary.cancelled }}</span>
+              <span>跳过 {{ v2TaskOutcomeSummary.skipped }}</span>
+              <span>部分成功 {{ v2TaskOutcomeSummary.partial }}</span>
+              <span>未确认 {{ v2TaskOutcomeSummary.unconfirmed }}</span>
+              <span>处理中 {{ v2TaskOutcomeSummary.pending }}</span>
+            </div>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
