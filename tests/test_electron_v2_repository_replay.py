@@ -18,7 +18,7 @@ from uuid import UUID
 
 import pytest
 
-from netconsole.backend.api.main import DESKTOP_SESSION_HEADER
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
 from netconsole.core.v2_identity_contract import ObservationKey, StreamKey
