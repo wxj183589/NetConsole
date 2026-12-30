@@ -398,13 +398,16 @@ async function initializeNative(): Promise<void> {
     const restoringDeviceRequest = nativeDeviceRequest + 1
     await loadNativeDevice(String(admitted.device_id), true)
     if (!current() || nativeDeviceRequest !== restoringDeviceRequest) return
-    if (!nativeDevice.value || !nativeAddresses.value.some(item => String(item.address_id) === String(admitted.address_id))) {
+    const admittedAddressId = String(admitted.address_id)
+    if (nativeAddresses.value.some(item => String(item.address_id) === admittedAddressId)) {
+      nativeAddressId.value = admittedAddressId
+      if (!targetMatchesSelection(admitted, true)) {
+        nativeDevice.value = undefined; nativeDeviceId.value = ''; nativeAddressId.value = ''
+        throw new Error('当前原生目标与设备目录管理地址不匹配')
+      }
+    } else if (!nativeDevice.value || !nativeRuntimeAdmission.value || status?.status !== 'completed'
+      || !integerQuickPingIdText(status.task_id) || !integerQuickPingIdText(status.session_id)) {
       throw new Error('当前设备不包含可用的管理地址')
-    }
-    nativeAddressId.value = String(admitted.address_id)
-    if (!targetMatchesSelection(admitted, true)) {
-      nativeDevice.value = undefined; nativeDeviceId.value = ''; nativeAddressId.value = ''
-      throw new Error('当前原生目标与设备目录管理地址不匹配')
     }
     if (!status) {
       status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
