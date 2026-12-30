@@ -111,10 +111,28 @@ class RuntimeHeartbeatFactory:
             "source_profile_file_id": self.runtime._local_profile_id, "receipt_sha256": seal.receipt_sha256,
         }, task_binding=True)
 
+    def _retain_window_binding(self, admissions):
+        if not self._claimed or len(admissions) != len(self.slots):
+            raise PermissionError("Heartbeat Tasks differ from the consumed window")
+        first = self.slots[0]
+        for admission in admissions:
+            if (admission.operation != "HEARTBEAT" or
+                    (admission.site_id, admission.source_id, admission.generation_id,
+                     admission.device_id, admission.address_id, admission.role) != first.scope()[2:8]):
+                raise PermissionError("Heartbeat Task differs from the selected window")
+        self._publish(f"launch-{self.runtime.launch_id}-window-{admissions[0].task_id}-{admissions[-1].task_id}", {
+            **self._record("netconsole-v2-runtime-heartbeat-window"),
+            "tasks_file_id": self.runtime.pins.tasks_file_id, "history_file_id": first.history_file_id,
+            "raw_layer_id": first.raw_layer_id, "directory_id": first.directory_id,
+            "source_profile_file_id": self.runtime._local_profile_id,
+            "slots": [[str(admission.task_id), str(admission.session_id), slot.raw_file_id, slot.receipt_file_id]
+                      for admission, slot in zip(admissions, self.slots, strict=True)],
+        }, task_binding=True)
+
     def __call__(self):
         return IntegerHeartbeatDesktopApplication.from_native_run(TrustedHeartbeatNativeRun(
             self.slots, _PERIOD_MS, _TIMEOUT_MS, _WINDOW_MS, self._retain, self._hold, self._claim,
-            retain_task_binding=self._retain_task_binding,
+            retain_task_binding=self._retain_task_binding, retain_window_binding=self._retain_window_binding,
         ))
 
 

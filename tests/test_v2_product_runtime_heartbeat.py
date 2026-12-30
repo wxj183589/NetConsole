@@ -2548,6 +2548,70 @@ def test_heartbeat_successor_blocks_duplicate_fping_for_the_unconfirmed_device(m
         }
 
 
+@pytest.mark.parametrize("case", ["before-fact", "last-fact", "unconfirmed-tail"])
+def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_path, enrolled, case):
+    import multiprocessing
+    import sqlite3
+    from contextlib import closing
+
+    from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    reservation, _, guard, _, _ = enrolled
+    child = multiprocessing.get_context("spawn").Process(
+        target=_heartbeat_exit_after_capture_boundary,
+        args=(tmp_path, replace(reservation, enrollment=owned.enrollment), leaf, guard),
+        kwargs={"one_slot": case == "last-fact", "before_fact_commit": case == "before-fact"},
+    )
+    child.start()
+    try:
+        child.join(15)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    window, = control.glob("heartbeat-runtime-*-window-*.proof")
+    original = json.loads(window.read_bytes())
+    task_pairs = [(int(task), int(session)) for task, session, _, _ in original["slots"]]
+    if case == "unconfirmed-tail":
+        # A surviving payload without its receipt remains visible on disk and pending.
+        (run / "2.raw").write_bytes(b"original output interrupted before its receipt")
+    original_raw = {path: path.read_bytes() for path in run.iterdir()}
+    receipt_sha = hashlib.sha256(original_raw[run / "1.receipt"]).hexdigest()
+    with monkeypatch.context() as patch:
+        # This test provides the trusted result of writer inspection. The Windows
+        # managed-launch tests exercise that inspection independently.
+        patch.setattr(runtime.ProductRuntimeAdmission, "_recover_heartbeat_completions", lambda _self: None)
+        successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id",
+                        property(lambda instance: owned.launch_id if instance is successor else None), raising=False)
+    expected_pending = int(case == "unconfirmed-tail")
+    assert recover_prior_heartbeat_completions(successor) == (len(task_pairs) - expected_pending, expected_pending)
+    assert recover_prior_heartbeat_completions(successor) == (0, expected_pending)
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        rows = db.execute("SELECT task_id,session_id,state FROM tasks JOIN sessions USING (task_id) ORDER BY task_id").fetchall()
+        assert [(task, session) for task, session, _ in rows] == task_pairs
+        assert [state for _, _, state in rows] == ["COMPLETED"] + (
+            ["RUNNING"] if expected_pending else []
+        ) + ["CANCELLED"] * (len(task_pairs) - expected_pending - 1)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT receipt_sha256 FROM heartbeat_facts").fetchall() == [(receipt_sha,)]
+        assert db.execute("SELECT raw_receipt_sha256 FROM collection_history_index ORDER BY task_id").fetchall() == (
+            [(receipt_sha,)] + [(None,)] * (len(task_pairs) - expected_pending - 1)
+        )
+    assert {path: path.read_bytes() for path in run.iterdir()} == original_raw
+    if expected_pending:
+        with pytest.raises(RuntimeError, match="previous device window drain unconfirmed"):
+            runtime_hb.prepare_runtime_heartbeat(successor, 11, 22)
+    else:
+        assert runtime_hb.prepare_runtime_heartbeat(successor, 11, 22).run_id > int(original["run_id"])
+
+
 @pytest.mark.parametrize("failed_capture", [False, True])
 def test_heartbeat_native_admission_rechecks_prepared_window_until_confirmed_exit(monkeypatch, tmp_path, enrolled, failed_capture):  # noqa: F811
     owned, _, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
