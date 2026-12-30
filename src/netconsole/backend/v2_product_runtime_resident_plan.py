@@ -520,7 +520,12 @@ def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
 
 def _require_resident_terminal(runtime, site, root, control, held, owner):
     retired = owner["launch_id"] != runtime.launch_id
-    if retired:
+    # Managed rotation verifies the exact interrupted writer and holds its
+    # successor guard for this process. Dedicated owners still prove their own
+    # exact cycle and terminal Tasks below before permitting this transition.
+    recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
+                        and any(owner["plan"].get(source) for source, _ in _DEDICATED_CYCLES))
+    if retired and not recovered_writer:
         _require_retired_close(runtime, control, held, owner["launch_id"])
     if owner["plan"].get(OPTICAL_PLAN_FIELD):
         from netconsole.backend.v2_product_runtime_resident_optical import require_resident_optical_terminal
