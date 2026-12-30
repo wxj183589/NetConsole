@@ -9,10 +9,10 @@ import pytest
 
 from netconsole.services.ap_identity import ApMatchResult, ApMatchStatus
 from netconsole.services.background_job import BackgroundJob
-from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.mesh_import_service import MeshImportResult
 from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
+from netconsole.services import mesh_native_tasks
 from netconsole.services.online_mr import native_tasks
 from netconsole.services.rail_transit.online_mr_diagnosis_parser import (
     OnlineMrParseSummary,
@@ -304,13 +304,13 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
 ) -> None:
     candidates = _candidates(_resource("ap-1", "AP-01", "0011-2233-4455"))
     monkeypatch.setattr(
-        legacy_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
+        mesh_native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
         native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
-        legacy_tasks,
+        mesh_native_tasks,
         "_offline_mesh_shadow_rows",
         lambda *_args: [{"peer_ap_name": "AP-01", "peer_ap_mac": "0011-2233-4455"}],
     )
@@ -403,13 +403,13 @@ def test_shadow_failure_keeps_both_jobs_finished(
 ) -> None:
     candidates = _candidates(_resource("ap-1", "AP-01", "0011-2233-4455"))
     monkeypatch.setattr(
-        legacy_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
+        mesh_native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
         native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
-        legacy_tasks,
+        mesh_native_tasks,
         "_offline_mesh_shadow_rows",
         lambda *_args: [{"peer_mac": "0011-2233-4455"}],
     )

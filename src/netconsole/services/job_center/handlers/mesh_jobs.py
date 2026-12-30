@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from netconsole.services.job_center.handlers import legacy_tasks
-from netconsole.services.job_center.handlers.common import legacy_handler
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.mesh_parsed_rebuild_service import MeshParsedRebuildService
 from netconsole.services.mesh_derived_data_maintenance_service import (
@@ -38,10 +36,15 @@ from netconsole.services.mesh_write_authority import (
 from netconsole.services.rail_transit.mesh_analysis_query_service import (
     MeshAnalysisQueryService,
 )
+from netconsole.services.mesh_native_tasks import (
+    run_mesh_derived_rebuild,
+    run_mesh_log_import,
+    run_mesh_mr_profiles_refresh,
+)
 
-mesh_log_import = legacy_handler(legacy_tasks._mesh_log_import)
-mesh_derived_rebuild = legacy_handler(legacy_tasks._mesh_derived_rebuild)
-mesh_mr_profiles_refresh = legacy_handler(legacy_tasks._mesh_mr_profiles_refresh)
+mesh_log_import = run_mesh_log_import
+mesh_derived_rebuild = run_mesh_derived_rebuild
+mesh_mr_profiles_refresh = run_mesh_mr_profiles_refresh
 
 
 def _mesh_worker_preflight(
@@ -530,7 +533,6 @@ def mesh_derived_data_repair(context: JobContext) -> dict[str, object]:
 
 
 def _resume_mesh_operation(context: JobContext, operation: dict[str, object]) -> dict[str, object]:
-    from netconsole.services.job_center.handlers import legacy_tasks
     from netconsole.services.mesh_bundle_import_service import MeshBundleImportService
 
     kind = str(operation.get("kind") or "")
@@ -542,16 +544,21 @@ def _resume_mesh_operation(context: JobContext, operation: dict[str, object]) ->
         return False
 
     if kind == "mesh_log_import":
-        result = legacy_tasks._mesh_log_import(
-            {
+        native_context = JobContext(
+            job_id=context.job_id,
+            task_type="mesh_log_import",
+            params={
                 **payload,
                 "site_name": site_name,
                 "app_root": str(context.paths.app_root),
                 "data_root": str(context.paths.data_root),
             },
-            lambda stage, current, total, message: context.progress(stage, current, total, message),
-            should_cancel,
+            progress_callback=context.progress_callback,
+            should_cancel=context.should_cancel,
+            paths=context.paths,
+            sensitive_bootstrap=context.sensitive_bootstrap,
         )
+        result = run_mesh_log_import(native_context)
         MeshDerivedDataMaintenanceService(context.paths).cleanup_manual_staging(site_name, payload.get("files") or ())
         return result
     if kind == "mesh_bundle_import":

@@ -41,12 +41,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_overview_history_snapshot(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "mesh_log_import":
-        return _mesh_log_import(params, progress_callback, should_cancel)
-    if job.task_type == "mesh_derived_rebuild":
-        return _mesh_derived_rebuild(params, progress_callback, should_cancel)
-    if job.task_type == "mesh_mr_profiles_refresh":
-        return _mesh_mr_profiles_refresh(params, progress_callback, should_cancel)
     if job.task_type == "device_mutation":
         return _device_mutation(params, progress_callback, should_cancel)
     if job.task_type == "network_profile_store":
@@ -639,116 +633,6 @@ def _ac_trackside_business_refresh(params: dict[str, Any], progress: ProgressCal
     return {"rows": rows, "identity_shadow": identity_shadow}
 
 
-def _mesh_log_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.models.mesh_log_models import MeshMrProfile
-    from netconsole.services.mesh_import_service import MeshImportService
-
-    site_name = str(params.get("site_name") or "")
-    profile_data = dict(params.get("profile") or {})
-    profile = MeshMrProfile(
-        mr_id=str(profile_data.get("mr_id") or ""),
-        display_name=str(profile_data.get("display_name") or ""),
-        safe_folder_name=str(profile_data.get("safe_folder_name") or ""),
-        relative_folder_path=str(profile_data.get("relative_folder_path") or ""),
-        linked_device_id=int(profile_data["linked_device_id"]) if profile_data.get("linked_device_id") is not None else None,
-        notes=str(profile_data.get("notes") or ""),
-    )
-    files = [Path(str(path)) for path in params.get("files") or []]
-
-    def emit_mesh_progress(file_index: int, total_files: int, lines: int, parsed: int, skipped: int) -> None:
-        _emit(progress, f"mesh_log_import:{int(lines)}:{int(parsed)}:{int(skipped)}", int(file_index), int(total_files), "正在导入 MESH 日志")
-
-    paths = _path_resolver_from_params(params)
-    result = MeshImportService(site_name, paths).import_files(
-        profile,
-        files,
-        should_cancel=should_cancel,
-        progress=emit_mesh_progress,
-    )
-    payload = {
-        "imported_count": result.imported_count,
-        "duplicate_count": result.duplicate_count,
-        "parsed_record_count": result.parsed_record_count,
-        "issue_count": len(result.issues),
-        "file_count": len(result.files),
-    }
-    try:
-        from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
-
-        service = MrMeshIdentityShadowService()
-        candidates = _mr_mesh_shadow_candidates(params, site_name, service)
-        rows = _offline_mesh_shadow_rows(site_name, paths, profile)
-        if result.parsed_record_count > 0 and not rows:
-            raise RuntimeError("离线 MESH 已有解析记录，但没有可用于 shadow 的旧 mapping observation")
-        payload["identity_shadow"] = service.shadow_mesh_import_result(payload, candidates, rows).to_payload()
-    except Exception as exc:
-        from netconsole.services.mr_mesh_identity_shadow import unavailable_mr_mesh_identity_shadow
-
-        payload["identity_shadow"] = unavailable_mr_mesh_identity_shadow(result.parsed_record_count, exc)
-    return payload
-
-
-def _mr_mesh_shadow_candidates(params: dict[str, Any], site_name: str, service) -> tuple:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-
-    if not site_name:
-        raise ValueError("缺少局点，无法构建 MR/Mesh identity shadow 候选")
-    paths = _path_resolver_from_params(params)
-    db_path = Path(paths.site_db_path(site_name))
-    if not db_path.is_file():
-        raise FileNotFoundError(f"局点数据库不存在：{db_path}")
-    repository = AcRepository(Database(db_path))
-    candidates = service.build_candidates(
-        repository.list_all_fit_ap_resources_with_metadata(),
-        repository.list_ap_entities(),
-        repository.list_ap_extension_points(),
-    )
-    if not candidates:
-        raise RuntimeError("没有可用于 MR/Mesh identity shadow 的只读 AP 候选")
-    return candidates
-
-
-def _offline_mesh_shadow_rows(site_name: str, paths, profile) -> list[dict[str, object]]:
-    from netconsole.services.mesh_storage_service import MeshStorageService
-
-    repository = MeshStorageService(site_name, paths).mr_repository(profile)
-    mappings = repository.export_rows("mesh_peer_mapping")
-    cache = {
-        str(row.get("peer_mac") or "").strip(): dict(row)
-        for row in repository.export_rows("mesh_peer_resolve_cache")
-        if str(row.get("peer_mac") or "").strip()
-    }
-    rows: list[dict[str, object]] = []
-    for mapping in mappings:
-        row = dict(mapping)
-        peer_mac = str(row.get("peer_mac_normalized") or "").strip()
-        resolved = cache.get(peer_mac) or {}
-        row["peer_mac"] = peer_mac
-        row["peer_radio_mac"] = resolved.get("peer_radio_mac") or ""
-        row["peer_resolve_source"] = resolved.get("source") or row.get("match_rule") or ""
-        row["source_ref"] = f"mesh-peer:{peer_mac}"
-        rows.append(row)
-    return rows
-
-
-def _mesh_derived_rebuild(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.repositories.mesh_mr_repository import MeshMrRepository
-
-    processed = 0
-
-    def emit_rebuild_progress(value: int) -> None:
-        nonlocal processed
-        processed = int(value or 0)
-        _emit(progress, "mesh_derived_rebuild", processed, 0, f"已重建 {processed} 条派生分析")
-
-    MeshMrRepository(Path(str(params.get("db_path") or ""))).rebuild_derived_analysis(
-        should_cancel=should_cancel,
-        progress=emit_rebuild_progress,
-    )
-    return {"processed": processed}
-
-
 def _ac_repository(params: dict[str, Any]):
     from netconsole.core.database import Database
     from netconsole.repositories.ac_repository import AcRepository
@@ -762,41 +646,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _mesh_mr_profiles_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.models.mesh_log_models import dataclass_to_json_dict
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.repositories.mesh_catalog_repository import MeshCatalogRepository
-    from netconsole.services.mesh_storage_service import MeshStorageService
-    from netconsole.services.device_scope import filter_current_debug_devices
-    from netconsole.services.rail_transit.constants import VEHICLE_MR_GROUP_NAME
-    from netconsole.core.paths import PathResolver
-
-    path_options = {
-        key: Path(str(value))
-        for key, value in (("app_root", params.get("app_root")), ("data_root", params.get("data_root")))
-        if value
-    }
-    paths = PathResolver(**path_options)
-    site_name = str(params.get("site_name") or "")
-    db_path = str(params.get("db_path") or "")
-    if db_path:
-        database = Database(Path(db_path))
-        group = DeviceGroupRepository(database, site_name).find_by_name(VEHICLE_MR_GROUP_NAME)
-        devices = (
-            filter_current_debug_devices(
-                DeviceRepository(database).list(group_filter=int(group.id))
-            )
-            if group and group.id is not None
-            else []
-        )
-        profiles = MeshStorageService(site_name, paths).sync_mr_profiles_from_devices(devices)
-    else:
-        profiles = MeshCatalogRepository(paths.mesh_catalog_path(site_name)).list_profiles()
-    return {"profiles": [dataclass_to_json_dict(profile) for profile in profiles]}
 
 
 def _device_mutation(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
