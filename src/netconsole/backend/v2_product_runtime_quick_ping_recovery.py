@@ -17,7 +17,9 @@ from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, finish_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, read_collection_history_task,
+)
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
     AdmittedQuickPing, QuickPingAdmission, read_exact_quick_ping_task_state,
 )
@@ -98,11 +100,13 @@ def _read_origin(runtime, control, path, held, identity, launch, task, session):
     return record, admitted, target, sha256(data).hexdigest(), objects
 
 
-def _verified_probe_receipts(site, root, held, record, admitted, target):
-    directory = site.directory / "raw" / "quick_ping" / f"task-{admitted.task_id}-session-{admitted.session_id}"
+def _verified_probe_receipts(site, root, held, record, admitted, target, *, selected_sequence=None):
+    capture = site.directory / "raw" / "quick_ping"
+    _pin_raw_object(root, capture, held, directory=True)
+    directory = capture / f"task-{admitted.task_id}-session-{admitted.session_id}"
     if _pin_raw_object(root, directory, held, directory=True)[1] != record["directory_id"]:
         raise PermissionError("Quick Ping interrupted Raw directory changed")
-    receipts, empty = [], False
+    receipts, empty, selected = [], False, None
     for sequence, pair in enumerate(record["slots"], 1):
         raw, raw_id = _pin_raw_object(root, directory / f"{sequence}.raw", held)
         receipt, receipt_id = _pin_raw_object(root, directory / f"{sequence}.receipt", held)
@@ -125,7 +129,18 @@ def _verified_probe_receipts(site, root, held, record, admitted, target):
         if canonical != body:
             raise PermissionError("Quick Ping receipt differs from its original probe")
         receipts.append(asdict(seal))
-    return receipts
+        if sequence == selected_sequence:
+            selected = payload
+    return receipts, selected
+
+
+def _interrupted_proof(runtime, identity, launch, task, session, origin_digest, receipts):
+    return {**_proof_scope(runtime, identity, launch), "kind": "netconsole-v2-quick-ping-interrupted",
+            "task_id": task, "session_id": session, "origin_sha256": origin_digest, "receipts": receipts}
+
+
+def _interrupted_path(origin_path):
+    return origin_path.with_name(origin_path.name.removesuffix("origin.proof") + "interrupted.proof")
 
 
 def _settle_origin(runtime, site, root, control, path, identity, launch, task, session):
@@ -142,12 +157,11 @@ def _settle_origin(runtime, site, root, control, path, identity, launch, task, s
                     db.execute("SELECT 1 FROM quick_ping_completion_evidence WHERE session_id=?", (session,)).fetchone() or
                     db.execute("SELECT 1 FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone()):
                 raise PermissionError("Quick Ping has existing or unconfirmed completion evidence")
-        receipts = _verified_probe_receipts(site, root, held, record, admitted, target)
+        receipts, _ = _verified_probe_receipts(site, root, held, record, admitted, target)
         if state == "ADMITTED" and receipts:
             raise PermissionError("An unclaimed Quick Ping already contains probe evidence")
-        interrupted_path = path.with_name(path.name.removesuffix("origin.proof") + "interrupted.proof")
-        proof = {**_proof_scope(runtime, identity, launch), "kind": "netconsole-v2-quick-ping-interrupted",
-                 "task_id": task, "session_id": session, "origin_sha256": digest, "receipts": receipts}
+        interrupted_path = _interrupted_path(path)
+        proof = _interrupted_proof(runtime, identity, launch, task, session, digest, receipts)
         forbidden = _protected_ids(runtime, control) | set(objects)
         try:
             _write_proof(control, interrupted_path, proof, forbidden)
@@ -187,3 +201,100 @@ def recover_verified_writer_quick_ping(runtime):
             except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
                 unconfirmed += 1
     return confirmed, unconfirmed
+
+
+def _read_interrupted_quick_ping(runtime, site, control, held, identity, launch, task, session):
+    if launch == runtime.launch_id or not _hex(launch, 32):
+        raise PermissionError("Quick Ping interruption requires the original retired launch")
+    path = control.canonical_root / _origin_name(site.site_id, launch, task, session)
+    try:
+        handle, file_id = _pin_raw_object(control, _interrupted_path(path), held)
+    except FileNotFoundError:
+        return None
+    record, admitted, target, digest, objects = _read_origin(runtime, control, path, held, identity, launch, task, session)
+    body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    proof = json.loads(body)
+    receipts = proof.get("receipts") if type(proof) is dict else None
+    expected = _interrupted_proof(runtime, identity, launch, task, session, digest, receipts)
+    if (file_id in _protected_ids(runtime, control) | set(objects)
+            or body != json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
+            or type(receipts) is not list or len(receipts) > len(record["slots"])):
+        raise PermissionError("Quick Ping retirement evidence differs from the original origin")
+    for sequence, receipt in enumerate(receipts, 1):
+        if (type(receipt) is not dict or receipt.keys() != {"sequence", "size", "raw_sha256", "receipt_sha256"}
+                or type(receipt["sequence"]) is not int or receipt["sequence"] != sequence
+                or type(receipt["size"]) is not int or not 1 <= receipt["size"] <= FPING_OUTPUT_LIMIT
+                or not _hex(receipt["raw_sha256"], 64) or not _hex(receipt["receipt_sha256"], 64)):
+            raise PermissionError("Quick Ping interruption contains invalid probe receipts")
+    index = read_collection_history_task(site, task)
+    if (read_exact_quick_ping_task_state(site, target, admitted) != "CANCELLED"
+            or index is None or (index.session_id, index.operation, index.outcome, index.fact_count) != (
+                session, "QUICK_PING", "CANCELLED", None,
+            ) or (index.source_id, index.generation_id, index.device_id, index.address_id, index.role) != (
+                target.source_id, target.generation_id, target.device_id, target.address_id, target.role,
+            )):
+        raise PermissionError("Quick Ping interruption differs from original Tasks and History")
+    return record, admitted, target, receipts
+
+
+def add_interrupted_quick_ping_receipts(runtime, site, rows):
+    """Expose CONTROL receipt metadata for the cancelled Quick Ping rows in this page."""
+    candidates = {(str(row["task_id"]), str(row["session_id"])): row for row in rows
+                  if row["operation"] == "QUICK_PING" and row["state"] == "CANCELLED"}
+    if not candidates:
+        return
+    pattern = re.compile(rf"quick-ping-runtime-site-{site.site_id}-launch-([a-f0-9]{{32}})-task-"
+                         r"([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-interrupted.proof")
+    try:
+        with hold_profile(runtime) as (control, _, identity, file_id):
+            if identity is None or file_id != runtime._local_profile_id:
+                return
+            launches = {}
+            with scandir(control.canonical_root) as entries:
+                for entry in entries:
+                    match = pattern.fullmatch(entry.name)
+                    if match is not None and match.groups()[1:] in candidates:
+                        launch, task, session = match.groups()
+                        key = (task, session)
+                        launches[key] = None if key in launches else launch
+            for (task, session), launch in launches.items():
+                if launch is None:
+                    continue
+                try:
+                    with ExitStack() as held:
+                        evidence = _read_interrupted_quick_ping(runtime, site, control, held, identity,
+                                                                launch, int(task), int(session))
+                    row = candidates[(task, session)]
+                    if evidence is not None and evidence[3]:
+                        _, _, target, receipts = evidence
+                        if (row["source_id"], row["generation_id"], row["device_id"], row["address_id"], row["role"]) != (
+                            target.source_id, target.generation_id, target.device_id, target.address_id, target.role,
+                        ):
+                            continue
+                        row["quick_ping_interrupted_raw"] = {
+                            "capture_launch_id": launch,
+                            "probes": [{"sequence": receipt["sequence"] - 1, "receipt_sha256": receipt["receipt_sha256"]}
+                                       for receipt in receipts[:3]],
+                        }
+                except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
+                    continue
+    except (DatabaseError, OSError, RuntimeError, TypeError, ValueError):
+        return
+
+
+def read_interrupted_quick_ping_raw(runtime, site, root, *, launch, task, session, probe_sequence, receipt_sha256):
+    """Read one original probe only after verifying the archived pair and its retired prefix."""
+    with hold_profile(runtime) as (control, _, identity, file_id), ExitStack() as held:
+        if identity is None or file_id != runtime._local_profile_id:
+            return None
+        evidence = _read_interrupted_quick_ping(runtime, site, control, held, identity, launch, task, session)
+        if evidence is None:
+            return None
+        record, admitted, target, saved = evidence
+        if not 0 <= probe_sequence < min(3, len(saved)) or saved[probe_sequence]["receipt_sha256"] != receipt_sha256:
+            raise PermissionError("Quick Ping interruption has no matching verified probe receipt")
+        receipts, payload = _verified_probe_receipts(site, root, held, record, admitted, target,
+                                                     selected_sequence=probe_sequence + 1)
+        if receipts != saved or payload is None:
+            raise PermissionError("Quick Ping interrupted Raw no longer matches its retired receipts")
+        return payload

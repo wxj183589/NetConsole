@@ -2560,15 +2560,24 @@ def open_v2_persistent_catalog(
                 elif runtime_admission is not None:
                     capture_launch = prior_launch_id or launch_id
                     with runtime_admission.hold_site() as (read_site, root, held):
-                        verified, origin = read_enrolled_quick_ping_completion(
-                            read_site, root, held, task_id=task, session_id=session,
-                            capture_launch_id=capture_launch, include_raw=True, include_origin=True,
-                        )
-                        _completed, probes, _address, _rows, _proof, raw_pairs = verified
-                        payload = _select_enrolled_quick_ping_raw(
-                            probes, raw_pairs, origin=origin, probe_sequence=probe_sequence,
-                            receipt_sha256=receipt_sha256,
-                        )
+                        payload = None
+                        if prior_launch_id is not None:
+                            from netconsole.backend.v2_product_runtime_quick_ping_recovery import read_interrupted_quick_ping_raw
+
+                            payload = read_interrupted_quick_ping_raw(
+                                runtime_admission, read_site, root, launch=prior_launch_id, task=task, session=session,
+                                probe_sequence=probe_sequence, receipt_sha256=receipt_sha256,
+                            )
+                        if payload is None:
+                            verified, origin = read_enrolled_quick_ping_completion(
+                                read_site, root, held, task_id=task, session_id=session,
+                                capture_launch_id=capture_launch, include_raw=True, include_origin=True,
+                            )
+                            _completed, probes, _address, _rows, _proof, raw_pairs = verified
+                            payload = _select_enrolled_quick_ping_raw(
+                                probes, raw_pairs, origin=origin, probe_sequence=probe_sequence,
+                                receipt_sha256=receipt_sha256,
+                            )
                 else:
                     raise PermissionError("Quick Ping Raw approval required")
             except PermissionError:
