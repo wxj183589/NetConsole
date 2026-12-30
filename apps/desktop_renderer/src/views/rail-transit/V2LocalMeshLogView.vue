@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
-  analyzeLocalMeshLog, inspectLocalMeshLog, localMeshHistory, MAX_LOCAL_MESH_BYTES, replayLocalMeshHistory,
+  analyzeLocalMeshLog, canRetryLocalMeshHistory, inspectLocalMeshLog, localMeshHistory, MAX_LOCAL_MESH_BYTES,
+  replayLocalMeshHistory, retryLocalMeshHistory,
   type LocalMeshAnalysisResult, type LocalMeshHistoryItem, type LocalMeshHistoryPage, type LocalMeshInspection,
 } from '../../api/v2LocalMeshLog'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -186,9 +187,12 @@ function historyStatus(item: LocalMeshHistoryItem) {
   return historyState[item.state]
 }
 
-async function readHistory(selection?: LocalMeshHistoryItem | string) {
+async function readHistory(selection?: LocalMeshHistoryItem | string, retry = false) {
   const binding = scope.value
+  const page = historyPage.value
   if (!binding || busy.value || saving.value || readScope() !== binding) return
+  if (retry && (!selection || typeof selection === 'string' || !page?.items.includes(selection)
+    || !canRetryLocalMeshHistory(selection))) return
   const own = request = new AbortController()
   const current = () => request === own && !own.signal.aborted && readScope() === binding
   busy.value = true
@@ -196,8 +200,14 @@ async function readHistory(selection?: LocalMeshHistoryItem | string) {
   try {
     if (props.historyOnly || (selection && typeof selection !== 'string')) analysis.value = undefined
     if (selection && typeof selection !== 'string') {
-      const value = await replayLocalMeshHistory(binding, selection, own.signal)
-      if (current()) analysis.value = value
+      const value = retry ? await retryLocalMeshHistory(binding, selection, own.signal)
+        : await replayLocalMeshHistory(binding, selection, own.signal)
+      if (!current()) return
+      analysis.value = value
+      if (retry && page && historyPage.value === page) {
+        historyPage.value = { ...page, items: page.items.map(item => item === selection
+          ? { ...item, state: 'COMPLETED', failure_code: null, report_id: value.report_id } : item) }
+      }
     } else {
       const value = await localMeshHistory(binding, own.signal, selection)
       if (current()) historyPage.value = value
@@ -350,6 +360,8 @@ onBeforeUnmount(resetInspection)
             <td>
               <button v-if="item.state === 'COMPLETED'" type="button" :disabled="busy || saving"
                 @click="readHistory(item)">回放分析</button>
+              <button v-if="canRetryLocalMeshHistory(item)" type="button" :disabled="busy || saving"
+                @click="readHistory(item, true)">使用已封存日志重新分析</button>
               <button v-if="item.state === 'COMPLETED' || item.state === 'RAW_ONLY'" type="button" :disabled="busy || saving"
                 @click="saveRaw(item)">保存原始日志</button>
             </td>

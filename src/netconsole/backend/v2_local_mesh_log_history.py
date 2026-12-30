@@ -401,17 +401,22 @@ class LocalMeshLogHistory:
                     return self._summary(row) if task_id is not None else None
             return self._replay(site, root, held, row, check_active, copy_to)
 
+    def _sealed_row(self, site, task_id, session_id, origin_launch_id, raw_sha256):
+        with self._read(site) as (db, tasks):
+            if not _verify_schema(db):
+                return None
+            row = db.execute(f"SELECT * FROM {_TABLE} WHERE task_id=? AND session_id=? AND origin_launch_id=? "
+                             "AND raw_sha256=? AND state IN ('COMPLETED','RAW_ONLY')",
+                             (task_id, session_id, origin_launch_id, raw_sha256)).fetchone()
+            if row is not None:
+                self._check_binding(tasks, row)
+                return dict(row)
+
     def read_raw(self, *, task_id, session_id, origin_launch_id, raw_sha256, check_active, copy_to):
         with self._runtime.hold_site() as (site, root, held):
-            with self._read(site) as (db, tasks):
-                if not _verify_schema(db):
-                    return None
-                row = db.execute(f"SELECT * FROM {_TABLE} WHERE task_id=? AND session_id=? AND origin_launch_id=? "
-                                 "AND raw_sha256=? AND state IN ('COMPLETED','RAW_ONLY')",
-                                 (task_id, session_id, origin_launch_id, raw_sha256)).fetchone()
-                if row is None:
-                    return None
-                self._check_binding(tasks, row)
+            row = self._sealed_row(site, task_id, session_id, origin_launch_id, raw_sha256)
+            if row is None:
+                return None
             directory, _ = self._directory(site, root, row, held)
             _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"],
                        check_active, copy_to)
@@ -457,7 +462,7 @@ class LocalMeshLogHistory:
         self._transition(site, row, "RAW_READY")
         return directory
 
-    def _resume_raw(self, site, root, held, row, check_active):
+    def _resume_raw(self, site, root, held, row, check_active, *, copy_to=None):
         state = row["state"]
         if row["raw_file_id"] is None or (state not in {"STAGING_RAW", "RAW_READY"}
                 and (state != "RAW_ONLY" or row["failure_code"] not in {"INTERRUPTED", "REPORT_FAILED"})):
@@ -474,9 +479,24 @@ class LocalMeshLogHistory:
                 _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"], check_active)
                 self._transition(site, row, "RAW_READY", writer_launch_id=self._runtime.launch_id)
         else:
-            _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"], check_active)
+            _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"],
+                       check_active, copy_to)
+            check_active()
             self._transition(site, row, "RAW_READY", writer_launch_id=self._runtime.launch_id, failure_code=None)
         return directory
+
+    def retry_sealed(self, *, task_id, session_id, origin_launch_id, raw_sha256, check_active):
+        with self._runtime.hold_site() as (site, root, held):
+            row = self._sealed_row(site, task_id, session_id, origin_launch_id, raw_sha256)
+            if row is None:
+                return None
+            if row["state"] == "COMPLETED":
+                return self._replay(site, root, held, row, check_active)
+            if row["failure_code"] not in {"INTERRUPTED", "REPORT_FAILED"}:
+                return None
+            with SpooledTemporaryFile(max_size=1024 * 1024, prefix="netconsole-mesh-retry-") as raw:
+                directory = self._resume_raw(site, root, held, row, check_active, copy_to=raw)
+                return self._analyze(site, root, row, directory, raw, check_active)
 
     def capture(self, raw, *, digest, size, format, name, check_active):
         with self._runtime.hold_site() as (site, root, held):

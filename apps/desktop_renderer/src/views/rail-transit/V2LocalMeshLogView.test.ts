@@ -9,12 +9,14 @@ const mocks = vi.hoisted(() => ({
   analyze: vi.fn(),
   history: vi.fn(),
   replay: vi.fn(),
+  retry: vi.fn(),
   download: vi.fn(),
   runtime: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:39041', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
-vi.mock('../../api/v2LocalMeshLog', () => ({
+vi.mock('../../api/v2LocalMeshLog', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2LocalMeshLog')>(),
   inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze, MAX_LOCAL_MESH_BYTES: 100 * 1024 * 1024,
-  localMeshHistory: mocks.history, replayLocalMeshHistory: mocks.replay,
+  localMeshHistory: mocks.history, replayLocalMeshHistory: mocks.replay, retryLocalMeshHistory: mocks.retry,
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
 
@@ -50,6 +52,7 @@ describe('V2 local MR log preview', () => {
     mocks.analyze.mockReset()
     mocks.history.mockReset()
     mocks.replay.mockReset()
+    mocks.retry.mockReset()
     mocks.download.mockReset()
     mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39041'
     mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -287,6 +290,41 @@ describe('V2 local MR log preview', () => {
     expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({ expectedSha256: report.report_sha256,
       query: { site_id: '41', requested_launch_id: 'a'.repeat(32) } }))
     expect(mocks.analyze).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['complete', 'switch site', 'select another file'])('handles a sealed-log retry when asked to %s', async (action) => {
+    const failed = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
+      origin_launch_id: 'd'.repeat(32), input_format: 'text', raw_size: 4, raw_sha256: report.source.raw_sha256,
+      state: 'RAW_ONLY', failure_code: 'INTERRUPTED', report_id: null }
+    const invalid = { ...failed, task_id: '9007199254741000', session_id: '16', failure_code: 'PARSE_FAILED' }
+    mocks.history.mockResolvedValueOnce({ available: true, items: [invalid, failed], next_before_task: null })
+    let finish!: (value: unknown) => void
+    mocks.retry.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(V2LocalMeshLogView)
+    await wrapper.get('[data-testid="mesh-analysis-history"]').trigger('click')
+    await flushPromises()
+    const retryButtons = () => wrapper.findAll('tbody button').filter(button => button.text() === '使用已封存日志重新分析')
+    expect(retryButtons()).toHaveLength(1)
+    await retryButtons()[0].trigger('click')
+    expect(retryButtons()[0].attributes('disabled')).toBeDefined()
+    await retryButtons()[0].trigger('click')
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith(mocks.runtime.integerPersistentReadOnly, failed, expect.any(AbortSignal))
+    expect(mocks.analyze).not.toHaveBeenCalled()
+    const signal = mocks.retry.mock.calls[0][2] as AbortSignal
+    if (action === 'switch site') setActiveSiteContext({ site_id: '42' })
+    if (action === 'select another file') await choose(wrapper, new File(['new'], 'other.log'))
+    await flushPromises()
+    finish({ ...report, task_id: failed.task_id, session_id: failed.session_id })
+    await flushPromises()
+    expect(signal.aborted).toBe(action !== 'complete')
+    if (action === 'complete') {
+      expect(wrapper.get('[data-testid="mesh-full-analysis"]').text()).toContain('任务 9007199254740999 · 会话 15')
+      expect(wrapper.findAll('tbody tr')[1].text()).toContain('分析完成')
+      expect(retryButtons()).toHaveLength(0)
+    } else {
+      expect(wrapper.find('[data-testid="mesh-full-analysis"]').exists()).toBe(false)
+    }
     wrapper.unmount()
   })
 

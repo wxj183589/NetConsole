@@ -93,6 +93,23 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
         pending.add_done_callback(observe_exception)
         return pending
 
+    async def wait_for_analysis(request, worker, interrupted):
+        async def watch_disconnect():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            interrupted.set()
+
+        disconnect = asyncio.create_task(watch_disconnect())
+        try:
+            await asyncio.wait((wait_for_worker(worker), disconnect), return_when=asyncio.FIRST_COMPLETED)
+            if disconnect.done():
+                disconnect.result()
+                raise ClientDisconnect
+            return worker.result()
+        finally:
+            disconnect.cancel()
+            await asyncio.gather(disconnect, return_exceptions=True)
+
     @app.post(LOCAL_MESH_INSPECT_PATH)
     async def inspect(request: Request, response: Response, site_id: str, requested_launch_id: str,
                       format: str, expected_sha256: str | None = None, search_from: int | None = None):
@@ -229,11 +246,6 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
                 if interrupted.is_set() or monotonic() >= deadline:
                     raise TimeoutError
 
-            async def watch_disconnect() -> None:
-                while (await request.receive())["type"] != "http.disconnect":
-                    pass
-                interrupted.set()
-
             def stage(chunk):
                 nonlocal size
                 size += len(chunk)
@@ -264,19 +276,9 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
                         worker = None
                 if length is not None and size != int(length):
                     raise ValueError("incomplete MESH file upload")
-                disconnect = asyncio.create_task(watch_disconnect())
-                try:
-                    worker = submit(finish)
-                    await asyncio.wait((wait_for_worker(worker), disconnect), return_when=asyncio.FIRST_COMPLETED)
-                    # A disconnect observed before publication wins even if the report is already staged.
-                    if disconnect.done():
-                        disconnect.result()
-                        raise ClientDisconnect
-                    result, payload = worker.result()
-                    worker = None
-                finally:
-                    disconnect.cancel()
-                    await asyncio.gather(disconnect, return_exceptions=True)
+                worker = submit(finish)
+                result, payload = await wait_for_analysis(request, worker, interrupted)
+                worker = None
             with report_lock:
                 check_active()
                 if epoch != report_epoch:
@@ -394,23 +396,66 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
             return _ReportDownload(chunks(), release=stream_cleanup.close, media_type=mime,
                                    headers={**_HEADERS, "Content-Length": str(size), "X-Content-SHA256": digest})
 
-    @app.get(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/raw")
-    def download_history_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
-                             session_id: str, origin_launch_id: str, raw_sha256: str):
+    def history_raw_identity(request, site_id, requested_launch_id, task_id, session_id, origin_launch_id, raw_sha256):
         require_history_scope(request, site_id, requested_launch_id, ("session_id", "origin_launch_id", "raw_sha256"))
         if (any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > SQLITE_MAX_ID
                 for value in (task_id, session_id)) or re.fullmatch(r"[a-f0-9]{32}", origin_launch_id) is None
                 or _SHA256.fullmatch(raw_sha256) is None):
             raise HTTPException(400, "invalid MESH raw history identity", headers=_HEADERS)
+        return dict(task_id=int(task_id), session_id=int(session_id), origin_launch_id=origin_launch_id,
+                    raw_sha256=raw_sha256)
+
+    @app.get(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/raw")
+    def download_history_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
+                             session_id: str, origin_launch_id: str, raw_sha256: str):
+        identity = history_raw_identity(request, site_id, requested_launch_id, task_id, session_id,
+                                        origin_launch_id, raw_sha256)
         if history is None:
             raise HTTPException(404, "MESH original log is unavailable", headers=_HEADERS)
 
         def read(payload):
-            return history.read_raw(task_id=int(task_id), session_id=int(session_id), origin_launch_id=origin_launch_id,
-                                    raw_sha256=raw_sha256, check_active=require_open, copy_to=payload)
+            return history.read_raw(**identity, check_active=require_open, copy_to=payload)
 
         return download_persisted(read, unavailable="MESH original log is unavailable",
                                   unverified="MESH original log could not be verified")
+
+    @app.post(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}/retry")
+    async def retry_history(request: Request, response: Response, task_id: str, site_id: str, requested_launch_id: str,
+                            session_id: str, origin_launch_id: str, raw_sha256: str):
+        identity = history_raw_identity(request, site_id, requested_launch_id, task_id, session_id,
+                                        origin_launch_id, raw_sha256)
+        if history is None:
+            raise HTTPException(404, "MESH analysis is unavailable", headers=_HEADERS)
+
+        acquire()
+        worker = None
+        interrupted = Event()
+        deadline = monotonic() + _ANALYSIS_TIMEOUT_SECONDS
+
+        def check_active():
+            require_open()
+            if interrupted.is_set() or monotonic() >= deadline:
+                raise TimeoutError
+
+        try:
+            async with asyncio.timeout(_ANALYSIS_TIMEOUT_SECONDS):
+                worker = submit(history.retry_sealed, **identity, check_active=check_active)
+                result = await wait_for_analysis(request, worker, interrupted)
+            check_active()
+            if result is None:
+                raise HTTPException(404, "MESH analysis is unavailable for retry", headers=_HEADERS)
+            response.headers.update(_HEADERS)
+            return {"site_id": site_id, "launch_id": launch_id, **result}
+        except (ClientDisconnect, TimeoutError):
+            raise HTTPException(408, "MESH analysis interrupted", headers=_HEADERS) from None
+        except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError, zlib.error):
+            raise HTTPException(503, "MESH analysis could not be verified or completed", headers=_HEADERS) from None
+        finally:
+            if worker is not None and not worker.done():
+                interrupted.set()
+                worker.add_done_callback(lambda _: active.release())
+            else:
+                active.release()
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
