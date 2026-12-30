@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { changeDeviceBackupAddress, changeDevicePrimaryAddress, registerDeviceReplacement } from './v2DeviceInventory'
+import { changeDeviceBackupAddress, changeDevicePrimaryAddress, getDeviceManagementAddressRoles,
+  registerDeviceReplacement, swapDeviceManagementAddressRoles } from './v2DeviceInventory'
 
 import {
   checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
@@ -95,6 +96,28 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/devices/' + device + '/change-primary-address?site_id=' + site + '&requested_launch_id=' + launch,
       expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }),
     )
+  })
+
+  it('reads and swaps management address roles under the exact site and launch bindings', async () => {
+    const launch = 'a'.repeat(32), site = '41', device = '9007199254740994'
+    const before = { site_id: 41, launch_id: launch, device_id: device, role_revision: '9223372036854775000',
+      primary_address: '192.0.2.1', primary_address_id: 7, backup_address: '2001:db8::8', backup_address_id: '9007199254740995' }
+    const after = { ...before, role_revision: '9223372036854775001', primary_address: before.backup_address,
+      primary_address_id: before.backup_address_id, backup_address: before.primary_address, backup_address_id: before.primary_address_id }
+    const request = { expected_role_revision: before.role_revision, expected_primary_address_id: '7', expected_primary_address: before.primary_address,
+      expected_backup_address_id: before.backup_address_id, expected_backup_address: before.backup_address }
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => new Response(JSON.stringify(init?.method === 'POST' ? after : before)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getDeviceManagementAddressRoles(site, launch, device, new AbortController().signal)).resolves.toEqual(before)
+    await expect(swapDeviceManagementAddressRoles(site, launch, device, request)).resolves.toEqual(after)
+    const binding = '?site_id=' + site + '&requested_launch_id=' + launch
+    const path = '/api/v2/integer/catalog/devices/' + device
+    expect(fetchMock).toHaveBeenNthCalledWith(1, path + '/management-address-roles' + binding,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? 'GET').toBe('GET')
+    expect(fetchMock).toHaveBeenNthCalledWith(2, path + '/swap-management-address-roles' + binding,
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(request) }))
   })
 
   it('posts the exact backup identity only through the backup endpoint', async () => {

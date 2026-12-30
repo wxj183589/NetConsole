@@ -13,6 +13,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
   openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(), changePrimaryAddress: vi.fn(), changeBackupAddress: vi.fn(), addressHistory: vi.fn(), registerPort: vi.fn(),
+  addressRoles: vi.fn(), swapAddressRoles: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), switchFacts: vi.fn(), softwareHistory: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -28,7 +29,8 @@ vi.mock('../../api/v2DeviceSoftwareVersion', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2DeviceSoftwareVersion')>()),
   getDeviceSoftwareVersionHistory: m.softwareHistory,
 }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, changeDeviceBackupAddress: m.changeBackupAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice, changeDevicePrimaryAddress: m.changePrimaryAddress, changeDeviceBackupAddress: m.changeBackupAddress, getSwitchManagementAddressHistory: m.addressHistory, addRegisteredDevicePort: m.registerPort,
+  getDeviceManagementAddressRoles: m.addressRoles, swapDeviceManagementAddressRoles: m.swapAddressRoles }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -2470,6 +2472,147 @@ describe('mature inventory write authorization', () => {
     expect(m.warning).toHaveBeenCalledWith('主管理地址变更结果未确认，请重新打开详情核对。')
     expect(m.list).toHaveBeenCalledTimes(2)
     expect(wrapper.find('.device-context-body').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  const swapButton = '[data-testid="inventory-swap-address-roles"]'
+  const swapReady = { ...ready, write_enabled: false, metadata_edit_enabled: true, device_management_address_role_swap_enabled: true }
+  const roleState = { site_id: 8, launch_id: launch, device_id: highId, role_revision: null,
+    primary_address: device.primary_address, primary_address_id: '9007199254741011',
+    backup_address: device.backup_address, backup_address_id: '9007199254741012' }
+  const swappedRoleState = { ...roleState, role_revision: '9007199254741100',
+    primary_address: roleState.backup_address, primary_address_id: roleState.backup_address_id,
+    backup_address: roleState.primary_address, backup_address_id: roleState.primary_address_id }
+
+  function roleSwapDetail(roles: typeof roleState | typeof swappedRoleState) {
+    const rows = [
+      { address_id: roles.primary_address_id, address: roles.primary_address, role: 'PRIMARY' },
+      { address_id: roles.backup_address_id, address: roles.backup_address, role: 'BACKUP' },
+    ].sort((a, b) => a.address_id.localeCompare(b.address_id))
+    return { site_id: 8, launch_id: launch, device: { ...device, primary_address: roles.primary_address, backup_address: roles.backup_address },
+      controller_id: null, controller_name: null, addresses: { items: rows, has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } }
+  }
+
+  function roleSwapFixture() {
+    m.ready.mockResolvedValue(swapReady)
+    m.detail.mockResolvedValue(roleSwapDetail(roleState))
+    m.addressRoles.mockReset().mockResolvedValue(roleState)
+    m.swapAddressRoles.mockReset().mockResolvedValue(swappedRoleState)
+  }
+
+  async function openSwapDeviceDetail() {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    return wrapper
+  }
+
+  it.each(['missing capability', 'read-only', 'wrong launch', 'single address'])('hides role swap with %s', async reason => {
+    roleSwapFixture()
+    if (reason === 'missing capability') m.ready.mockResolvedValue(ready)
+    if (reason === 'read-only') m.ready.mockResolvedValue({ ...swapReady, metadata_edit_enabled: false })
+    if (reason === 'wrong launch') m.ready.mockResolvedValue({ ...swapReady, launch_id: 'b'.repeat(32) })
+    if (reason === 'single address') {
+      const detail = roleSwapDetail(roleState)
+      detail.addresses.items.pop()
+      m.detail.mockResolvedValue(detail)
+    }
+    const wrapper = await openSwapDeviceDetail()
+    expect(wrapper.find(swapButton).exists()).toBe(false)
+    expect(m.addressRoles).not.toHaveBeenCalled()
+    expect(m.swapAddressRoles).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('confirms exact current and next roles, guards duplicate clicks, and independently reads back the same address IDs', async () => {
+    roleSwapFixture()
+    const wrapper = await openSwapDeviceDetail()
+    const swap = wrapper.get(swapButton)
+    let finishConfirmation!: (confirmed: boolean) => void
+    m.confirm.mockReturnValueOnce(new Promise(resolve => { finishConfirmation = resolve }))
+    await swap.trigger('click'); await flushPromises()
+    expect(m.addressRoles).toHaveBeenCalledExactlyOnceWith('8', launch, highId, expect.any(AbortSignal))
+    expect(m.confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: expect.stringContaining('当前：主用 192.0.2.1，备用 198.51.100.8\n互换后：主用 198.51.100.8，备用 192.0.2.1'),
+    }))
+    expect(swap.element).toHaveProperty('disabled', true)
+    await swap.trigger('click'); await flushPromises()
+    expect(m.addressRoles).toHaveBeenCalledTimes(1)
+    expect(m.swapAddressRoles).not.toHaveBeenCalled()
+
+    const successor = roleSwapDetail(swappedRoleState)
+    m.detail.mockResolvedValue(successor)
+    m.list.mockResolvedValueOnce(page([successor.device]))
+    finishConfirmation(true); await flushPromises()
+    expect(m.swapAddressRoles).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
+      expected_role_revision: null, expected_primary_address_id: roleState.primary_address_id, expected_primary_address: roleState.primary_address,
+      expected_backup_address_id: roleState.backup_address_id, expected_backup_address: roleState.backup_address,
+    })
+    expect(m.detail.mock.invocationCallOrder[1]).toBeGreaterThan(m.swapAddressRoles.mock.invocationCallOrder[0]!)
+    expect(m.list.mock.invocationCallOrder[1]).toBeGreaterThan(m.detail.mock.invocationCallOrder[1]!)
+    expect(wrapper.get('.device-address').text()).toContain('192.0.2.1')
+    const labels = wrapper.findAll('.device-address').map(el => el.element.previousElementSibling?.textContent)
+    expect(labels).toEqual(['备用管理地址', '主管理地址'])
+    expect(m.success).toHaveBeenCalledWith('主备管理地址已互换。')
+    wrapper.unmount()
+  })
+
+  it.each(['cancelled', 'permission revoked', 'selection replaced', 'scope rebound'])('blocks a role swap when confirmation is %s', async reason => {
+    roleSwapFixture()
+    const wrapper = await openSwapDeviceDetail()
+    m.confirm.mockImplementationOnce(async () => {
+      if (reason === 'permission revoked') m.ready.mockResolvedValue(ready)
+      if (reason === 'selection replaced') {
+        await wrapper.get('.device-detail-drawer').trigger('keydown.esc')
+        await clickText(wrapper, '详情'); await flushPromises()
+      }
+      if (reason === 'scope rebound') await wrapper.setProps({ expectedLaunchId: 'b'.repeat(32) })
+      return reason !== 'cancelled'
+    })
+    await wrapper.get(swapButton).trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    expect(m.swapAddressRoles).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('refreshes both views after a conflict and only posts again with a fresh confirmation', async () => {
+    roleSwapFixture()
+    const wrapper = await openSwapDeviceDetail()
+    const latest = roleSwapDetail(swappedRoleState)
+    m.list.mockResolvedValue(page([latest.device]))
+    m.detail.mockResolvedValue(latest)
+    m.swapAddressRoles.mockRejectedValueOnce(new ApiRequestError('management address roles changed', 409))
+    await wrapper.get(swapButton).trigger('click'); await flushPromises()
+    expect(m.list).toHaveBeenCalledTimes(2)
+    expect(m.detail).toHaveBeenCalledTimes(2)
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    expect(m.swapAddressRoles).toHaveBeenCalledTimes(1)
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.warning).toHaveBeenCalledWith(expect.stringContaining('重新核对并确认'))
+
+    m.addressRoles.mockResolvedValueOnce(swappedRoleState)
+    m.swapAddressRoles.mockRejectedValueOnce(new ApiRequestError('stop and drain the resident plan', 409))
+    await wrapper.get(swapButton).trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(2)
+    expect(m.swapAddressRoles).toHaveBeenCalledTimes(2)
+    expect(m.swapAddressRoles).toHaveBeenLastCalledWith('8', launch, highId, {
+      expected_role_revision: swappedRoleState.role_revision,
+      expected_primary_address_id: swappedRoleState.primary_address_id, expected_primary_address: swappedRoleState.primary_address,
+      expected_backup_address_id: swappedRoleState.backup_address_id, expected_backup_address: swappedRoleState.backup_address,
+    })
+    expect(m.warning).toHaveBeenLastCalledWith(expect.stringContaining('等待任务排空'))
+    wrapper.unmount()
+  })
+
+  it('reports no success when independent detail still contains the original roles', async () => {
+    roleSwapFixture()
+    const wrapper = await openSwapDeviceDetail()
+    await wrapper.get(swapButton).trigger('click'); await flushPromises()
+    expect(m.swapAddressRoles).toHaveBeenCalledTimes(1)
+    expect(m.detail).toHaveBeenCalledTimes(3)
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.warning).toHaveBeenCalledWith(expect.stringContaining('结果未确认'))
     wrapper.unmount()
   })
 

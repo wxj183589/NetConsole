@@ -82,6 +82,11 @@ export function inventoryBackupAddressChangeReady(value: unknown, site: string, 
   return inventoryScopedReady(value, site, launch) && value.device_backup_address_change_enabled === true
 }
 
+export function inventoryManagementAddressRoleSwapReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch)
+    && value.metadata_edit_enabled === true && value.device_management_address_role_swap_enabled === true
+}
+
 
 export function inventoryBackupAddReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.device_backup_add_enabled === true
