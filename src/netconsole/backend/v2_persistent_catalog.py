@@ -762,6 +762,12 @@ def open_v2_persistent_catalog(
         runtime_heartbeat_request = Lock()
         runtime_heartbeat_stop_request = Lock()
         runtime_plan_write = Lock()
+        resident_dedicated_owner = None
+        resident_recovery_fault = None
+
+        def ground_optical_reserved():
+            return (resident_dedicated_owner == "fit_ap_optical"
+                    or resident_recovery_fault == "RESIDENT_OPTICAL_RECOVERY_BLOCKED")
 
         def aggregate_owns_quick_ping():
             # Caller holds quick_ping_scope_lock.  Only plans actually
@@ -1315,7 +1321,10 @@ def open_v2_persistent_catalog(
         if runtime_terminal is not None:
             from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
             install_persistent_terminal_routes(app, site, launch_id, owner=runtime_terminal)
-        install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
+        install_persistent_fit_ap_optical_route(
+            app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler,
+            runtime_owner=runtime_optical, ground_reserved=ground_optical_reserved,
+        )
         install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner,
                                                   runtime_owner=runtime_ac_resources, runtime=runtime_admission)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
@@ -3433,7 +3442,8 @@ def open_v2_persistent_catalog(
             from netconsole.backend.v2_product_trackside_optical_parent_route import install_persistent_trackside_optical_parent_route
 
             trackside_parent_drained = install_persistent_trackside_optical_parent_route(
-                app, site, launch_id, runtime=runtime_admission, launch_stopping=quick_ping_stopping.is_set, adapters={
+                app, site, launch_id, runtime=runtime_admission, launch_stopping=quick_ping_stopping.is_set,
+                ground_optical_reserved=ground_optical_reserved, adapters={
                     TracksideOpticalChildKind.AC_RESOURCES: CatalogAcFitApParentChildAdapter(
                         runtime_ac_resources, "AC_RESOURCES",
                     ),
@@ -3475,9 +3485,7 @@ def open_v2_persistent_catalog(
         shutdown_result: str | None = None
         resident_stop_pending = None
         resident_stop_retry = False
-        resident_recovery_fault = None
         resident_uncertain_prior = None
-        resident_dedicated_owner = None
         # (original application, original scope, exact archive confirmed).
         # Keep the initial terminal failure as the diagnostic record.
         syslog_terminal_recovery = None
@@ -4421,9 +4429,11 @@ def open_v2_persistent_catalog(
                         preview("HEARTBEAT",hb_target.device_id,hb_target.address_id)
                     if optical_targets:
                         preflight_optical = getattr(app.state, "preflight_resident_optical", None)
-                        if preflight_optical is None:
+                        if preflight_optical is None or runtime_optical is None:
                             raise PermissionError("trackside optical parent owner unavailable")
+                        runtime_optical.require_ground_admission()
                         with runtime_admission.hold_site() as (selected_site, _, __):
+                            app.state.require_resident_optical_parent_admission(selected_site)
                             preflight_optical(selected_site, optical_targets)
                     if ac_mesh_targets:
                         from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
@@ -4869,7 +4879,9 @@ def open_v2_persistent_catalog(
                                 parent = app.state.run_resident_optical(
                                     resident_active, unattended_cycles.snapshot()["rounds_started"], round_stopping,
                                 )
-                            except (HTTPException, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                            except (HTTPException, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
+                                _logger.warning("RESIDENT_OPTICAL_ROUND_UNCONFIRMED site=%s error=%s",
+                                                site.site_id, exc.__class__.__name__)
                                 return [{"owner": "fit_ap_optical", "status": "UNCONFIRMED"}], "OPTICAL_ROUND_UNCONFIRMED"
                             if parent is None:
                                 return [{"owner": "fit_ap_optical", "status": "CANCELLED"}], (
@@ -5190,6 +5202,8 @@ def open_v2_persistent_catalog(
                         if drain_confirmed(switch_cycle.stop):
                             with quick_ping_scope_lock:
                                 aggregate_switch_cycle = None
+                    if resident_intent is None and not unattended_cycles.reserved:
+                        resident_dedicated_owner = None
                     aggregate_start_lock.release()
 
         @app.get("/api/v2/integer/unattended/live-summary")

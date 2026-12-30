@@ -329,6 +329,7 @@ def install_readonly_trackside_optical_parent_reads(app, site, launch_id):
 def install_persistent_trackside_optical_parent_route(
     app, site, launch_id: str, *, runtime, launch_stopping: Callable[[], bool],
     adapters: Mapping[TracksideOpticalChildKind, object],
+    ground_optical_reserved: Callable[[], bool] = lambda: False,
 ) -> Callable[[], bool]:
     from netconsole.repositories.v2_parent_child_journal import (
         create_parent_journal, finish_child_attempt, finish_pending_child,
@@ -513,6 +514,11 @@ def install_persistent_trackside_optical_parent_route(
                              preview_fingerprint=None, fit_ap_ids={row["device_id"] for row in targets})
         return scope, children
 
+    def require_resident_optical_parent_admission(journal_site):
+        with journal_site.transaction_guard():
+            if next(unfinished_parents(journal_site, include_current_resident=True), None) is not None:
+                raise PermissionError("direct Trackside parent has not drained")
+
     def run_resident_optical(intent, round_number, stopping):
         from netconsole.core.v2_unattended_plan_contract import OPTICAL_PLAN_FIELD
         from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
@@ -587,6 +593,7 @@ def install_persistent_trackside_optical_parent_route(
     app.state.recover_trackside_parents = recover_unfinished_parents
     app.state.request_trackside_parent_shutdown = request_parent_shutdown
     app.state.preflight_resident_optical = preflight_resident_optical
+    app.state.require_resident_optical_parent_admission = require_resident_optical_parent_admission
     app.state.run_resident_optical = run_resident_optical
     app.state.stop_resident_optical = stop_resident_optical
     app.state.recover_resident_optical = recover_resident_optical
@@ -617,7 +624,11 @@ def install_persistent_trackside_optical_parent_route(
                     ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision),
                     preview_fingerprint=selector.preview_fingerprint,
                 )
-                parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
+                with journal_site.transaction_guard():
+                    if ground_optical_reserved():
+                        raise HTTPException(409, "Ground unattended owns FIT-AP optical collection", headers=_NO_STORE)
+                    parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key,
+                                            scope=scope, children=children)
                 start_revision = parent.revision
                 with lifetime_lock:
                     if parent.aggregate_state == "PENDING" and parent.parent_task_id not in owned_parents:

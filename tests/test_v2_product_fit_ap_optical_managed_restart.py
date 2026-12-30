@@ -362,7 +362,7 @@ def _patch_switch_transport(patch, interrupted):
     ))
 
 
-def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=None, standalone=None):
+def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=None, standalone=None, resident=False):
     from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
 
@@ -371,8 +371,8 @@ def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=
             _patch_switch_transport(patch, switch_kind if first else None)
         else:
             park = operator.parent / "standalone-optical-captured" if standalone == "RAW_ONLY" and first else None
-            _patch_transport(patch, unconfirmed=first and not standalone, park_second_capture=park,
-                             unconfirmed_second=first and standalone == "FAILED")
+            _patch_transport(patch, unconfirmed=first and not standalone and not resident, park_second_capture=park,
+                             unconfirmed_second=first and (standalone == "FAILED" or resident))
         if first:
             initializer = admission.ProductRuntimeAdmission.__init__
 
@@ -514,18 +514,147 @@ def _assert_fixed_standalone_recovery(running, control, site, resources, recover
         close(child, events)
 
 
+def _assert_fixed_resident_recovery(running, control, site, resources, *, tamper):
+    from netconsole.repositories.v2_parent_child_journal import read_parent_children
+
+    base = "/api/v2/integer"
+    ground = base + "/unattended"
+    parent = base + "/catalog/fit-ap-optical/parent"
+    headers = _HEADERS | {"Content-Type": "application/json", "Idempotency-Key": "5" * 32}
+    (ac, ac_address), (ap, address) = resources
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": False,
+            "period_seconds": 3, "fit_ap_optical_targets": [{
+                "device_id": str(ap), "address_id": str(address), "ac_id": str(ac), "ac_address_id": str(ac_address),
+                "role": "PRIMARY", "address": "192.0.2.12", "ac_address": "192.0.2.44",
+            }]}
+
+    def scope(event):
+        return {"site_id": str(site.site_id), "launch_id": event["launch_id"]}
+
+    def status(event):
+        code, result = _request(event, "GET", ground + "/status", scope(event))
+        assert code == 200, result
+        return result
+
+    def rounds():
+        with closing(sqlite3.connect((site.directory / "tasks.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='resident_optical_rounds'").fetchone() is None:
+                return []
+            return db.execute("""SELECT cycle_id,round_number,parent_task_id,aggregate_state
+                FROM resident_optical_rounds JOIN parent_task_journals USING(parent_task_id)
+                ORDER BY parent_task_id""").fetchall()
+
+    def await_value(probe, *, timeout=15):
+        deadline = monotonic() + timeout
+        while not (value := probe()):
+            assert monotonic() < deadline, "native optical condition did not settle"
+            sleep(0.025)
+        return value
+
+    def close(child, events):
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
+
+    with running(True) as (child, _, event):
+        code, ready = _request(event, "GET", base + "/ready")
+        assert code == 200 and ready["metadata_edit_enabled"], ready
+        code, saved = _request(event, "PUT", ground + "/plan", scope(event), headers=headers,
+                               body={"plan": plan, "expected_revision": None, "syslog_revision": None})
+        assert code == 200, saved
+        persisted, = saved["plan"]["fit_ap_optical_targets"]
+        assert {key: persisted[key] for key in plan["fit_ap_optical_targets"][0]} == plan["fit_ap_optical_targets"][0]
+        assert persisted["state"] == "READY"
+        code, started = _request(event, "POST", ground + "/start", scope(event), headers=headers,
+                                 body=plan | {"syslog_revision": None})
+        assert code == 202, started
+        try:
+            await_value(lambda: status(event)["cycle"]["fault"] == "OPTICAL_ROUND_UNCONFIRMED")
+            before = rounds()
+            assert len(before) == 2
+        except AssertionError as error:
+            pytest.fail(f"{error}: {rounds()}\n{status(event)}\n{(control / 'first.log').read_text(encoding='utf-8')}")
+        assert before[0][0] == before[1][0] and before[0][1] == 1 and before[0][-1] == "SUCCEEDED", before
+        assert before[1][1] == 2
+        ap_child, = [item for item in read_parent_children(site, before[1][2]) if item.identity.child_kind == "FIT_AP_OPTICAL"]
+        attempt = ap_child.latest_attempt
+        history, payload, receipt = read_collection_raw_evidence(site, attempt.owner_task_id)
+        assert history.outcome == "DRAIN_UNCONFIRMED" and payload and receipt
+        child.kill()
+        assert child.wait(timeout=10) != 0
+
+    raw_file = site.directory / "raw" / "fit_ap_optical" / f"session-{attempt.owner_session_id}" / "1.raw"
+    if tamper:
+        original = raw_file.read_bytes()
+        raw_file.write_bytes(original + b"changed")
+    with running(False) as (child, events, event):
+        code, ready = _request(event, "GET", base + "/ready")
+        assert code == 200 and not ready.get("launch_fallback_reason"), ready
+        assert _request(event, "GET", ground + "/plan", scope(event)) == (200, saved | {"launch_id": event["launch_id"]})
+        if tamper:
+            blocked = status(event)
+            assert blocked["cycle"]["fault"] == "RESIDENT_OPTICAL_RECOVERY_BLOCKED" and rounds() == before
+            assert _request(event, "POST", ground + "/start", scope(event), headers=headers,
+                            body=plan | {"syslog_revision": None})[0] == 409
+            assert _request(event, "POST", ground + "/stop", scope(event))[0] == 202
+            assert child.poll() is None and rounds() == before
+            child.kill()
+            assert child.wait(timeout=10) != 0
+            return
+
+        await_value(lambda: status(event)["cycle"]["rounds_completed"] >= 1)
+        progressed = rounds()
+        first, settled, successor = progressed
+        assert first == before[0] and settled == before[1][:-1] + ("PARTIAL",)
+        assert successor[1] == 1 and successor[0] != settled[0]
+        assert read_collection_raw_evidence(site, attempt.owner_task_id) == (replace(history, outcome="FAILED"), payload, receipt)
+        exact = {"site_id": str(site.site_id), "requested_launch_id": event["launch_id"],
+                 "session_id": str(attempt.owner_session_id), "receipt_sha256": sha256(receipt).hexdigest()}
+        assert _request(event, "GET", f"{base}/tasks/history/{attempt.owner_task_id}/raw", exact) == (200, payload)
+        skipped, response = _request(event, "POST", parent + "/start", {"site_id": str(site.site_id),
+                                     "requested_launch_id": event["launch_id"]}, {"role": "PRIMARY"}, headers)
+        assert skipped == 409, response
+        child.stdin.write(json.dumps({
+            "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "6" * 32,
+            "site_id": str(site.site_id), "launch_id": event["launch_id"],
+            "device_id": str(ap), "address_id": str(address),
+        }) + "\n")
+        child.stdin.flush()
+        rejected = events.get(timeout=5)
+        assert rejected["request_id"] == "6" * 32 and rejected["status"] != "prepared", rejected
+        generation = status(event)["cycle"]["generation"]
+        assert _request(event, "POST", ground + "/cycle/stop", scope(event), {"generation": generation + 1}, headers)[0] == 409
+
+        def stop():
+            code, result = _request(event, "POST", ground + "/cycle/stop", scope(event),
+                                    {"generation": generation}, headers)
+            assert code in (200, 202), result
+            return result if code == 200 else None
+
+        stopped = await_value(stop)
+        assert stopped["state"] == "OPEN" and not stopped["cycle"]["local_stop_available"], stopped
+        final_rounds = rounds()
+        close(child, events)
+
+    with running(False) as (child, events, event):
+        assert status(event)["state"] != "RUNNING" and rounds() == final_rounds
+        close(child, events)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
 @pytest.mark.skipif(not hasattr(admission.ProductRuntimeAdmission, "recovered_writer_launch_id"),
                     reason="requires interrupted Product writer rotation")
 @pytest.mark.parametrize("case", (None, "SWITCH_PORT_INVENTORY", "SWITCH_LLDP",
-                                  "STANDALONE_FIT_AP_OPTICAL", "STANDALONE_FIT_AP_OPTICAL_DRAIN"))
+                                  "STANDALONE_FIT_AP_OPTICAL", "STANDALONE_FIT_AP_OPTICAL_DRAIN",
+                                  "RESIDENT_FIT_AP_OPTICAL", "RESIDENT_FIT_AP_OPTICAL_TAMPERED"))
 def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime, case):  # noqa: F811
     from netconsole.repositories.v2_parent_child_journal import read_parent_children
     from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
 
     source, _ = route_runtime
     standalone = {"STANDALONE_FIT_AP_OPTICAL": "RAW_ONLY", "STANDALONE_FIT_AP_OPTICAL_DRAIN": "FAILED"}.get(case)
-    switch_kind = None if standalone else case
+    resident = case in {"RESIDENT_FIT_AP_OPTICAL", "RESIDENT_FIT_AP_OPTICAL_TAMPERED"}
+    switch_kind = None if standalone or resident else case
     if switch_kind:
         from test_v2_product_trackside_optical_parent_route import _SWITCH_ID
 
@@ -582,7 +711,7 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
             "from pathlib import Path; import sys; "
             "from test_v2_product_fit_ap_optical_managed_restart import _serve_fixed_trackside; "
             f"raise SystemExit(_serve_fixed_trackside(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, "
-            f"first={first!r}, switch_kind={switch_kind!r}, standalone={standalone!r}))"
+            f"first={first!r}, switch_kind={switch_kind!r}, standalone={standalone!r}, resident={resident!r}))"
         )
         events = Queue()
         stderr = control_temp / ("first.log" if first else "successor.log")
@@ -613,6 +742,9 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
 
     if standalone:
         _assert_fixed_standalone_recovery(running, control_temp, site, resources, standalone)
+        return
+    if resident:
+        _assert_fixed_resident_recovery(running, control_temp, site, resources, tamper=case.endswith("TAMPERED"))
         return
 
     def await_state(event, scope, state, *, child_kind=None):
