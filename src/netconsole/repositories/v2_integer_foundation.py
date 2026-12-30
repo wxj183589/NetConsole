@@ -1579,6 +1579,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_runtime_dispatch_origins": "SELECT 1 FROM mr_runtime_dispatch_origins LIMIT 1",
         "mr_channel_busy_dispatch_radios": "SELECT 1 FROM mr_channel_busy_dispatch_radios LIMIT 1",
         "mr_radio_statistics_dispatch_radios": "SELECT 1 FROM mr_radio_statistics_dispatch_radios LIMIT 1",
+        "mr_radio_statistics_cycle_rounds": "SELECT 1 FROM mr_radio_statistics_cycle_rounds LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "ground_switch_round_members": "SELECT 1 FROM ground_switch_round_members LIMIT 1",

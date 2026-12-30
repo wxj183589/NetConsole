@@ -83,6 +83,42 @@ def _hold_mr_raw_pair(runtime, site, root, held, session_id, *, domain_name="mr_
     return raw, raw_id, receipt, receipt_id, directory_id
 
 
+def require_mr_radio_cycle_raw(runtime, site, root, item, origin):
+    """Check original dispatch custody and the terminal Raw before reusing cycle evidence."""
+    if origin is None:
+        return  # A terminal pre-dispatch Task has no approved transport or committed Raw.
+    admitted = origin.admission
+    pins = runtime.pins
+    domain = mr_command_contract(admitted.operation, origin.radio)[0]
+    with ExitStack() as held:
+        raw, raw_id, receipt, receipt_id, directory_id = _hold_mr_raw_pair(
+            runtime, site, root, held, admitted.session_id, domain_name=domain,
+        )
+        source = SourceDeviceKey(admitted.source_id, admitted.generation_id, origin.local_device_id)
+        slot = ApprovedMrMeshRawSlot(
+            pins.reservation, IntegerMrMeshTarget(site.site_id, source, admitted.device_id, admitted.address_id, admitted.role),
+            origin.address, admitted.task_id, admitted.session_id, 1, pins.static_file_id, pins.tasks_file_id,
+            pins.history_file_id, directory_id, raw_id, receipt_id, operation=admitted.operation, radio=origin.radio,
+        )
+        require_mr_runtime_dispatch_scope(origin, slot)
+        if item.raw_receipt_sha256 is None:
+            if root.api.snapshot_length(raw, 0) or root.api.snapshot_length(receipt, 0):
+                raise PermissionError("MR radio cycle dispatch has unindexed Raw")
+            return
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, MAX_MR_MESH_RAW))
+        body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, 4096))
+        fields = json.loads(body)
+        received = require_id(fields.get("received_ns") if type(fields) is dict else None)
+        if (not payload or received < origin.started_at_ns or sha256(body).hexdigest() != item.raw_receipt_sha256
+                or body != canonical_mr_mesh_receipt(slot, payload, received)
+                or item.raw_locator != f"{domain}/session-{admitted.session_id}/1.raw"):
+            raise PermissionError("MR radio cycle Raw differs from the original dispatch")
+        if item.outcome == "OBSERVED":
+            from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+
+            _verified_command(site, root, item, allow_retired=True)
+
+
 @contextmanager
 def _hold_retired_mr_launch(runtime, launch_id):
     location = runtime._selection.location

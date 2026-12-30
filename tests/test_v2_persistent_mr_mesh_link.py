@@ -161,6 +161,40 @@ def native_mr(tmp_path, monkeypatch, request):
     return site, slot, raw, receipt, events, confirmed_response
 
 
+@pytest.mark.parametrize("native_mr", ["MR_RADIO_STATISTICS"], indirect=True)
+def test_mr_radio_cycle_admission_rolls_back_tasks_and_original_round_on_lock(native_mr):
+    from sqlite3 import OperationalError
+
+    from netconsole.repositories.v2_mr_runtime_dispatch_origins import admit_mr_radio_cycle_round, require_mr_radio_cycle_terminal
+    from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task
+
+    site, slot, *_ = native_mr
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    first_scope = dict(target=slot.target, launch_id="a" * 32, cycle_id="b" * 32,
+                       address=slot.address, radio=slot.radio, period_seconds=5)
+    first = admit_mr_radio_cycle_round(view, round_number=1, **first_scope)
+    finish_collection_task(view, first, outcome="CANCELLED", error_code="FIXTURE_STOP")
+    with closing(connect(site.directory / "tasks.sqlite3", isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM mr_radio_statistics_cycle_rounds").fetchone() == (1,)
+        with pytest.raises(OperationalError, match="locked"):
+            admit_mr_radio_cycle_round(view, round_number=2, **first_scope)
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT round_count FROM mr_radio_statistics_cycle_rounds").fetchall() == [(1,)]
+        assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (2,)
+    with pytest.raises(PermissionError, match="original scope"):
+        admit_mr_radio_cycle_round(view, round_number=2, **(first_scope | {"radio": 1}))
+    second = admit_mr_radio_cycle_round(view, round_number=2, **first_scope)
+    with pytest.raises(PermissionError, match="terminal Task"):
+        require_mr_radio_cycle_terminal(
+            view, launch_id=first_scope["launch_id"], cycle_id=first_scope["cycle_id"],
+            source_id=first.source_id, generation_id=first.generation_id, device_id=first.device_id,
+            address_id=first.address_id, role=first.role, address=slot.address, radio=slot.radio, period_seconds=5,
+        )
+    assert (second.task_id, second.session_id) == (first.task_id + 1, first.session_id + 1)
+
+
 @pytest.mark.parametrize("native_mr", ["MR_MESH_SWITCH_HISTORY"], indirect=True)
 def test_native_switch_history_exact_raw_to_cold_facts(native_mr, monkeypatch):
     from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
@@ -2118,6 +2152,47 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert host.calls == 3 and owner.cycle.shutdown_drained
                 assert start_cycle() == "failed"
 
+                if radio_statistics:
+                    cold_launch = "e" * 32
+                    cold_runtime = runtime.ProductRuntimeAdmission(selection, receipt, cold_launch)
+                    cold_owner = ProductRuntimeMeshCoordinator(cold_runtime, old_slot.operation, budget=budget, sample=sample)
+                    cold_cycle = cycles.ProductMeshCycleGroup(cold_owner, scheduler, view)
+                    selected_target = cycles.parse_mesh_cycle_target(cycle_target, radio_scoped=True)
+                    original = dict(origin_launch_id=launch, cycle_id=cycle_id, target=selected_target, period_seconds=5)
+                    read_terminal = cold_cycle.read_radio_cycle_terminal
+                    terminals = read_terminal(**original)
+                    assert [(str(row.task_id), str(row.session_id), row.raw_receipt_sha256) for row in terminals] == [
+                        (status["last"]["task_id"], status["last"]["session_id"], status["last"]["raw_receipt_sha256"])
+                        for status in (first, second)
+                    ]
+                    assert int(result.json()["task_id"]) not in {row.task_id for row in terminals}
+                    for wrong in ({"cycle_id": dispatch_id}, {"origin_launch_id": cold_launch}, {"period_seconds": 6},
+                                  {"target": replace(selected_target, radio=2)},
+                                  {"target": replace(selected_target, role="PRIMARY")}):
+                        with pytest.raises((ValueError, PermissionError)):
+                            read_terminal(**(original | wrong))
+
+                    tail = terminals[-1]
+                    with closing(site._open("tasks", writable=True)) as db, db:
+                        saved = db.execute("SELECT * FROM mr_radio_statistics_cycle_rounds WHERE task_id=?",
+                                           (tail.task_id,)).fetchone()
+                        db.execute("DELETE FROM mr_radio_statistics_cycle_rounds WHERE task_id=?", (tail.task_id,))
+                    try:
+                        with pytest.raises(PermissionError, match="complete original rounds"):
+                            read_terminal(**original)
+                    finally:
+                        with closing(site._open("tasks", writable=True)) as db, db:
+                            db.execute("INSERT INTO mr_radio_statistics_cycle_rounds VALUES (?,?,?,?,?,?,?,?,?)", saved)
+
+                    original_raw = site.directory / "raw" / tail.raw_locator
+                    original_raw.write_bytes(payload + b" ")
+                    try:
+                        with pytest.raises(PermissionError, match="Raw differs"):
+                            read_terminal(**original)
+                    finally:
+                        original_raw.write_bytes(payload)
+                    assert read_terminal(**original) == terminals
+
                 entered = Event()
                 original_command = host.send_command_timing
 
@@ -2146,6 +2221,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert owner.cycle.shutdown_drained and host.calls == 4
                 drained = owner.read_collection_evidence(int(recovered["last"]["task_id"]))
                 assert drained.payload == payload and drained.task.state == "FAILED"
+                if radio_statistics:
+                    assert read_terminal(**(original | {"cycle_id": new_cycle})) == (drained.item,)
             return
 
         if switch:

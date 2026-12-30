@@ -1,25 +1,45 @@
-"""Persist the origin of ordinary MR dispatches alongside their native Tasks."""
+"""Persist ordinary MR dispatch and radio cycle origins alongside native Tasks."""
 
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 from time import time_ns
 
 from netconsole.repositories.v2_integer_foundation import (
+    _finite_batch_origin_schema_ready, _verify_collection_schema,
     _mr_channel_busy_dispatch_radio_schema_ready, _mr_radio_statistics_dispatch_radio_schema_ready,
     _mr_runtime_dispatch_origin_schema_ready,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish,
-    _require_collection_domains, _require_committed_admission, _tasks_history_transaction,
+    CollectionAdmission, CollectionHistoryItem, _COLLECTION_TASK_STATUS_SELECT, _collection_task_status,
+    _commit_collection_finish, _insert_collection_admission, _prepare_collection_finish,
+    _require_collection_domains, _require_committed_admission, _tasks_history_transaction, _tasks_transaction,
+    _validate_scope,
 )
-from netconsole.repositories.v2_persistent_mr_mesh_link import _observation_contract
+from netconsole.repositories.v2_persistent_mr_mesh_link import _observation_contract, _qualify
+from netconsole.services.online_mr.v2_native_mr_radio_statistics import SUPPORTED_AR5DRV_RADIOS
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 _CHANNEL_BUSY = "MR_CHANNEL_BUSY"
 _RADIO_STATISTICS = "MR_RADIO_STATISTICS"
+_RADIO_CYCLE_ROUNDS = "mr_radio_statistics_cycle_rounds"
+_RADIO_CYCLE_ROUNDS_DDL = """CREATE TABLE mr_radio_statistics_cycle_rounds (
+    task_id INTEGER PRIMARY KEY REFERENCES collection_admissions(task_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id)=32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    cycle_id TEXT NOT NULL CHECK(length(cycle_id)=32 AND cycle_id NOT GLOB '*[^0-9a-f]*'),
+    round_number INTEGER NOT NULL CHECK(round_number > 0),
+    address TEXT NOT NULL,
+    radio INTEGER NOT NULL CHECK(radio BETWEEN 1 AND 3),
+    period_seconds INTEGER NOT NULL CHECK(period_seconds BETWEEN 5 AND 3600),
+    scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256)=64 AND scope_sha256 NOT GLOB '*[^0-9a-f]*'),
+    round_count INTEGER,
+    CHECK((round_number=1 AND round_count IS NOT NULL AND round_count > 0)
+          OR (round_number>1 AND round_count IS NULL)),
+    UNIQUE(launch_id,cycle_id,round_number)
+) STRICT"""
 _OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", _CHANNEL_BUSY, _RADIO_STATISTICS)
 _RUNNING_ORIGIN = """SELECT a.task_id,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
                             o.launch_id,o.address,o.local_device_id,o.directory_id,o.raw_file_id,o.receipt_file_id,
@@ -43,6 +63,144 @@ class MrRuntimeDispatchOrigin:
     scope_sha256: str
     started_at_ns: int
     radio: int | None
+
+
+def _radio_cycle_schema(db, *, create=False):
+    return _finite_batch_origin_schema_ready(
+        db, _RADIO_CYCLE_ROUNDS, _RADIO_CYCLE_ROUNDS_DDL, "MR radio cycle rounds", create=create,
+    )
+
+
+def _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds):
+    if (not _hex(launch_id, 32) or not _hex(cycle_id, 32) or launch_id == "0" * 32
+            or type(address) is not str or "%" in address or str(ip_address(address)) != address
+            or type(radio) is not int or radio not in SUPPORTED_AR5DRV_RADIOS
+            or type(period_seconds) is not int or not 5 <= period_seconds <= 3600):
+        raise ValueError("invalid MR radio cycle scope")
+
+
+def _radio_cycle_digest(admission, launch_id, cycle_id, round_number, address, radio, period_seconds):
+    scope = (admission.site_id, admission.task_id, admission.session_id, admission.operation,
+             admission.source_id, admission.generation_id, admission.device_id, admission.address_id, admission.role,
+             launch_id, cycle_id, round_number, address, radio, period_seconds)
+    return sha256(json.dumps(scope, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_number, address, radio, period_seconds):
+    """Bind the original Task and Session before provisioning Raw or dispatching."""
+    _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds)
+    if target.site_id != site.site_id or type(round_number) is not int or round_number < 1:
+        raise ValueError("invalid MR radio cycle round")
+    values = _validate_scope(site, _RADIO_STATISTICS, None, target.source.source_id, target.source.generation_id,
+                             target.device_id, target.address_id, target.role)
+    with _tasks_transaction(site) as db:
+        _radio_cycle_schema(db, create=True)
+        if round_number > 1:
+            # Keep the admitted count on round one so a lost tail is detectable.
+            prior = db.execute(
+                """SELECT r.task_id,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
+                          r.address,r.radio,r.period_seconds,r.scope_sha256,r.round_count
+                   FROM mr_radio_statistics_cycle_rounds r JOIN collection_admissions a USING(task_id)
+                   WHERE r.launch_id=? AND r.cycle_id=? AND r.round_number=1""", (launch_id, cycle_id),
+            ).fetchone()
+            if prior is None or prior[2:11] != (
+                _RADIO_STATISTICS, *values[2:6], target.role, address, radio, period_seconds,
+            ) or prior[12] != round_number - 1 or prior[11] != _radio_cycle_digest(
+                CollectionAdmission(site.site_id, *prior[:8]), launch_id, cycle_id, 1, address, radio, period_seconds,
+            ) or not db.execute(
+                """SELECT 1 FROM mr_radio_statistics_cycle_rounds WHERE launch_id=? AND cycle_id=? AND round_number=?""",
+                (launch_id, cycle_id, round_number - 1),
+            ).fetchone():
+                raise PermissionError("MR radio cycle round does not continue its original scope")
+            db.execute("UPDATE mr_radio_statistics_cycle_rounds SET round_count=? WHERE task_id=?",
+                       (round_number, prior[0]))
+        admitted = _insert_collection_admission(db, values, _RADIO_STATISTICS, target.role, time_ns())
+        db.execute("INSERT INTO mr_radio_statistics_cycle_rounds VALUES (?,?,?,?,?,?,?,?,?)", (
+            admitted.task_id, launch_id, cycle_id, round_number, address, radio, period_seconds,
+            _radio_cycle_digest(admitted, launch_id, cycle_id, round_number, address, radio, period_seconds),
+            1 if round_number == 1 else None,
+        ))
+    return admitted
+
+
+def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, generation_id,
+                                    device_id, address_id, role, address, radio, period_seconds):
+    """Prove only original cycle rounds, with exact terminal Tasks and History."""
+    _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds)
+    _validate_scope(site, _RADIO_STATISTICS, None, source_id, generation_id, device_id, address_id, role)
+    _require_collection_domains(site, "tasks", "history")
+    with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        tasks.execute("BEGIN")
+        history.execute("BEGIN")
+        _verify_collection_schema(tasks, "tasks")
+        _verify_collection_schema(history, "history")
+        _qualify(history, site.site_id, operation=_RADIO_STATISTICS)
+        if not _radio_cycle_schema(tasks):
+            raise PermissionError("MR radio cycle has no durable original rounds")
+        has_origins = _mr_runtime_dispatch_origin_schema_ready(tasks)
+        has_radios = _mr_radio_statistics_dispatch_radio_schema_ready(tasks)
+        rounds = tasks.execute(
+            """SELECT task_id,round_number,address,radio,period_seconds,scope_sha256,round_count
+               FROM mr_radio_statistics_cycle_rounds WHERE launch_id=? AND cycle_id=? ORDER BY round_number""",
+            (launch_id, cycle_id),
+        )
+        count = None
+        verified = []
+        for expected, (task_id, position, saved_address, saved_radio, saved_period, digest, round_count) in enumerate(rounds, 1):
+            if expected == 1:
+                count = round_count
+            row = tasks.execute(_COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?", (task_id,)).fetchone()
+            if row is None or row[2] != _RADIO_STATISTICS or row[11:13] != (source_id, generation_id):
+                raise PermissionError("MR radio cycle round Task differs from its original scope")
+            admitted = CollectionAdmission(site.site_id, task_id, row[1], _RADIO_STATISTICS,
+                                           source_id, generation_id, device_id, address_id, role)
+            _require_committed_admission(tasks, admitted)
+            if (position, saved_address, saved_radio, saved_period, digest) != (
+                expected, address, radio, period_seconds,
+                _radio_cycle_digest(admitted, launch_id, cycle_id, expected, address, radio, period_seconds),
+            ):
+                raise PermissionError("MR radio cycle round differs from its original scope")
+            status = _collection_task_status(row)
+            item = history.execute(
+                """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                          observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+                   FROM collection_history_index WHERE task_id=?""", (task_id,),
+            ).fetchone()
+            if status.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"} or item != (
+                task_id, row[1], site.site_id, _RADIO_STATISTICS, source_id, generation_id, device_id, address_id,
+                role, status.completed_at_ns, status.outcome, status.fact_count, *row[7:11],
+            ):
+                raise PermissionError("MR radio cycle terminal Task, Session or History is unconfirmed")
+            if status.outcome in {"OBSERVED", "RAW_ONLY"} and item[12] is None:
+                raise PermissionError("MR radio cycle terminal lacks its original Raw")
+            if status.outcome != "OBSERVED" and (status.fact_count is not None or history.execute(
+                "SELECT 1 FROM mr_radio_statistics_facts WHERE session_id=? LIMIT 1", (row[1],),
+            ).fetchone()):
+                raise PermissionError("MR radio cycle non-observation cannot retain Facts")
+            (started,) = tasks.execute("SELECT started_at_ns FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone()
+            origin = _read_radio_cycle_dispatch(tasks, admitted, started, has_origins=has_origins, has_radios=has_radios)
+            if origin is not None and (origin.launch_id, origin.address, origin.radio) != (launch_id, address, radio):
+                raise PermissionError("MR radio cycle dispatch differs from its original scope")
+            if item[12] is not None and (origin is None or (origin.raw_file_id, origin.receipt_file_id) != item[13:15]):
+                raise PermissionError("MR radio cycle terminal Raw differs from its dispatch")
+            verified.append((CollectionHistoryItem(*item), origin))
+        if not verified or len(verified) != count:
+            raise PermissionError("MR radio cycle lacks its complete original rounds")
+        return tuple(verified)
+
+
+def _read_radio_cycle_dispatch(db, admission, started, *, has_origins, has_radios):
+    origin = db.execute(
+        """SELECT session_id,launch_id,address,local_device_id,directory_id,raw_file_id,receipt_file_id,scope_sha256
+           FROM mr_runtime_dispatch_origins WHERE task_id=?""", (admission.task_id,),
+    ).fetchone() if has_origins else None
+    radio = db.execute("SELECT radio FROM mr_radio_statistics_dispatch_radios WHERE task_id=?", (admission.task_id,)
+                       ).fetchone() if has_radios else None
+    if origin is None and radio is None and started is None:
+        return None
+    if origin is None or origin[0] != admission.session_id or radio is None or type(started) is not int or started < 1:
+        raise PermissionError("MR radio cycle lacks the original dispatch proof")
+    return MrRuntimeDispatchOrigin(admission, *origin[1:], started, radio[0])
 
 
 def _running_origin_sql(db):
