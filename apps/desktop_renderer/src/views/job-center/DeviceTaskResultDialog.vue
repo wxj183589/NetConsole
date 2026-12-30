@@ -7,6 +7,7 @@ import { getDeviceTaskResult, retryDeviceTask, startDeviceTaskResultExport, type
 import { t } from '../../i18n/runtime'
 import { isFeatureEnabled } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { canRetryDeviceTaskResult } from './deviceTaskRetry'
 
 const open = defineModel<boolean>({ required: true })
 const props = defineProps<{ taskId: string }>()
@@ -41,7 +42,7 @@ const error = ref('')
 const busy = ref(false)
 const exporting = ref(false)
 const userSelectedExport = useUserSelectedExport()
-const hasRetry = computed(() => !generatedConfig.value && items.value.some((item) => item.status === 'failed'))
+const hasRetry = computed(() => canRetryDeviceTaskResult(lifecycle.value, generatedConfig.value, items.value))
 const canSaveGeneratedConfig = computed(() => generatedConfig.value && lifecycle.value === 'SUCCEEDED')
 function resultSummary(item: DeviceExecution): string {
   if (item.status === 'success') return '执行完成'
