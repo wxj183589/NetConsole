@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2NativeTerminalSnapshotRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest, type V2MeshCycleRequest, type V2DeviceDiagnosticBatchTarget } from '../shared/bridge'
 
-import { V2_MESH_PREVIEW_IPC, type V2MeshPreviewCheckpoint } from '../shared/bridge'
+import { V2_MESH_PREVIEW_IPC, type AppInfo, type V2MeshPreviewCheckpoint } from '../shared/bridge'
 import { validateChooseSavePathOptions, validateClipboardText, validateV2ConfigSaveForceRequest, validateV2MeshPreviewCheckpoint } from '../shared/validation'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
@@ -44,7 +44,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   writeClipboardText: (text:string)=>ipcRenderer.invoke(DESKTOP_IPC.writeClipboardText,validateClipboardText(text)),
   chooseSavePath: (options: unknown) => ipcRenderer.invoke(DESKTOP_IPC.chooseSavePath, validateChooseSavePathOptions(options)),
   downloadBackendResource: (request:BackendDownloadRequest)=>ipcRenderer.invoke(DESKTOP_IPC.downloadBackendResource,request),
-  getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
+  getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo) as Promise<AppInfo>,
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),
   getWorkspaceWindowState: () => ipcRenderer.invoke(DESKTOP_IPC.getWorkspaceWindowState),
   saveWorkspaceWindowState: (snapshot: unknown) => ipcRenderer.invoke(DESKTOP_IPC.saveWorkspaceWindowState, snapshot),

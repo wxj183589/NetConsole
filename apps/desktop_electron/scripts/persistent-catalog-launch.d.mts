@@ -1,4 +1,4 @@
-import type { BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2NativeTerminalDrain, V2OpticalBatchTarget, V2FitApOpticalSelection, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
+import type { BackendBuildIdentity, BackendStatus, V2NativeCollectionOperation, V2NativeCollectionResult, V2NativeTerminalDrain, V2OpticalBatchTarget, V2FitApOpticalSelection, V2ConfigBatchTarget, V2MeshCycleRequest, V2MeshCycleResult } from '../src/shared/bridge'
 import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -145,6 +145,7 @@ export interface OwnedPersistentCatalog {
     digest:string;siteId:string;directory:string;manifestSha256:string;originBinding:string;confirm():boolean
   }>>
   getBackendStatus(): Promise<BackendStatus>
+  getBackendBuild(): Promise<BackendBuildIdentity>
   onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
   interruptedWriterExited?(): boolean
   observeStablePrimaryWriter?(onStable: () => void): () => void

@@ -10,6 +10,19 @@ const productFlag = '--v2-product'
 const profile = 'persistent-readonly'
 const maxWireId = (1n << 63n) - 1n
 const maxLine = 8192
+const unknownBackendBuild = Object.freeze({ status: 'UNKNOWN' })
+
+function readBackendBuildAnnouncement(value) {
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'commit,dirty,version') {
+    return unknownBackendBuild
+  }
+  const { commit, dirty, version } = value
+  if (typeof version !== 'string' || version.length > 64
+    || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)
+    || typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit) || commit === '0'.repeat(40)
+    || typeof dirty !== 'boolean') return unknownBackendBuild
+  return Object.freeze({ status: 'VERIFIED', buildId: version + '+' + commit + (dirty ? '-dirty' : ''), version, commit })
+}
 
 export function selectCatalogDesktopEntry(argv, packaged) {
   const catalogFlags = argv.filter(value => value === flag || value.startsWith(flag + '='))
@@ -642,6 +655,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let childExited = false
   let childExitClean = false
   let announced
+  let backendBuild = unknownBackendBuild
   let startupReason
   let startupRefusalExited = false
   let buffered = ''
@@ -1366,6 +1380,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
           launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
+          if (surface === 'product' && packagedSelection && !copyReadonly) {
+            backendBuild = readBackendBuildAnnouncement(msg.backend_build)
+          }
           if (msg.config_save_force_schema_upgrade !== undefined) {
             if (surface !== 'product' || !fixedSelection || copyReadonly || msg.config_save_force_schema_upgrade !== true
                 || msg.config_save_force_enabled !== undefined) {
@@ -1736,6 +1753,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       return acceptsHealthProbe() ? { state: 'ready', baseUrl } : { state: 'failed' }
     } catch { return { state: 'failed' } }
   }
+  const getBackendBuild = async () => {
+    if (backendBuild === unknownBackendBuild) return unknownBackendBuild
+    const status = await getBackendStatus()
+    return status.state === 'ready' && acceptsHealthProbe() ? backendBuild : unknownBackendBuild
+  }
   const observeStablePrimaryWriter = onStable => {
     const controller = new AbortController()
     const { signal } = controller
@@ -1790,7 +1812,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             get siteLabels(){return siteLabels},onSiteLabelsChanged,
-            getBackendStatus, onBackendStatusChanged, copyReadonly,
+            getBackendStatus, getBackendBuild, onBackendStatusChanged, copyReadonly,
             ...(surface === 'product' && primaryWriter && !copyReadonly
               ? { interruptedWriterExited: () => unexpectedExit, observeStablePrimaryWriter } : {}),
             get copyReaderScope(){return copyReaderScope},

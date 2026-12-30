@@ -115,7 +115,7 @@ def test_native_control_one_use_no_data_open(control_temp):  # noqa: F811
     assert len(list(control.glob("*.proof"))) == 1 and not receipt.root.exists()
 
 
-@pytest.mark.parametrize("case", ["approved", "missing", "additive", "occupied", "occupied-guess",
+@pytest.mark.parametrize("case", ["approved", "packaged", "missing", "additive", "occupied", "occupied-guess",
                                   "writer-conflict", "unknown-process"])
 def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tmp_path, case):
     from contextlib import contextmanager, nullcontext
@@ -124,6 +124,7 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
 
     from netconsole.backend import v2_persistent_catalog_child as child
     from netconsole.backend import v2_product_host_approval as host
+    from netconsole.core.version import V2_PRODUCT_VERSION
     from netconsole.storage import v2_persistent_bootstrap as bootstrap
 
     f = _product_fixture(monkeypatch, tmp_path)
@@ -207,7 +208,8 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
         "schema": 1, "profile": "persistent-readonly", "session_token": "synthetic-correlation-only-token",
         "operator_directory": str(f.control.parent), "launch_id": requested_launch,
     }
-    expected = _LAUNCH if case == "approved" else requested_launch
+    approved = case in ("approved", "packaged")
+    expected = _LAUNCH if approved else requested_launch
     from netconsole.application.rail_transit import v2_static_catalog_selected as selected
     monkeypatch.setattr(selected, "preview_selected_static", lambda *_a, **_kw: pytest.fail("unadmitted import preview"))
     monkeypatch.setattr(selected, "apply_selected_static", lambda *_a, **_kw: pytest.fail("unadmitted import write"))
@@ -216,24 +218,26 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
                "path": str(tmp_path / "selected-static.json")}
     apply = {**common, "command": "import-selected-static", "request_id": "d" * 32, "preview_id": "c" * 32}
     output = StringIO()
+    backend_build = {"version": V2_PRODUCT_VERSION, "commit": "a" * 40, "dirty": False}
+    packaged_build = {"backend_build": backend_build} if case == "packaged" else {}
     assert child.serve_from_parent(
         StringIO("".join(json.dumps(message) + "\n" for message in (wire, preview, apply))), output, app_owner=owner,
-        product_approval_provider=host.ProductCollectorApprovalProvider(),
+        product_approval_provider=host.ProductCollectorApprovalProvider(), **packaged_build,
     ) == 0
     events = [json.loads(line) for line in output.getvalue().splitlines()]
     assert events == [
         {"event": "listening", "port": 12345, "site_id": "12", "site_choices": ["12"],
          "launch_id": expected, "requested_launch_id": requested_launch,
-         "selected_static_export": True},
+         "selected_static_export": True, **packaged_build},
         {"event": "static-selected-preview", "request_id": "c" * 32, "status": "failed"},
         {"event": "static-selected-import", "request_id": "d" * 32, "status": "failed"},
         {"event": "closed"},
     ]
     assert seen[0]["launch_id"] == expected
-    assert ("heartbeat_application_factory" in seen[0]) == (case == "approved")
+    assert ("heartbeat_application_factory" in seen[0]) == approved
     close_path = f.control / f"product-native-launch-{_LAUNCH}-closed.proof"
-    assert close_path.exists() is (case == "approved")
-    if case == "approved":
+    assert close_path.exists() is approved
+    if approved:
         consumed = (f.control / f"product-native-launch-{_LAUNCH}-consumed.proof").read_bytes()
         assert close_path.read_bytes() == launch._closed_bytes(
             f.receipt, _LAUNCH, json.loads((f.control / launch._FILENAME).read_bytes()), consumed,

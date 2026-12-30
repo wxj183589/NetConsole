@@ -946,6 +946,70 @@ test('packaged product uses the fixed packaged Backend child and rejects Catalog
   }), /unsupported capability/)
 })
 
+test('Backend Build ID belongs to the currently authenticated packaged Product child', async t => {
+  const version = '1.6.0-dev.0'
+  const commit = 'a'.repeat(40)
+  const build = { version, commit, dirty: true }
+  const unknown = { status: 'UNKNOWN' }
+  const verified = { status: 'VERIFIED', buildId: version + '+' + commit + '-dirty', version, commit }
+  const cases = [
+    { name: 'packaged build', announcement: build, expected: verified },
+    { name: 'missing build', announcement: undefined, expected: unknown },
+    { name: 'extra identity field', announcement: { ...build, renderer_commit: 'b'.repeat(40) }, expected: unknown },
+    { name: 'invalid version', announcement: { ...build, version: 'invalid' }, expected: unknown },
+    { name: 'invalid SHA', announcement: { ...build, commit: commit.slice(0, 8) }, expected: unknown },
+    { name: 'invalid dirty', announcement: { ...build, dirty: 1 }, expected: unknown },
+    { name: 'source product', announcement: build, source: true, expected: unknown },
+    { name: 'stopped copy', announcement: build, copy: true, expected: unknown },
+  ]
+  for (const { name, announcement, expected, source, copy } of cases) {
+    await t.test(name, async context => {
+      let initial
+      let ready = true
+      const child = new EventEmitter()
+      child.stdin = new EventEmitter()
+      child.stdout = new PassThrough()
+      const emit = event => child.stdout.write(JSON.stringify(event) + '\n')
+      const copyFields = copy ? { stopped_copy_readonly: true } : {}
+      child.stdin.write = line => {
+        initial = JSON.parse(line)
+        emit({ event: 'listening', port: 30001, site_id: '8', site_choices: ['8'],
+          requested_launch_id: initial.launch_id, launch_id: initial.launch_id, backend_build: announcement, ...copyFields })
+      }
+      const fetch = context.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(url, 'http://127.0.0.1:30001/api/v2/integer/ready')
+        assert.equal(options.headers['X-NetConsole-Session'], initial.session_token)
+        return new Response(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+          profile: 'persistent-readonly', site_id: '8', launch_id: ready ? initial.launch_id : 'e'.repeat(32),
+          ...copyFields }), { headers: { 'Cache-Control': 'no-store' } })
+      })
+      const spawnProcess = context.mock.method(childProcess, 'spawn', () => child)
+      syncBuiltinESMExports()
+      try {
+        const operatorDirectory = resolve('NetConsole-V2-Operator')
+        const approved = source
+          ? { operatorDirectory, pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }
+          : { operatorDirectory, backendExecutable: resolve('NetConsoleBackend.exe') }
+        const owned = await launchApprovedCatalog(approved, { surface: 'product',
+          ...(copy ? { copyReaderDigest: 'a'.repeat(64) } : {}) })
+        assert.deepEqual(await owned.getBackendBuild(), expected)
+        ready = false
+        assert.deepEqual(await owned.getBackendBuild(), unknown)
+        ready = true
+        assert.deepEqual(await owned.getBackendBuild(), expected)
+        child.emit(copy ? 'close' : 'exit', 7, null)
+        const checks = fetch.mock.callCount()
+        assert.deepEqual(await owned.getBackendBuild(), unknown)
+        assert.equal(fetch.mock.callCount(), checks)
+      } finally {
+        spawnProcess.mock.restore()
+        syncBuiltinESMExports()
+        child.stdout.end()
+      }
+    })
+  }
+})
+
 function syntheticShutdown(confirmedClosed = () => false) {
   const child = new EventEmitter()
   const commands = []

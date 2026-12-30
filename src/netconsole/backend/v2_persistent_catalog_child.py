@@ -1086,6 +1086,7 @@ def serve_from_parent(
     fixed_operator_directory: Path | None = None,
     bundled_renderer_root: Path | None = None,
     allow_private_fit_ap_credential: bool = False,
+    backend_build: dict[str, str | bool] | None = None,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -2215,6 +2216,9 @@ def serve_from_parent(
             ), **(
                 {"launch_id": request["launch_id"], "requested_launch_id": requested_launch}
                 if product_approval_provider is not None else {}
+            ), **(
+                {"backend_build": backend_build}
+                if backend_build is not None and product_approval_provider is not None else {}
             ), **(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
             ), **(

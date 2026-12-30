@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import sys
 from typing import TextIO
 
@@ -10,7 +11,9 @@ from netconsole.backend.v2_product_host_approval import (
     ProductCollectorApprovalProvider, SyslogApprovalBuilder, _bind_product_catalog_write_owner,
 )
 from netconsole.backend.v2_product_quick_ping_prepare import _windows_operator_directory
+from netconsole.core.build_metadata import BUILD_METADATA_FILE, read_embedded_build_metadata
 from netconsole.core.test_storage import safe_path
+from netconsole.core.version import V2_PRODUCT_VERSION
 
 
 def serve_product_from_parent(
@@ -56,6 +59,26 @@ def _packaged_renderer_root() -> Path:
     return renderer
 
 
+def _embedded_backend_build(executable_root: Path) -> dict[str, str | bool] | None:
+    path = executable_root / "_internal" / "netconsole" / "assets" / "runtime" / BUILD_METADATA_FILE
+    try:
+        if safe_path(path) != path or not path.is_file():
+            return None
+        metadata = read_embedded_build_metadata(executable_root, internal_only=True)
+    except (OSError, ValueError, RecursionError):
+        return None
+    version, commit, dirty = (metadata.get(key) for key in ("product_version", "backend_commit", "build_dirty"))
+    if (
+        version != V2_PRODUCT_VERSION
+        or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None or commit == "0" * 40
+        or metadata.get("git_commit_full") != commit or metadata.get("git_commit_short") != commit[:8]
+        or metadata.get("app_version") not in (version, f"v{version}")
+        or metadata.get("build_source") not in ("git-release", "git-development") or type(dirty) is not bool
+    ):
+        return None
+    return {"version": version, "commit": commit, "dirty": dirty}
+
+
 def packaged_main() -> int:
     """Only the installed, fixed Windows command can consume packaged authority."""
     if sys.stdout is None:
@@ -79,6 +102,7 @@ def packaged_main() -> int:
             catalog_write_owner_factory=_bind_product_catalog_write_owner,
         ),
         fixed_operator_directory=operator, bundled_renderer_root=renderer, allow_private_fit_ap_credential=True,
+        backend_build=_embedded_backend_build(Path(sys.executable).parent),
     )
 
 def main() -> int:
