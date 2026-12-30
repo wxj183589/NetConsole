@@ -106,7 +106,7 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
         )
     if is_resident_syslog_only_plan(plan):
         return action == "ACTIVE" or action in _PENDING_ACTIONS
-    if action == "START_PENDING" and _is_mixed_syslog_probe_plan(plan):
+    if action == "START_PENDING" and (_is_mixed_syslog_probe_plan(plan) or _is_probe_only_periodic_plan(plan)):
         return True
     # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
@@ -130,6 +130,11 @@ def _is_switch_probe_plan_without_syslog(plan: dict) -> bool:
 def _is_periodic_probe_plan(plan: dict) -> bool:
     return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"] or plan.get(AC_PLAN_FIELD))
             and not (plan.get("mr_mesh_link") or plan["syslog_enabled"]))
+
+
+def _is_probe_only_periodic_plan(plan: dict) -> bool:
+    return (_is_periodic_probe_plan(plan)
+            and not any(plan.get(field) for field in (AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)))
 
 
 def is_resident_syslog_only_plan(plan: dict) -> bool:
@@ -392,6 +397,42 @@ def _require_retired_close(runtime, control, held, launch_id):
         runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
         static_file_id=runtime.pins.static_file_id,
     )
+
+
+def _require_retired_periodic_probes(runtime, site, root, control, records, index):
+    from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
+    from netconsole.backend.v2_product_runtime_quick_ping_recovery import require_retired_resident_quick_ping_terminal
+
+    owner = records[index]
+    pending = records[index - 1] if owner["action"] == "ACTIVE" else owner
+    if (owner["launch_id"] == runtime.launch_id or not runtime.is_recovered_writer(owner["launch_id"])
+            or pending["launch_id"] != owner["launch_id"] or not _same_intent(pending, owner)):
+        raise PermissionError("resident periodic probes require the exact retired writer and its original admission")
+    admitted_from_ns = pending["created_at_ns"]
+    if owner["plan"]["quick_ping"]:
+        require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner,
+                                                     admitted_from_ns=admitted_from_ns, allow_unadmitted=True)
+    if owner["plan"]["heartbeat"]:
+        require_retired_resident_heartbeat_terminal(runtime, site, root, control, owner,
+                                                     admitted_from_ns=admitted_from_ns, allow_unadmitted=True)
+
+
+def _require_periodic_probe_recovery(runtime, site, root, control, held, records):
+    owner = records[-1]
+    launch_id = owner["launch_id"]
+    if runtime.is_recovered_writer(launch_id):
+        _require_retired_periodic_probes(runtime, site, root, control, records, len(records) - 1)
+        return
+    # A fixed Product launch has consumed its ticket before opening the Catalog.
+    # Its predecessor may have opened with a different unresolved plan owner.
+    consumed = control.canonical_root / f"product-native-launch-{runtime.launch_id}-consumed.proof"
+    try:
+        _pin_raw_object(control, consumed, held)
+    except FileNotFoundError:
+        if owner["action"] == "START_PENDING":
+            raise PermissionError("pending periodic probes require the exact retired writer") from None
+    else:
+        _require_retired_close(runtime, control, held, launch_id)
 
 
 def _require_pending_syslog_recovery(runtime, site, root, data_held, control, held, records):
@@ -817,6 +858,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link") or dedicated:
                 pending = records[-2] if latest["action"] == "ACTIVE" else None
                 _require_resident_terminal(runtime, site, root, control, held, latest, pending=pending)
+            elif _is_probe_only_periodic_plan(latest["plan"]):
+                _require_periodic_probe_recovery(runtime, site, root, control, held, records)
         if action == "ACTIVE" and plan["mr_mesh_link"]:
             from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 
@@ -897,9 +940,10 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 if _is_periodic_probe_plan(latest["plan"]) and owner_launch != runtime.launch_id:
                     if prior is None:
                         raise PermissionError("prior resident probe stop requires the exact stop request")
-                    # STOP_REQUESTED can come from the current launch after renewal
-                    # is refused. Only the original collector's close proves its drain.
-                    _require_retired_close(runtime, control, held, owner_launch)
+                    if _is_probe_only_periodic_plan(owner["plan"]) and runtime.is_recovered_writer(owner_launch):
+                        _require_retired_periodic_probes(runtime, site, root, control, records, len(records) - 2)
+                    else:
+                        _require_retired_close(runtime, control, held, owner_launch)
                 elif latest["launch_id"] != runtime.launch_id:
                     raise PermissionError("resident stop differs from its active launch")
         metadata = _site_metadata(runtime)
