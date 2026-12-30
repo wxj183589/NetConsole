@@ -140,7 +140,7 @@ def require_resident_syslog_allocation(runtime, site, control, held, owner):
         raise PermissionError("resident Syslog allocation differs from the current Static receipt")
 
 
-def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, *, verify_terminal_segment=False):
+def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, *, verify_archive=False):
     run_id = owner["switch_syslog_run_id"]
     evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
     _require_resident_syslog_owner(allocation, owner)
@@ -150,8 +150,14 @@ def require_resident_syslog_closed(runtime, site, root, data_held, control, held
     run = _pin_run_directory(site, root, data_held, scope, pins.raw_layer_id, closed.run_directory_id,
                              forbidden={pins.reservation.guard_file_id, closed.marker_file_id})
     _verify_closed_marker(root, run, data_held, scope, owner["syslog_revision"], closed)
-    if verify_terminal_segment and closed.segments:
-        read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, run_id, run_id, closed.segments)
+    if verify_archive:
+        chain, count = _INITIAL_CHAIN, 0
+        for segment_id in range(1, closed.segments + 1):
+            retained, admission = evidence.read_with_admission(segment_id)
+            chain, count = _extend_syslog_close_chain(chain, count, retained.slot, retained.seal)
+            _read_bound_enrolled_syslog_segment(runtime, site, root, closed, retained, admission)
+        if (chain, count) != (closed.chain_sha256, closed.records):
+            raise PermissionError("resident Syslog original close chain differs")
 
 
 def has_resident_syslog_interruption_hint(control, site_id, launch_id, run_id):
@@ -529,6 +535,14 @@ def _recover_finalization_page(runtime, *, before_run_id=None):
             "more_candidates":next_before is not None,"next_before_run_id":next_before}
 
 
+def _extend_syslog_close_chain(chain, count, slot, seal):
+    if slot.first_sequence != count + 1:
+        raise ValueError("Syslog closed segment sequence differs")
+    chain = sha256(_canonical([chain, str(slot.segment_id), str(slot.first_sequence), seal.count,
+        slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256])).hexdigest()
+    return chain, count + seal.count
+
+
 def _recover_closed_syslog_run(runtime, run_id, budget):
     """Verify one full independent close chain, then promote only existing Facts."""
     with runtime.hold_site(exclusive=True) as (site, root, _), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proof_pins:
@@ -550,11 +564,7 @@ def _recover_closed_syslog_run(runtime, run_id, budget):
         for segment_id in range(1, closed.segments + 1):
             retained,proof_admission = evidence.read_with_admission(segment_id)
             slot, seal = retained.slot, retained.seal
-            if slot.first_sequence != count + 1:
-                raise ValueError("Syslog recovered segment sequence differs")
-            chain = sha256(_canonical([chain, str(slot.segment_id), str(slot.first_sequence), seal.count,
-                slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256])).hexdigest()
-            count += seal.count
+            chain, count = _extend_syslog_close_chain(chain, count, slot, seal)
             locator = f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/{segment_id}.raw"
             binding = read_syslog_finalization_binding(site,locator=locator,fact_count=seal.count,receipt_sha256=seal.receipt_sha256)
             if (binding.raw_file_id,binding.receipt_file_id)!=(slot.raw_file_id,slot.receipt_file_id) or (
@@ -717,13 +727,23 @@ def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id
 
 def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id, *, include_radio_events=False,include_original_payloads=False):
     """One exact closed segment under the caller's trusted runtime guard."""
-    retained,proof_admission = evidence.read_with_admission(segment_id)
+    retained, admission = evidence.read_with_admission(segment_id)
+    scope = retained.slot.scope
+    if (scope.run_id, scope.session_id, scope.raw_stream_id) != (run_id, session_id, stream_id):
+        raise PermissionError("Syslog segment differs from the selected run")
+    return _read_bound_enrolled_syslog_segment(runtime, site, root, closed, retained, admission,
+        include_radio_events=include_radio_events, include_original_payloads=include_original_payloads)
+
+
+def _read_bound_enrolled_syslog_segment(runtime, site, root, closed, retained, proof_admission, *,
+                                      include_radio_events=False, include_original_payloads=False):
+    slot = retained.slot
     approval = TrustedPersistentSyslogHistory(
-        retained.slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
+        slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
     )
     bound = read_completed_syslog_raw_binding(
-        site, run_id=run_id, session_id=session_id, raw_stream_id=stream_id,
-        segment_id=segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
+        site, run_id=slot.scope.run_id, session_id=slot.scope.session_id, raw_stream_id=slot.scope.raw_stream_id,
+        segment_id=slot.segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
     )
     if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id) or (
         proof_admission is not None and (proof_admission.task_id,proof_admission.session_id)!=(bound.task_id,bound.session_id)):

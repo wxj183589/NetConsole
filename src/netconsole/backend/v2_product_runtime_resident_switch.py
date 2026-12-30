@@ -136,7 +136,7 @@ def require_resident_switch_terminal(runtime, site, root, held, owner):
     _require_terminal_round(runtime, site, root, held, origin)
 
 
-def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, require_terminal_members=False):
+def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, settle_interrupted=True):
     """Close the original cycle after the caller proves the exact launch retirement."""
     if owner["launch_id"] == runtime.launch_id:
         raise PermissionError("resident Switch retirement requires a distinct launch")
@@ -144,17 +144,16 @@ def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, requ
     if owner["action"] != "ACTIVE" and origin.rounds_started:
         raise PermissionError("pending resident Switch plan already owns a round")
     _require_terminal_round(
-        runtime, site, root, held, origin, require_terminal_members=require_terminal_members,
-        settle_interrupted=origin.closed_at_ns is None and not require_terminal_members,
+        runtime, site, root, held, origin, verify_observations=not settle_interrupted,
+        settle_interrupted=settle_interrupted and origin.closed_at_ns is None,
     )
     if origin.closed_at_ns is None:
         close_ground_switch_cycle(site, origin)
 
 
-def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, require_terminal_members=False):
+def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, verify_observations=False):
     if not origin.rounds_started:
-        if require_terminal_members:
-            raise PermissionError("resident switch drain lacks an original started round")
+        # The exact cycle read rejects dispatch rows beyond its started rounds.
         return
     try:
         members = read_ground_switch_round_evidence(
@@ -162,8 +161,6 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
         )
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch original round evidence is unconfirmed") from exc
-    if require_terminal_members and not members:
-        raise PermissionError("resident switch drain lacks original admitted members")
     completed = origin.rounds_started == origin.rounds_completed
     if completed and len(members) != len(origin.targets):
         raise PermissionError("resident switch completed round lacks its original members")
@@ -182,5 +179,5 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
             raise PermissionError("resident switch completed round differs from its original observation")
         if evidence.raw_receipt_sha256 is None:
             _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
-        elif require_terminal_members and evidence.outcome == "OBSERVED":
+        elif verify_observations and evidence.outcome == "OBSERVED":
             _require_original_switch_observation(runtime, dispatch, evidence)
