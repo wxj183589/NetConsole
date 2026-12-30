@@ -47,6 +47,7 @@ const api = vi.hoisted(() => ({
 }))
 const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const opticalRaw = vi.hoisted(() => vi.fn())
+const runtimeReady = vi.hoisted(() => vi.fn())
 const parentApi = vi.hoisted(() => ({ current: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), key: vi.fn(), archive: vi.fn() }))
 vi.mock('../../api/v2OpticalParent', () => ({
   getOpticalParentCurrent: parentApi.current, getOpticalParentStatus: parentApi.status,
@@ -110,6 +111,7 @@ vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitc
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
+  getIntegerRuntimeReady: runtimeReady,
   listIntegerCatalogOrganizations: nativeApi.listIntegerCatalogOrganizations,
   getIntegerCatalogDevice: nativeApi.getIntegerCatalogDevice,
 }))
@@ -652,6 +654,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.startOpticalBatch.mockReset()
     platformMocks.getOpticalBatch.mockReset()
     platformMocks.stopOpticalBatch.mockReset()
+    runtimeReady.mockReset().mockResolvedValue({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready' })
     parentApi.current.mockReset()
     parentApi.current.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({ site_id: scope.siteId, launch_id: scope.launchId, parent_task_id: null, status: 'idle', items: [] }))
     parentApi.status.mockReset()
@@ -708,6 +711,76 @@ describe('TracksideApBusinessView mounted behavior', () => {
     vi.useRealTimers()
   })
 
+  it('shows and refreshes the pinned prior optical parent after a read-only restart', async () => {
+    const scope = { siteId: '9', launchId: 'b'.repeat(32) }
+    const parentId = '9007199254740993'
+    const taskId = '9007199254740994'
+    const sessionId = '9007199254740995'
+    const digest = 'c'.repeat(64)
+    const result = { site_id: scope.siteId, launch_id: scope.launchId, parent_task_id: parentId, status: 'drain_unconfirmed', items: [
+      { kind: 'FIT_AP_OPTICAL', scope_target_id: '31', target_id: '31', address_id: '41', role: 'BACKUP', address: '192.0.2.12',
+        state: 'drain_unconfirmed', task_id: taskId, session_id: sessionId, fact_count: null, raw_receipt_sha256: digest },
+      { kind: 'AC_RESOURCES', scope_target_id: '31', target_id: '51', address_id: '61', role: 'PRIMARY', address: '',
+        state: 'queued', task_id: null, session_id: null, fact_count: null, raw_receipt_sha256: null },
+    ] }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], next_cursor: null })
+    runtimeReady.mockResolvedValueOnce({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
+      site_id: scope.siteId, launch_id: scope.launchId, launch_fallback_reason: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING' })
+    parentApi.current.mockResolvedValueOnce(result)
+    parentApi.status.mockRejectedValueOnce(new Error('Parent scope could not be verified'))
+    const wrapper = await mountView()
+    try {
+      const panel = wrapper.get('[aria-label="只读轨旁光衰任务"]')
+      expect(parentApi.current).toHaveBeenCalledExactlyOnceWith(scope, expect.any(AbortSignal))
+      expect(panel.get('[role="status"]').text().replace(/\s+/g, ' ')).toBe(`父任务 Task ${parentId} · 上次任务排空未确认`)
+      expect(panel.text()).toContain(`Task ${taskId} · Session ${sessionId} · Facts — · Raw ${digest}`)
+      expect(panel.text()).toContain('AC 资源采集 · 设备 51 · 地址 待核对')
+      expect(panel.findAll('button').map(item => item.text())).toEqual(['刷新上次轨旁光衰任务'])
+      expect(wrapper.find('[aria-label="轨旁光衰批次归档"]').exists()).toBe(false)
+      expect(button(wrapper, '更新全部光衰').attributes('disabled')).toBeDefined()
+      await button(panel, '刷新上次轨旁光衰任务').trigger('click')
+      await flushPromises()
+      expect(parentApi.status).toHaveBeenCalledExactlyOnceWith(scope, parentId, expect.any(AbortSignal))
+      expect(panel.get('[role="alert"]').text()).toContain('本次未能核对')
+      let finishRead!: (value: typeof result) => void
+      parentApi.status.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+      await button(panel, '刷新上次轨旁光衰任务').trigger('click')
+      const signal = parentApi.status.mock.lastCall?.[2] as AbortSignal
+      markSiteContextSwitching()
+      finishRead({ ...result, parent_task_id: '999' })
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(wrapper.find('[aria-label="只读轨旁光衰任务"]').exists()).toBe(false)
+      expect(parentApi.current).toHaveBeenCalledTimes(1)
+      expect(parentApi.start).not.toHaveBeenCalled()
+      expect(parentApi.stop).not.toHaveBeenCalled()
+      expect(platformMocks.getOpticalBatch).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([{ site_id: '8' }, { launch_id: 'a'.repeat(32) }])('ignores a prior launch diagnostic outside the desktop scope %o', async (mismatch) => {
+    const scope = { siteId: '9', launchId: 'b'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    runtimeReady.mockResolvedValueOnce({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
+      site_id: scope.siteId, launch_id: scope.launchId, launch_fallback_reason: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING', ...mismatch })
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.find('[aria-label="只读轨旁光衰任务"]').exists()).toBe(false)
+      expect(parentApi.current).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('reopens the original archived parent and child Raw from the Trackside AP workspace', async () => {
     const scope = { siteId: '9', launchId: 'b'.repeat(32) }
     const parentId = '9007199254740993'
@@ -736,6 +809,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const wrapper = await mountView()
     try {
       const archive = wrapper.get('[aria-label="轨旁光衰批次归档"]')
+      expect(runtimeReady).not.toHaveBeenCalled()
       expect(parentApi.archive).not.toHaveBeenCalled()
       await button(archive, '查看批次归档').trigger('click')
       await flushPromises()
