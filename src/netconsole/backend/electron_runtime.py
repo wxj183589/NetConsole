@@ -26,17 +26,11 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from websockets.exceptions import InvalidState
 from websockets.protocol import State
 
-from netconsole.backend.api.main import (
-    DESKTOP_SESSION_HEADER,
-    ActiveSiteStartupError,
-    DesktopSessionMiddleware,
-    create_app,
-)
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatTestApplication
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
 from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
 from netconsole.core.backend_instance_lock import BackendInstanceLock
-from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import begin_request_profile, end_request_profile
 from netconsole.core.runtime_environment import (
@@ -136,7 +130,16 @@ def data_environment(data_root):
     the preflight without weakening the production path.
     """
 
+    from netconsole.core.legacy_startup_environment import prepare_startup_environment
+
     return prepare_startup_environment(data_root)
+
+
+def create_app(*args, **kwargs) -> FastAPI:
+    """Load the ordinary Desktop factory only when that runtime builds its app."""
+    from netconsole.backend.api.main import create_app as create_desktop_app
+
+    return create_desktop_app(*args, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -636,6 +639,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     started_at = monotonic()
     startup_profile().mark("backend.process_started")
     isolated = options.v2_repository_replay or options.v2_synthetic_syslog or options.v2_integer_runtime
+    active_site_recovery = None
     try:
         # DESKTOP does not assemble the isolated V2 repository. Reject its settings
         # before path resolution, storage recovery, the instance lock, or binding.
@@ -724,12 +728,18 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 _emit_startup_stage("application_building", started_at)
                 if app is None:
-                    app = build_app(
-                        options,
-                        session_token,
-                        paths=paths,
-                        startup_stage=lambda stage: _emit_startup_stage(stage, started_at),
-                    )
+                    from netconsole.backend.api.main import ActiveSiteStartupError
+
+                    try:
+                        app = build_app(
+                            options,
+                            session_token,
+                            paths=paths,
+                            startup_stage=lambda stage: _emit_startup_stage(stage, started_at),
+                        )
+                    except ActiveSiteStartupError as exc:
+                        active_site_recovery = exc.recovery_sites
+                        raise
                 _emit_startup_stage("application_built", started_at)
                 _emit_startup_stage("listener_ready", started_at)
                 server = _DesktopUvicornServer(
@@ -827,8 +837,8 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                         else "V2 repository replay startup refused or failed" if isolated else str(exc)
                     ),
                     **(
-                        {"active_site_recovery": exc.recovery_sites}
-                        if isinstance(exc, ActiveSiteStartupError)
+                        {"active_site_recovery": active_site_recovery}
+                        if active_site_recovery is not None
                         else {}
                     ),
                 },

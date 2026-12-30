@@ -52,6 +52,64 @@ TOKEN = "electron-test-token-abcdefghijklmnopqrstuvwxyz"
 
 
 @pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("--v2-repository-replay", "V2 repository replay startup refused or failed"),
+        ("--v2-synthetic-syslog", "Synthetic Syslog development startup refused or failed"),
+    ],
+)
+def test_isolated_replay_preflight_does_not_load_legacy_backend(tmp_path, monkeypatch, mode, message):
+    active = tmp_path / "fresh-active"
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "invalid-fixture-mode")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    code = """
+import sys
+from netconsole.backend import electron_runtime
+
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.task_repository",
+    "netconsole.services.job_center.task_application_service",
+}
+status = electron_runtime.main(sys.argv[1:])
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"isolated replay loaded legacy modules: {sorted(loaded)}"
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, "--port", "0", "--dev-mode", mode],
+        input=json.dumps({"session_token": TOKEN}) + "\n",
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 3, result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert events == [{"event": "netconsole.electron_backend.startup_failed", "message": message}]
+    assert not active.exists()
+
+
+def test_replay_route_modules_do_not_load_ordinary_backend_startup():
+    code = """
+import sys
+from netconsole.backend import electron_loopback_syslog, electron_runtime, electron_terminal_receipt
+from netconsole.backend.api import v2_product_repository_router
+
+legacy_startup_modules = {"netconsole.backend.api.main", "netconsole.core.legacy_startup_environment"}
+loaded = legacy_startup_modules.intersection(sys.modules)
+assert not loaded, f"isolated replay routes loaded ordinary startup modules: {sorted(loaded)}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
     ("mode", "accepted"),
     [
         (None, True), ("", True), ("   ", True),
@@ -795,10 +853,13 @@ def test_collect_run_recovery_busy_guard_fails_closed_for_unavailable_owner() ->
     ) is True
 
 
-def test_runtime_holds_backend_instance_lock_before_building_application(monkeypatch) -> None:
+@pytest.mark.parametrize("site_recovery", [False, True])
+def test_runtime_holds_backend_instance_lock_before_building_application(monkeypatch, capsys, site_recovery) -> None:
     from netconsole.backend import electron_runtime
+    from netconsole.backend.api.main import ActiveSiteStartupError
 
     events: list[object] = []
+    recovery_sites = [{"locator": "candidate", "name": "恢复局点"}]
 
     class InstanceLock:
         warm_handoff = False
@@ -835,6 +896,10 @@ def test_runtime_holds_backend_instance_lock_before_building_application(monkeyp
     def build_app_after_lock(*_args, **_kwargs):
         assert events[1] == "lock_acquired"
         events.append("application_building")
+        if site_recovery:
+            error = ActiveSiteStartupError("UNKNOWN_SITE", "局点需要恢复", data_root=Path("isolated-data-root"))
+            error.recovery_sites = recovery_sites
+            raise error
         raise RuntimeError("stop after lock-order assertion")
 
     monkeypatch.setattr(electron_runtime, "build_app", build_app_after_lock)
@@ -845,6 +910,12 @@ def test_runtime_holds_backend_instance_lock_before_building_application(monkeyp
     )
 
     assert result == 3
+    failure = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert failure["event"] == "netconsole.electron_backend.startup_failed"
+    if site_recovery:
+        assert failure["active_site_recovery"] == recovery_sites
+    else:
+        assert "active_site_recovery" not in failure
     assert events == [
         (
             "lock_constructed",
