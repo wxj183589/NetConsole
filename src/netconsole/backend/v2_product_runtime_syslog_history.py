@@ -140,7 +140,7 @@ def require_resident_syslog_allocation(runtime, site, control, held, owner):
         raise PermissionError("resident Syslog allocation differs from the current Static receipt")
 
 
-def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner):
+def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, *, verify_terminal_segment=False):
     run_id = owner["switch_syslog_run_id"]
     evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
     _require_resident_syslog_owner(allocation, owner)
@@ -150,6 +150,8 @@ def require_resident_syslog_closed(runtime, site, root, data_held, control, held
     run = _pin_run_directory(site, root, data_held, scope, pins.raw_layer_id, closed.run_directory_id,
                              forbidden={pins.reservation.guard_file_id, closed.marker_file_id})
     _verify_closed_marker(root, run, data_held, scope, owner["syslog_revision"], closed)
+    if verify_terminal_segment and closed.segments:
+        read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, run_id, run_id, closed.segments)
 
 
 def has_resident_syslog_interruption_hint(control, site_id, launch_id, run_id):
