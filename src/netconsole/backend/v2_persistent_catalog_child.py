@@ -1442,31 +1442,35 @@ def serve_from_parent(
                     # prerequisite, never silently authorize a different site.
                     pass
 
+        additive_handoff = False
         if product_approval_provider is not None and additive_runtime_selection is not None:
             from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-            from netconsole.backend.v2_product_launch_rotation import stage_first_additive_runtime_launch
+            from netconsole.backend.v2_product_launch_rotation import (
+                claim_additive_writer_handoff, persist_additive_handoff_ready, stage_first_additive_runtime_launch,
+            )
 
             anchor_options = ({"verified_primary_anchor": verified_primary_anchor}
                               if verified_primary_anchor is not None else {})
             if valid_native_session:
                 try:
                     launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
+                    if launch is None and private_credential is None:
+                        prior_launch_close_proof_missing = True
+                        handoff = claim_additive_writer_handoff(
+                            additive_runtime_selection, receipt, native_writer, **anchor_options,
+                        )
+                        prior_launch_close_proof_missing = False
+                        if handoff is not None:
+                            launch, recovered_writer_launch_id = handoff
+                            additive_handoff = True
                     if launch is None:
                         try:
-                            try:
-                                fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
-                            except FileNotFoundError:
-                                fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
-                            launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
-                            if launch != fresh:
-                                raise PermissionError("additive native launch publication differs")
-                        except PriorLaunchCloseProofMissing:
-                            prior_launch_close_proof_missing = True
-                            if private_credential is not None:
-                                raise
-                            launch, recovered_writer_launch_id = rotate_interrupted_product_native_launch(
-                                additive_runtime_selection, receipt, native_writer, **anchor_options,
-                            )
+                            fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
+                        except FileNotFoundError:
+                            fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
+                        launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
+                        if launch != fresh:
+                            raise PermissionError("additive native launch publication differs")
                     if launch is None:
                         raise PermissionError("additive native launch unavailable")
                     additive_runtime_launch = launch
@@ -1751,6 +1755,8 @@ def serve_from_parent(
             recover_trackside_parents = getattr(app.state, "recover_trackside_parents", None)
             if callable(recover_trackside_parents):
                 recover_trackside_parents()
+            if additive_handoff and runtime_admission is not None:
+                persist_additive_handoff_ready(additive_runtime_selection, receipt, additive_runtime_launch)
             listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
             listener.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(
