@@ -72,7 +72,7 @@ def _recover_task(runtime, site, root, origin, state, started):
                 or captured is not None and replace(captured, outcome="DRAIN_UNCONFIRMED") != history
             ):
                 raise PermissionError("standalone switch drain differs from its original evidence")
-            confirm_collection_drain(site, admission, confirmed_at_ns=time_ns())
+            confirm_collection_drain(site, admission, confirmed_at_ns=time_ns(), wait_for_readers=True)
             return
         if history is not None or (state != "RUNNING" and any_bytes):
             raise PermissionError("standalone switch Task has unexpected History or Raw")
@@ -80,12 +80,12 @@ def _recover_task(runtime, site, root, origin, state, started):
             # A writer may have stopped while writing the payload. Keep the
             # original bytes in place without advertising an unsealed capture.
             outcome = "FAILED" if state == "RUNNING" else "CANCELLED"
-            finish_collection_task(site, admission, outcome=outcome, error_code=_EXITED)
+            finish_collection_task(site, admission, outcome=outcome, error_code=_EXITED, wait_for_readers=True)
         else:
             finish_collection_task(
                 site, admission, outcome="RAW_ONLY", error_code=_EXITED, observed_at_ns=captured.observed_at_ns,
                 raw_receipt_sha256=captured.raw_receipt_sha256, raw_file_id=captured.raw_file_id,
-                receipt_file_id=captured.receipt_file_id, raw_locator=captured.raw_locator,
+                receipt_file_id=captured.receipt_file_id, raw_locator=captured.raw_locator, wait_for_readers=True,
             )
 
 
