@@ -92,14 +92,18 @@ def require_resident_switch_completed(runtime, site, owner, *, activation_sha256
         if is_unattended_switch_ac_plan(owner["plan"]):
             _require_resident_switch_ac_completed(site, origin, owner, activation_sha256)
         for dispatch, evidence in members:
-            read_history = (read_exact_switch_lldp_history if evidence.operation == "SWITCH_LLDP"
-                            else read_exact_switch_port_history)
-            observation = read_history(runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256)
-            if observation["captured_address"] != dispatch.address:
-                raise PermissionError("resident switch observation differs from its original endpoint")
+            _require_original_switch_observation(runtime, dispatch, evidence)
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch recovery lacks original round evidence") from exc
     return origin.rounds_completed
+
+
+def _require_original_switch_observation(runtime, dispatch, evidence):
+    read_history = (read_exact_switch_lldp_history if evidence.operation == "SWITCH_LLDP"
+                    else read_exact_switch_port_history)
+    observation = read_history(runtime, evidence.task_id, evidence.session_id, evidence.raw_receipt_sha256)
+    if observation["captured_address"] != dispatch.address:
+        raise PermissionError("resident switch observation differs from its original endpoint")
 
 
 def _require_resident_switch_ac_completed(site, origin, owner, activation_sha256):
@@ -132,20 +136,25 @@ def require_resident_switch_terminal(runtime, site, root, held, owner):
     _require_terminal_round(runtime, site, root, held, origin)
 
 
-def seal_retired_resident_switch_cycle(runtime, site, root, held, owner):
+def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, require_terminal_members=False):
     """Close the original cycle after the caller proves the exact launch retirement."""
     if owner["launch_id"] == runtime.launch_id:
         raise PermissionError("resident Switch retirement requires a distinct launch")
     origin = _require_switch_cycle(site, owner)
     if owner["action"] != "ACTIVE" and origin.rounds_started:
         raise PermissionError("pending resident Switch plan already owns a round")
-    _require_terminal_round(runtime, site, root, held, origin, settle_interrupted=origin.closed_at_ns is None)
+    _require_terminal_round(
+        runtime, site, root, held, origin, require_terminal_members=require_terminal_members,
+        settle_interrupted=origin.closed_at_ns is None and not require_terminal_members,
+    )
     if origin.closed_at_ns is None:
         close_ground_switch_cycle(site, origin)
 
 
-def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False):
+def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, require_terminal_members=False):
     if not origin.rounds_started:
+        if require_terminal_members:
+            raise PermissionError("resident switch drain lacks an original started round")
         return
     try:
         members = read_ground_switch_round_evidence(
@@ -153,6 +162,8 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
         )
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch original round evidence is unconfirmed") from exc
+    if require_terminal_members and not members:
+        raise PermissionError("resident switch drain lacks original admitted members")
     completed = origin.rounds_started == origin.rounds_completed
     if completed and len(members) != len(origin.targets):
         raise PermissionError("resident switch completed round lacks its original members")
@@ -171,3 +182,5 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
             raise PermissionError("resident switch completed round differs from its original observation")
         if evidence.raw_receipt_sha256 is None:
             _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
+        elif require_terminal_members and evidence.outcome == "OBSERVED":
+            _require_original_switch_observation(runtime, dispatch, evidence)
