@@ -1,6 +1,7 @@
 """Desktop-only inspection of bytes from a file the user selected."""
 
 import asyncio
+import logging
 import re
 import sqlite3
 import zlib
@@ -34,6 +35,7 @@ _INPUT_SPOOL_MEMORY_BYTES = 1024 * 1024
 _REPORT_TTL_SECONDS = 300
 _INSPECTION_TIMEOUT_SECONDS = 60
 _ANALYSIS_TIMEOUT_SECONDS = 120
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,8 +62,7 @@ class _ReportDownload(StreamingResponse):
 
 def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, runtime_admission=None) -> None:
     history = LocalMeshLogHistory(runtime_admission) if runtime_admission is not None else None
-    if history is not None:
-        history.settle_interrupted()
+    recovery = history.claim_interrupted() if history is not None else None
     active = Lock()
     report_lock = Lock()
     stopping = Event()
@@ -174,7 +175,8 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
 
     def shutdown_drained() -> bool:
         with report_lock:
-            return stopping.is_set() and not active.locked() and downloading is None
+            return (stopping.is_set() and not active.locked() and downloading is None
+                    and (recovery is None or recovery["state"] != "RAW_READY"))
 
     def expire_report(candidate: _MeshReport) -> None:
         with report_lock:
@@ -470,3 +472,28 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, run
             chunks(), release=release_download, media_type="application/" + candidate.format,
             headers={**_HEADERS, "Content-Length": str(candidate.size), "X-Content-SHA256": candidate.digest},
         )
+
+    if recovery is not None:
+        def check_recovery() -> None:
+            require_open()
+            if monotonic() >= deadline:
+                raise TimeoutError
+
+        def resume_recovery() -> None:
+            try:
+                history.recover_claimed(recovery, check_recovery)
+            except (TimeoutError, HTTPException):
+                pass  # The task was interrupted through the same shutdown or deadline check as an upload.
+            except Exception as exc:
+                _LOGGER.warning("Local MESH recovery stopped for task %s (%s)", recovery["task_id"], type(exc).__name__)
+            finally:
+                active.release()
+
+        acquire()
+        deadline = monotonic() + _ANALYSIS_TIMEOUT_SECONDS
+        try:
+            submit(resume_recovery)
+        except Exception:
+            active.release()
+            request_shutdown()
+            raise

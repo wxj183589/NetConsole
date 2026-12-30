@@ -237,7 +237,7 @@ class LocalMeshLogHistory:
             "state": self._state(row), "task_id": str(row["task_id"]), "session_id": str(row["session_id"]),
         }
 
-    def settle_interrupted(self):
+    def claim_interrupted(self):
         prior = getattr(self._runtime, "recovered_writer_launch_id", None)
         if prior is None:
             return
@@ -246,10 +246,28 @@ class LocalMeshLogHistory:
                 row = _read_interrupted_analysis(site, tasks, prior)
             if row is None:
                 return
-            raw_confirmed = _verify_interrupted_raw(site, root, row, flush=True)
-            # Keep incomplete original bytes. Only the original complete Raw is
-            # eligible to resume analysis after this new writer closes cleanly.
-            self._transition(site, row, "RAW_ONLY" if raw_confirmed else "CANCELLED", failure_code="INTERRUPTED")
+            if not _verify_interrupted_raw(site, root, row, flush=True):
+                self._transition(site, row, "CANCELLED", failure_code="INTERRUPTED")
+                return
+            # A second abrupt exit must prove this writer against the same task.
+            self._transition(site, row, "RAW_READY", writer_launch_id=self._runtime.launch_id)
+            return row
+
+    def recover_claimed(self, row, check_active):
+        with self._runtime.hold_site() as (site, root, held):
+            with SpooledTemporaryFile(max_size=1024 * 1024, prefix="netconsole-mesh-recovery-") as raw:
+                try:
+                    check_active()
+                    directory, _ = self._directory(site, root, row, held)
+                    _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"],
+                               row["raw_sha256"], check_active, raw)
+                except (TimeoutError, HTTPException):
+                    self._transition(site, row, "RAW_ONLY", failure_code="INTERRUPTED")
+                    raise
+                except (OSError, ValueError):
+                    self._transition(site, row, "UNCONFIRMED", failure_code="RAW_UNCONFIRMED")
+                    raise
+                return self._analyze(site, root, row, directory, raw, check_active)
 
     def page(self, *, before_task: int | None, limit: int) -> dict:
         with self._runtime.hold_site() as (site, _, __), self._read(site) as (db, tasks):
@@ -468,35 +486,38 @@ class LocalMeshLogHistory:
                 return self._replay(site, root, held, row, check_active)
             directory = (self._capture_raw(site, root, held, row, raw, check_active) if created
                          else self._resume_raw(site, root, held, row, check_active))
-            parsed = False
-            try:
-                with SpooledTemporaryFile(max_size=1024 * 1024, prefix="netconsole-mesh-analysis-") as content:
-                    scanner = LocalMeshLogInspection(compressed=format == "gzip", content=content)
-                    for chunk in _chunks(raw, check_active):
-                        scanner.feed(chunk)
-                    result, report = scanner.analyze_report(
-                        expected_sha256=digest, source_name=row["source_name"], check_active=check_active,
-                        evidence={"site_id": str(site.site_id), "task_id": str(row["task_id"]),
-                                  "session_id": str(row["session_id"]), "origin_launch_id": row["origin_launch_id"],
-                                  "input_format": row["input_format"]},
-                    )
-                parsed = True
-                with report:
-                    report_path = directory / (result["report_id"] + "." + result["report_format"])
-                    with ExitStack() as writer:
-                        handle, report_id = _create_file(root, report_path, writer)
-                        _write_and_flush_new_file(handle, _chunks(report, check_active))
-                _read_file(root, report_path, report_id, result["report_size"], result["report_sha256"], check_active)
-                check_active()
-                self._transition(site, row, "COMPLETED", report_id=result["report_id"], report_file_id=report_id,
-                                 report_json=json.dumps(result, sort_keys=True, separators=(",", ":")))
-            except Exception as exc:
-                if isinstance(exc, (TimeoutError, HTTPException)):
-                    failure = "INTERRUPTED"
-                elif parsed or isinstance(exc, (OSError, sqlite3.DatabaseError)):
-                    failure = "REPORT_FAILED"
-                else:
-                    failure = "PARSE_FAILED"
-                self._transition(site, row, "RAW_ONLY", failure_code=failure)
-                raise
-            return self._result(row)
+            return self._analyze(site, root, row, directory, raw, check_active)
+
+    def _analyze(self, site, root, row, directory, raw, check_active):
+        parsed = False
+        try:
+            with SpooledTemporaryFile(max_size=1024 * 1024, prefix="netconsole-mesh-analysis-") as content:
+                scanner = LocalMeshLogInspection(compressed=row["input_format"] == "gzip", content=content)
+                for chunk in _chunks(raw, check_active):
+                    scanner.feed(chunk)
+                result, report = scanner.analyze_report(
+                    expected_sha256=row["raw_sha256"], source_name=row["source_name"], check_active=check_active,
+                    evidence={"site_id": str(site.site_id), "task_id": str(row["task_id"]),
+                              "session_id": str(row["session_id"]), "origin_launch_id": row["origin_launch_id"],
+                              "input_format": row["input_format"]},
+                )
+            parsed = True
+            with report:
+                report_path = directory / (result["report_id"] + "." + result["report_format"])
+                with ExitStack() as writer:
+                    handle, report_id = _create_file(root, report_path, writer)
+                    _write_and_flush_new_file(handle, _chunks(report, check_active))
+            _read_file(root, report_path, report_id, result["report_size"], result["report_sha256"], check_active)
+            check_active()
+            self._transition(site, row, "COMPLETED", report_id=result["report_id"], report_file_id=report_id,
+                             report_json=json.dumps(result, sort_keys=True, separators=(",", ":")))
+        except Exception as exc:
+            if isinstance(exc, (TimeoutError, HTTPException)):
+                failure = "INTERRUPTED"
+            elif parsed or isinstance(exc, (OSError, sqlite3.DatabaseError)):
+                failure = "REPORT_FAILED"
+            else:
+                failure = "PARSE_FAILED"
+            self._transition(site, row, "RAW_ONLY", failure_code=failure)
+            raise
+        return self._result(row)
