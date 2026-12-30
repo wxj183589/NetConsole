@@ -5,13 +5,15 @@ from pathlib import Path
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.services.job_center.job_context import JobContext
-from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.rail_transit.car_network_diagnostic import (
     CarNetworkNode,
     CarNetworkPointTableStore,
     CarNetworkTrain,
 )
 from netconsole.services.rail_transit import car_network_diagnostic_job
+from netconsole.services.rail_transit.car_network_point_table_jobs import (
+    run_car_network_generate_point_table,
+)
 
 
 def test_car_network_diagnostic_job_calls_real_service_boundary(monkeypatch, tmp_path: Path) -> None:
@@ -146,7 +148,7 @@ def test_generate_point_table_returns_six_node_preview_without_persisting(tmp_pa
     paths.ensure_site_dirs("demo")
     Database(paths.site_db_path("demo")).initialize()
 
-    result = legacy_tasks._car_network_generate_point_table(
+    result = run_car_network_generate_point_table(
         {
             "site_name": "demo",
             "app_root": str(tmp_path),
