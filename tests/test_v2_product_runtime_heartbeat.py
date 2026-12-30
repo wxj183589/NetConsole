@@ -644,7 +644,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     return owned, leaf, control, pin, protected
 
 
-@pytest.mark.parametrize("case", ["batch", "stopped_activation", "second_slot_conflict"])
+@pytest.mark.parametrize("case", ["batch", "scheduled_owner", "stopped_activation", "second_slot_conflict"])
 def test_resident_heartbeat_links_whole_native_window_before_dispatch(monkeypatch, tmp_path, enrolled, case):  # noqa: F811
     import sqlite3
     from contextlib import closing
@@ -693,6 +693,36 @@ def test_resident_heartbeat_links_whole_native_window_before_dispatch(monkeypatc
         return iter(())
 
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    if case == "scheduled_owner":
+        from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
+        from test_v2_product_heartbeat_approval import _wait
+
+        scheduler = CollectionScheduler(max_active=1)
+        owner = _HeartbeatProductOwner(None, owned, scheduler)
+        try:
+            resident = owner.start(targets[0], resident_execution=execution)
+            _wait(lambda: owner.status()["drained"])
+            assert owner.status()["state"] == "COMPLETED"
+            manual = owner.start(targets[0])
+            _wait(lambda: owner.status()["drained"])
+            assert owner.status()["state"] == "COMPLETED"
+        finally:
+            owner.close()
+            scheduler.shutdown()
+        assert manual["run_id"] != resident["run_id"]
+        assert dispatched == ["127.0.0.1", "127.0.0.1"]
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as tasks:
+            rows = tasks.execute(
+                "SELECT r.run_id,r.slot_number,r.round_number,r.activation_sha256,a.outcome "
+                "FROM resident_probe_executions r JOIN collection_admissions a USING(task_id,session_id) "
+                "ORDER BY r.slot_number",
+            ).fetchall()
+        assert rows == [
+            (int(resident["run_id"]), sequence, 7, active.record_sha256, outcome)
+            for sequence, outcome in [(1, "OBSERVED"), (2, "CANCELLED")]
+        ]
+        return
+
     if case == "batch":
         scheduler = CollectionScheduler(max_active=2)
         batch = ProductHeartbeatBatch(owned, scheduler, lambda: True)

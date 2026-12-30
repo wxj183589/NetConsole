@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError, CancelledError
+from functools import partial
 from time import monotonic, time_ns
 import sqlite3
 from threading import Event, RLock
@@ -17,6 +18,7 @@ from netconsole.core.v2_collection_scheduler import ScheduleAdmission, Collectio
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_resident_probe_execution import ResidentProbeExecution
 
 _PATH = "/api/v2/integer/heartbeat"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -30,11 +32,8 @@ class _HeartbeatProductOwner:
 
     def __init__(
         self, factory: ProductHeartbeatFactory | None, runtime=None, scheduler=None, *,
-        lease_active=lambda: True, resident_execution=None,
+        lease_active=lambda: True,
     ):
-        if resident_execution is not None and runtime is None:
-            raise ValueError("resident Heartbeat requires the enrolled runtime")
-        self._resident_execution = resident_execution
         self._factory = factory if runtime is None else None
         self._runtime = runtime
         self._scheduler = scheduler if runtime is not None else None
@@ -151,12 +150,22 @@ class _HeartbeatProductOwner:
             wake.wait(.02)
         return True
 
-    def start(self, selection=None, *, connection_hold_stop: Event | None = None) -> dict:
+    def start(
+        self, selection=None, *, connection_hold_stop: Event | None = None,
+        resident_execution: ResidentProbeExecution | None = None,
+    ) -> dict:
+        start_native = self._start_native
+        if resident_execution is not None:
+            if self._runtime is None:
+                raise ValueError("resident Heartbeat requires the enrolled runtime")
+            start_native = partial(start_native, resident_execution=resident_execution)
         if self._scheduler is None:
-            return self._start_native(selection)
+            return start_native(selection)
         while True:
             try:
-                return self._start_scheduled(selection, connection_hold_stop=connection_hold_stop)
+                return self._start_scheduled(
+                    selection, start_native=start_native, connection_hold_stop=connection_hold_stop,
+                )
             except CollectionPrelaunchResourceBlocked as blocked:
                 if connection_hold_stop is None or not blocked.pressure.connection_limited:
                     raise HTTPException(503, str(blocked.admission), headers=_NO_STORE) from None
@@ -166,7 +175,9 @@ class _HeartbeatProductOwner:
                 ):
                     raise HTTPException(503, "Heartbeat owner is stopping", headers=_NO_STORE) from None
 
-    def _start_scheduled(self, selection, *, connection_hold_stop: Event | None) -> dict:
+    def _start_scheduled(
+        self, selection, *, start_native: Callable[..., dict], connection_hold_stop: Event | None,
+    ) -> dict:
         def stopped():
             return self._stopping.is_set() or connection_hold_stop is not None and (
                 connection_hold_stop.is_set() or not self._lease_active()
@@ -193,7 +204,7 @@ class _HeartbeatProductOwner:
                 try:
                     if stop.is_set() or stopped():
                         raise RuntimeError("Heartbeat stopped before dispatch")
-                    result=self._start_native(selection, scheduled_stop=stop)
+                    result=start_native(selection, scheduled_stop=stop)
                     application=self._application
                     started.set_result(result)
                     deadline=monotonic()+45
@@ -257,7 +268,10 @@ class _HeartbeatProductOwner:
         except (CancelledError,*_ERRORS):
             raise HTTPException(503,"Heartbeat start unavailable",headers=_NO_STORE) from None
 
-    def _start_native(self, selection=None, *, scheduled_stop: Event | None = None) -> dict:
+    def _start_native(
+        self, selection=None, *, scheduled_stop: Event | None = None,
+        resident_execution: ResidentProbeExecution | None = None,
+    ) -> dict:
         if not self._lock.acquire(blocking=self._runtime is None or self._scheduler is not None):
             raise HTTPException(409, "Heartbeat command already in progress", headers=_NO_STORE)
         try:
@@ -278,8 +292,8 @@ class _HeartbeatProductOwner:
                         raise RuntimeError("Heartbeat stopped during window preparation")
                     self._factory = fresh
                     self._application = None
-                application = (self._factory() if self._resident_execution is None
-                               else self._factory(resident_execution=self._resident_execution))
+                application = (self._factory() if resident_execution is None
+                               else self._factory(resident_execution=resident_execution))
                 if type(application) is not IntegerHeartbeatDesktopApplication:
                     raise ValueError("invalid trusted Heartbeat host application")
                 self._application = application
