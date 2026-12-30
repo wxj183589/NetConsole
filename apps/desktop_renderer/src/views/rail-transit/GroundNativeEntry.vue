@@ -218,16 +218,20 @@ const unattendedCanStop = computed(() => unattendedBusy.value !== 'stop' && !!un
   && (['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || '')
       || !unattendedStatus.value&&stopRequestedForCurrentScope.value))
 const aggregateScope = computed(() => unattendedScope())
+const cycleReserved = computed(() => {
+  const cycle = unattendedStatus.value?.cycle
+  return !!(cycle?.active || cycle?.local_stop_pending || cycle?.local_stop_available)
+})
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return aggregatePending.value || !!status?.aggregate_request_pending || (!!status?.cycle?.active || !!status?.cycle?.local_stop_pending) || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || !!status?.aggregate_request_pending || cycleReserved.value || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 function independentStartBlocked(owner:'quick_ping'|'heartbeat'|'syslog'):boolean {
   if(!unattendedStartBlocked.value)return false
   const status=unattendedStatus.value
   if(!status||status.state!=='OPEN'||aggregatePending.value||status.aggregate_request_pending||unattendedBusy.value==='stop'
-    ||stopRequestedForCurrentScope.value||(!status.cycle?.active&&!status.cycle?.local_stop_pending))return true
+    ||stopRequestedForCurrentScope.value||!cycleReserved.value)return true
   // Only the current Host reservation releases the independent page;
   // unknown/older status contracts remain conservatively blocked.
   if(owner==='syslog'){
@@ -302,6 +306,13 @@ const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
 const unattendedOwnerLabel = (value: UnattendedOwner | 'switch_collection'): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', switch_collection: '交换机采集', config_snapshot: '配置采集', device_diagnostic: 'Device diagnostic' } as const)[value]
+const cycleSelectedSources = computed(() => {
+  const status = unattendedStatus.value
+  if (!status?.cycle || !cycleReserved.value) return []
+  const sources: UnattendedOwner[] = [...(status.aggregate_reserved_owners ?? [])]
+  if (status.cycle.syslog_ownership === 'OWNED' || status.cycle.syslog_ownership === 'RETAINED_INDEPENDENT') sources.push('syslog')
+  return sources.map(unattendedOwnerLabel)
+})
 const ownerStateLabel = (state: string, key: UnattendedOwner) => state === 'PARTIAL' && key !== 'syslog' ? '部分结束，请核对结果' : ({
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中',
   QUEUED: '等待采集资源', BUSY: '处理中', UNKNOWN: '状态未确认', READY: '待启动',
@@ -419,7 +430,7 @@ async function changeTab(tab: string | number) {
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
     <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
-    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
+    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || cycleReserved"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && !unattendedStartBlocked"
       :ac-resource-available="unattendedStatus?.owners.ac_fit_ap_resources.configured === true"
       :switch-lldp-available="unattendedStatus?.switch_cycle_operations?.includes('SWITCH_LLDP') === true"
@@ -429,6 +440,7 @@ async function changeTab(tab: string | number) {
       @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>
+      <span v-if="cycleSelectedSources.length" data-testid="v2-cycle-sources">{{ cycleSelectedSources.join('、') }}</span>
       <button v-if="unattendedStatus.cycle.local_stop_available" type="button" :disabled="unattendedBusy==='stop'"
         data-testid="v2-unattended-cycle-stop" @click="stopFinitePlan">{{ unattendedStatus.cycle.local_stop_pending?'继续确认本计划排空':'停止本监测计划' }}</button>
       <span v-if="unattendedStatus.cycle.local_stop_pending">本计划仍在排空，其他已运行的独立业务不受影响。</span>
@@ -438,7 +450,7 @@ async function changeTab(tab: string | number) {
 
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮</span>
       <span v-if="unattendedStatus.cycle.period_seconds !== null">轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
-      <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
+      <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner" :data-cycle-owner="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
     </div>
     <div v-if="unattendedStatus?.ground_syslog_run" class="v2-unattended-owners" data-testid="v2-ground-syslog-run" role="status">
@@ -461,7 +473,7 @@ async function changeTab(tab: string | number) {
         {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>
       </span>
     </div>
-    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !unattendedStatus?.cycle?.active && !unattendedStatus?.cycle?.fault" class="v2-unattended-boundary">
+    <p v-if="unattendedStatus?.state === 'OPEN' && !unattendedStatus.aggregate_start_available && !unattendedStatus.aggregate_request_pending && !cycleReserved && !unattendedStatus?.cycle?.fault" class="v2-unattended-boundary">
       当前请在各业务页分别启动，尚不支持全部业务一次启动。采集资源占用、等待及失败按实际状态显示。
     </p>
     <p v-if="unattendedTasks?.other_runs.find(run=>run.owner==='syslog')?.tasks_has_more" data-testid="v2-unattended-syslog-task-preview">
@@ -469,7 +481,7 @@ async function changeTab(tab: string | number) {
     </p>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
-        {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · {{ task.rawOnly?'已确认 Raw（Facts 未确认）':'事实' }} {{ task.factCount ?? '—' }}
+        {{ task.owner }} · {{ task.state }} · {{ task.outcome }}<template v-if="task.rawOnly || task.factCount !== null"> · {{ task.rawOnly?'已确认 Raw（Facts 未确认）':'事实' }} {{ task.factCount ?? '—' }}</template>
       </span>
     </div>
     <GroundNativeLiveSummary v-if="unattendedStatus?.live_targets?.length"

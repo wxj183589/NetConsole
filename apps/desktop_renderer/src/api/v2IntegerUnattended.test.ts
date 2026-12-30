@@ -30,14 +30,15 @@ const acMesh = { device_id:'7', address_id:'8', role:'BACKUP', address:'2001:db8
 const dedicated: IntegerUnattendedSelection = { quick_ping_targets:[], heartbeat_targets:[], syslog:false, syslog_revision:null,
   period_seconds:5, fit_ap_optical_targets:[optical] }
 
-it('rejects mixed or ambiguous dedicated cycle submissions before calling the host', async () => {
+it('rejects ambiguous dedicated targets and missing or too-short mixed periods before calling the host', async () => {
   const fetchMock = vi.fn()
   vi.stubGlobal('fetch',fetchMock)
   const anotherAp = { ...optical, device_id:'9', address_id:'42' }
   const invalid: IntegerUnattendedSelection[] = [
-    { ...dedicated, ac_mesh_targets:[acMesh] },
-    { ...dedicated, quick_ping_targets:[{device_id:'7',address_id:'8'}] },
-    { ...dedicated, syslog:true, syslog_revision:'a'.repeat(64) },
+    { ...dedicated, ac_mesh_targets:[{...acMesh,device_id:'10',address_id:'11'}], period_seconds:4 },
+    { ...dedicated, quick_ping_targets:[{device_id:'5',address_id:'6'}], period_seconds:undefined },
+    { ...dedicated, syslog:true, syslog_revision:'a'.repeat(64), period_seconds:undefined },
+    { ...dedicated, heartbeat_targets:undefined, heartbeat_target:{device_id:'5',address_id:'6'} },
     { ...dedicated, fit_ap_optical_targets:[optical,{...anotherAp,ac_address_id:'10'}] },
     { ...dedicated, fit_ap_optical_targets:[optical,{...anotherAp,role:'PRIMARY'}] },
     { ...dedicated, fit_ap_optical_targets:[{...optical,ac_address:'ff00::7'}] },
