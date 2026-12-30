@@ -7,8 +7,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.repositories.config_snapshot_repository import ConfigSnapshotRepository
 from netconsole.services.config_lifecycle_service import ConfigLifecycleService
-from netconsole.services.background_job import BackgroundJob
-from netconsole.services.job_center.handlers import config_jobs, legacy_tasks
+from netconsole.services.job_center.handlers import config_jobs
 from netconsole.services.job_center.job_context import JobContext
 
 
@@ -78,7 +77,7 @@ def test_config_jobs_no_longer_delegate_to_legacy_handlers():
     assert "legacy_tasks" not in source
 
 
-def test_config_task_names_are_native_and_not_accepted_by_legacy_dispatch():
+def test_config_task_names_are_native():
     task_types = {
         "config_compare_latest_running_between_devices",
         "config_compare_latest_snapshots",
@@ -89,8 +88,3 @@ def test_config_task_names_are_native_and_not_accepted_by_legacy_dispatch():
         "config_snapshot_delete_many",
     }
     assert task_types <= set(config_jobs.HANDLERS)
-
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="config_snapshot_load_content", params={})
-        )

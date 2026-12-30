@@ -2,7 +2,7 @@
 
 The public MESH task names are retained for the desktop product, while the
 handlers resolve directly to V2 import, storage, identity and rebuild
-services.  This module deliberately has no dependency on ``legacy_tasks``.
+services.  This module deliberately has no dependency on the retired task dispatcher.
 """
 
 from __future__ import annotations
