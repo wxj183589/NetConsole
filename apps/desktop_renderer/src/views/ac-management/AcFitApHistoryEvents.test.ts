@@ -129,7 +129,7 @@ describe('AC FIT-AP history events consumer', () => {
         address: '192.0.2.23', apMac: event.ap_mac,
       }, {
         fromNs: event.observed_at_ns, beforeNs: '1780040000001',
-        after: { observed_at_ns: event.observed_at_ns, task_id: '30' }, signal: expect.any(AbortSignal),
+        after: { observed_at_ns: event.observed_at_ns, task_id: 30 }, signal: expect.any(AbortSignal),
       })
       const displayed = wrapper.get('[data-testid="ac-fit-ap-history-connection-observation"]').text()
       expect(displayed).toContain('APID 8 · Offline · FIT-AP ID 42')

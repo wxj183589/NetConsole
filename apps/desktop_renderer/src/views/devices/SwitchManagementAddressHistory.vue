@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
+import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../../api/v2AcFitApConnectionHistory'
 import { getSwitchManagementAddressHistory, type ClosedManagementAddress } from '../../api/v2DeviceInventory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
+import AcFitApConnectionHistory from '../ac-management/AcFitApConnectionHistory.vue'
+import AcFitApHistoryEvents from '../ac-management/AcFitApHistoryEvents.vue'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import V2DeviceDiagnosticTaskHistory from './V2DeviceDiagnosticTaskHistory.vue'
 import V2DeviceSoftwareVersionHistory from './V2DeviceSoftwareVersionHistory.vue'
@@ -16,6 +19,8 @@ const error = ref(false)
 const items = ref<ClosedManagementAddress[]>([])
 const selected = ref<ClosedManagementAddress>()
 const showDiagnosticHistory = ref(false)
+const connectionMacQuery = ref('')
+const connectionTarget = ref<AcFitApConnectionHistoryTarget>()
 const next = ref<string | null>(null)
 const cursor = ref<string | null>(null)
 let pending: AbortController | undefined
@@ -34,6 +39,10 @@ function reset() {
   requestedBefore = null
 }
 watch(() => [props.siteId, props.launchId, props.deviceId, props.deviceKind], reset, { flush: 'sync' })
+watch(selected, () => {
+  connectionMacQuery.value = ''
+  connectionTarget.value = undefined
+}, { flush: 'sync' })
 onBeforeUnmount(reset)
 
 function formatTime(value: string | null): string {
@@ -53,6 +62,7 @@ async function load(before: string | null) {
   }
   loading.value = true
   error.value = false
+  if (props.deviceKind === 'ac') selected.value = undefined
   try {
     if (!current()) { error.value = true; return }
     const page = await getSwitchManagementAddressHistory(siteId, launchId, deviceId, before, request.signal)
@@ -96,6 +106,15 @@ function select(row: ClosedManagementAddress) {
   showDiagnosticHistory.value = false
   selected.value = row
 }
+
+function openConnectionHistory() {
+  const address = selected.value
+  const apMac = connectionHistoryMac(connectionMacQuery.value)
+  if (!address || !apMac || props.deviceKind !== 'ac') return
+  const { siteId, launchId, deviceId } = props
+  connectionTarget.value = { siteId, launchId, acId: deviceId, addressId: identity(address.address_id),
+    role: address.role, address: address.address, apMac }
+}
 </script>
 
 <template>
@@ -137,6 +156,14 @@ function select(row: ClosedManagementAddress) {
           <V2CollectionHistoryPanel v-for="operation in (['AC_FIT_AP_RESOURCES', 'AC_MESH_LINK'] as const)"
             :key="operation" :site-id="siteId" :launch-id="launchId" :device-id="deviceId"
             :address-id="selected.address_id" :address-role="selected.role" :operation="operation" />
+          <AcFitApHistoryEvents :site-id="siteId" :launch-id="launchId" :ac-id="deviceId"
+            :address-id="selected.address_id" :closed-at-ns="selected.closed_at_ns" />
+          <form class="closed-ac-connection-query" @submit.prevent="openConnectionHistory">
+            <label>AP MAC <input v-model.trim="connectionMacQuery" type="search" maxlength="24" placeholder="0011-2233-4455" /></label>
+            <el-button native-type="submit" :disabled="!connectionHistoryMac(connectionMacQuery)">查询连接记录</el-button>
+          </form>
+          <AcFitApConnectionHistory v-if="connectionTarget" :target="connectionTarget" :ac-name="'AC ID ' + deviceId"
+            :closed-at-ns="selected.closed_at_ns" @close="connectionTarget = undefined" />
         </template>
         <el-button link type="primary" :aria-expanded="showDiagnosticHistory"
           @click="showDiagnosticHistory = !showDiagnosticHistory">
@@ -159,4 +186,5 @@ function select(row: ClosedManagementAddress) {
 .closed-address-list :deep(.el-button span) { white-space: normal; overflow-wrap: anywhere; }
 .closed-address-list [aria-pressed='true'] { text-decoration: underline; }
 .closed-address-list li > span { color: var(--nc-text-secondary); }
+.closed-ac-connection-query { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 </style>
