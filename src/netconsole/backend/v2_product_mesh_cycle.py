@@ -7,7 +7,7 @@ import re
 from secrets import token_hex
 from sqlite3 import DatabaseError
 from threading import Event, RLock, Thread
-from time import sleep
+from time import monotonic, sleep, time_ns
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -88,6 +88,8 @@ class ProductMeshCycle:
         self._completed=0
         self._lifetime_rounds=0
         self._last=None
+        self._last_execution_time_ns = None
+        self._next_eligible = None
         self._current=None
         self._parked=None
         self._parked_proof_failed=False
@@ -110,6 +112,13 @@ class ProductMeshCycle:
                     "target":target,"period_seconds":self._period,
                     "rounds_started":self._started,"rounds_completed":self._completed,
                     "failure_reason":self._failure_reason,"last":self._last.copy() if self._last else None}
+            next_eligible = self._next_eligible
+            snapshot["last_execution_time_ns"] = self._last_execution_time_ns
+            snapshot["last_execution_round"] = self._completed if self._last is not None else None
+            snapshot["next_eligible_time_ns"] = (
+                next_eligible[1] if next_eligible is not None and self._active
+                and self._state == "waiting" and self._running() and monotonic() < next_eligible[0] else None
+            )
             if self._online_session is not None:
                 snapshot["online_session_id"]=str(self._online_session.online_session_id)
             return snapshot
@@ -139,6 +148,8 @@ class ProductMeshCycle:
         self._active,self._state=True,"starting"
         self._stop=group_stop if group_stop is not None else Event()
         self._started=0;self._completed=0;self._last=None;self._failure_reason=None
+        self._last_execution_time_ns = None
+        self._next_eligible = None
 
     def fail_unstarted_group_member(self,cycle_id,target,period,online_session):
         with self._lock:
@@ -201,10 +212,16 @@ class ProductMeshCycle:
                     site,self._online_session,launch_id=self.runtime.launch_id,state=state.upper(),
                 )
 
-    def _record_pre_dispatch_failure(self, admission):
-        self._last = {"task_id": str(admission.task_id), "session_id": str(admission.session_id),
-                      "outcome": "FAILED", "fact_count": None, "raw_receipt_sha256": None, "observed_at_ns": None}
+    def _record_round_result(self, evidence):
+        self._last = evidence
         self._completed += 1
+        self._last_execution_time_ns = str(time_ns())
+
+    def _record_pre_dispatch_failure(self, admission):
+        self._record_round_result({
+            "task_id": str(admission.task_id), "session_id": str(admission.session_id),
+            "outcome": "FAILED", "fact_count": None, "raw_receipt_sha256": None, "observed_at_ns": None,
+        })
 
     def _finalize(self,state,reason):
         self._online_finish_busy = False
@@ -327,7 +344,7 @@ class ProductMeshCycle:
                         raise RuntimeError("Mesh-Link cycle returned evidence differs")
                     with self._lock:
                         self._confirm_online_round(owner,evidence)
-                        self._last=evidence;self._completed+=1
+                        self._record_round_result(evidence)
                     if evidence["outcome"]!="OBSERVED":
                         final="partial" if self._running() else "stopped"
                         failure="ROUND_NOT_OBSERVED" if final=="partial" else None
@@ -368,7 +385,7 @@ class ProductMeshCycle:
                             evidence=self._prove_terminal_after_dispatch(owner,target)
                             with self._lock:
                                 self._confirm_online_round(owner,evidence)
-                                self._last=evidence;self._completed+=1
+                                self._record_round_result(evidence)
                             final="stopped" if not self._running() else "partial"
                             failure=stage if final=="partial" else None
                         except Exception:
@@ -381,7 +398,15 @@ class ProductMeshCycle:
                 with self._lock:
                     if not self._running():break
                     self._state="waiting"
-                if self._stop.wait(period):break
+                    deadline = monotonic() + period
+                    if self._lifetime_rounds < _MAX_ROUNDS:
+                        self._next_eligible = (deadline, str(time_ns() + period * 1_000_000_000))
+                try:
+                    if self._stop.wait(max(0, deadline - monotonic())):
+                        break
+                finally:
+                    with self._lock:
+                        self._next_eligible = None
             else:
                 final="round_limit";failure="ROUND_LIMIT"
         finally:
@@ -456,7 +481,7 @@ class ProductMeshCycle:
                     self._finish_online_session("partial")
                 except _ERRORS:return False
                 self._pending_online_finish=None
-                self._last=evidence;self._completed+=1
+                self._record_round_result(evidence)
                 self._parked=None
                 self._state="partial";self._failure_reason="DRAIN_RECOVERED"
                 self.coordinator.release_cycle(token)
@@ -640,7 +665,11 @@ class ProductMeshCycleGroup:
         else:
             state=next((name for name in ("drain_unconfirmed","partial","failed","round_limit","stopped") if any(row["state"]==name for row in rows)),"failed")
         reason=next((row["failure_reason"] for row in rows if row["state"]==state and row["failure_reason"]),None) if not active else None
+        next_eligible = min((int(row["next_eligible_time_ns"]) for row in rows
+                             if row["next_eligible_time_ns"] is not None), default=None)
         return {"cycle_id":cycle_id,"state":state,"active":active,"target":None,"period_seconds":rows[0]["period_seconds"],
+                "next_eligible_time_ns": None if next_eligible is None else str(next_eligible),
+                "last_execution_time_ns": None, "last_execution_round": None,
                 "rounds_started":sum(row["rounds_started"] for row in rows),"rounds_completed":sum(row["rounds_completed"] for row in rows),
                 "failure_reason":reason,"last":None,"members":rows}
 

@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import AC_MESH_WIRE_FIELD, OPTICAL_PLAN_FIELD
 import re
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time_ns
 
 _PATH = "/api/v2/integer/unattended"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -195,6 +195,9 @@ class UnattendedCycleOwner:
         self._period = None
         self._started = self._completed = 0
         self._last = []
+        self._last_execution = None
+        self._resident_pending_sha256 = None
+        self._next_eligible = None
         self._fault = None
         self._generation = 0
         self._local_stop = None
@@ -263,24 +266,46 @@ class UnattendedCycleOwner:
 
     def snapshot(self) -> dict:
         with self._lock:
-            active = self._thread is not None and self._thread.is_alive()
-            start_failure = self._start_failure
-            state = ("STOPPING" if self._local_pending or active and self._stop.is_set()
-                     else "FAILED" if start_failure is not None else self._state)
-            return {"active": active, "state": state, "period_seconds": self._period,
-                    "rounds_started": self._started, "rounds_completed": self._completed,
-                    "last_results": [dict(result) for result in (self._last if start_failure is None else start_failure)],
-                    "fault": self._fault if start_failure is None or self._fault == "SYSLOG_ARCHIVE_UNCONFIRMED"
-                    else "RESIDENT_ADMISSION_UNCONFIRMED",
-                    "generation": self._generation, "local_stop_available": self._local_stop is not None and not self._stop.is_set(),
-                    "local_stop_pending": self._local_pending}
+            return self._snapshot_locked()
+
+    def resident_snapshot(self, resident_pending_sha256: str) -> dict | None:
+        """Read only the cycle created for this exact pending lifecycle record."""
+        with self._lock:
+            if self._resident_pending_sha256 is None or self._resident_pending_sha256 != resident_pending_sha256:
+                return None
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict:
+        active = self._thread is not None and self._thread.is_alive()
+        start_failure = self._start_failure
+        state = ("STOPPING" if self._local_pending or active and self._stop.is_set()
+                 else "FAILED" if start_failure is not None else self._state)
+        next_eligible = self._next_eligible
+        if (state != "WAITING" or not active or self._stop.is_set()
+                or self._local_stop is not None and self._local_stop.is_set()
+                or next_eligible is not None and monotonic() >= next_eligible[0]):
+            next_eligible = None
+        execution_round, execution_time, execution_results = self._last_execution or (None, None, ())
+        return {"active": active, "state": state, "period_seconds": self._period,
+                "last_execution_time_ns": execution_time, "last_execution_round": execution_round,
+                "last_execution_results": [dict(result) for result in execution_results],
+                "next_eligible_time_ns": None if next_eligible is None else next_eligible[1],
+                "rounds_started": self._started, "rounds_completed": self._completed,
+                "last_results": [dict(result) for result in (self._last if start_failure is None else start_failure)],
+                "fault": self._fault if start_failure is None or self._fault == "SYSLOG_ARCHIVE_UNCONFIRMED"
+                else "RESIDENT_ADMISSION_UNCONFIRMED",
+                "generation": self._generation, "local_stop_available": self._local_stop is not None and not self._stop.is_set(),
+                "local_stop_pending": self._local_pending}
 
     def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]] | None = None, *,
               observe_rounds: Callable[[], tuple[int, int, str | None] | tuple[int, int, str | None, list[dict]]] | None = None,
               local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
               check_wait: Callable[[], str | None] | None = None,
               await_round_admission: Callable[[], str | None] | None = None,
-              allow_resume_after_resource_hold: bool = False) -> None:
+              allow_resume_after_resource_hold: bool = False, resident_pending_sha256: str | None = None) -> None:
+        if resident_pending_sha256 is not None and (type(resident_pending_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", resident_pending_sha256) is None):
+            raise ValueError("invalid resident plan pending identity")
         if (type(period) is not int or not 1 <= period <= 3600
                 or (execute_round is None) == (observe_rounds is None)
                 or not callable(execute_round if observe_rounds is None else observe_rounds)):
@@ -293,6 +318,9 @@ class UnattendedCycleOwner:
             self._period = period
             self._started = self._completed = 0
             self._last = []
+            self._last_execution = None
+            self._resident_pending_sha256 = resident_pending_sha256
+            self._next_eligible = None
             self._fault = None
             self._start_failure = None
             self._state = "RUNNING"
@@ -336,6 +364,8 @@ class UnattendedCycleOwner:
                 results, fault = execute_round()
                 with self._lock:
                     self._last = [dict(result) for result in results]
+                    if results:
+                        self._last_execution = self._started, str(time_ns()), self._last
                     if stopping():
                         self._state = "STOPPED"
                         return
@@ -348,26 +378,32 @@ class UnattendedCycleOwner:
                         return
                     self._completed += 1
                     self._state = "WAITING"
-                # Delay after the prior verified window/batch completes.
-                # No catch-up jobs or overlap with a previous round.
-                if local_stop is None and check_wait is None:
-                    if self._stop.wait(self._period):return
-                else:
+                    # Publish the deadline of this wait, before renewal and resource checks.
                     deadline = monotonic() + self._period
-                    wait_event = local_stop if local_stop is not None else self._stop
-                    while not stopping():
-                        if check_wait is not None:
-                            fault = check_wait()
-                            if fault is not None:
-                                with self._lock:
-                                    if not stopping():
-                                        self._state, self._fault = "FAILED", fault
-                                return
-                        remaining = deadline - monotonic()
-                        if remaining <= 0:
-                            break
-                        wait_event.wait(min(.1, remaining))
-                    if stopping():return
+                    self._next_eligible = (deadline, str(time_ns() + self._period * 1_000_000_000))
+                wait_event = local_stop if local_stop is not None else self._stop
+                try:
+                    if local_stop is None and check_wait is None:
+                        if self._stop.wait(max(0, deadline - monotonic())):
+                            return
+                    else:
+                        while not stopping():
+                            if check_wait is not None:
+                                fault = check_wait()
+                                if fault is not None:
+                                    with self._lock:
+                                        if not stopping():
+                                            self._state, self._fault = "FAILED", fault
+                                    return
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            wait_event.wait(min(.1, remaining))
+                        if stopping():
+                            return
+                finally:
+                    with self._lock:
+                        self._next_eligible = None
                 if not stopping() and check_renewal is not None:
                     fault = check_renewal()
                     if fault is not None:
