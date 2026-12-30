@@ -201,6 +201,8 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
     const matches = result.observations.filter(row => row.task_id === String(event.task_id)
       && row.session_id === String(event.session_id) && row.observed_at_ns === fromNs
       && row.raw_receipt_sha256 === event.raw_receipt_sha256 && row.reason === null
+      && (event.fit_ap_id === undefined || String(row.fit_ap_id) === String(event.fit_ap_id))
+      && (event.fit_ap_assignment_period === undefined || String(row.fit_ap_assignment_period) === String(event.fit_ap_assignment_period))
       && row.record?.apid === String(event.apid))
     if (matches.length !== 1) throw new Error('未核实所选快照的 AP 连接记录。')
     connectionObservation.value = matches[0]
@@ -262,15 +264,30 @@ onBeforeUnmount(() => {
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <p class="coverage-note">仅使用完整已提交快照和 Raw 回执生成 APID 明确的状态变化。AP 缺席不会生成离线事件；来源或 generation 改变时会列为无法确认。</p>
       <el-table :data="pages.flatMap(item => item.events)" size="small" empty-text="所选时间窗内没有可核验的状态变化">
-        <el-table-column label="观测时间" min-width="175"><template #default="scope">{{ timeLabel(scope.row.observed_at_ns) }}</template></el-table-column>
+        <el-table-column label="采集时间" min-width="190">
+          <template #default="{ row }">
+            <div :title="row.observed_at_ns">{{ timeLabel(row.observed_at_ns) }}</div>
+            <div v-if="row.previous_observed_at_ns" :title="row.previous_observed_at_ns">前次 {{ timeLabel(row.previous_observed_at_ns) }}</div>
+          </template>
+        </el-table-column>
         <el-table-column prop="apid" label="APID" width="110" />
-        <el-table-column prop="ap_name" label="AP" min-width="150" />
+        <el-table-column label="AP" min-width="150">
+          <template #default="{ row }">
+            <div>{{ row.ap_name || '—' }}</div>
+            <div v-if="row.fit_ap_id !== undefined">FIT-AP ID {{ row.fit_ap_id }}<template
+              v-if="row.fit_ap_assignment_period !== undefined"> · 归属期 {{ row.fit_ap_assignment_period }}</template></div>
+            <div v-else>档案身份未核实</div>
+          </template>
+        </el-table-column>
         <el-table-column label="AC 报告状态" min-width="140"><template #default="scope">{{ eventLabel(scope.row) }}</template></el-table-column>
         <el-table-column label="证据任务" min-width="180"><template #default="scope">{{ scope.row.previous_task_id }} → {{ scope.row.task_id }}</template></el-table-column>
       </el-table>
       <section v-if="pages.some(item => item.events.length)" class="event-evidence">
         <h4>Raw 摘要</h4>
         <p v-for="event in pages.flatMap(item => item.events)" :key="`${event.task_id}:${event.apid}`">
+          <template v-if="event.role && event.address">
+            AC ID {{ event.ac_id }} · 地址 ID {{ event.address_id }} · {{ event.role === 'PRIMARY' ? '主管理' : '备用' }} {{ event.address }} ·
+          </template>
           APID {{ event.apid }} · 前一快照 {{ event.previous_raw_sha256 }} · 当前快照 {{ event.raw_sha256 }}
           <el-button v-if="event.previous_session_id !== undefined" link type="primary" data-testid="ac-fit-ap-history-previous-raw" :disabled="rawLoading"
             @click="openRaw(event, true, inventoryCommand)">前一快照清单</el-button>
@@ -285,7 +302,8 @@ onBeforeUnmount(() => {
         <h4>最近接入时刻更新</h4>
         <p v-for="update in capwapUpdates" :key="`${update.task_id}:${update.apid}`">
           {{ update.ap_name }} · APID {{ update.apid }}<template
-            v-if="update.fit_ap_id !== undefined"> · FIT-AP ID {{ update.fit_ap_id }}</template>
+            v-if="update.fit_ap_id !== undefined"> · FIT-AP ID {{ update.fit_ap_id }}<template
+              v-if="update.fit_ap_assignment_period !== undefined"> · 归属期 {{ update.fit_ap_assignment_period }}</template></template>
           · {{ update.role === 'PRIMARY' ? '主用' : '备用' }} {{ update.address }}
           <br>设备记录时间 {{ update.previous_device_time }} → {{ update.device_time }}
           <br>采集时间 {{ timeLabel(update.previous_observed_at_ns) }} → {{ timeLabel(update.observed_at_ns) }}
@@ -301,7 +319,8 @@ onBeforeUnmount(() => {
         <div v-if="connectionObservation?.record" data-testid="ac-fit-ap-history-connection-observation">
           <p>
             {{ connectionObservation.record.ap_name }} · APID {{ connectionObservation.record.apid }} · {{ connectionObservation.record.state }}<template
-              v-if="connectionObservation.fit_ap_id !== undefined"> · FIT-AP ID {{ connectionObservation.fit_ap_id }}</template>
+              v-if="connectionObservation.fit_ap_id !== undefined"> · FIT-AP ID {{ connectionObservation.fit_ap_id }}<template
+                v-if="connectionObservation.fit_ap_assignment_period !== undefined"> · 归属期 {{ connectionObservation.fit_ap_assignment_period }}</template></template>
           </p>
           <p>设备记录时间 {{ connectionObservation.record.device_time }}<template v-if="connectionObservation.record.ip"> · {{ connectionObservation.record.ip }}</template></p>
         </div>

@@ -19,6 +19,7 @@ export interface AcFitApConnectionObservation {
   raw_receipt_sha256: string | null
   fact_count: number | null
   fit_ap_id?: IntegerWireId
+  fit_ap_assignment_period?: IntegerWireId
   record: { ap_name: string; apid: string; state: string; ip: string | null; device_time: string } | null
 }
 
@@ -81,7 +82,7 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     || !(row.reason === null || typeof row.reason === 'string' && HISTORY_REASON.test(row.reason))) return false
   const record = row.record
   if (record === null) {
-    return row.fit_ap_id === undefined && row.reason !== null && (
+    return row.fit_ap_id === undefined && row.fit_ap_assignment_period === undefined && row.reason !== null && (
       row.raw_receipt_sha256 === null && row.fact_count === null || hasAcFitApConnectionRaw(row)
     )
   }
@@ -92,6 +93,8 @@ function validConnectionObservation(value: unknown, from: bigint, before: bigint
     && (record.ip === null || typeof record.ip === 'string')
     && typeof record.device_time === 'string' && hasAcFitApConnectionRaw(row)
     && (row.fit_ap_id === undefined || integerQuickPingIdText(row.fit_ap_id) !== null)
+    && (row.fit_ap_assignment_period === undefined || (integerQuickPingIdText(row.fit_ap_id) !== null
+      && integerQuickPingIdText(row.fit_ap_assignment_period) !== null))
 }
 
 export function connectionHistoryMac(value: string): string | null {

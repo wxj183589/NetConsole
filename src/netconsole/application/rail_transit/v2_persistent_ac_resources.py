@@ -19,7 +19,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
     CONNECTION_RECORD_COMMAND, SWITCH_OVER_RECORD_COMMAND, H3cAcResourceSession, IntegerAcResourceCapture,
     capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, derive_unauthenticated_ap_report, _raw_payload, _resource_rows,
-    fit_ap_serial_fingerprint, read_capture_fit_ap_identities, _COMMAND_REJECTION,
+    fit_ap_serial_fingerprint, read_observed_fit_ap_assignments, _COMMAND_REJECTION,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
@@ -523,12 +523,12 @@ def read_ac_connection_observation(
     if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     record = same_name[0]
-    fingerprint = fit_ap_serial_fingerprint(inventory_matches[0].get("serial_number"))
-    identity = read_capture_fit_ap_identities(outputs).get(fingerprint)
-    if identity is not None and sum(
-        fit_ap_serial_fingerprint(row.get("serial_number")) == fingerprint for row in inventory
-    ) == 1:
-        verified_capture["fit_ap_id"] = encode_id(identity)
+    assignment = read_observed_fit_ap_assignments(outputs, inventory).get(apid)
+    if assignment is not None:
+        fit_ap_id, period = assignment
+        verified_capture["fit_ap_id"] = encode_id(fit_ap_id)
+        if period:
+            verified_capture["fit_ap_assignment_period"] = encode_id(period)
     return {**verified_capture, "reason": None, "record": {
         "ap_name": name, "apid": str(apid), "state": record["connection_state"],
         "ip": record["connection_ip"], "device_time": record["connection_time"],

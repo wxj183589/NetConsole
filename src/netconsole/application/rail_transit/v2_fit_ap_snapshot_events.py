@@ -183,7 +183,7 @@ def project_fit_ap_snapshot_events(
                     unresolved.append({"task_id": encode_id(current["task_id"]),
                                        "apid": encode_id(apid), "reason": "AP_IDENTITY_UNPROVEN"})
                     continue
-                events.append({
+                event = {
                     "event_kind": "AP_ONLINE" if after == "online" else "AP_OFFLINE",
                     "ac_id": encode_id(current["ac_id"]),
                     "address_id": encode_id(current["address_id"]),
@@ -196,6 +196,7 @@ def project_fit_ap_snapshot_events(
                     "ap_name": name,
                     "previous_state": before,
                     "state": after,
+                    "previous_observed_at_ns": str(old_snapshot["observed_at_ns"]),
                     "observed_at_ns": str(current["observed_at_ns"]),
                     "previous_task_id": encode_id(old_snapshot["task_id"]),
                     "task_id": encode_id(current["task_id"]),
@@ -205,7 +206,13 @@ def project_fit_ap_snapshot_events(
                     "raw_sha256": current["evidence"],
                     "previous_raw_receipt_sha256": old_snapshot["raw_receipt_sha256"],
                     "raw_receipt_sha256": current["raw_receipt_sha256"],
-                })
+                }
+                if new_assignment is not None and old_assignment == new_assignment:
+                    fit_ap_id, period = new_assignment
+                    event["fit_ap_id"] = encode_id(fit_ap_id)
+                    if period:
+                        event["fit_ap_assignment_period"] = encode_id(period)
+                events.append(event)
         prior_by_apid = {apid: (current, item) for apid, item in current_by_apid.items()}
         prior_mac_counts = current_mac_counts
         prior_lineage = lineage
