@@ -166,7 +166,9 @@ def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=Fals
     """Cold-read one exact closed segment using the caller's already pinned site."""
     verified,payload,receipt=_read_held_closed_syslog_segment(site,root,held,approval)
     slot,seal=approval.slot,approval.seal
-    rows = _read_verified_syslog_facts(site, _base_rows(slot, seal, verified), required=not allow_missing_facts)
+    base = _base_rows(slot, seal, verified)
+    with site.transaction_guard():
+        rows = _read_verified_syslog_facts(site, base, required=not allow_missing_facts)
     if not site.active():
         raise PermissionError("Syslog History lease ended")
     if include_radio_events:
