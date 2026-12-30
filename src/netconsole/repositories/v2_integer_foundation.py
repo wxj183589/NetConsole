@@ -1487,6 +1487,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_online_sessions": "SELECT 1 FROM mr_online_sessions LIMIT 1",
         "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
         "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
+        "ac_mesh_resident_rounds": "SELECT 1 FROM ac_mesh_resident_rounds LIMIT 1",
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
         "ac_resource_batch_origins": "SELECT 1 FROM ac_resource_batch_origins LIMIT 1",
         "fit_ap_optical_batch_origins": "SELECT 1 FROM fit_ap_optical_batch_origins LIMIT 1",

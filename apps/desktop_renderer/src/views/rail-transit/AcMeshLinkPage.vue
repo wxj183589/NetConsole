@@ -111,7 +111,10 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
   <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
   <div v-if="native.evidence.value" class="data-bar" data-testid="native-ac-mesh-evidence">Task {{ native.evidence.value.task_id || '—' }} · Session {{ native.evidence.value.session_id || '—' }} · Facts {{ native.evidence.value.fact_count ?? '—' }} · Raw receipt SHA-256 {{ native.evidence.value.raw_receipt_sha256 || '—' }}</div>
   <div class="data-bar">
-    <span>{{native.runtimeMode.value?'本次启动后的运行观测（重启前数据见最近一次核证）':'Current / Facts'}} · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Tasks / History 由后端正式证据链确认</span>
+    <span v-if="native.retainedObservation.value" data-testid="ac-mesh-retained-observation">
+      最近有效观测 {{ wmeshReceivedUtc(native.retainedObservation.value.received_ns) }} · {{ native.observations.value?.length }} 条
+    </span>
+    <span v-else>{{ native.runtimeMode.value ? '本次采集观测' : 'Current / Facts' }} · {{ native.observations.value?.length ?? '—' }} 条</span>
     <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
   </div>
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />

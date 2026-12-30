@@ -320,8 +320,9 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     }
     if (path.startsWith('/api/v2/integer/catalog/ac-mesh-link/observations?')) {
       return { site_id: '41', launch_id: binding.launchId, device_id: '21', address_id: '23', source_mode: 'ac-mesh-link-verified-observations',
-        task_state: 'COMPLETED', items: [{ received_ns: '1797897600123456789', device_clock: null, local_ap_name: 'AP-1', peer_name: 'MR-2',
-          peer_mac: '00:11:22:33:44:55', local_mac: '66:77:88:99:aa:bb', reported_state: 'Forwarding', rssi: -52, rx_packets: '123', tx_packets: '456' }] }
+        task_state: taskState, items: [], last_verified_observation:{ task_id:'71', session_id:'72', received_ns:'1797897600123456789',
+          items:[{ received_ns:'1797897600123456789', device_clock:null, local_ap_name:'AP-1', peer_name:'MR-2',
+            peer_mac:'00:11:22:33:44:55', local_mac:'66:77:88:99:aa:bb', reported_state:'Forwarding', rssi:-52, rx_packets:'123', tx_packets:'456' }] } }
     }
     if(path.startsWith('/api/v2/integer/history-index/ac-mesh/latest?'))return {
       site_id:41,launch_id:binding.launchId,device_id:21,address_id:23,role:'PRIMARY',operation:'AC_MESH_LINK',
@@ -384,6 +385,7 @@ it('reads AC MESH Current/Facts/Raw/Tasks/History, stops the task, and recovers 
     await vm.native.selectController('21')
     await flushPromises()
     expect(wrapper.text()).toContain('MR-2')
+    expect(wrapper.get('[data-testid="ac-mesh-retained-observation"]').text()).toContain('最近有效观测')
     expect(vm.native.historyFacts.value.map(row=>row.peer_name)).toEqual(Array.from({length:8},(_,i)=>'MR-'+(51+i)))
     const initialQuery=new URL(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/history-index/ac-mesh?')).at(-1)![0],'http://localhost').searchParams
     await vm.native.nextHistoryPage()
