@@ -28,6 +28,7 @@ from netconsole.repositories.v2_online_mr_sessions import (
     read_online_mr_resident_cycle,
     read_online_mr_session,
     require_resident_mr_terminal,
+    settle_retired_unstarted_resident_mr_cycle,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -238,6 +239,36 @@ def test_resident_cycle_cold_read_keeps_exact_order_scope_and_existing_rounds(si
     with pytest.raises(PermissionError, match="session or launch changed"):
         admit_online_mr_round(cold, stored, launch_id=_REOPENED, **_SOURCE)
     assert tasks.read_bytes() == before
+
+
+def test_retired_unstarted_resident_cycle_stop_is_exact_atomic_and_repeatable(site):
+    targets = ((17, 21, "BACKUP", "192.0.2.10"), (18, 24, "PRIMARY", "192.0.2.20"))
+    scope = dict(launch_id=_LAUNCH, cycle_id="d" * 32, targets=targets, period_seconds=30)
+    settlement = dict(scope, claimed_at_ns=1)
+    with pytest.raises(PermissionError, match="lacks its exact native Sessions"):
+        settle_retired_unstarted_resident_mr_cycle(site, **settlement)
+
+    members = create_online_mr_group(site, **scope)
+    wrong_address = (targets[0], (*targets[1][:3], "192.0.2.21"))
+    with pytest.raises(PermissionError, match="differs from its original claim"):
+        settle_retired_unstarted_resident_mr_cycle(site, **(settlement | {"targets": wrong_address}))
+    assert read_online_mr_group(site, launch_id=_LAUNCH, cycle_id=scope["cycle_id"]) == members
+
+    other_scope = scope | {"cycle_id": "e" * 32}
+    other_members = create_online_mr_group(site, **other_scope)
+    admitted = admit_online_mr_round(site, other_members[1], launch_id=_LAUNCH, **_SOURCE)
+    finish_collection_task(site, admitted, outcome="CANCELLED")
+    _confirm(site, other_members[1], admitted)
+    with pytest.raises(PermissionError, match="has an admitted round"):
+        settle_retired_unstarted_resident_mr_cycle(site, **(other_scope | {"claimed_at_ns": 1}))
+    assert read_online_mr_group(site, launch_id=_LAUNCH, cycle_id=other_scope["cycle_id"]) == other_members
+
+    settle_retired_unstarted_resident_mr_cycle(site, **settlement)
+    stopped = read_online_mr_group(site, launch_id=_LAUNCH, cycle_id=scope["cycle_id"])
+    assert [member.online_session_id for member in stopped] == [member.online_session_id for member in members]
+    assert all(member.state == "STOPPED" and member.closed_at_ns >= member.created_at_ns for member in stopped)
+    settle_retired_unstarted_resident_mr_cycle(site, **settlement)
+    assert read_online_mr_group(site, launch_id=_LAUNCH, cycle_id=scope["cycle_id"]) == stopped
 
 
 def test_resident_terminal_requires_exact_owner_rounds_and_history(site):

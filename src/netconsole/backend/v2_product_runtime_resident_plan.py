@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
+from os import scandir
 from secrets import token_hex
 from time import time_ns
 
@@ -29,7 +30,7 @@ from netconsole.core.v2_unattended_plan_contract import (
     plan_digest,
     validate_unattended_plan,
 )
-from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_collection_schema
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 _KIND = "netconsole-v2-resident-unattended-plan"
@@ -436,7 +437,7 @@ def _require_mixed_switch_owner_drained(runtime, site, root, data_held, control,
 
 
 def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):
-    from netconsole.repositories.v2_integer_foundation import _verify_collection_schema, _verify_formal_quick_ping_schema
+    from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 
     targets = {field: {(row["device_id"], row["address_id"]) for row in owner["plan"][field]}
                for field in ("heartbeat", "quick_ping")}
@@ -563,11 +564,14 @@ def _require_resident_terminal(runtime, site, root, control, held, owner, *, pen
         OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD,
     ))
     abrupt_mr_heartbeat = (retired and mr_with_optional_heartbeat and bool(plan["heartbeat"])
-                           and owner["action"] == "ACTIVE"
                            and runtime.is_recovered_writer(owner["launch_id"]))
     # Managed rotation verifies the exact interrupted writer and holds its
     # successor guard. The exact cycle and terminal Tasks still gate recovery.
-    if abrupt_mr_heartbeat:
+    if abrupt_mr_heartbeat and owner["action"] == "RECOVERY_CLAIM":
+        _settle_retired_mr_heartbeat_claim(site, control, owner)
+        return
+    abrupt_active = abrupt_mr_heartbeat and owner["action"] == "ACTIVE"
+    if abrupt_active:
         if pending is None:
             raise PermissionError("retired MR and Heartbeat plan lacks its original pending event")
         recovered_writer = True
@@ -602,12 +606,42 @@ def _require_resident_terminal(runtime, site, root, control, held, owner, *, pen
         require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
     if plan.get("mr_mesh_link"):
         _require_resident_mr_terminal(site, owner, retired=retired)
-    if abrupt_mr_heartbeat:
+    if abrupt_active:
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
 
         require_retired_resident_heartbeat_terminal(
             runtime, site, root, control, owner, admitted_from_ns=pending["created_at_ns"],
         )
+
+
+def _settle_retired_mr_heartbeat_claim(site, control, owner):
+    from netconsole.repositories.v2_online_mr_sessions import settle_retired_unstarted_resident_mr_cycle
+
+    binding = owner.get(_MR_CYCLE)
+    if binding is None:
+        raise PermissionError("retired resident claim lacks its exact MR cycle")
+    source = owner["source_id"], owner["generation_id"]
+    claimed_at_ns = require_id(owner["created_at_ns"])
+    prefix = f"heartbeat-runtime-site-{site.site_id}-launch-{owner['launch_id']}-window-"
+    with scandir(control.canonical_root) as entries:
+        if any(entry.name.startswith(prefix) for entry in entries):
+            raise PermissionError("unactivated resident claim has a Heartbeat window proof")
+    with closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        for target in owner["plan"]["heartbeat"]:
+            if db.execute(
+                """SELECT 1 FROM collection_admissions
+                    WHERE operation='HEARTBEAT' AND source_id=? AND generation_id=?
+                      AND device_id=? AND address_id=? AND admitted_at_ns>=? LIMIT 1""",
+                (*source, target["device_id"], target["address_id"], claimed_at_ns),
+            ).fetchone():
+                raise PermissionError("unactivated resident claim has an admitted Heartbeat slot")
+    settle_retired_unstarted_resident_mr_cycle(
+        site, launch_id=owner["launch_id"], cycle_id=binding["cycle_id"], claimed_at_ns=claimed_at_ns,
+        targets=tuple((row["device_id"], row["address_id"], row["role"], row["address"]) for row in binding["targets"]),
+        period_seconds=owner["plan"]["period_seconds"],
+    )
 
 
 def _require_resident_mr_terminal(site, owner, *, retired, require_no_rounds=False):
