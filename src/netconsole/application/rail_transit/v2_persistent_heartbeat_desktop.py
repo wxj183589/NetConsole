@@ -52,6 +52,7 @@ class TrustedHeartbeatNativeRun:
     hold_operator_approval: Callable[[], AbstractContextManager] | None = None
     claim_operator_run: Callable[[], None] | None = None
     retain_task_binding: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal, CollectionAdmission], None] | None = None
+    retain_window_binding: Callable[[tuple[CollectionAdmission, ...]], None] | None = None
 
     def __post_init__(self):
         if (
@@ -65,6 +66,7 @@ class TrustedHeartbeatNativeRun:
             or (self.hold_operator_approval is not None and
                 (not callable(self.hold_operator_approval) or not callable(self.claim_operator_run)))
             or (self.retain_task_binding is not None and not callable(self.retain_task_binding))
+            or (self.retain_window_binding is not None and not callable(self.retain_window_binding))
         ):
             raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
         first = self.slots[0]
@@ -141,6 +143,16 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         source_id=first.source_id, generation_id=first.generation_id,
                         device_id=first.device_id, address_id=first.address_id, role=first.role,
                     )
+                    if self.approval.retain_window_binding is not None:
+                        try:
+                            self.approval.retain_window_binding(admissions)
+                        except (OSError, ValueError, RuntimeError):
+                            # No probe can start until admit() returns. Preserve
+                            # the consumed task IDs without using the failed proof.
+                            for admission in admissions:
+                                finish_collection_task(site, admission, outcome="CANCELLED",
+                                                       error_code="HEARTBEAT_WINDOW_BIND_FAILED")
+                            raise
                     self._collection_tasks = [
                         {"task_id": admission.task_id, "session_id": admission.session_id,
                          "operation": admission.operation, "state": "RUNNING", "outcome": None,
