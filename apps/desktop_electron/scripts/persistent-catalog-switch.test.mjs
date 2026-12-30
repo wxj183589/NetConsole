@@ -516,7 +516,7 @@ test('confirmed configuration maintenance reopens exact same site and checks act
   }),/Unconfirmed/)
 })
 
-test('an interrupted writer reopens its own site once after the exact child exits', async () => {
+test('an interrupted writer without a stable successor reopens its own site only once', async () => {
   const order = []
   let launches = 0
   await assert.rejects(runCatalogSiteWindows({
@@ -534,6 +534,33 @@ test('an interrupted writer reopens its own site once after the exact child exit
     onCloseUnconfirmed: async context => order.push(['terminal', context.terminal]),
   }), /exit without close proof/)
   assert.deepEqual(order, [['launch', undefined], ['exit', 1], ['launch', a], ['exit', 2], ['terminal', true]])
+})
+
+test('a stable writable successor restores one retry for the next independent exit', async () => {
+  const requests = []
+  const stoppedObservations = []
+  let confirmStability
+  await runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async requestedSite => {
+      requests.push(requestedSite)
+      const current = requests.length
+      return { siteId: a, siteChoices: [a], copyReadonly: false, launchId: `launch-${current}`,
+        token: `token-${current}`, interruptedWriterExited: () => current < 3,
+        observeStablePrimaryWriter: onStable => {
+          confirmStability = onStable
+          return () => stoppedObservations.push(current)
+        }, close: async () => {
+          if (current < 3) throw Object.assign(new Error('unexpected exit'), { childExited: true })
+        } }
+    },
+    present: async () => {
+      if (requests.length === 2) confirmStability()
+      return requests.length < 3 ? 'recover-interrupted-site' : undefined
+    },
+  })
+  assert.deepEqual(requests, [undefined, a, a])
+  assert.deepEqual(stoppedObservations, [2, 3])
 })
 
 test('an interrupted restart requires trusted writer exit and waits for the native child close observation', async () => {

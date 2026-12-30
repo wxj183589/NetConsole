@@ -311,9 +311,14 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
     const canReturnToSource = owned.copyReadonly === true && copyOrigin !== undefined
     let choice
     let recoveringWriter = false
+    let stopWriterObservation
     try {
-      if (!isStopping()) choice = await present(owned, canReturnToSource ? { canReturnToSource: true } : undefined)
+      if (!isStopping()) {
+        if (writerRestartUsed) stopWriterObservation = owned.observeStablePrimaryWriter?.(() => { writerRestartUsed = false })
+        choice = await present(owned, canReturnToSource ? { canReturnToSource: true } : undefined)
+      }
     } finally {
+      stopWriterObservation?.()
       recoveringWriter = choice === 'recover-interrupted-site' && !writerRestartUsed && !isStopping()
         && owned.copyReadonly === false && owned.siteChoices.includes(owned.siteId)
         && !!owned.launchId && !!owned.token && owned.interruptedWriterExited?.() === true
