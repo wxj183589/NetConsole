@@ -40,8 +40,12 @@ def fit_ap_controller_history_schema_present(db):
 
 def record_fit_ap_controller_transition(site, db, ap_id, period, previous_ac, next_ac, *, allow_schema):
     """Append the observed transition inside the current assignment transaction."""
+    from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+        close_fit_ap_mac_periods_for_lifecycle, fit_ap_mac_period_schema_present,
+    )
+
     if not fit_ap_controller_history_schema_present(db):
-        if allow_schema is None:
+        if allow_schema is None and (previous_ac is None or not fit_ap_mac_period_schema_present(db)):
             return
         if not allow_schema:
             raise FitApControllerHistorySchemaRequired()
@@ -57,6 +61,8 @@ def record_fit_ap_controller_transition(site, db, ap_id, period, previous_ac, ne
         """INSERT INTO fit_ap_controller_transitions(fit_ap_id,assignment_period,previous_ac_id,ac_id,effective_from_ns)
            VALUES (?,?,?,?,?)""", (ap_id, period, previous_ac, next_ac, changed_at),
     )
+    if previous_ac is not None:
+        close_fit_ap_mac_periods_for_lifecycle(db, fit_ap_id=ap_id, at_ns=changed_at)
     preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
 
 

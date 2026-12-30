@@ -17,7 +17,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, requ
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
+    DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
@@ -33,6 +33,10 @@ from netconsole.repositories.v2_persistent_device_replacement import (
 )
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
     FIT_AP_CONTROLLER_TRANSITION_DDL, FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS, fit_ap_controller_history_schema_present,
+)
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+    FIT_AP_MAC_PERIODS_DDL, FIT_AP_MAC_PERIOD_PROJECTIONS, fit_ap_mac_period_schema_present,
+    record_fit_ap_mac_device_retirement,
 )
 from netconsole.repositories.v2_persistent_management_address import (
     MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, active_management_address_filter,
@@ -2018,12 +2022,16 @@ class IntegerSite:
             has_controller_history = fit_ap_controller_history_schema_present(db)
             if has_controller_history:
                 projections += FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
+            has_mac_periods = fit_ap_mac_period_schema_present(db)
+            if has_mac_periods:
+                projections += FIT_AP_MAC_PERIOD_PROJECTIONS
             has_dedicated_plan = _dedicated_plan_schema_present(db)
             if has_dedicated_plan:
                 projections += _STATIC_UNATTENDED_DEDICATED_PROJECTION
-            if has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan:
+            if has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan or has_mac_periods:
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
+                schema = (FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if has_mac_periods
+                          else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
                           else FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if has_controller_history
                           else DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if has_device_org_periods
                           else VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA)
@@ -2049,7 +2057,7 @@ class IntegerSite:
                         for row in rows:
                             payload = dict(zip(columns, row, strict=True))
                             for index in integer_ids:
-                                if row[index] is not None and not (table == "fit_ap_controller_transitions"
+                                if row[index] is not None and not (table in {"fit_ap_controller_transitions", "fit_ap_mac_periods"}
                                                                    and columns[index] == "assignment_period" and row[index] == 0):
                                     payload[columns[index]] = encode_id(row[index])
                             if table == "devices":
@@ -2720,7 +2728,7 @@ class IntegerSite:
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (device_id,),
             ).rowcount)
             if changed:
-                record_device_organization_periods(self, connection, device_ids=(device_id,))
+                record_fit_ap_mac_device_retirement(self, connection, device_ids=(device_id,))
             return changed
 
     def retire_device(self, device_id: int) -> bool:
@@ -2729,7 +2737,7 @@ class IntegerSite:
                 "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (require_id(device_id),),
             ).rowcount)
             if changed:
-                record_device_organization_periods(self, connection, device_ids=(device_id,))
+                record_fit_ap_mac_device_retirement(self, connection, device_ids=(device_id,))
             return changed
 
     def device(self, device_id: int) -> tuple[int, str, bool] | None:
@@ -2841,7 +2849,7 @@ class IntegerSite:
                     raise ValueError("device pack cannot change a shared device")
                 if change.name is None:
                     db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (device_id,))
-                    record_device_organization_periods(self, db, device_ids=(device_id,))
+                    record_fit_ap_mac_device_retirement(self, db, device_ids=(device_id,))
                 else:
                     db.execute("UPDATE devices SET name=? WHERE device_id=?", (change.name, device_id))
                 db.execute(
@@ -2991,6 +2999,8 @@ def _build_integer_site(
                     connection.execute(_FIT_AP_ASSIGNMENT_PERIOD_DDL)
                 if "fit_ap_controller_transitions" in snapshot.records:
                     connection.execute(FIT_AP_CONTROLLER_TRANSITION_DDL)
+                if "fit_ap_mac_periods" in snapshot.records:
+                    connection.execute(FIT_AP_MAC_PERIODS_DDL)
                 if "fit_ap_segment_assignment_periods" in snapshot.records:
                     connection.execute(_FIT_AP_SEGMENT_PERIOD_DDL)
                 if "management_address_periods" in snapshot.records:
@@ -3028,6 +3038,7 @@ def _build_integer_site(
                     + DEVICE_REPLACEMENT_PROJECTIONS
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
                     + FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
+                    + FIT_AP_MAC_PERIOD_PROJECTIONS
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
                     + fit_ap_point_metadata_projections(snapshot.base_schema)

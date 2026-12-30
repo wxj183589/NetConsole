@@ -12,6 +12,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
+import FitApMacPeriodEditor from './FitApMacPeriodEditor.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import SwitchManagementAddressHistory from './SwitchManagementAddressHistory.vue'
@@ -730,7 +731,10 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                     @click="openRelatedDevice(String(detail.controller_id), 'controller')">{{ detail.controller_name || '查看已关联 AC' }}</el-button>
                   <span v-else>未关联</span>
                   <FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateAllowed:fitApControllerReplaceAllowed)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="busy||detailLoading" @saved="()=>detail&&showDetail(detail.device)" @refresh="()=>detail&&showDetail(detail.device)"/>
-                </dd></template>
+                </dd><template v-if="!detail.device.retired && detail.controller_id !== null && fitApControllerReplaceAllowed">
+                  <dt>物理 MAC</dt><dd><FitApMacPeriodEditor :site-id="expectedSiteId" :launch-id="expectedLaunchId"
+                    :detail="detail" :disabled="busy || detailLoading" /></dd>
+                </template></template>
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>
                 <template v-for="address in detail.addresses.items" :key="String(address.address_id)">

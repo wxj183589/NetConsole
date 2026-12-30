@@ -3,6 +3,7 @@
 // layout, group tree, table, detail drawer and the same authenticated catalog
 // read path as device management; no legacy device/archive API.
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
+import FitApMacPeriodEditor from './FitApMacPeriodEditor.vue'
 import FitApControllerHistory from './FitApControllerHistory.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceOrganizationHistory from './DeviceOrganizationHistory.vue'
@@ -493,6 +494,8 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <FitApControllerRegistration v-if="!detail.device.retired && (detail.controller_id === null ? fitApControllerCreateEnabled : fitApControllerReplaceEnabled)"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading"
                 @saved="()=>detail&&showDetail(detail.device)" @refresh="()=>detail&&showDetail(detail.device)" />
+              <FitApMacPeriodEditor v-if="!detail.device.retired && detail.controller_id !== null && fitApControllerReplaceEnabled"
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="detailLoading" />
               <FitApControllerHistory v-if="!detailError" :site-id="expectedSiteId" :launch-id="expectedLaunchId"
                 :device-id="identity(detail.device.device_id)" />
             </section>

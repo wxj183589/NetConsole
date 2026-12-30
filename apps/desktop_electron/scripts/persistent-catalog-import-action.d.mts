@@ -25,6 +25,7 @@ export interface StaticCatalogImportPreview {
   readonly vehicle_operating_segments?: number
   readonly device_organization_periods?: number
   readonly fit_ap_controller_transitions?: number
+  readonly fit_ap_mac_periods?: number
   readonly unattended_plan_dedicated_targets?: number
   readonly vehicles: number
   readonly device_metadata?: number

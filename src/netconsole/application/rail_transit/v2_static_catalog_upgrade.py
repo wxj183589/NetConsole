@@ -9,6 +9,7 @@ from contextlib import closing, ExitStack
 from hashlib import sha256
 import json
 import re
+from time import time_ns
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import (
@@ -21,6 +22,7 @@ from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import FIT_AP_MAC_PERIOD_PROJECTIONS
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_MESH_PROJECTION,
@@ -60,6 +62,7 @@ def _projections(snapshot):
             +foundation.VEHICLE_OPERATING_SCOPE_PROJECTIONS
             +foundation.DEVICE_ORGANIZATION_PERIOD_PROJECTIONS
             +FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
+            +FIT_AP_MAC_PERIOD_PROJECTIONS
             +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
               if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods",
                   "fit_ap_segment_assignment_periods", "management_address_periods", "fit_ap_point_metadata"} & records.keys() else ()))
@@ -76,6 +79,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
     if previous.records.get("fit_ap_controller_transitions") != following.records.get("fit_ap_controller_transitions"):
         raise ValueError("Static upgrade cannot change witnessed FIT-AP controller history")
+    if previous.records.get("fit_ap_mac_periods") != following.records.get("fit_ap_mac_periods"):
+        raise ValueError("Static upgrade cannot change verified FIT-AP physical MAC evidence")
     if previous.records.get("fit_ap_segment_assignment_periods") != following.records.get("fit_ap_segment_assignment_periods"):
         raise ValueError("Static upgrade cannot change FIT-AP segment periods")
     if previous.records.get("device_organization_periods") != following.records.get("device_organization_periods"):
@@ -253,6 +258,12 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
             raise ValueError("Static upgrade requires unique management address roles")
         roles.add(key)
     retired_devices={row["device_id"] for row in delta.get("device_retirements",())}
+    if retired_devices and "fit_ap_mac_periods" in previous.records:
+        now = time_ns()
+        if any(retired_devices.intersection((row["fit_ap_id"], row["ac_id"]))
+               and (row["effective_until_ns"] is None or row["effective_until_ns"] > now)
+               for row in previous.records["fit_ap_mac_periods"]):
+            raise ValueError("retire devices with active FIT-AP MAC evidence through native device management")
     if (any(final_devices[row["ac_id"]]["retired"] for row in [*delta.get("fit_ap_ac",()),*delta.get("fit_ap_ac_confirmations",())])
         or any(final_devices[row["device_id"]]["retired"] for table in ("management_addresses","ports")
                for row in delta.get(table,()))):

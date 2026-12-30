@@ -1457,10 +1457,11 @@ def open_v2_persistent_catalog(
                    unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False,
                    unattended_dedicated_plan=False, device_engineering=False, device_replacement=False,
                    fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False,
-                   vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False):
+                   vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False,
+                   fit_ap_mac_periods=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
                     or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope
-                    or device_organization_periods or fit_ap_controller_history) and write_session is not runtime_metadata:
+                    or device_organization_periods or fit_ap_controller_history or fit_ap_mac_periods) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1475,6 +1476,7 @@ def open_v2_persistent_catalog(
                                               **({"vehicle_operating_scope": True} if vehicle_operating_scope else {}),
                                               **({"device_organization_periods": True} if device_organization_periods else {}),
                                               **({"fit_ap_controller_history": True} if fit_ap_controller_history else {}),
+                                              **({"fit_ap_mac_periods": True} if fit_ap_mac_periods else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}),
                                               **({"unattended_dedicated_plan": True} if unattended_dedicated_plan else {}))
@@ -3030,6 +3032,63 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**result}
+
+        @app.get("/api/v2/integer/catalog/devices/{device_id}/fit-ap-mac-period")
+        @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-mac-period")
+        @app.put("/api/v2/integer/catalog/devices/{device_id}/fit-ap-mac-period")
+        def fit_ap_mac_period(request: Request, response: Response, device_id: str, site_id: str,
+                              requested_launch_id: str, ac_id: str, assignment_period: str,
+                              payload: object = Body(None)) -> dict:
+            from netconsole.repositories.v2_persistent_device_batch import _id
+            from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
+                FitApMacPeriodConflict, add_fit_ap_mac_period, close_fit_ap_mac_period, read_current_fit_ap_mac_period,
+            )
+
+            catalog = scope(site_id, response)
+            if (requested_launch_id != launch_id
+                    or sorted(key for key, _ in request.query_params.multi_items())
+                    != ["ac_id", "assignment_period", "requested_launch_id", "site_id"]):
+                raise HTTPException(409, "FIT-AP MAC period scope changed", headers=_NO_STORE)
+            try:
+                ap_id, controller_id = _id(device_id), _id(ac_id)
+                period = 0 if assignment_period == "0" else _id(assignment_period)
+                if request.method == "GET":
+                    row = read_current_fit_ap_mac_period(catalog.site, ap_id, controller_id, period)
+                else:
+                    writer = write_scope(site_id, response, metadata=True)
+                    if writer is not runtime_metadata:
+                        raise HTTPException(403, "native FIT-AP MAC evidence registration unavailable", headers=_NO_STORE)
+                    registering = request.method == "POST"
+                    fields = {"mac", "vendor", "evidence_reference"} if registering else {"period_id", "evidence_reference"}
+                    if type(payload) is not dict or set(payload) != fields or any(type(payload[key]) is not str for key in fields):
+                        raise HTTPException(422, "explicit FIT-AP physical MAC evidence required", headers=_NO_STORE)
+                    if registering:
+                        row = mutate(writer, lambda current, **options: add_fit_ap_mac_period(
+                            current, ap_id, controller_id, assignment_period=period, vendor=payload["vendor"],
+                            mac=payload["mac"], effective_from_ns=None, effective_until_ns=None,
+                            evidence_reference=payload["evidence_reference"], **options,
+                        ), fit_ap_mac_periods=True)
+                    else:
+                        selected_period = _id(payload["period_id"])
+                        row = mutate(writer, lambda current, **_: close_fit_ap_mac_period(
+                            current, selected_period, fit_ap_id=ap_id, ac_id=controller_id,
+                            assignment_period=period, evidence_reference=payload["evidence_reference"],
+                        ), fit_ap_mac_periods=True)
+            except FitApMacPeriodConflict as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+            except (OSError, sqlite3.DatabaseError) as exc:
+                raise HTTPException(503, "FIT-AP MAC evidence unavailable", headers=_NO_STORE) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from None
+            return {
+                **binding, "fit_ap_id": encode_id(ap_id), "ac_id": encode_id(controller_id), "assignment_period": str(period),
+                "period": None if row is None else {
+                    "period_id": encode_id(row.period_id), "vendor": row.vendor, "mac": row.mac,
+                    "effective_from_ns": str(row.effective_from_ns),
+                    "effective_until_ns": None if row.effective_until_ns is None else str(row.effective_until_ns),
+                    "evidence_reference": row.evidence_reference, "close_evidence_reference": row.close_evidence_reference,
+                },
+            }
 
         @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
         @app.put("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")

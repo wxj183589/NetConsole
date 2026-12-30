@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 import json
 
+from netconsole.core.v2_fit_ap_mac_period import FIT_AP_MAC_PERIOD_FIELDS, FitApMacPeriod
 from netconsole.core.v2_fit_ap_point_metadata import validate_fit_ap_point_fields
 from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
@@ -48,6 +49,7 @@ VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA = 21
 DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA = 22
 FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA = 23
 DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA = 24
+FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA = 25
 FIT_AP_CONTROLLER_TRANSITION_FIELDS = (
     "transition_id", "fit_ap_id", "assignment_period", "previous_ac_id", "ac_id", "effective_from_ns",
 )
@@ -105,6 +107,7 @@ _FIT_AP_POINT_METADATA_FIELDS = {
     "fit_ap_point_metadata": ("fit_ap_id", "mileage", "location_note", "updated_at_ns"),
 }
 _TABLE_ID_FIELD = {
+    "fit_ap_mac_periods": "period_id",
     "fit_ap_controller_transitions": "transition_id",
     "device_organization_periods": "period_id",
     "fit_ap_point_metadata": "fit_ap_id",
@@ -419,6 +422,16 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "ac_id": _id(row["ac_id"], "FIT-AP transition AC ID"),
             "effective_from_ns": _id(row["effective_from_ns"], "FIT-AP transition start"),
         }
+    if table == "fit_ap_mac_periods":
+        period = dict(row)
+        for field in ("period_id", "fit_ap_id", "ac_id", "effective_from_ns", "recorded_at_ns"):
+            period[field] = _id(row[field], field)
+        for field in ("effective_until_ns", "closed_at_ns"):
+            period[field] = _nullable_id(row[field], field)
+        generation = row["assignment_period"]
+        period["assignment_period"] = 0 if type(generation) is int and generation == 0 else _id(generation, "assignment_period")
+        FitApMacPeriod(**period)
+        return period
     if table == "device_organization_periods":
         result = {field: _id(row[field], field) for field in DEVICE_ORGANIZATION_PERIOD_FIELDS[:-1]}
         end = row["effective_until_ns"]
@@ -445,7 +458,7 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 def _parse_records(
     records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False,
     device_organization_periods: bool = False, fit_ap_controller_history: bool = False,
-    dedicated_plan: bool = False,
+    dedicated_plan: bool = False, fit_ap_mac_periods: bool = False,
 ) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
@@ -559,6 +572,8 @@ def _parse_records(
         tables["device_organization_periods"] = DEVICE_ORGANIZATION_PERIOD_FIELDS
     if fit_ap_controller_history:
         tables["fit_ap_controller_transitions"] = FIT_AP_CONTROLLER_TRANSITION_FIELDS
+    if fit_ap_mac_periods:
+        tables["fit_ap_mac_periods"] = FIT_AP_MAC_PERIOD_FIELDS
     if dedicated_plan:
         if "unattended_plan_options" not in tables:
             raise ValueError("dedicated unattended targets require the saved plan extension")
@@ -616,6 +631,40 @@ def _validate_fit_ap_controller_history(records, devices):
         latest[ap] = row
     if any((row["ac_id"], row["assignment_period"]) != (current[ap], periods.get(ap, 0)) for ap, row in latest.items()):
         raise ValueError("FIT-AP controller transition history differs from the current assignment")
+
+
+def _validate_fit_ap_mac_periods(records, devices):
+    periods = records["fit_ap_mac_periods"]
+    if not periods:
+        raise ValueError("FIT-AP MAC history requires verified evidence")
+    current = {row["fit_ap_id"]: row["ac_id"] for row in records["fit_ap_ac"]}
+    generations = {row["fit_ap_id"]: row["assignment_period"] for row in records.get("fit_ap_assignment_periods", ())}
+    starts, ends = {}, {}
+    for row in records.get("fit_ap_controller_transitions", ()):
+        ap, ac, previous, generation, start = (row[field] for field in (
+            "fit_ap_id", "ac_id", "previous_ac_id", "assignment_period", "effective_from_ns",
+        ))
+        starts[(ap, ac, generation)] = start
+        if previous is not None:
+            ends[(ap, previous, generation - 1)] = start
+    latest_end = {}
+    for row in sorted(periods, key=lambda period: period["effective_from_ns"]):
+        ap, ac, generation, start, end = (row[field] for field in (
+            "fit_ap_id", "ac_id", "assignment_period", "effective_from_ns", "effective_until_ns",
+        ))
+        key = (ap, ac, generation)
+        opened, closed = starts.get(key), ends.get(key)
+        is_current = current.get(ap) == ac and generations.get(ap, 0) == generation
+        if ((not is_current and closed is None)
+                or (opened is None and start != row["recorded_at_ns"])
+                or (opened is not None and start < opened)
+                or (closed is not None and (end is None or end > closed))
+                or (end is None and (devices[ap]["retired"] or devices[ac]["retired"]))):
+            raise ValueError("FIT-AP MAC evidence exceeds the verified controller assignment")
+        for identity in (ap, row["mac"]):
+            if identity in latest_end and (latest_end[identity] is None or latest_end[identity] > start):
+                raise ValueError("FIT-AP physical MAC evidence overlaps existing evidence")
+            latest_end[identity] = end
 
 
 def _validate_device_organization_periods(periods, devices, organizations):
@@ -788,6 +837,8 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             raise ValueError("FIT-AP assignment period requires an existing controller relationship")
     if "fit_ap_controller_transitions" in records:
         _validate_fit_ap_controller_history(records, devices)
+    if "fit_ap_mac_periods" in records:
+        _validate_fit_ap_mac_periods(records, devices)
 
     segment_ids = set()
     segment_keys = set()
@@ -977,7 +1028,8 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     scope_schema = schema_value == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
     controller_history_schema = schema_value == FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA
     dedicated_plan_schema = schema_value == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA
-    has_extended_schema = scope_schema or period_schema or controller_history_schema or dedicated_plan_schema
+    mac_period_schema = schema_value == FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA
+    has_extended_schema = scope_schema or period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema
     fields = {"kind", "schema", "site_id", "records"}
     if has_extended_schema:
         fields.add("base_schema")
@@ -1003,12 +1055,14 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(
         root["records"], base_schema,
-        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema or dedicated_plan_schema)
+        vehicle_operating_scope=scope_schema or ((period_schema or controller_history_schema or dedicated_plan_schema or mac_period_schema)
                                                 and bool(VEHICLE_OPERATING_SCOPE_FIELDS.keys() & root["records"].keys())),
-        device_organization_periods=period_schema or ((controller_history_schema or dedicated_plan_schema)
+        device_organization_periods=period_schema or ((controller_history_schema or dedicated_plan_schema or mac_period_schema)
                                                       and "device_organization_periods" in root["records"]),
-        fit_ap_controller_history=controller_history_schema or dedicated_plan_schema and "fit_ap_controller_transitions" in root["records"],
-        dedicated_plan=dedicated_plan_schema,
+        fit_ap_controller_history=controller_history_schema or ((dedicated_plan_schema or mac_period_schema)
+                                                                and "fit_ap_controller_transitions" in root["records"]),
+        dedicated_plan=dedicated_plan_schema or (mac_period_schema and DEDICATED_PLAN_TABLE in root["records"]),
+        fit_ap_mac_periods=mac_period_schema,
     )
     _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)

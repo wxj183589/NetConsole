@@ -9,6 +9,7 @@ from netconsole.core.v2_fit_ap_mac_period import (
     h3c_fit_ap_radio_mac, require_fit_ap_mac, require_fit_ap_mac_evidence,
 )
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import read_fit_ap_controller_bounds
 
 FIT_AP_MAC_PERIODS_DDL = """CREATE TABLE fit_ap_mac_periods (
@@ -30,7 +31,7 @@ FIT_AP_MAC_PERIODS_DDL = """CREATE TABLE fit_ap_mac_periods (
     UNIQUE(mac,effective_from_ns)
 ) STRICT"""
 FIT_AP_MAC_PERIOD_PROJECTIONS = (
-    ("fit_ap_mac_periods", FIT_AP_MAC_PERIOD_FIELDS, (0, 1, 2, 6, 7, 9, 11)),
+    ("fit_ap_mac_periods", FIT_AP_MAC_PERIOD_FIELDS, (0, 1, 2, 3, 6, 7, 9, 11)),
 )
 _FIELDS = ",".join(FIT_AP_MAC_PERIOD_FIELDS)
 
@@ -77,8 +78,40 @@ def _require_assignment(db, period: FitApMacPeriod) -> None:
     if (opened is None and start != period.recorded_at_ns
             or opened is not None and start < opened
             or closed is not None and (start >= closed or end is None or end > closed)
-            or end is None and record != (0, 0)):
+            or closed is None and record != (0, 0)):
         raise FitApMacPeriodConflict("FIT-AP MAC evidence exceeds the verified controller assignment")
+
+
+def _preflight(site, db) -> None:
+    preflight_static_snapshot(site._export_complete_static_snapshot(connection=db), expected_site_id=site.site_id)
+
+
+def close_fit_ap_mac_periods_for_lifecycle(
+    db, *, fit_ap_id: int | None = None, retired_device_ids: tuple[int, ...] = (), at_ns: int | None = None,
+) -> bool:
+    """End live evidence in the same Static transaction as its witnessed lifecycle change."""
+    if not fit_ap_mac_period_schema_present(db):
+        return False
+    changed_at = require_id(time_ns() if at_ns is None else at_ns)
+    if fit_ap_id is not None:
+        scope, args, evidence = "fit_ap_id=?", (fit_ap_id,), "Native Static FIT-AP controller reassignment"
+    else:
+        params = ",".join("?" for _ in retired_device_ids)
+        scope = f"(fit_ap_id IN ({params}) OR ac_id IN ({params}))"
+        args, evidence = retired_device_ids * 2, "Native Static device retirement"
+    return bool(db.execute(
+        f"""UPDATE fit_ap_mac_periods SET effective_until_ns=?,close_evidence_reference=?,closed_at_ns=?
+            WHERE {scope} AND (effective_until_ns IS NULL OR effective_until_ns>?)""",
+        (changed_at, evidence, changed_at, *args, changed_at),
+    ).rowcount)
+
+
+def record_fit_ap_mac_device_retirement(site, db, *, device_ids: tuple[int, ...]) -> None:
+    from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
+
+    closed = close_fit_ap_mac_periods_for_lifecycle(db, retired_device_ids=device_ids)
+    if not record_device_organization_periods(site, db, device_ids=device_ids) and closed:
+        _preflight(site, db)
 
 
 def add_fit_ap_mac_period(
@@ -111,30 +144,50 @@ def add_fit_ap_mac_period(
             (fit_ap_id, ac_id, assignment_period, vendor, key, start, effective_until_ns,
              evidence_reference, recorded),
         )
+        _preflight(site, db)
         return _read_period(db, cursor.lastrowid)
 
 
 def close_fit_ap_mac_period(
-    site, period_id: int, *, fit_ap_id: int, ac_id: int, assignment_period: int, effective_until_ns: int,
-    evidence_reference: str,
+    site, period_id: int, *, fit_ap_id: int, ac_id: int, assignment_period: int,
+    effective_until_ns: int | None = None, evidence_reference: str,
 ) -> FitApMacPeriod:
     """Close an exact open interval while preserving its registration audit."""
     require_id(period_id)
-    require_id(effective_until_ns)
     require_fit_ap_mac_evidence(evidence_reference)
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         prior = _read_period(db, period_id) if fit_ap_mac_period_schema_present(db) else None
-        if (prior is None or prior.effective_until_ns is not None
-                or (prior.fit_ap_id, prior.ac_id, prior.assignment_period) != (fit_ap_id, ac_id, assignment_period)):
-            raise FitApMacPeriodConflict("the selected open FIT-AP MAC period has changed")
         closed = require_id(time_ns())
-        period = replace(prior, effective_until_ns=effective_until_ns, close_evidence_reference=evidence_reference,
-                         closed_at_ns=closed)
+        end = closed if effective_until_ns is None else require_id(effective_until_ns)
+        if (prior is None or (prior.fit_ap_id, prior.ac_id, prior.assignment_period) != (fit_ap_id, ac_id, assignment_period)
+                or prior.effective_until_ns is not None and prior.effective_until_ns <= closed):
+            raise FitApMacPeriodConflict("the selected open FIT-AP MAC period has changed")
+        period = replace(prior, effective_until_ns=end, close_evidence_reference=evidence_reference, closed_at_ns=closed)
         _require_assignment(db, period)
         db.execute("""UPDATE fit_ap_mac_periods SET effective_until_ns=?,close_evidence_reference=?,closed_at_ns=?
-                      WHERE period_id=?""", (effective_until_ns, evidence_reference, closed, period_id))
+                      WHERE period_id=?""", (end, evidence_reference, closed, period_id))
+        _preflight(site, db)
         return period
+
+
+def read_current_fit_ap_mac_period(site, fit_ap_id: int, ac_id: int, assignment_period: int) -> FitApMacPeriod | None:
+    at_ns = require_id(time_ns())
+    with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        bounds = read_fit_ap_controller_bounds(db, fit_ap_id, ac_id, assignment_period)
+        if bounds is None or bounds[1] is not None:
+            raise FitApMacPeriodConflict("FIT-AP controller assignment has changed or lacks evidence")
+        row = None
+        if fit_ap_mac_period_schema_present(db):
+            row = db.execute(f"""SELECT {_FIELDS} FROM fit_ap_mac_periods
+                WHERE fit_ap_id=? AND ac_id=? AND assignment_period=? AND effective_from_ns<=?
+                  AND (effective_until_ns IS NULL OR effective_until_ns>?)
+                ORDER BY effective_from_ns DESC LIMIT 1""", (fit_ap_id, ac_id, assignment_period, at_ns, at_ns)).fetchone()
+    if not site.active():
+        raise PermissionError("FIT-AP MAC evidence read lease ended")
+    return None if row is None else FitApMacPeriod(*row)
 
 
 def _read_active_mac_candidates(db, key: str, at_ns: int) -> tuple[FitApMacPeriod, ...]:
