@@ -5,12 +5,14 @@ from dataclasses import replace
 from io import StringIO
 import json
 from threading import Event
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
 
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
+from netconsole.backend import v2_persistent_product_child as product_child
 from netconsole.backend import v2_product_host_approval as host
 from netconsole.backend import v2_product_heartbeat_approval as product
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
@@ -177,6 +179,7 @@ def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeyp
 def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeypatch, tmp_path):
     f, enrollment, _factory, _live = _open_fixture(monkeypatch, tmp_path)
     from netconsole.backend import v2_product_native_launch as native_launch
+    from netconsole.storage import v2_persistent_bootstrap as bootstrap
     from test_v2_product_native_launch import stage, launch_record
 
     monkeypatch.setattr(native_launch, "_write_marker_handle", f.driver.flush)
@@ -184,30 +187,55 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+
+    @contextmanager
+    def pinned_data_root(path):
+        assert path == f.receipt.root
+        yield SimpleNamespace(
+            canonical_root=path, api=f.driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+            volume_id=f.receipt.root_volume_id, file_id=f.receipt.root_file_id,
+        )
+
+    # The managed child now proves and holds its writer against the exact
+    # DATA root and site directory before forwarding a launch-bound grant.
+    monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", pinned_data_root)
     seen = []
 
     @contextmanager
-    def inert_owner(value, **kwargs):
+    def inspect_owner(value, **kwargs):
         seen.append((value, kwargs))
+        if kwargs["launch_id"] == _LAUNCH:
+            proof = json.loads((f.control / f"product-native-launch-{_LAUNCH}-writer.proof").read_bytes())
+            assert (proof["launch_id"], proof["root_file_id"]) == (_LAUNCH, f.receipt.root_file_id)
+            with catalog.open_v2_persistent_catalog(value, **kwargs) as app, TestClient(app) as client:
+                status = client.get(f"{_PATH}/status", params=_PARAMS, headers=_HEADERS)
+                assert status.status_code == 200 and status.json()["state"] == "READY"
+                assert not f.invoked and not list(f.evidence.iterdir())
+                assert client.post(f"{_PATH}/start", params=_PARAMS, headers=_HEADERS).status_code == 202
+                _wait(lambda: client.get(f"{_PATH}/status", params=_PARAMS, headers=_HEADERS).json()["drained"])
+                readback = client.get(f"{_PATH}/readback", params=_PARAMS, headers=_HEADERS)
+                assert readback.status_code == 200 and readback.json()["count"] == 1
+                fact, = readback.json()["readback"]
+                assert (fact["device_id"], fact["address_id"], fact["outcome"]) == (1, 2, "REPLY")
         raise RuntimeError("synthetic inspection before socket")
         yield
+
+    monkeypatch.setattr(product_child, "serve_from_parent", lambda control, output, **kwargs:
+                        child.serve_from_parent(control, output, app_owner=inspect_owner, **kwargs))
 
     wire = {
         "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
         "operator_directory": str(f.control.parent), "launch_id": "b" * 32,
     }
     output = StringIO()
-    assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
-        product_approval_provider=host.ProductCollectorApprovalProvider(),
-    ) == 1
+    assert product_child.serve_product_from_parent(StringIO(json.dumps(wire) + "\n"), output) == 1
     assert output.getvalue() == '{"event":"startup-blocked"}\n'
     value, settings = seen[0]
     assert value == enrollment
     assert settings["heartbeat_application_factory"].matches(enrollment, _LAUNCH)
     assert settings["launch_id"] == _LAUNCH
     assert settings["live_static_enrollment"] == settings["heartbeat_application_factory"].live_static_enrollment
-    assert not f.invoked and not list(f.evidence.iterdir())
+    assert len(f.invoked) == 1
     with pytest.raises(ValueError, match="Heartbeat owner"):
         with catalog.open_v2_persistent_catalog(
             enrollment, session_token=_TOKEN, launch_id="b"*32,
@@ -219,17 +247,12 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     # Reopening cannot select that consumed launch, even if caller knows it.
     seen.clear()
     output = StringIO()
-    assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
-        product_approval_provider=host.ProductCollectorApprovalProvider(),
-    ) == 1
+    assert product_child.serve_product_from_parent(StringIO(json.dumps(wire) + "\n"), output) == 1
     assert "heartbeat_application_factory" not in seen[0][1]
     assert seen[0][1]["launch_id"] == "b" * 32
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: replace(f.selection, additive=True))
     seen.clear()
     output = StringIO()
-    assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
-        product_approval_provider=host.ProductCollectorApprovalProvider(),
-    ) == 1
+    assert product_child.serve_product_from_parent(StringIO(json.dumps(wire) + "\n"), output) == 1
     assert "heartbeat_application_factory" not in seen[0][1]
+    assert len(f.invoked) == 1
