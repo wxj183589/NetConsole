@@ -613,9 +613,9 @@ def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed
         def snapshot_length(self, handle, limit):
             return min(handle.stat().st_size, limit)
 
-        def read_snapshot(self, handle, size):
+        def snapshot_chunks(self, handle, size):
             with handle.open("rb") as stream:
-                return stream.read(size)
+                yield stream.read(size)
 
     @contextmanager
     def pin(root):

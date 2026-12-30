@@ -324,23 +324,53 @@ def test_managed_exit_retains_trackside_parent_cancel_and_optical_raw(tmp_path):
     assert _retained_files(directory, control) == retained_with_mismatch
 
 
-def _serve_fixed_trackside(operator, renderer, resources, *, first):
+def _patch_switch_transport(patch, interrupted):
+    from netconsole.application.rail_transit.v2_persistent_switch_ports import _COMMANDS
+    from netconsole.backend import v2_product_switch_lldp_approval, v2_product_switch_ports_approval
+    from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
+    from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+
+    def session_for(operation, outputs):
+        captures = 0
+
+        @contextmanager
+        def session(slot, *, credential_provider, **_options):
+            nonlocal captures
+            assert credential_provider(slot).slot == slot
+            captures += 1
+            yield SimpleNamespace(host=slot.approved_address, send_command_timing=lambda command, **kw: outputs[command])
+            if interrupted == operation and captures == 2:
+                raise HostFitApSshCloseUnconfirmed("synthetic switch close pending", lambda: False)
+
+        return session
+
+    patch.setattr(v2_product_switch_ports_approval, "open_native_switch_ssh_session", session_for(
+        "SWITCH_PORT_INVENTORY", dict(zip(_COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True)),
+    ))
+    patch.setattr(v2_product_switch_lldp_approval, "open_native_switch_ssh_session", session_for(
+        "SWITCH_LLDP", {_COMMANDS[1]: (_HEADER + _ROW + _END).decode()},
+    ))
+
+
+def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=None):
     from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
 
     with pytest.MonkeyPatch.context() as patch:
-        _patch_transport(patch, unconfirmed=first)
+        if switch_kind:
+            _patch_switch_transport(patch, switch_kind if first else None)
+        else:
+            _patch_transport(patch, unconfirmed=first)
         if first:
             initializer = admission.ProductRuntimeAdmission.__init__
 
             def seed(runtime, *args, **kwargs):
                 initializer(runtime, *args, **kwargs)
-                (ac_id, ac_address), (ap_id, ap_address) = resources
-                runtime.register_local_source(ap_id, ap_address)
+                runtime.register_local_source(*resources[-1])
                 store = ssh.ProductSshCredentialStore(runtime)
                 configuration = ssh.SshConfiguration(22, "fixture", "synthetic")
-                store.save(ac_id, ac_address, configuration)
-                store.save(ap_id, ap_address, configuration)
+                for device_id, address_id in resources:
+                    store.save(device_id, address_id, configuration)
 
             patch.setattr(admission.ProductRuntimeAdmission, "__init__", seed)
         return serve_from_parent(
@@ -353,17 +383,25 @@ def _serve_fixed_trackside(operator, renderer, resources, *, first):
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
 @pytest.mark.skipif(not hasattr(admission.ProductRuntimeAdmission, "recovered_writer_launch_id"),
                     reason="requires interrupted Product writer rotation")
-def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime):  # noqa: F811
+@pytest.mark.parametrize("switch_kind", (None, "SWITCH_PORT_INVENTORY", "SWITCH_LLDP"))
+def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime, switch_kind):  # noqa: F811
     from netconsole.repositories.v2_parent_child_journal import read_parent_children
     from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
 
     source, _ = route_runtime
-    ac_id = source.register_device("fixed synthetic AC", kind="ac")
-    ap_id = source.register_device("fixed synthetic trackside AP", kind="fit_ap")
-    source.enroll_fit_ap(ap_id, ac_id)
-    ac_address = source.register_management_address(ac_id, "PRIMARY", "192.0.2.44")
-    ap_address = source.register_management_address(ap_id, "PRIMARY", "192.0.2.12")
-    resources = ((ac_id, ac_address), (ap_id, ap_address))
+    if switch_kind:
+        from test_v2_product_trackside_optical_parent_route import _SWITCH_ID
+
+        with closing(source._open("static")) as db:
+            address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (_SWITCH_ID,)).fetchone()
+        resources = ((_SWITCH_ID, address),)
+    else:
+        ac_id = source.register_device("fixed synthetic AC", kind="ac")
+        ap_id = source.register_device("fixed synthetic trackside AP", kind="fit_ap")
+        source.enroll_fit_ap(ap_id, ac_id)
+        ac_address = source.register_management_address(ac_id, "PRIMARY", "192.0.2.44")
+        ap_address = source.register_management_address(ap_id, "PRIMARY", "192.0.2.12")
+        resources = ((ac_id, ac_address), (ap_id, ap_address))
     _acl(control_temp)
     operator = control_temp / "NetConsole-V2-Operator"
     business = control_temp / "business"
@@ -396,14 +434,18 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
     site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
     base = "/api/v2/integer"
     parent = base + "/catalog/fit-ap-optical/parent"
-    selection = {"role": "PRIMARY", "ap_name": "fixed synthetic trackside AP"}
+    selection = {"role": "PRIMARY"}
+    if switch_kind is None:
+        selection["ap_name"] = "fixed synthetic trackside AP"
+    interrupted_kind = switch_kind or "FIT_AP_OPTICAL"
 
     @contextmanager
     def running(first):
         entry = (
             "from pathlib import Path; import sys; "
             "from test_v2_product_fit_ap_optical_managed_restart import _serve_fixed_trackside; "
-            f"raise SystemExit(_serve_fixed_trackside(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, first={first!r}))"
+            f"raise SystemExit(_serve_fixed_trackside(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, "
+            f"first={first!r}, switch_kind={switch_kind!r}))"
         )
         events = Queue()
         stderr = control_temp / ("first.log" if first else "successor.log")
@@ -447,6 +489,15 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
                 pytest.fail(f"{json.dumps(result)}\n{log.read_text(encoding='utf-8')}")
             sleep(0.025)
 
+    def switch_current(event, scope):
+        device_id, address_id = resources[0]
+        route = "switch-lldp" if switch_kind == "SWITCH_LLDP" else "switch-port-inventory"
+        status, value = _request(event, "GET", f"{base}/catalog/{route}", scope | {
+            "device_id": str(device_id), "address_id": str(address_id),
+        })
+        assert status == 200 and value["status"] == "observed" and value["items"], value
+        return value["observed_at_ns"], value["evidence"], value["items"]
+
     with running(True) as (child, _, event):
         old_launch = event["launch_id"]
         scope = {"site_id": str(site.site_id), "requested_launch_id": old_launch}
@@ -458,18 +509,27 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
             headers,
         )
         assert created_status == 200, created
+        if switch_kind:
+            status, baseline = _request(event, "POST", parent + "/start", scope, selection,
+                                        headers | {"Idempotency-Key": "e" * 32})
+            assert status == 202, baseline
+            await_state(event, scope | {"parent_task_id": str(baseline["parent_task_id"])}, "completed")
+            current_before = switch_current(event, scope)
         status, started = _request(event, "POST", parent + "/start", scope, selection, headers)
         assert status == 202, started
         parent_id = int(started["parent_task_id"])
         detail_scope = scope | {"parent_task_id": str(parent_id)}
-        await_state(event, detail_scope, "drain_unconfirmed", child_kind="FIT_AP_OPTICAL")
-        assert _request(event, "POST", parent + "/stop", detail_scope)[1]["status"] == "drain_unconfirmed"
-        optical, ac = (
-            next(item.latest_attempt for item in read_parent_children(site, parent_id) if item.identity.child_kind == kind)
-            for kind in ("FIT_AP_OPTICAL", "AC_RESOURCES")
-        )
-        optical_before, raw, receipt = read_collection_raw_evidence(site, optical.owner_task_id)
-        ac_before = read_collection_raw_evidence(site, ac.owner_task_id)
+        await_state(event, detail_scope, "drain_unconfirmed", child_kind=interrupted_kind)
+        if switch_kind == "SWITCH_PORT_INVENTORY":
+            # The unresolved port Owner still owns the same device's transport.
+            await_state(event, detail_scope, "failed", child_kind="SWITCH_LLDP")
+        stop_code, draining = _request(event, "POST", parent + "/stop", detail_scope)
+        assert (stop_code, draining.get("status")) == (200, "drain_unconfirmed"), draining
+        attempts = {item.identity.child_kind: item.latest_attempt for item in read_parent_children(site, parent_id)}
+        interrupted = attempts[interrupted_kind]
+        before, raw, receipt = read_collection_raw_evidence(site, interrupted.owner_task_id)
+        if switch_kind is None:
+            ac_before = read_collection_raw_evidence(site, attempts["AC_RESOURCES"].owner_task_id)
         child.kill()
         assert child.wait(timeout=10) != 0
     control = selected.location.directory
@@ -482,13 +542,24 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
             pytest.fail(f"{json.dumps(ready)}\n{(control_temp / 'successor.log').read_text(encoding='utf-8')}")
         status, device = _request(event, "GET", base + f"/catalog/devices/{created['device_id']}", scope)
         assert status == 200 and device["device"]["name"] == name, device
-        restored = await_state(event, scope | {"parent_task_id": str(parent_id)}, "partial")
-        item, = [item for item in restored["items"] if item["kind"] == "FIT_AP_OPTICAL"]
+        restored = await_state(event, scope | {"parent_task_id": str(parent_id)}, "failed", child_kind=interrupted_kind)
+        item, = [item for item in restored["items"] if item["kind"] == interrupted_kind]
         assert (item["task_id"], item["session_id"], item["state"], item["fact_count"], item["raw_receipt_sha256"]) == (
-            optical.owner_task_id, optical.owner_session_id, "failed", None, optical_before.raw_receipt_sha256,
+            interrupted.owner_task_id, interrupted.owner_session_id, "failed", None, before.raw_receipt_sha256,
         )
-        assert read_collection_raw_evidence(site, optical.owner_task_id) == (replace(optical_before, outcome="FAILED"), raw, receipt)
-        assert read_collection_raw_evidence(site, ac.owner_task_id) == ac_before
+        assert read_collection_raw_evidence(site, interrupted.owner_task_id) == (replace(before, outcome="FAILED"), raw, receipt)
+        if switch_kind:
+            assert switch_current(event, scope) == current_before
+            history = base + f"/tasks/history/{item['task_id']}"
+            identity = scope | {"session_id": item["session_id"], "receipt_sha256": item["raw_receipt_sha256"]}
+            assert _request(event, "GET", history + "/raw", identity, expect_no_store=True) == (200, raw)
+            wrong_session = identity | {"session_id": str(int(item["session_id"]) + 1)}
+            assert _request(event, "GET", history + "/raw", wrong_session, expect_no_store=True)[0] == 409
+            facts = "/switch-lldp-neighbors" if switch_kind == "SWITCH_LLDP" else "/switch-port-facts"
+            assert _request(event, "GET", history + facts, identity, expect_no_store=True)[0] == 409
+        else:
+            assert restored["status"] == "partial"
+            assert read_collection_raw_evidence(site, attempts["AC_RESOURCES"].owner_task_id) == ac_before
         assert (control / f"product-native-launch-{old_launch}-retired.json").is_file()
         state, restarted = _request(
             event, "POST", parent + "/start", scope, selection, headers | {"Idempotency-Key": "d" * 32},
