@@ -7,7 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import sqlite3
 import subprocess
 import sys
@@ -122,7 +122,8 @@ def _replace_with_same_bytes(path):
     assert path.stat().st_ino != original_id
 
 
-def _serve_ground_switch(operator, renderer, resources, *, first, operation, reader_lock, replace_before_claim=None):
+def _serve_ground_switch(operator, renderer, resources, *, first, operation, reader_lock, replace_before_claim=None,
+                         park_after_claim=False, lock_claim_cycle=None):
     from netconsole.application.rail_transit import (
         v2_persistent_quick_ping_native, v2_persistent_switch_lldp, v2_persistent_switch_port_capture,
     )
@@ -170,6 +171,40 @@ def _serve_ground_switch(operator, renderer, resources, *, first, operation, rea
                 (operator.parent / "replaced-before-claim").write_text(witness.name, encoding="utf-8")
 
             patch.setattr(resident, "verify_resident_switch_recovery", replace_after_verification)
+        from netconsole.backend import v2_product_runtime_resident_plan as resident
+
+        if lock_claim_cycle is not None:
+            from netconsole.backend import v2_product_runtime_resident_switch as switch_recovery
+
+            close_cycle = switch_recovery.close_ground_switch_cycle
+
+            def close_with_reader(site, origin, **kwargs):
+                if origin.launch_id != lock_claim_cycle:
+                    return close_cycle(site, origin, **kwargs)
+                assert (origin.rounds_started, origin.rounds_completed, origin.closed_at_ns) == (0, 0, None)
+                path = site.directory / "tasks.sqlite3"
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as reader:
+                    reader.execute("BEGIN")
+                    assert reader.execute("SELECT domain FROM site_meta").fetchone() == ("tasks",)
+                    try:
+                        return close_cycle(site, origin, **kwargs)
+                    except sqlite3.OperationalError as error:
+                        assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                        (operator.parent / "claim-seal-busy").touch(exist_ok=False)
+                        raise
+
+            patch.setattr(switch_recovery, "close_ground_switch_cycle", close_with_reader)
+        if park_after_claim:
+
+            append = resident.append_resident_plan_event
+
+            def append_then_park(runtime, action, **kwargs):
+                intent = append(runtime, action, **kwargs)
+                if action == "RECOVERY_CLAIM":
+                    _park_until_exit(operator.parent / "recovery-claim-written")
+                return intent
+
+            patch.setattr(resident, "append_resident_plan_event", append_then_park)
         if first:
             patch.setattr(module, "_publish_approved_empty_pair", publish_then_park)
         if reader_lock:
@@ -216,9 +251,13 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
     site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
 
     @contextmanager
-    def running(operation, window, *, first=False, reader_lock=None, ground=False, replace_before_claim=None):
+    def running(operation, window, *, first=False, reader_lock=None, ground=False, replace_before_claim=None,
+                park_after_claim=False, lock_claim_cycle=None):
         serve = "_serve_ground_switch" if ground else "_serve_switch"
-        window_arg = f"replace_before_claim={replace_before_claim!r}, " if ground else f"window={window!r}, "
+        window_arg = f"window={window!r}, "
+        if ground:
+            window_arg = (f"replace_before_claim={replace_before_claim!r}, park_after_claim={park_after_claim!r}, "
+                          f"lock_claim_cycle={lock_claim_cycle!r}, ")
         entry = (
             "from pathlib import Path; import sys; "
             f"from test_v2_product_standalone_switch_managed_restart import {serve}; "
@@ -243,6 +282,18 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
                         "session_token": _HEADERS["x-netconsole-session"], "launch_id": "b" * 32}
                 child.stdin.write(json.dumps(wire) + "\n")
                 child.stdin.flush()
+                if park_after_claim:
+                    claim_marker = control_temp / "recovery-claim-written"
+                    deadline = monotonic() + 20
+                    while not claim_marker.exists():
+                        assert child.poll() is None and monotonic() < deadline, stderr.read_text(encoding="utf-8")
+                        try:
+                            unexpectedly_ready = events.get(timeout=0.035)
+                        except Empty:
+                            continue
+                        pytest.fail(f"Backend reached {unexpectedly_ready!r} without publishing its recovery claim")
+                    yield child, events, None
+                    return
                 event = events.get(timeout=25)
                 assert event and event["event"] == "listening", (event, stderr.read_text(encoding="utf-8"))
                 yield child, events, event
@@ -426,6 +477,14 @@ def test_standalone_switch_recovers_after_managed_writer_exits(
     ("SWITCH_LLDP", "exact", "release", None),
     ("SWITCH_LLDP", "exact", "hold", "closed"),
     ("SWITCH_PORT_INVENTORY", "exact", "hold", "abrupt"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "claim-resume-immediately"),
+    ("SWITCH_LLDP", "exact", "hold", "claim-resume-after-closed-lock"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "claim-resume-after-abrupt-lock"),
+    ("SWITCH_LLDP", "exact", "hold", "claim-interrupt-twice"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "claim-replaced-active-consumed"),
+    ("SWITCH_LLDP", "exact", "hold", "claim-replaced-claim-consumed"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "claim-nonzero-switch-round"),
+    ("SWITCH_LLDP", "exact", "hold", "claim-overlapping-probe-admission"),
     ("SWITCH_LLDP", "exact", "hold", "replaced-consumed"),
     ("SWITCH_PORT_INVENTORY", "exact", "hold", "invalid-writer"),
     ("SWITCH_LLDP", "exact", "hold", "wrong-quick-ping-writer"),
@@ -498,7 +557,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
 
         assert wait_for(request_stop)["state"] == "DRAINED"
 
-    def assert_successor(event, recovered):
+    def assert_successor(event, recovered, expected_prior):
         assert status(event)["cycle"]["fault"] != "RESIDENT_SWITCH_RECOVERY_BLOCKED"
         wait_for(lambda: status(event)["cycle"]["rounds_completed"] == 1)
         retained, fresh = history()
@@ -510,7 +569,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
         assert new_ping[0] == "QUICK_PING" and new_ping[1] == new_ping[4] and new_ping[3] == "COMPLETED"
         assert new_ping[1] > old.task_id and new_ping[2] > old.session_id
         assert new_switch == (operation, fresh.task_id, fresh.session_id, "COMPLETED", fresh.task_id)
-        assert journal() == original_journal + [("RECOVERY_CLAIM", event["launch_id"]), ("ACTIVE", event["launch_id"])]
+        assert journal() == expected_prior + [("RECOVERY_CLAIM", event["launch_id"]), ("ACTIVE", event["launch_id"])]
         return fresh
 
     with running(operation, window, first=True, ground=True) as (child, _, event):
@@ -579,7 +638,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
         current = []
         if exact:
             task, recovered = assert_original_switch(event)
-            fresh = assert_successor(event, recovered)
+            fresh = assert_successor(event, recovered, original_journal)
             current = [(fresh.observed_at_ns,)]
             drain(event)
         else:
@@ -629,7 +688,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
             task, recovered = assert_original_switch(event, replaced_receipt=replace_before_claim == "receipt")
             current = []
             if resumes:
-                fresh = assert_successor(event, recovered)
+                fresh = assert_successor(event, recovered, original_journal)
                 current = [(fresh.observed_at_ns,)]
                 drain(event)
             else:
@@ -643,6 +702,114 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
                 assert admissions() == [ping, (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)]
             with closing(site._open("dynamic")) as db:
                 assert db.execute(f"SELECT observed_at_ns FROM {current_table}").fetchall() == current
+            final_history = history()
+            close(child, events)
+        exact = True
+
+    if recovery_exit and recovery_exit.startswith("claim-"):
+        def cycles():
+            with closing(site._open("tasks")) as db:
+                return db.execute(
+                    """SELECT launch_id,cycle_id,rounds_started,rounds_completed,closed_at_ns
+                       FROM ground_switch_cycle_origins ORDER BY created_at_ns""",
+                ).fetchall()
+
+        def verify_original_ping():
+            assert read_collection_history_task(site, ping_task) == ping_history
+            assert original_ping_facts() == ping_facts
+            assert original_ping_raw() == ping_raw
+
+        def kill_claim(expected_prior):
+            with running(operation, window, ground=True, park_after_claim=True) as (child, _, _):
+                action, launch_id = journal()[-1]
+                assert action == "RECOVERY_CLAIM"
+                assert launch_id not in {old_launch, successor_launch, *(row[1] for row in expected_prior)}
+                assert journal() == expected_prior + [(action, launch_id)]
+                assert admissions() == [ping, (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)]
+                recovered, = history()
+                assert (recovered.task_id, recovered.session_id, recovered.outcome) == (old.task_id, old.session_id, "RAW_ONLY")
+                assert cycles()[-1][0] == launch_id
+                assert cycles()[-1][2:] == (0, 0, None)
+                verify_original_ping()
+                child.kill()
+                assert child.wait(timeout=10) != 0
+            (marker.parent / "recovery-claim-written").unlink()
+            assert not (control / f"product-native-launch-{launch_id}-closed.proof").exists()
+            return launch_id
+
+        claim_launch = kill_claim(original_journal)
+        pending_journal = journal()
+        if recovery_exit == "claim-interrupt-twice":
+            claim_launch = kill_claim(pending_journal)
+            pending_journal = journal()
+
+        if recovery_exit in {"claim-resume-after-closed-lock", "claim-resume-after-abrupt-lock"}:
+            with running(operation, window, ground=True, lock_claim_cycle=claim_launch) as (child, events, event):
+                assert (marker.parent / "claim-seal-busy").exists()
+                assert status(event)["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+                assert cycles()[-1][2:] == (0, 0, None)
+                assert journal() == pending_journal
+                assert admissions() == [ping, (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)]
+                assert_original_switch(event)
+                verify_original_ping()
+                intermediate_launch = event["launch_id"]
+                if recovery_exit == "claim-resume-after-abrupt-lock":
+                    child.kill()
+                    assert child.wait(timeout=10) != 0
+                else:
+                    close(child, events)
+            assert (control / f"product-native-launch-{intermediate_launch}-closed.proof").exists() == (
+                recovery_exit == "claim-resume-after-closed-lock"
+            )
+
+        if recovery_exit == "claim-nonzero-switch-round":
+            with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
+                assert db.execute("UPDATE ground_switch_cycle_origins SET rounds_started=1 WHERE launch_id=?",
+                                  (claim_launch,)).rowcount == 1
+        witness_replacement = recovery_exit in {"claim-replaced-active-consumed", "claim-replaced-claim-consumed"}
+        overlapping_probe = recovery_exit == "claim-overlapping-probe-admission"
+        if witness_replacement or overlapping_probe:
+            # Let native rotation archive the claim intact before the next launch checks the older writer.
+            with running(operation, window, ground=True, lock_claim_cycle=claim_launch) as (child, events, event):
+                assert status(event)["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+                assert journal() == pending_journal
+                if overlapping_probe:
+                    code, result = _request(event, "POST", base + "/quick-ping/start", scope(event), target,
+                                            _HEADERS | {"Content-Type": "application/json"})
+                    assert code == 200, result
+                close(child, events)
+            if witness_replacement:
+                victim = old_launch if recovery_exit == "claim-replaced-active-consumed" else claim_launch
+                _replace_with_same_bytes(control / f"product-native-launch-{victim}-consumed.proof")
+
+        expected_admissions = [ping, (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)]
+        if overlapping_probe:
+            earlier_ping, earlier_switch, overlap = admissions()
+            assert [earlier_ping, earlier_switch] == expected_admissions
+            assert (overlap[0], overlap[3]) == ("QUICK_PING", "COMPLETED")
+            overlap_history = read_collection_history_task(site, overlap[1])
+            assert overlap_history.outcome == "OBSERVED"
+            expected_admissions.append(overlap)
+        reject = witness_replacement or overlapping_probe or recovery_exit == "claim-nonzero-switch-round"
+        with running(operation, window, ground=True) as (child, events, event):
+            task, recovered = assert_original_switch(event)
+            verify_original_ping()
+            if reject:
+                assert status(event)["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+                assert status(event)["cycle"]["rounds_completed"] == 0
+                assert journal() == pending_journal
+                assert admissions() == expected_admissions
+                assert history() == (recovered,)
+                if overlapping_probe:
+                    assert read_collection_history_task(site, overlap[1]) == overlap_history
+            else:
+                assert_successor(event, recovered, pending_journal)
+                prior_cycles = {row[0]: row[2:] for row in cycles()}
+                for action, launch in pending_journal:
+                    if action == "RECOVERY_CLAIM":
+                        assert prior_cycles[launch][:2] == (0, 0)
+                        assert prior_cycles[launch][2] is not None
+                drain(event)
             final_history = history()
             close(child, events)
         exact = True
