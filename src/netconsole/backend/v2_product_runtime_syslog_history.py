@@ -21,7 +21,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import Tru
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
     _canonical, _pin_run_directory, _pin_segment_directory, _read_held_segment_evidence,
 )
-from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
+from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
 from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, _runtime_syslog_proof_prefix
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
@@ -111,7 +111,7 @@ def _read_runtime_close(runtime, evidence, allocation):
             # A missing successor is invalid close evidence. Recovery may
             # treat only a missing close proof itself as an unclosed run.
             try:
-                verify_primary_static_ancestor(runtime._selection, receipt, ready, snapshot)
+                verify_site_static_ancestor(runtime._selection, receipt, ready, snapshot)
             except FileNotFoundError as exc:
                 raise PermissionError("Syslog historical Static successor proof is missing") from exc
 
@@ -229,7 +229,7 @@ def _interrupted_run_proof(runtime, control, allocation, held, *, retain=False):
             if snapshot != receipt.static_snapshot_sha256:
                 raise PermissionError("Syslog interrupted run Static snapshot differs")
         else:
-            verify_primary_static_ancestor(runtime._selection, receipt, ready, snapshot)
+            verify_site_static_ancestor(runtime._selection, receipt, ready, snapshot)
         stage = path.with_name(f"{prefix}-interrupted-stage-{token_hex(12)}")
         _write_proof(control, stage, record, forbidden)
         _rename_no_replace(stage, path)
