@@ -29,7 +29,8 @@ from netconsole.backend.v2_product_trackside_optical_recovery import (
 )
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_parent_child_journal import (
-    read_parent_children, read_parent_journal, read_unfinished_parent_journals_page,
+    ResidentOpticalRound, read_parent_children, read_parent_journal, read_resident_optical_cycle,
+    read_unfinished_parent_journals_page, resident_optical_round_launch,
 )
 from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_selection_fingerprint
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
@@ -93,9 +94,12 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool, static_r
 
 
 def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed: set[int] | None,
-              ac_addresses: Mapping[int, list[int]], preview_fingerprint: str | None):
+              ac_addresses: Mapping[int, list[int]], preview_fingerprint: str | None,
+              fit_ap_ids: set[int] | None = None):
     fit_targets = [target for target in scope.targets if target.kind == "fit_ap"]
-    switches = [] if ap_name else [target for target in scope.targets if target.kind == "switch"]
+    switches = [] if ap_name or fit_ap_ids is not None else [target for target in scope.targets if target.kind == "switch"]
+    if fit_ap_ids is not None:
+        fit_targets = [target for target in fit_targets if int(target.device_id) in fit_ap_ids]
     if allowed is not None:
         fit_targets = [t for t in fit_targets if t.organization_id is not None and int(t.organization_id) in allowed]
         switches = [t for t in switches if t.organization_id is not None and int(t.organization_id) in allowed]
@@ -325,6 +329,7 @@ def install_readonly_trackside_optical_parent_reads(app, site, launch_id):
 def install_persistent_trackside_optical_parent_route(
     app, site, launch_id: str, *, runtime, launch_stopping: Callable[[], bool],
     adapters: Mapping[TracksideOpticalChildKind, object],
+    ground_optical_reserved: Callable[[], bool] = lambda: False,
 ) -> Callable[[], bool]:
     from netconsole.repositories.v2_parent_child_journal import (
         create_parent_journal, finish_child_attempt, finish_pending_child,
@@ -346,6 +351,8 @@ def install_persistent_trackside_optical_parent_route(
     dispatch_tasks: set[asyncio.Task] = set()
     owned_parents: set[int] = set()
     recovery_task: asyncio.Task | None = None
+    startup_recovery_lock = Lock()
+    startup_recovery_complete = False
 
     @contextmanager
     def held_site():
@@ -374,6 +381,23 @@ def install_persistent_trackside_optical_parent_route(
     def guard(request: Request, response: Response, requested_site: str, requested_launch_id: str) -> None:
         _guard(request, response, site, launch_id, requested_site, requested_launch_id)
 
+    def execute_pending(journal_site, parent, start_revision):
+        request_sequence = 0
+
+        def next_request_id() -> str:
+            nonlocal request_sequence
+            value = sha256(f"{parent.parent_task_id}:{start_revision}:{request_sequence}".encode()).hexdigest()[:32]
+            request_sequence += 1
+            return value
+
+        final, _ = service.start_pending(
+            journal_site, parent, parent.restore_scope(), request_id_factory=next_request_id,
+        )
+        if final.aggregate_state in _TERMINAL_STATES:
+            with lifetime_lock:
+                owned_parents.discard(final.parent_task_id)
+        return final
+
     def dispatch_parent(parent_task_id: int, start_revision: int) -> None:
         """Run dispatch against a fresh runtime lease after the HTTP response."""
         try:
@@ -381,40 +405,25 @@ def install_persistent_trackside_optical_parent_route(
                 parent = read_parent_journal(journal_site, parent_task_id)
                 if parent.site_id != journal_site.site_id or launch_stopping():
                     return
-                scope = parent.restore_scope()
-                request_sequence = 0
-
-                def next_request_id() -> str:
-                    nonlocal request_sequence
-                    value = sha256(
-                        f"{parent_task_id}:{start_revision}:{request_sequence}".encode()
-                    ).hexdigest()[:32]
-                    request_sequence += 1
-                    return value
-
-                parent, _ = service.start_pending(
-                    journal_site, parent, scope, request_id_factory=next_request_id,
-                )
-                if parent.aggregate_state in _TERMINAL_STATES:
-                    with lifetime_lock:
-                        owned_parents.discard(parent_task_id)
+                execute_pending(journal_site, parent, start_revision)
         except Exception:
             # The durable parent and owner attempt remain the source of truth.
             # Startup recovery reconciles exact admitted owners without replay.
             _LOG.exception("Persistent optical parent dispatch failed for task %s", parent_task_id)
 
-    def unfinished_parents(journal_site):
+    def unfinished_parents(journal_site, *, include_current_resident=False):
         after_parent_task_id = 0
         while True:
             parents = read_unfinished_trackside_parents(
                 journal_site, after_parent_task_id=after_parent_task_id, limit=64,
             )
-            yield from parents
+            yield from (parent for parent in parents if include_current_resident
+                        or resident_optical_round_launch(journal_site, parent.parent_task_id) != launch_id)
             if len(parents) < 64:
                 return
             after_parent_task_id = parents[-1].parent_task_id
 
-    def recover_unfinished_parents() -> None:
+    def settle_unfinished_parents() -> None:
         try:
             recover_retired_trackside_owners(runtime, unfinished_parents)
         except (OSError, ValueError, RuntimeError, DatabaseError):
@@ -431,6 +440,13 @@ def install_persistent_trackside_optical_parent_route(
                         )
         except Exception:
             _LOG.exception("Unable to open persistent optical parent journal for recovery")
+
+    def recover_unfinished_parents() -> None:
+        nonlocal startup_recovery_complete
+        with startup_recovery_lock:
+            if not startup_recovery_complete:
+                settle_unfinished_parents()
+                startup_recovery_complete = True
 
     async def schedule_startup_recovery() -> None:
         nonlocal recovery_task
@@ -459,7 +475,7 @@ def install_persistent_trackside_optical_parent_route(
         drained = True
         with held_site() as journal_site:
             # A previous process can leave an unresolved parent outside owned_parents.
-            for pending in unfinished_parents(journal_site):
+            for pending in unfinished_parents(journal_site, include_current_resident=True):
                 try:
                     parent = service.cancel(journal_site, pending.parent_task_id)
                 except (KeyError, ValueError, RuntimeError, OSError, DatabaseError):
@@ -472,6 +488,103 @@ def install_persistent_trackside_optical_parent_route(
                 else:
                     drained = False
         return drained
+
+    def preflight_resident_optical(journal_site, targets):
+        from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
+        role = targets[0]["role"]
+        static_site = static_site_in(journal_site)
+        scope = capture_frozen_static_scope(static_site, address_role=role)
+        candidate = {int(target.device_id): target for target in scope.targets if target.kind == "fit_ap"}
+        ac_addresses = _ac_addresses(static_site, role, scope.static_revision)
+        credentials = {}
+        for row in targets:
+            ap, ac = row["device_id"], row["ac_id"]
+            target = candidate.get(ap)
+            if (target is None or (target.ac_id, target.ac_state) != (str(ac), "ready")
+                    or tuple((item.address_id, item.role, item.address) for item in target.addresses)
+                    != ((str(row["address_id"]), role, row["address"]),)
+                    or ac_addresses.get(ac) != [row["ac_address_id"]]):
+                raise PermissionError("saved resident optical identity or address role changed")
+            endpoint = preview_runtime_target(journal_site, ac, row["ac_address_id"])
+            if (endpoint.kind, endpoint.role, endpoint.address) != ("ac", role, row["ac_address"]):
+                raise PermissionError("saved resident optical AC management address changed")
+            credentials[(ap, row["address_id"])] = row["address"]
+            credentials[(ac, row["ac_address_id"])] = row["ac_address"]
+        store = ProductSshCredentialStore(runtime)
+        for (device_id, address_id), address in credentials.items():
+            status = store.status(device_id, address_id)
+            if (status["configured"], status["unreadable"], status["role"], status["address"]) != (
+                True, False, role, address,
+            ):
+                raise PermissionError("saved resident optical credentials changed")
+        children = _children(scope, ap_name=None, allowed=None, ac_addresses=ac_addresses,
+                             preview_fingerprint=None, fit_ap_ids={row["device_id"] for row in targets})
+        return scope, children
+
+    def require_resident_optical_parent_admission(journal_site):
+        with journal_site.transaction_guard():
+            if next(unfinished_parents(journal_site, include_current_resident=True), None) is not None:
+                raise PermissionError("direct Trackside parent has not drained")
+
+    def run_resident_optical(intent, round_number, stopping):
+        from netconsole.core.v2_unattended_plan_contract import OPTICAL_PLAN_FIELD
+        from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
+
+        with held_site() as journal_site:
+            if stopping():
+                return None
+            scope, children = preflight_resident_optical(journal_site, intent.plan[OPTICAL_PLAN_FIELD])
+            binding = ResidentOpticalRound(intent.optical_cycle_id, round_number, launch_id, intent.record_sha256,
+                                           intent.source_id, intent.generation_id)
+            with journal_site.transaction_guard():
+                if stopping() or runtime.read_resident_plan_intent() != intent:
+                    return None
+                if read_unattended_plan(journal_site) != intent.plan:
+                    raise PermissionError("saved resident optical plan changed before round admission")
+                parent = service.create(journal_site, operation=_OPERATION, idempotency_key=binding.idempotency_key,
+                                        scope=scope, children=children, resident_round=binding)
+                with lifetime_lock:
+                    owned_parents.add(parent.parent_task_id)
+            if stopping():
+                return service.cancel(journal_site, parent.parent_task_id)
+            return execute_pending(journal_site, parent, parent.revision)
+
+    def stop_resident_optical(intent):
+        with held_site() as journal_site:
+            _, latest = read_resident_optical_cycle(journal_site, intent.optical_cycle_id)
+            if latest is None:
+                return True
+            binding, parent_id = latest
+            if ((binding.launch_id, binding.source_id, binding.generation_id)
+                    != (launch_id, intent.source_id, intent.generation_id)):
+                return read_parent_journal(journal_site, parent_id).aggregate_state in _TERMINAL_STATES
+            parent = service.cancel(journal_site, parent_id)
+            if parent.aggregate_state in _TERMINAL_STATES:
+                with lifetime_lock:
+                    owned_parents.discard(parent_id)
+                return True
+            return False
+
+    def recover_resident_optical(intent):
+        with held_site() as journal_site:
+            _, latest = read_resident_optical_cycle(journal_site, intent.optical_cycle_id)
+            if latest is None:
+                return
+            binding, parent_id = latest
+            parent = read_parent_journal(journal_site, parent_id)
+            if parent.aggregate_state in _TERMINAL_STATES:
+                return
+            if (binding.launch_id != runtime.recovered_writer_launch_id or binding.launch_id == launch_id
+                    or (binding.source_id, binding.generation_id) != (intent.source_id, intent.generation_id)
+                    or intent.action == "ACTIVE" and binding.activation_sha256 != intent.record_sha256):
+                raise PermissionError("resident optical recovery differs from the previous writer")
+        recover_retired_trackside_owners(runtime, lambda journal_site: (read_parent_journal(journal_site, parent_id),))
+        with held_site() as journal_site:
+            parent = service.recover(journal_site, parent_id)
+            if parent.aggregate_state not in _TERMINAL_STATES:
+                raise PermissionError("resident optical prior round remains unconfirmed")
 
     def forget_dispatch(task: asyncio.Task) -> None:
         with lifetime_lock:
@@ -488,6 +601,11 @@ def install_persistent_trackside_optical_parent_route(
     app.router.add_event_handler("shutdown", drain_dispatch_tasks)
     app.state.recover_trackside_parents = recover_unfinished_parents
     app.state.request_trackside_parent_shutdown = request_parent_shutdown
+    app.state.preflight_resident_optical = preflight_resident_optical
+    app.state.require_resident_optical_parent_admission = require_resident_optical_parent_admission
+    app.state.run_resident_optical = run_resident_optical
+    app.state.stop_resident_optical = stop_resident_optical
+    app.state.recover_resident_optical = recover_resident_optical
 
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)
     async def start(request: Request, response: Response, selector: OpticalParentSelector = Body(...), site_id: str = Query(...), requested_launch_id: str = Query(...), idempotency_key: str = Header(..., alias="Idempotency-Key")):
@@ -515,7 +633,11 @@ def install_persistent_trackside_optical_parent_route(
                     ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision),
                     preview_fingerprint=selector.preview_fingerprint,
                 )
-                parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
+                with journal_site.transaction_guard():
+                    if ground_optical_reserved():
+                        raise HTTPException(409, "Ground unattended owns FIT-AP optical collection", headers=_NO_STORE)
+                    parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key,
+                                            scope=scope, children=children)
                 start_revision = parent.revision
                 with lifetime_lock:
                     if parent.aggregate_state == "PENDING" and parent.parent_task_id not in owned_parents:
@@ -571,6 +693,8 @@ def install_persistent_trackside_optical_parent_route(
                 parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
                 if parent.site_id != native_site.site_id:
                     raise HTTPException(404, detail="parent task not found", headers=_NO_STORE)
+                if resident_optical_round_launch(native_site, parent.parent_task_id) is not None:
+                    raise HTTPException(409, detail="stop this resident optical round from Ground Unattended", headers=_NO_STORE)
                 parent = service.cancel(native_site, parent.parent_task_id)
                 if parent.aggregate_state in _TERMINAL_STATES:
                     with lifetime_lock:

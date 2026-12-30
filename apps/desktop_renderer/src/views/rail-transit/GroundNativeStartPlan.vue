@@ -4,16 +4,18 @@ import { apiErrorDetail } from '../../api/client'
 import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag, ElMessageBox } from 'element-plus'
 import GroundNativeBatchTargets from './GroundNativeBatchTargets.vue'
 import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices } from '../../api/v2IntegerCatalog'
-import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDevice, IntegerCatalogDeviceDetail, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import type { IntegerSyslogSavedListener } from '../../api/v2IntegerSyslog'
-import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan } from '../../api/v2IntegerUnattended'
+import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan,
+  validIntegerUnattendedAcMeshTargets, validIntegerUnattendedOpticalTargets } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlanResponse,
   IntegerSavedPlanReviewedTarget, IntegerUnattendedAcTarget, IntegerUnattendedSwitchTarget,
-  IntegerReviewedSwitchTarget } from '../../api/v2IntegerUnattended'
+  IntegerReviewedSwitchTarget, IntegerUnattendedOpticalTarget } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean; acResourceAvailable?: boolean;
-  switchLldpAvailable?: boolean; switchPortsAvailable?: boolean }>()
+  switchLldpAvailable?: boolean; switchPortsAvailable?: boolean; fitApOpticalAvailable?: boolean;
+  acMeshAvailable?: boolean }>()
 const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
 type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
 type Selected = {device_id: string; address_id: string; label: string; unavailable?:boolean}
@@ -24,6 +26,11 @@ const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const meshTargets=ref<Selected[]>([])
 const acTargets=ref<Array<Selected & IntegerUnattendedAcTarget>>([])
 const switchTargets=ref<Array<Selected & IntegerReviewedSwitchTarget>>([])
+const opticalTargets = ref<Array<Selected & IntegerUnattendedOpticalTarget>>([])
+const acMeshTargets = ref<Array<Selected & IntegerUnattendedAcTarget>>([])
+const exactEndpointDevice = ref('')
+const opticalAc = ref<{ apId: string; id: string; name: string; addresses: Address[] }>()
+const opticalSelectionError = ref('')
 const switchOperations = {
   SWITCH_LLDP: '交换机 LLDP',
   SWITCH_PORT_INVENTORY: '交换机端口库存',
@@ -35,12 +42,18 @@ const savedPlan=ref<IntegerSavedUnattendedPlanResponse>(),planEnabled=ref(false)
 const planNotice=ref(''),planError=ref('')
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
-const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0
+const ordinarySelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0
   || meshTargets.value.length>0 || acTargets.value.length>0 || switchTargets.value.length>0)
-const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=(meshTargets.value.length?5:1) && periodSeconds.value<=3600)
+const dedicatedSelected = computed(() => opticalTargets.value.length > 0 || acMeshTargets.value.length > 0)
+const finiteSelected = computed(() => ordinarySelected.value || dedicatedSelected.value)
+const minimumPeriod = computed(() => meshTargets.value.length || acMeshTargets.value.length ? 5 : 1)
+const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value >= minimumPeriod.value && periodSeconds.value <= 3600)
 let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined, planRequest:AbortController|undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
-const selectedDevice = computed(() => devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value))
+const selectedDevice = computed(() => {
+  const matching = devices.value.filter(row => integerQuickPingIdText(row.device_id) === deviceId.value)
+  return matching.length === 1 ? matching[0] : undefined
+})
 const selectedAddress = computed(() => addresses.value.find(row => row.id === addressId.value))
 const selected = computed<Selected | undefined>(() => {
   const device = selectedDevice.value
@@ -49,7 +62,7 @@ const selected = computed<Selected | undefined>(() => {
 })
 const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.value.some(row=>row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
-const canAddAc = computed(() => props.acResourceAvailable && selectedDevice.value?.kind === 'ac' && !!selected.value
+const canAddAc = computed(() => !dedicatedSelected.value && props.acResourceAvailable && selectedDevice.value?.kind === 'ac' && !!selected.value
   && acTargets.value.length < 64 && !acTargets.value.some(row=>row.device_id===selected.value?.device_id))
 function switchOperationAvailable(operation: IntegerUnattendedSwitchTarget['operation']) {
   return operation === 'SWITCH_LLDP' ? props.switchLldpAvailable === true : props.switchPortsAvailable === true
@@ -57,19 +70,42 @@ function switchOperationAvailable(operation: IntegerUnattendedSwitchTarget['oper
 function canAddSwitch(operation: IntegerUnattendedSwitchTarget['operation']) {
   const target = selected.value
   const endpoint = selectedAddress.value
-  if (!target || !endpoint || selectedDevice.value?.kind !== 'switch' || !switchOperationAvailable(operation)) return false
+  if (dedicatedSelected.value || !target || !endpoint || selectedDevice.value?.kind !== 'switch' || !switchOperationAvailable(operation)) return false
   const sameDevice = switchTargets.value.filter(row => row.device_id === target.device_id)
   return sameDevice.length
     ? sameDevice.every(row => row.address_id === target.address_id && row.role === endpoint.role
       && row.address === endpoint.address && row.operation !== operation)
     : new Set(switchTargets.value.map(row => row.device_id)).size < 2
 }
-const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value,...acTargets.value,...switchTargets.value].filter(row=>row.unavailable).length)
+const canSelectDedicated = computed(() => !ordinarySelected.value && !useSyslog.value && !addressLoading.value
+  && !!deviceId.value && exactEndpointDevice.value === deviceId.value)
+const selectedAcMesh = computed(() => {
+  const target = selected.value, endpoint = selectedAddress.value
+  if (!props.acMeshAvailable || !canSelectDedicated.value || opticalTargets.value.length || !target || !endpoint
+    || selectedDevice.value?.kind !== 'ac') return undefined
+  const candidate = { ...target, role: endpoint.role, address: endpoint.address }
+  return validIntegerUnattendedAcMeshTargets([...acMeshTargets.value, candidate].map(acWire)) ? candidate : undefined
+})
+const selectedOptical = computed(() => {
+  const target = selected.value, endpoint = selectedAddress.value, ac = opticalAc.value
+  if (!props.fitApOpticalAvailable || !canSelectDedicated.value || acMeshTargets.value.length || !target || !endpoint
+    || selectedDevice.value?.kind !== 'fit_ap' || ac?.apId !== target.device_id) return undefined
+  const acEndpoint = ac.addresses.find(address => address.role === endpoint.role)
+  if (!acEndpoint) return undefined
+  const candidate = { ...target, role: endpoint.role, address: endpoint.address,
+    ac_id: ac.id, ac_address_id: acEndpoint.id, ac_address: acEndpoint.address,
+    label: target.label + ' · ' + ac.name + ' ' + acEndpoint.address }
+  return validIntegerUnattendedOpticalTargets([...opticalTargets.value, candidate].map(opticalWire)) ? candidate : undefined
+})
+const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value,...acTargets.value,
+  ...switchTargets.value,...opticalTargets.value,...acMeshTargets.value].filter(row=>row.unavailable).length)
 const canStart = computed(() => props.available && !starting.value && !planSaving.value && !reviewRequired.value && !unavailableTargets.value
   && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
   && (!useSyslog.value || !!listener.value && !listenerLoading.value)
   && (!acTargets.value.length || props.acResourceAvailable && repeat.value)
   && (!switchTargets.value.length || repeat.value && switchTargets.value.every(row => switchOperationAvailable(row.operation)))
+  && (!dedicatedSelected.value || repeat.value && !ordinarySelected.value && !useSyslog.value
+    && (opticalTargets.value.length ? props.fitApOpticalAvailable && !acMeshTargets.value.length : props.acMeshAvailable))
   && (!finiteSelected.value || !repeat.value || validPeriod.value))
 function matches(scope: IntegerUnattendedScope, response: {site_id:IntegerWireId;launch_id:string}) {
   return String(scope.siteId) === String(response.site_id) && scope.launchId === response.launch_id
@@ -110,8 +146,21 @@ async function loadListener() {
   } catch { if (request===listenerRequest && !request.signal.aborted) listenerError.value='Syslog 配置未能读取，可刷新监听配置或单独选择已核实的设备采集。' }
   finally { if (request===listenerRequest) { listenerLoading.value=false;listenerRequest=undefined } }
 }
-watch(deviceId, async value=>{
+function addressRows(detail: IntegerCatalogDeviceDetail): Address[] {
+  return detail.addresses.items.flatMap(item => {
+    const id = integerQuickPingIdText(item.address_id)
+    return id && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address
+      ? [{ id, role: item.role, address: item.address }] : []
+  })
+}
+function reviewedEndpoints(detail: IntegerCatalogDeviceDetail, rows: Address[]) {
+  return detail.addresses.has_more === false && detail.addresses.next_cursor === null && rows.length > 0
+    && rows.length === detail.addresses.items.length && new Set(rows.map(row => row.id)).size === rows.length
+    && new Set(rows.map(row => row.role)).size === rows.length
+}
+watch([deviceId, () => props.fitApOpticalAvailable], async ([value])=>{
   addressRequest?.abort(); addresses.value=[];addressId.value='';addressLoading.value=false
+  exactEndpointDevice.value='';opticalAc.value=undefined;opticalSelectionError.value=''
   const scope=props.scope
   if (!value || !scope) return
   const request=addressRequest=new AbortController()
@@ -120,14 +169,26 @@ watch(deviceId, async value=>{
     const detail=await getIntegerCatalogDevice(String(scope.siteId),value,{signal:request.signal})
     if (request!==addressRequest || !matches(scope,detail) || deviceId.value!==value) return
     if (integerQuickPingIdText(detail.device.device_id)!==value || detail.device.retired || !Array.isArray(detail.addresses.items)) throw new Error('设备地址未确认')
-    addresses.value=detail.addresses.items.flatMap(item=>{
-      const id=integerQuickPingIdText(item.address_id)
-      return id && (item.role==='PRIMARY'||item.role==='BACKUP') && typeof item.address==='string' && item.address
-        ? [{id,role:item.role,address:item.address}] : []
-    })
+    addresses.value=addressRows(detail)
     if (addresses.value.length===1) addressId.value=addresses.value[0]!.id
     if (detail.addresses.has_more) error.value='地址列表仅显示首批，未显示的地址请在对应采集页面选择。'
-  } catch {if(request===addressRequest && !request.signal.aborted) error.value='当前设备管理地址读取失败。'}
+    if (detail.device.kind === selectedDevice.value?.kind && reviewedEndpoints(detail, addresses.value)) exactEndpointDevice.value=value
+    if (props.fitApOpticalAvailable && detail.device.kind === 'fit_ap') {
+      const acId = integerQuickPingIdText(detail.controller_id)
+      opticalSelectionError.value='当前 FIT-AP 的 AC 归属或同角色管理地址未核实。'
+      if (!acId || acId === value || exactEndpointDevice.value !== value) return
+      const ac = await getIntegerCatalogDevice(String(scope.siteId), acId, { signal: request.signal })
+      if (request !== addressRequest || deviceId.value !== value || !matches(scope, ac)) return
+      if (integerQuickPingIdText(ac.device.device_id) !== acId || ac.device.kind !== 'ac' || ac.device.retired
+        || typeof ac.device.name !== 'string' || !ac.device.name || !Array.isArray(ac.addresses.items)) return
+      const endpoints = addressRows(ac)
+      if (!reviewedEndpoints(ac, endpoints)) return
+      opticalAc.value={apId:value,id:acId,name:ac.device.name,addresses:endpoints}
+      opticalSelectionError.value=''
+    }
+  } catch {
+    if (request === addressRequest && !request.signal.aborted && !opticalSelectionError.value) error.value='当前设备管理地址读取失败。'
+  }
   finally {if(request===addressRequest){addressLoading.value=false;addressRequest=undefined}}
 })
 function reset() {
@@ -136,16 +197,17 @@ function reset() {
   savedPlan.value=undefined;planEnabled.value=false;planLoading.value=false;planSaving.value=false;planNotice.value='';planError.value=''
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
   pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];switchTargets.value=[];listener.value=undefined;useSyslog.value=false
+  opticalTargets.value=[];acMeshTargets.value=[];exactEndpointDevice.value='';opticalAc.value=undefined;opticalSelectionError.value=''
   result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
 watch(scopeKey,reset)
 onBeforeUnmount(reset)
 function addPing() {
-  if (selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
+  if (!dedicatedSelected.value && selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
 }
-function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
-function addMesh(){if(selected.value&&!meshTargets.value.some(row=>row.device_id===selected.value!.device_id)&&meshTargets.value.length<2)meshTargets.value.push({...selected.value})}
+function addHeartbeat() { if(!dedicatedSelected.value && selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
+function addMesh(){if(!dedicatedSelected.value&&selected.value&&!meshTargets.value.some(row=>row.device_id===selected.value!.device_id)&&meshTargets.value.length<2)meshTargets.value.push({...selected.value})}
 function addAc(){
   const target=selected.value, endpoint=selectedAddress.value
   if(!canAddAc.value || !target || !endpoint)return
@@ -158,8 +220,18 @@ function addSwitch(operation: IntegerUnattendedSwitchTarget['operation']) {
   switchTargets.value.push({...target, operation, role:endpoint.role, address:endpoint.address})
   repeat.value = true
 }
+function addOptical() {
+  if (!selectedOptical.value) return
+  opticalTargets.value.push(selectedOptical.value)
+  repeat.value = true
+}
+function addAcMesh() {
+  if (!selectedAcMesh.value) return
+  acMeshTargets.value.push(selectedAcMesh.value)
+  repeat.value = true
+}
 function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
-  if(starting.value||!props.available)return
+  if(starting.value||!props.available||dedicatedSelected.value)return
   const merge=(current:Selected[])=>{
     const keys=new Set(current.map(wireKey))
     return [...current,...items.filter(item=>!keys.has(wireKey(item)))]
@@ -171,6 +243,20 @@ function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
 }
 function wireKey(target:Selected){return target.device_id+'/'+target.address_id}
 function wire(target: Selected) { return {device_id:target.device_id,address_id:target.address_id} }
+function acWire(target: IntegerUnattendedAcTarget): IntegerUnattendedAcTarget {
+  const { device_id, address_id, role, address } = target
+  return { device_id, address_id, role, address }
+}
+function opticalWire(target: IntegerUnattendedOpticalTarget): IntegerUnattendedOpticalTarget {
+  const { ac_id, ac_address_id, ac_address } = target
+  return { ...acWire(target), ac_id, ac_address_id, ac_address }
+}
+function dedicatedPlanFields() {
+  return {
+    ...(opticalTargets.value.length ? { fit_ap_optical_targets: opticalTargets.value.map(opticalWire) } : {}),
+    ...(acMeshTargets.value.length ? { ac_mesh_targets: acMeshTargets.value.map(acWire) } : {}),
+  }
+}
 function switchWire(target: Selected & IntegerReviewedSwitchTarget): IntegerReviewedSwitchTarget {
   return {...wire(target), operation:target.operation, role:target.role, address:target.address}
 }
@@ -182,8 +268,9 @@ async function start() {
   try {
     const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
       heartbeat_targets:heartbeatTargets.value.map(wire),syslog:useSyslog.value,
-      ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
+      ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(acWire)} : {}),
       ...(switchTargets.value.length ? {switch_targets:switchTargets.value.map(switchWire)} : {}),
+      ...dedicatedPlanFields(),
       syslog_revision:useSyslog.value ? listener.value!.revision:null,
       ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
     if(startRequest!==request || !matches(scope,response)) return
@@ -239,6 +326,11 @@ async function loadSavedPlan(){
   switchTargets.value=(plan.switch_targets??[]).map(row=>({
     ...selectedFromReview(row), operation:row.operation, role:row.role, address:row.address,
   }))
+  opticalTargets.value = (plan.fit_ap_optical_targets ?? []).map(row => {
+    const selected = selectedFromReview(row)
+    return { ...opticalWire(row), ...selected, label: selected.label + ' · ' + (row.ac_name || 'AC ' + row.ac_id) + ' ' + row.ac_address }
+  })
+  acMeshTargets.value = (plan.ac_mesh_targets ?? []).map(row => ({ ...selectedFromReview(row), role: row.role, address: row.address }))
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -261,8 +353,9 @@ async function savePlan(){
     if(!matches(scope,previous)||!canSavePlan.value)return
   }
   const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
-    ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
+    ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(acWire)} : {}),
     ...(switchTargets.value.length ? {switch_targets:switchTargets.value.map(switchWire)} : {}),
+    ...dedicatedPlanFields(),
     syslog:useSyslog.value,period_seconds:finiteSelected.value&&repeat.value?periodSeconds.value:null}
   const syslogRevision=useSyslog.value?listener.value!.revision:null
   planRequest?.abort()
@@ -280,8 +373,9 @@ async function savePlan(){
 }
 function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
-function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];switchTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
-const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',switch_collection:'交换机采集',syslog:'Syslog',resident_plan:'常驻采集方案'}
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];switchTargets.value=[];opticalTargets.value=[];acMeshTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
+const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',switch_collection:'交换机采集',
+  fit_ap_optical:'轨旁 FIT-AP 光衰',ac_mesh_link:'AC Mesh-Link',syslog:'Syslog',resident_plan:'常驻采集方案'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集',RETAINED:'保留正在运行的原采集任务（未重新监听）',RETAINED_PARTIAL:'保留部分可用的原采集任务（未重新监听）'}
 </script>
 
@@ -299,11 +393,11 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-select v-model="addressId" placeholder="选择主管理或备用地址" :disabled="starting || addressLoading" data-testid="ground-plan-addresses">
           <el-option v-for="address in addresses" :key="address.id" :label="(address.role==='PRIMARY'?'主 ':'备 ')+address.address" :value="address.id"/>
         </el-select>
-        <el-button :disabled="starting || !selected || pingContains || pingTargets.length>=64" @click="addPing">加入快速 Ping</el-button>
-        <el-button :disabled="starting || !selected || heartbeatContains || heartbeatTargets.length>=64" @click="addHeartbeat">加入 Heartbeat</el-button>
+        <el-button :disabled="starting || dedicatedSelected || !selected || pingContains || pingTargets.length>=64" @click="addPing">加入快速 Ping</el-button>
+        <el-button :disabled="starting || dedicatedSelected || !selected || heartbeatContains || heartbeatTargets.length>=64" @click="addHeartbeat">加入 Heartbeat</el-button>
       </div>
       <p v-if="catalogError" role="alert">{{catalogError}}</p>
-      <GroundNativeBatchTargets :scope="scope" :disabled="starting||!available||reviewRequired" :ping="pingTargets" :heartbeat="heartbeatTargets" @add="addBatch"/>
+      <GroundNativeBatchTargets :scope="scope" :disabled="starting||!available||reviewRequired||dedicatedSelected" :ping="pingTargets" :heartbeat="heartbeatTargets" @add="addBatch"/>
       <div class="ground-plan-row"><strong>快速 Ping（{{pingTargets.length}}/64）</strong>
         <el-tag v-for="(target,index) in pingTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="pingTargets.splice(index,1)">{{target.label}}</el-tag>
       </div>
@@ -312,7 +406,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <span>Heartbeat 不同设备在共享预算内并行，同设备主备依次，快速 Ping 与多地址 Heartbeat 分批执行。</span>
       </div>
       <div class="ground-plan-row">
-        <el-button :disabled="starting || !selected || meshTargets.some(row=>row.device_id===selected?.device_id) || meshTargets.length>=2" @click="addMesh">加入 MR Mesh</el-button>
+        <el-button :disabled="starting || dedicatedSelected || !selected || meshTargets.some(row=>row.device_id===selected?.device_id) || meshTargets.length>=2" @click="addMesh">加入 MR Mesh</el-button>
         <el-tag v-for="(target,index) in meshTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="meshTargets.splice(index,1)">{{target.label}}</el-tag>
         <span v-if="meshTargets.length">MR Mesh 每轮串行采集，最短间隔 5 秒。</span>
       </div>
@@ -328,19 +422,37 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-tag v-for="(target,index) in switchTargets" :key="target.device_id+'/'+target.operation" :closable="!starting"
           @close="switchTargets.splice(index,1)">{{target.label}} · {{switchOperations[target.operation]}}</el-tag>
       </div>
+      <div v-if="fitApOpticalAvailable || opticalTargets.length" class="ground-plan-row">
+        <el-button v-if="fitApOpticalAvailable" :disabled="starting || !selectedOptical" data-testid="ground-plan-add-optical"
+          @click="addOptical">加入轨旁 FIT-AP 光衰</el-button>
+        <el-tag v-for="(target,index) in opticalTargets" :key="target.device_id" :closable="!starting"
+          @close="opticalTargets.splice(index,1)">{{target.label}}</el-tag>
+        <span v-if="!addressLoading && selectedDevice?.kind==='fit_ap' && opticalSelectionError" role="status">{{opticalSelectionError}}</span>
+        <span v-else-if="!addressLoading && selectedAddress && opticalAc && !opticalAc.addresses.some(row=>row.role===selectedAddress?.role)"
+          role="status">所属 AC 缺少同角色管理地址。</span>
+      </div>
+      <div v-if="acMeshAvailable || acMeshTargets.length" class="ground-plan-row">
+        <el-button v-if="acMeshAvailable" :disabled="starting || !selectedAcMesh" data-testid="ground-plan-add-ac-mesh"
+          @click="addAcMesh">加入 AC Mesh-Link</el-button>
+        <el-tag v-for="(target,index) in acMeshTargets" :key="target.device_id" :closable="!starting"
+          @close="acMeshTargets.splice(index,1)">{{target.label}}</el-tag>
+        <span v-if="!addressLoading && selectedDevice?.kind==='ac' && exactEndpointDevice!==deviceId"
+          role="status">当前 AC 管理地址未能唯一核实。</span>
+      </div>
+      <p v-if="dedicatedSelected">当前方案只运行所选的专用周期。</p>
       <div class="ground-plan-row">
-        <el-checkbox v-model="useSyslog" :disabled="starting || (!listener && !useSyslog)">同时启动 Syslog</el-checkbox>
+        <el-checkbox v-model="useSyslog" :disabled="starting || dedicatedSelected || (!listener && !useSyslog)">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
         <span v-else>{{listenerLoading?'读取监听配置中':'尚未读取已保存的监听配置'}}</span>
         <el-button :disabled="starting || listenerLoading" @click="loadListener">刷新监听配置</el-button>
       </div>
       <p v-if="listenerError" role="alert">{{listenerError}}</p>
       <div v-if="finiteSelected" class="ground-plan-row">
-        <el-checkbox v-model="repeat" :disabled="starting || meshTargets.length>0 || acTargets.length>0 || switchTargets.length>0">持续监测</el-checkbox>
-        <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
+        <el-checkbox v-model="repeat" :disabled="starting || dedicatedSelected || meshTargets.length>0 || acTargets.length>0 || switchTargets.length>0">持续监测</el-checkbox>
+        <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" :min="minimumPeriod" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
         <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
       </div>
-      <p v-if="unavailableTargets" role="alert">有 {{ unavailableTargets }} 个目标未通过当前局点核实；请移除后重新选择管理地址。</p>
+      <p v-if="unavailableTargets" role="alert">有 {{ unavailableTargets }} 个目标未通过当前局点核实；请移除后重新选择设备和管理地址。</p>
       <div v-if="!planEnabled && planError" class="ground-plan-row">
         <p role="alert">{{planError}}</p><el-button :disabled="planLoading || starting" @click="readPlanInfo">重试读取已保存方案</el-button>
       </div>

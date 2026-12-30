@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus, type IntegerUnattendedSelection,
 } from './v2IntegerUnattended'
 import { isExactGroundSyslogTerminalRecovery } from './v2IntegerUnattended'
 
@@ -23,6 +23,42 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
   status, headers: { 'Content-Type': 'application/json' },
 })
 afterEach(() => vi.unstubAllGlobals())
+
+const optical = { device_id:'9007199254740993', address_id:'41', role:'BACKUP', address:'192.0.2.74',
+  ac_id:'7', ac_address_id:'8', ac_address:'2001:db8::7' } as const
+const acMesh = { device_id:'7', address_id:'8', role:'BACKUP', address:'2001:db8::7' } as const
+const dedicated: IntegerUnattendedSelection = { quick_ping_targets:[], heartbeat_targets:[], syslog:false, syslog_revision:null,
+  period_seconds:5, fit_ap_optical_targets:[optical] }
+
+it('rejects mixed or ambiguous dedicated cycle submissions before calling the host', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch',fetchMock)
+  const anotherAp = { ...optical, device_id:'9', address_id:'42' }
+  const invalid: IntegerUnattendedSelection[] = [
+    { ...dedicated, ac_mesh_targets:[acMesh] },
+    { ...dedicated, quick_ping_targets:[{device_id:'7',address_id:'8'}] },
+    { ...dedicated, syslog:true, syslog_revision:'a'.repeat(64) },
+    { ...dedicated, fit_ap_optical_targets:[optical,{...anotherAp,ac_address_id:'10'}] },
+    { ...dedicated, fit_ap_optical_targets:[optical,{...anotherAp,role:'PRIMARY'}] },
+    { ...dedicated, fit_ap_optical_targets:[{...optical,ac_address:'ff00::7'}] },
+    { ...dedicated, fit_ap_optical_targets:[{...optical,ac_id:optical.device_id}] },
+    { ...dedicated, fit_ap_optical_targets:[], ac_mesh_targets:[acMesh,acMesh] },
+    { ...dedicated, fit_ap_optical_targets:[], ac_mesh_targets:[acMesh], period_seconds:4 },
+  ]
+  for (const selection of invalid) await expect(startIntegerUnattended(scope,selection)).rejects.toThrow('管理地址')
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('rejects save readback that substitutes another AC address identity for the selected FIT-AP', async () => {
+  const plan = { quick_ping_targets:[], heartbeat_targets:[], syslog:false, period_seconds:1, fit_ap_optical_targets:[optical] }
+  const stored = { ...ready, schema_ready:true, revision:'b'.repeat(64), plan:{...plan,fit_ap_optical_targets:[{
+    ...optical, ac_address_id:'9', state:'READY', reason:null, device_name:'轨旁 FIT-AP', ac_name:'AC',
+  }]} }
+  const fetchMock = vi.fn(async () => json(stored))
+  vi.stubGlobal('fetch',fetchMock)
+  await expect(saveIntegerUnattendedPlan(scope,plan,null,null)).rejects.toThrow('保存回读未确认')
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
 
 it('uses current scope and an explicit empty POST, accepting pending without claiming completion', async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) =>

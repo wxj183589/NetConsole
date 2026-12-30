@@ -445,12 +445,19 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     operations = frozenset({"FIT_AP_OPTICAL"})
 
     batch = None
+    _ground_reserved = None
 
-    def attach_batch(self, scheduler, lease_active):
+    def attach_batch(self, scheduler, lease_active, *, ground_reserved=None):
         from netconsole.backend.v2_product_optical_batch import ProductOpticalBatch
         if self.batch is not None:
             raise RuntimeError("optical batch already attached")
+        self._ground_reserved = ground_reserved
         self.batch = ProductOpticalBatch(self,scheduler,lease_active)
+
+    def require_ground_admission(self):
+        with self._lock:
+            if self.batch is None or self._stopping or self.batch.busy or self._blocked_previous():
+                raise PermissionError("direct FIT-AP optical owner has not drained")
 
     def _control_row(self,item,scheduler,site):
         task=read_collection_task(site,item.owner._runtime_binding.admission.task_id)
@@ -521,7 +528,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
 
     def start_batch(self, request_id, targets):
         with self._lock:
-            if self.batch is None or self._stopping or self._blocked_previous():
+            if (self.batch is None or self._stopping or self._blocked_previous()
+                    or self._ground_reserved is not None and self._ground_reserved()):
                 raise PermissionError("optical batch unavailable or prior owner not drained")
             self.batch.start(request_id,targets)
 
@@ -529,6 +537,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         if radio is not None:
             raise ValueError("FIT-AP optical does not accept a radio selector")
         with self._lock:
+            if self._ground_reserved is not None and self._ground_reserved():
+                raise PermissionError("Ground unattended owns FIT-AP optical collection")
             if self.batch is not None and (self.batch.busy or self.batch.snapshot()["status"] == "drain_unconfirmed"):
                 raise RuntimeError("optical batch owns finite dispatch")
             if self._blocked_previous():

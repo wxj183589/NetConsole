@@ -31,7 +31,7 @@ from netconsole.backend.v2_product_mr_mesh_dispatch import (
 )
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
-from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
+from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac, read_exact_ac_mesh_task
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch
 from netconsole.repositories.v2_mr_runtime_dispatch_origins import record_mr_runtime_dispatch_origin
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
@@ -40,7 +40,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
-from netconsole.repositories.v2_persistent_mr_mesh_link import require_mr_device_dispatch_clear, start_mr_mesh_dispatch
+from netconsole.repositories.v2_persistent_mr_mesh_link import (
+    read_latest_native_mesh_history, require_mr_device_dispatch_clear, start_mr_mesh_dispatch,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
@@ -388,7 +390,7 @@ class ProductRuntimeFiniteCoordinator:
             self._prepared.popitem(last=False)
 
     def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None,
-                expected_target=None) -> dict:
+                expected_target=None, resident_ac_round=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -410,6 +412,10 @@ class ProductRuntimeFiniteCoordinator:
                 options["expected_target"] = expected_target
             if self.operation == "AC_MESH_LINK":
                 options["request_sha256"] = sha256(request_id.encode("ascii")).hexdigest()
+                if resident_ac_round is not None:
+                    options["resident_ac_round"] = resident_ac_round
+            elif resident_ac_round is not None:
+                raise PermissionError("resident AC Mesh-Link round requires its native owner")
             owner = self._make_owner(device_id, address_id, **options)
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
@@ -557,12 +563,14 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None,online_session=None):
+    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None,online_session=None,resident_ac_round=None):
         with self._lock:
             if self._cycle_reservations.get(token)!=device_id:
                 raise PermissionError("runtime Mesh-Link cycle device ownership differs")
             if online_session is not None and self.operation != "MR_MESH_LINK":
                 raise PermissionError("Online MR rounds require the MR Mesh-Link owner")
+            if resident_ac_round is not None and self.operation != "AC_MESH_LINK":
+                raise PermissionError("resident AC Mesh-Link rounds require the AC Mesh-Link owner")
             if self.operation=="MR_CHANNEL_BUSY":
                 if type(radio) is not int or radio not in (1, 2, 3):
                     raise ValueError("MR Channel Busy cycle requires an exact radio selector")
@@ -570,7 +578,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             else:
                 if radio is not None:
                     raise ValueError("radio selector is reserved for MR Channel Busy cycles")
-                scope = super().prepare(device_id,address_id,request_id,online_session=online_session)
+                scope = super().prepare(device_id,address_id,request_id,online_session=online_session,
+                                        resident_ac_round=resident_ac_round)
             return scope,self._get(request_id,device_id,address_id).owner
 
     def require_channel_busy_radio(self, device_id, address_id, dispatch_id, radio):
@@ -645,7 +654,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                     site, session, admission, launch_id=self._admission.launch_id, error_code=error_code,
                 )
 
-    def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None):
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None,
+                    resident_ac_round=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -665,12 +675,16 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         preview = self._admission.preview_target(device_id,address_id)
         if preview.kind != ("ac" if ac else "mr"):
             raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
+        if resident_ac_round is not None and (preview.role, preview.address) != resident_ac_round[1:]:
+            raise PermissionError("resident AC Mesh-Link endpoint changed before allocation")
         allocated = self._admission.allocate_target(device_id,address_id,self.operation)
         with self._admission.hold_site() as (site, root, held), self._admission.hold_local_source(site) as identity:
             selected = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id,
                                               generation_id=identity.generation_id)
             if selected != allocated or selected.kind != preview.kind:
                 raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
+            if resident_ac_round is not None and (selected.role, selected.address) != resident_ac_round[1:]:
+                raise PermissionError("resident AC Mesh-Link endpoint changed before admission")
             if not ac:
                 require_mr_device_dispatch_clear(
                     site, source_id=identity.source_id, generation_id=identity.generation_id, device_id=device_id,
@@ -685,6 +699,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 admitted = admit_ordinary_ac_mesh(
                     site, target=target, launch_id=self._admission.launch_id, request_sha256=request_sha256,
                     scope_sha256=ac_mesh_runtime_scope_digest(self._admission, target, selected.address),
+                    resident_round=(resident_ac_round[0], selected.address) if resident_ac_round is not None else None,
                 )
             elif online_session is None:
                 admitted = admit_collection_task(
@@ -729,14 +744,40 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             raise
 
     def read_current_observation(self, device_id:int, address_id:int):
+        """Return current-launch Task state separately from the last verified device observation."""
         if self.operation != "AC_MESH_LINK":
             raise PermissionError("not an AC Mesh-Link observation owner")
-        target = self._admission.preview_target(device_id,address_id)
-        if target.kind != "ac":
-            raise PermissionError("runtime AC Mesh-Link target kind changed")
+        from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
+        runtime = self._admission
         with self._lock:
             latest = self._latest(device_id,address_id)
-        return latest.read_current_observation() if latest else ("NOT_STARTED", ())
+        with runtime.hold_site() as (site, root, _):
+            target = preview_runtime_target(site, device_id, address_id)
+            if target.kind != "ac":
+                raise PermissionError("runtime AC Mesh-Link target kind changed")
+            if latest is None and runtime.local_source_state() == "SETUP_REQUIRED":
+                return "NOT_STARTED", None, False
+            with runtime.hold_local_source(site) as identity, site.transaction_guard():
+                active_task = None
+                if latest is not None:
+                    slot = latest._runtime_binding.slot
+                    address, active_task = read_exact_ac_mesh_task(site, slot.target, slot.task_id, slot.session_id)
+                    if (slot.target.role, address, slot.target.source.source_id, slot.target.source.generation_id) != (
+                        target.role, target.address, identity.source_id, identity.generation_id,
+                    ):
+                        raise PermissionError("runtime AC Mesh-Link current Task scope changed")
+                item = read_latest_native_mesh_history(
+                    site, operation=self.operation, device_id=device_id, address_id=address_id, role=target.role,
+                    source_id=identity.source_id, generation_id=identity.generation_id, observed_only=True,
+                )
+                command = _verified_command(site, root, item) if item is not None else None
+                if command is not None and command["observed_address"] != target.address:
+                    raise PermissionError("runtime AC Mesh-Link verified observation address changed")
+                state = active_task.state if active_task else "NOT_STARTED"
+                same_task = item is not None and active_task is not None and item.task_id == active_task.task_id
+                return state, command, same_task
 
 
 def runtime_finite_private_command(message, *, coordinators, site_id: int, launch_id: str, running, output) -> bool:

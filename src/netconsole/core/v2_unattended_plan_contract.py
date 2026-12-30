@@ -9,6 +9,15 @@ OPERATIONS = ("HEARTBEAT", "MR_MESH_LINK", "QUICK_PING")
 _PLAN_FIELDS={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat","mr_mesh_link"}
 AC_PLAN_FIELD = "ac_fit_ap_resources"
 SWITCH_PLAN_FIELD = "switch_targets"
+OPTICAL_PLAN_FIELD = "fit_ap_optical_targets"
+AC_MESH_PLAN_FIELD = "ac_mesh_link"
+AC_MESH_WIRE_FIELD = "ac_mesh_targets"
+DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
+OPTICAL_TARGET_LIMIT = 32
+OPTICAL_TARGET_IDS = ("device_id", "address_id", "ac_id", "ac_address_id")
+OPTICAL_TARGET_FIELDS = (*OPTICAL_TARGET_IDS, "role", "address", "ac_address")
+DEDICATED_PLAN_FIELDS = ("operation", "position", *OPTICAL_TARGET_FIELDS)
+_OPTIONAL_SOURCES = {AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD}
 SWITCH_OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
 
 
@@ -66,10 +75,72 @@ def validate_unattended_switch_targets(targets):
     return selected
 
 
+def validate_unattended_optical_targets(targets):
+    if type(targets) is not list or len(targets) > OPTICAL_TARGET_LIMIT:
+        raise ValueError("select a bounded set of exact trackside FIT-AP targets")
+    selected = []
+    devices = set()
+    controllers = {}
+    roles = set()
+    for target in targets:
+        if type(target) is not dict or target.keys() != set(OPTICAL_TARGET_FIELDS):
+            raise ValueError("trackside FIT-AP requires exact AP and controller endpoints")
+        ids = {key: require_id(target[key]) for key in OPTICAL_TARGET_IDS}
+        ap, ap_address, ac, ac_address = (ids[key] for key in OPTICAL_TARGET_IDS)
+        role = target["role"]
+        if role not in ("PRIMARY", "BACKUP") or ap == ac or ap_address == ac_address or ap in devices:
+            raise ValueError("trackside FIT-AP targets require unique APs and distinct controllers")
+        roles.add(role)
+        for key in ("address", "ac_address"):
+            address = target[key]
+            if (type(address) is not str or len(address) > 45 or "%" in address
+                    or str(ip := ip_address(address)) != address or ip.is_unspecified or ip.is_multicast
+                    or address == "255.255.255.255"):
+                raise ValueError("trackside FIT-AP targets require canonical management addresses")
+        endpoint = (ac_address, target["ac_address"])
+        if len(roles) != 1 or controllers.setdefault(ac, endpoint) != endpoint:
+            raise ValueError("trackside FIT-AP requires one role per round and one endpoint per AC")
+        devices.add(ap)
+        selected.append(target | ids)
+    return selected
+
+
+def validate_unattended_ac_mesh_targets(targets):
+    if type(targets) is not list or len(targets) > 2:
+        raise ValueError("select at most two exact AC Mesh-Link endpoints")
+    selected = [validate_unattended_ac_target(target) for target in targets]
+    if len({target["device_id"] for target in selected}) != len(selected) or any(
+        (ip := ip_address(target["address"])).is_unspecified or ip.is_multicast
+        or target["address"] == "255.255.255.255" for target in selected
+    ):
+        raise ValueError("AC Mesh-Link requires distinct usable AC management endpoints")
+    return selected
+
+
+def dedicated_plan_targets(rows):
+    """Read persisted ordered targets shared by Static and snapshot consumers."""
+    result = {}
+    for row in rows:
+        operation = row["operation"]
+        target = {key: row[key] for key in OPTICAL_TARGET_FIELDS}
+        if operation == "FIT_AP_OPTICAL":
+            field = OPTICAL_PLAN_FIELD
+        elif operation == "AC_MESH_LINK" and all(target[key] is None for key in ("ac_id", "ac_address_id", "ac_address")):
+            field = AC_MESH_PLAN_FIELD
+            target = {key: value for key, value in target.items() if value is not None}
+        else:
+            raise ValueError("unattended dedicated target operation differs")
+        selected = result.setdefault(field, [])
+        if row["position"] != len(selected):
+            raise ValueError("unattended dedicated target positions are not continuous")
+        selected.append(target)
+    return result
+
+
 def validate_unattended_plan(plan):
     """The stable saved plan uses internal positive integer identities."""
     legacy_fields=_PLAN_FIELDS-{"mr_mesh_link"}
-    if type(plan) is not dict or set(plan) - {AC_PLAN_FIELD, SWITCH_PLAN_FIELD} not in (legacy_fields,_PLAN_FIELDS):
+    if type(plan) is not dict or set(plan) - _OPTIONAL_SOURCES not in (legacy_fields,_PLAN_FIELDS):
         raise ValueError("complete unattended plan required")
     site=require_id(plan["site_id"])
     enabled=plan["syslog_enabled"]
@@ -110,6 +181,18 @@ def validate_unattended_plan(plan):
             raise ValueError("unattended switch collection requires a finite round period")
         result[SWITCH_PLAN_FIELD] = switch_targets
     probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"] or ac_targets or switch_targets)
+    optical_targets = validate_unattended_optical_targets(plan.get(OPTICAL_PLAN_FIELD, []))
+    if optical_targets:
+        if period is None or probes or enabled:
+            raise ValueError("trackside FIT-AP optical targets require a dedicated periodic plan")
+        result[OPTICAL_PLAN_FIELD] = optical_targets
+        probes = True
+    mesh_ac_targets = validate_unattended_ac_mesh_targets(plan.get(AC_MESH_PLAN_FIELD, []))
+    if mesh_ac_targets:
+        if type(period) is not int or period < 5 or probes or enabled:
+            raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
+        result[AC_MESH_PLAN_FIELD] = mesh_ac_targets
+        probes = True
     if not (probes or enabled):
         raise ValueError("unattended plan requires at least one selected source")
     if result["mr_mesh_link"] and (type(period) is not int or not 5<=period<=3600):

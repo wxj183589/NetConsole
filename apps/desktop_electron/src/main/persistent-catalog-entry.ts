@@ -456,6 +456,7 @@ async function presentPersistentCatalog(
                 + (preview.fit_ap_assignment_periods !== undefined ? `FIT-AP 关联周期 ${preview.fit_ap_assignment_periods} 条\n` : '')
                 + (preview.fit_ap_segment_assignment_periods !== undefined ? `FIT-AP 区间关联有效期 ${preview.fit_ap_segment_assignment_periods} 条\n` : '')
                 + (preview.unattended_plan_switch_targets !== undefined ? `交换机采集目标 ${preview.unattended_plan_switch_targets} 项\n` : '')
+                + (preview.unattended_plan_dedicated_targets !== undefined ? `轨旁光衰或 AC Mesh-Link 周期目标 ${preview.unattended_plan_dedicated_targets} 项\n` : '')
                 + (preview.device_engineering_attributes !== undefined ? `设备工程属性 ${preview.device_engineering_attributes} 条\n` : '')
                 + (preview.vehicle_device_address_assignments !== undefined ? `车辆设备地址关联 ${preview.vehicle_device_address_assignments} 条\n` : '')
                 + (preview.device_replacements !== undefined ? `设备替换关系 ${preview.device_replacements} 条\n` : '')

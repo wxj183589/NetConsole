@@ -277,12 +277,14 @@ class TracksideOpticalParentService:
         self._repository = repository
         self._adapters = dict(adapters)
 
-    def create(self, site, *, operation: str, idempotency_key: str, scope: object, children: tuple[object, ...]):
+    def create(self, site, *, operation: str, idempotency_key: str, scope: object, children: tuple[object, ...],
+               resident_round=None):
         """Persist the frozen scope and entire expected-child set before any owner work."""
         if not children:
             raise ValueError("a parent task requires a complete non-empty child set")
         return self._repository.create_parent_journal(
             site, operation=operation, idempotency_key=idempotency_key, scope=scope, children=children,
+            **({"resident_round": resident_round} if resident_round is not None else {}),
         )
 
     def start_pending(self, site, parent, scope: object, *, request_id_factory):
