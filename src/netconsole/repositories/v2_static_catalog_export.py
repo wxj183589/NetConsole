@@ -21,13 +21,14 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
-    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
+    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
 )
 from netconsole.repositories.v2_persistent_management_address import (
     MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_integer_foundation import (
     fit_ap_point_metadata_projections, fit_ap_point_metadata_schema,
+    VEHICLE_OPERATING_SCOPE_PROJECTIONS, vehicle_operating_scope_schema_present,
     _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS,
     _STATIC_ENGINEERING_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
     _DEVICE_ENGINEERING_REASON_DDL, _STATIC_ENGINEERING_REASON_PROJECTIONS,
@@ -77,7 +78,6 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     # Emit the same sorted-key JSON as before, without accumulating every row.
-    append(b'{"kind":"netconsole-v2-static-snapshot","records":{')
     try:
         with closing(opener("static")) as connection:
             # Reject giant individual SQLite values before Python copies them.
@@ -134,6 +134,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             include_fit_ap_segment_periods = fit_ap_segment_period_schema_present(connection)
             include_address_periods = management_address_period_schema_present(connection)
             point_schema = fit_ap_point_metadata_schema(connection)
+            include_vehicle_scope = vehicle_operating_scope_schema_present(connection)
             include_engineering_reasons = (
                 include_replacements or include_unattended_ac or include_fit_ap_assignment or include_unattended_switch
                 or include_fit_ap_segment_periods or include_address_periods or point_schema
@@ -160,13 +161,29 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION if include_fit_ap_segment_periods else ())
                 + (MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS if include_address_periods else ())
                 + fit_ap_point_metadata_projections(point_schema)
+                + (VEHICLE_OPERATING_SCOPE_PROJECTIONS if include_vehicle_scope else ())
             )
+            schema = (point_schema if point_schema else
+                      MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA if include_address_periods else
+                      FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA if include_fit_ap_segment_periods else
+                      SWITCH_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_switch else
+                      FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA if include_fit_ap_assignment else
+                      AC_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_ac else
+                      12 if include_replacements else 10 if include_unattended_mesh else 9 if include_vehicle_assignments else
+                      8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else
+                      5 if include_device_metadata else 4 if include_collection_config else 3)
+            if include_vehicle_scope:
+                append(b'{"base_schema":' + canonical(schema) + b',')
+                schema = VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+            else:
+                append(b'{')
+            append(b'"kind":"netconsole-v2-static-snapshot","records":{')
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
                 append(canonical(table))
                 append(b":[")
-                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
+                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets", *VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
                 rows = connection.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?",
                     (remaining + 1,),
@@ -195,15 +212,6 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    schema = (point_schema if point_schema else
-              MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA if include_address_periods else
-              FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA if include_fit_ap_segment_periods else
-              SWITCH_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_switch else
-              FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA if include_fit_ap_assignment else
-              AC_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_ac else
-              12 if include_replacements else 10 if include_unattended_mesh else 9 if include_vehicle_assignments else
-              8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else
-              5 if include_device_metadata else 4 if include_collection_config else 3)
     append(str(schema).encode("ascii"))
     append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))

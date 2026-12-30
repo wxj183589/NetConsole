@@ -20,6 +20,9 @@ export interface StaticCatalogImportPreview {
   readonly fit_ap_point_metadata?: number
   readonly fit_ap_station_overrides?: number
   readonly fit_ap_point_directions?: number
+  readonly base_snapshot_schema?: number
+  readonly vehicle_operating_stations?: number
+  readonly vehicle_operating_segments?: number
   readonly vehicles: number
   readonly device_metadata?: number
   readonly organization_retirements?: number

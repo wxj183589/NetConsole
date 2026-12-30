@@ -310,6 +310,22 @@ def create_empty_product_site(runtime,name):
     return _create_product_site(runtime,name)
 
 
+def _prepare_product_import_snapshot(raw, snapshot):
+    # Existing formal construction always initializes Syslog listener
+    # settings. For a legal schema-3 package, bind the installed digest to
+    # the explicitly materialized default config, not to absent source rows.
+    if "syslog_settings" not in snapshot.records:
+        body=json.loads(raw)
+        if snapshot.base_schema != 3:
+            raise ValueError("new site import requires complete supported Static profile")
+        body["schema" if snapshot.schema == 3 else "base_schema"] = 4
+        body["records"]["syslog_settings"]=[{"site_id":encode_id(snapshot.site_id),"bind_address":"0.0.0.0",
+            "port":514,"tcp_enabled":True,"udp_enabled":True}]
+        raw=_canonical(body)
+        preflight_static_snapshot(raw, expected_site_id=snapshot.site_id)
+    return raw
+
+
 def import_new_product_site(runtime, *, raw, site_id):
     site_id=require_id(site_id)
     snapshot=preflight_static_snapshot(raw,expected_site_id=site_id)
@@ -317,18 +333,7 @@ def import_new_product_site(runtime, *, raw, site_id):
     if not profiles:
         raise ValueError("new site import requires complete Static profile")
     original_digest=sha256(raw).hexdigest()
-    # Existing formal construction always initializes Syslog listener
-    # settings. For a legal schema-3 package, bind the installed digest to
-    # the explicitly materialized default config, not to absent source rows.
-    if "syslog_settings" not in snapshot.records:
-        body=json.loads(raw)
-        if body["schema"]!=3:
-            raise ValueError("new site import requires complete supported Static profile")
-        body["schema"]=4
-        body["records"]["syslog_settings"]=[{"site_id":encode_id(site_id),"bind_address":"0.0.0.0",
-            "port":514,"tcp_enabled":True,"udp_enabled":True}]
-        raw=_canonical(body)
-        preflight_static_snapshot(raw,expected_site_id=site_id)
+    raw = _prepare_product_import_snapshot(raw, snapshot)
     return _create_product_site(runtime,profiles[0]["display_name"],incoming=(site_id,raw,original_digest))
 
 

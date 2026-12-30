@@ -17,6 +17,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
 from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
+    VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
@@ -66,6 +67,9 @@ class StaticCatalogImportPreview:
     fit_ap_point_metadata: int | None = None
     fit_ap_station_overrides: int | None = None
     fit_ap_point_directions: int | None = None
+    base_snapshot_schema: int | None = None
+    vehicle_operating_stations: int | None = None
+    vehicle_operating_segments: int | None = None
 
 
 def _read_approved_snapshot(
@@ -152,9 +156,12 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         len(records["management_address_periods"]) if "management_address_periods" in records else None,
         len(records["fit_ap_point_metadata"]) if "fit_ap_point_metadata" in records else None,
         (sum(row["station_org_id"] is not None for row in records["fit_ap_point_metadata"])
-         if snapshot.schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA else None),
+         if snapshot.base_schema >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA else None),
         (sum(row["direction"] is not None for row in records["fit_ap_point_metadata"])
-         if snapshot.schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA else None),
+         if snapshot.base_schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA else None),
+        base_snapshot_schema=snapshot.base_schema if snapshot.schema == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA else None,
+        vehicle_operating_stations=len(records["vehicle_operating_stations"]) if "vehicle_operating_stations" in records else None,
+        vehicle_operating_segments=len(records["vehicle_operating_segments"]) if "vehicle_operating_segments" in records else None,
     )
 
 

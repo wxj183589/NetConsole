@@ -8,6 +8,22 @@ const summary = {
   management_addresses: 200, ports: 1076, fit_ap_ac: 683, rail_segments: 7, fit_ap_segments: 14, vehicles: 20,
 }
 
+test('Static scope import preserves earlier schema checks and requires both exact operating counts', () => {
+  const scoped = {...summary, snapshot_schema: 21, base_snapshot_schema: 4,
+    vehicle_operating_stations: 8, vehicle_operating_segments: 9}
+  assert.deepEqual(validateStaticImportPreview(scoped, summary.site_id), scoped)
+  const direction = {...scoped, base_snapshot_schema: 20,
+    fit_ap_point_metadata: 2, fit_ap_station_overrides: 1, fit_ap_point_directions: 0}
+  assert.deepEqual(validateStaticImportPreview(direction, summary.site_id), direction)
+  const {vehicle_operating_stations, ...missingStations} = scoped
+  const {fit_ap_point_directions, ...missingDirection} = direction
+  for (const invalid of [missingStations, missingDirection, {...scoped, base_snapshot_schema: 21},
+    {...scoped, vehicle_operating_segments: -1}, {...scoped, vehicle_operating_segments: 141},
+    {...scoped, rail_segments: 0}, {...scoped, vehicles: 0}, {...scoped, base_snapshot_schema: 3}]) {
+    assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid approved/)
+  }
+})
+
 test('native confirmation receives exact verified preview; cancel and stale cannot write', async () => {
   const seen = []
   const owned = { importSiteId: summary.site_id, importPreview: summary, importStaticSnapshot: async (...args) => {

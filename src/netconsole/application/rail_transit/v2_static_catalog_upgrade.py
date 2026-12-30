@@ -52,14 +52,15 @@ def _projections(snapshot):
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
             +foundation.MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
-            +foundation.fit_ap_point_metadata_projections(snapshot.schema)
+            +foundation.fit_ap_point_metadata_projections(snapshot.base_schema)
+            +foundation.VEHICLE_OPERATING_SCOPE_PROJECTIONS
             +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
               if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods",
                   "fit_ap_segment_assignment_periods", "management_address_periods", "fit_ap_point_metadata"} & records.keys() else ()))
 
 
 def _row_key(table,row,columns):
-    return (row[columns[0]],row[columns[1]]) if table=="fit_ap_segments" else (row[columns[0]],)
+    return tuple(row[column] for column in columns[:2]) if table in {"fit_ap_segments", *foundation.VEHICLE_OPERATING_SCOPE_FIELDS} else (row[columns[0]],)
 
 
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
@@ -73,6 +74,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         raise ValueError("Static upgrade cannot change management address periods")
     if previous.records.get("fit_ap_point_metadata") != following.records.get("fit_ap_point_metadata"):
         raise ValueError("Static upgrade cannot change FIT-AP point metadata")
+    if any(previous.records.get(table) != following.records.get(table) for table in foundation.VEHICLE_OPERATING_SCOPE_FIELDS):
+        raise ValueError("edit vehicle operating scope through the native vehicle workspace")
     previous_tables,following_tables=set(previous.records),set(following.records)
     assignment_tables={"vehicle_device_address_assignments"}
     added_tables = following_tables - previous_tables
@@ -312,7 +315,7 @@ def _verify_rows(db,snapshot):
     for table,columns,_ in _projections(snapshot):
         if table not in records:
             continue
-        order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
+        order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets", *foundation.VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
         expected=[tuple(row[col] for col in columns) for row in records[table]]
         if db.execute(f"SELECT {','.join(columns)} FROM {table} ORDER BY {order}").fetchall()!=expected:
             raise ValueError("Static upgrade exact transactional resource readback differs")

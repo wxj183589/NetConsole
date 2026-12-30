@@ -42,6 +42,12 @@ MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA = 17
 FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA = 18
 FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA = 19
 FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA = 20
+VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA = 21
+MAX_VEHICLE_OPERATING_REFERENCES = 5000
+VEHICLE_OPERATING_SCOPE_FIELDS = {
+    "vehicle_operating_stations": ("vehicle_id", "station_org_id"),
+    "vehicle_operating_segments": ("vehicle_id", "segment_id"),
+}
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -124,6 +130,7 @@ class StaticSnapshotPreflight:
     site_id: int
     records: dict[str, tuple[dict[str, object], ...]]
     schema: int
+    base_schema: int
 
     @property
     def total_rows(self) -> int:
@@ -200,6 +207,8 @@ def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
 
 
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
+    if table in VEHICLE_OPERATING_SCOPE_FIELDS:
+        return {field: _id(row[field], f"{table}.{field}") for field in VEHICLE_OPERATING_SCOPE_FIELDS[table]}
     if table == "fit_ap_point_metadata":
         fields = {key: row[key] for key in ("mileage", "location_note", "direction") if key in row}
         if validate_fit_ap_point_fields(fields) != fields:
@@ -395,7 +404,7 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
+def _parse_records(records: dict[str, object], schema: int, *, vehicle_operating_scope: bool = False) -> dict[str, tuple[dict[str, object], ...]]:
     engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
     mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
@@ -500,6 +509,10 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         }
         if any(table in tables and required not in tables for table, required in dependencies.items()):
             raise ValueError("Static snapshot extension dependency is missing")
+    if vehicle_operating_scope:
+        if not {"vehicles", "rail_segments"} <= tables.keys():
+            raise ValueError("vehicle operating scope requires vehicle and rail references")
+        tables.update(VEHICLE_OPERATING_SCOPE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -508,6 +521,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         rows = records[table]
         if type(rows) is not list:
             raise ValueError(f"{table} records must be an array")
+        if table in VEHICLE_OPERATING_SCOPE_FIELDS and len(rows) > MAX_VEHICLE_OPERATING_REFERENCES:
+            raise ValueError("vehicle operating scope exceeds its reference limit")
         total += len(rows)
         if total > MAX_SNAPSHOT_ROWS:
             raise ValueError("Static snapshot exceeds its total record limit")
@@ -519,7 +534,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             key = ((item["operation"],item["position"]) if table=="unattended_plan_targets"
                    else (item["position"],) if table in {"unattended_plan_mesh_targets", "unattended_plan_ac_targets", "unattended_plan_switch_targets"}
                    else (require_id(item["fit_ap_id"]), require_id(item["segment_id"]))
-                   if table == "fit_ap_segments" else (require_id(item[_TABLE_ID_FIELD[table]]),))
+                   if table == "fit_ap_segments" else tuple(item[field] for field in fields)
+                   if table in VEHICLE_OPERATING_SCOPE_FIELDS else (require_id(item[_TABLE_ID_FIELD[table]]),))
             if key <= previous:
                 raise ValueError(f"{table} IDs must be unique and ascending")
             previous = key
@@ -782,6 +798,16 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             # an implicit reassignment or a reason to discard a saved target.
             validate_unattended_plan(plan)
 
+    if "vehicle_operating_stations" in records:
+        vehicles = {row["vehicle_id"] for row in records["vehicles"]}
+        if any(row["vehicle_id"] not in vehicles or row["station_org_id"] in retired_orgs
+               or organizations.get(row["station_org_id"], {}).get("kind") != "station"
+               for row in records["vehicle_operating_stations"]):
+            raise ValueError("vehicle operating station must reference an existing vehicle and active station")
+        if any(row["vehicle_id"] not in vehicles or row["segment_id"] not in segment_ids
+               for row in records["vehicle_operating_segments"]):
+            raise ValueError("vehicle operating segment must reference an existing vehicle and segment")
+
     if "vehicle_device_address_assignments" in records:
         vehicles = {row["vehicle_id"] for row in records.get("vehicles", ())}
         addresses = {row["address_id"]: row for row in records["management_addresses"]}
@@ -826,10 +852,15 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     except (UnicodeDecodeError, UnicodeEncodeError, RecursionError, ValueError) as exc:
         raise ValueError("invalid Static snapshot bytes") from exc
 
-    root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
+    scope_schema = type(body) is dict and body.get("schema") == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+    fields = {"kind", "schema", "site_id", "records"}
+    if scope_schema:
+        fields.add("base_schema")
+    root = _keys(body, fields, "Static snapshot")
+    base_schema = root["base_schema"] if scope_schema else root["schema"]
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (
+        or type(base_schema) is not int or base_schema not in (
             _SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA,
             _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA,
             _VEHICLE_ASSIGNMENT_SCHEMA, _MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA,
@@ -845,9 +876,9 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("Static snapshot belongs to a different site")
     if type(root["records"]) is not dict:
         raise ValueError("Static snapshot records must be an object")
-    records = _parse_records(root["records"], root["schema"])
+    records = _parse_records(root["records"], base_schema, vehicle_operating_scope=scope_schema)
     _validate_relationships(records, site_id)
-    return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"])
+    return StaticSnapshotPreflight(site_id=site_id, records=records, schema=root["schema"], base_schema=base_schema)
 
 
 validate_static_snapshot = preflight_static_snapshot

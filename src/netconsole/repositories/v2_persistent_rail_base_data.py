@@ -1,19 +1,94 @@
 """Native site-scoped rail base resources: no inferred station order or vehicle facts."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id
-from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, _management_address, _name
+from netconsole.core.v2_static_snapshot_validation import MAX_VEHICLE_OPERATING_REFERENCES
+from netconsole.repositories.v2_integer_foundation import (
+    DeviceEditConflict, VEHICLE_OPERATING_SCOPE_PROJECTIONS, _management_address, _name,
+    create_vehicle_operating_scope_schema, vehicle_operating_scope_schema_present,
+)
 from netconsole.repositories.v2_persistent_device_batch import (
     BatchScopeChanged,
+    _id,
     _validate_destination,
 )
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter, read_management_address_period
 from netconsole.repositories.v2_persistent_rail_placement import _has_organization_retirements
 
 _MAX=5000
+
+
+class VehicleOperatingScopeSchemaRequired(ValueError):
+    """The authorized Catalog writer must back up Static before first activation."""
+
+
+@dataclass(frozen=True, slots=True)
+class VehicleOperatingScope:
+    station_ids: tuple[int, ...] = ()
+    segment_ids: tuple[int, ...] = ()
+
+    def wire(self):
+        return {
+            "station_ids": [encode_id(value) for value in self.station_ids],
+            "segment_ids": [encode_id(value) for value in self.segment_ids],
+        }
+
+
+def decode_vehicle_operating_scope(value: object) -> VehicleOperatingScope:
+    if type(value) is not dict or set(value) != {"station_ids", "segment_ids"}:
+        raise ValueError("exact vehicle operating station and segment IDs required")
+
+    def ids(items):
+        if type(items) is not list or len(items) > MAX_VEHICLE_OPERATING_REFERENCES:
+            raise ValueError("vehicle operating scope exceeds its reference limit")
+        distinct = {_id(item) for item in items}
+        if len(distinct) != len(items):
+            raise ValueError("vehicle operating scope IDs must be unique")
+        return tuple(sorted(distinct))
+
+    return VehicleOperatingScope(ids(value["station_ids"]), ids(value["segment_ids"]))
+
+
+def _vehicle_operating_scope(db, vehicle_id, present):
+    if not present:
+        return VehicleOperatingScope()
+    return VehicleOperatingScope(*(tuple(row[0] for row in db.execute(
+        f"SELECT {column} FROM {table} WHERE vehicle_id=? ORDER BY {column} LIMIT ?",
+        (vehicle_id, MAX_VEHICLE_OPERATING_REFERENCES + 1),
+    )) for table, (_, column), _ in VEHICLE_OPERATING_SCOPE_PROJECTIONS))
+
+
+def _replace_vehicle_operating_scope(db, vehicle_id, scope, *, present, allow_schema):
+    active = ""
+    if _has_organization_retirements(db):
+        active = "AND NOT EXISTS (SELECT 1 FROM organization_retirements r WHERE r.org_id=o.org_id)"
+    active_stations = f"SELECT o.org_id FROM organizations o WHERE o.kind='station' {active}"
+    if scope.station_ids or scope.segment_ids:
+        stations = {row[0] for row in db.execute(active_stations)}
+        segments = {segment for segment, start, end in db.execute("SELECT segment_id,from_org_id,to_org_id FROM rail_segments")
+                    if start in stations and end in stations}
+        if not stations.issuperset(scope.station_ids) or not segments.issuperset(scope.segment_ids):
+            raise BatchScopeChanged("vehicle operating scope requires active registered station and segment identities")
+        if not present:
+            if not allow_schema:
+                raise VehicleOperatingScopeSchemaRequired("vehicle operating scope requires approved Static schema activation")
+            create_vehicle_operating_scope_schema(db)
+            present = True
+    if present:
+        for (table, (_, column), _), selected in zip(
+            VEHICLE_OPERATING_SCOPE_PROJECTIONS, (scope.station_ids, scope.segment_ids), strict=True,
+        ):
+            db.execute(f"DELETE FROM {table} WHERE vehicle_id=?", (vehicle_id,))
+            if db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] + len(selected) > MAX_VEHICLE_OPERATING_REFERENCES:
+                raise ValueError("vehicle operating scope exceeds its reference limit")
+            db.executemany(f"INSERT INTO {table}(vehicle_id,{column}) VALUES (?,?)",
+                           ((vehicle_id, target) for target in selected))
+    if _vehicle_operating_scope(db, vehicle_id, present) != scope:
+        raise BatchScopeChanged("vehicle operating scope readback mismatch")
 
 def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, changed_at_ns):
     """Keep the reviewed vehicle assignment on a successor to the same MR and role."""
@@ -201,28 +276,48 @@ def read_rail_base_data(site):
         if max(map(len,(homes,stations,segments,vehicles,assignments,mr_addresses)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
         names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
         if any(a not in names or b not in names for _,a,b,_ in segments) or any(h is not None and h not in home_names for _,_,h in vehicles):raise ValueError("rail resource references invalid")
+        operating = [{}, {}]
+        if vehicle_operating_scope_schema_present(db):
+            vehicle_ids = {row[0] for row in vehicles}
+            for (table, (_, column), _), members, targets in zip(
+                VEHICLE_OPERATING_SCOPE_PROJECTIONS, operating, (names, {row[0] for row in segments}), strict=True,
+            ):
+                rows = db.execute(f"SELECT vehicle_id,{column} FROM {table} ORDER BY vehicle_id,{column} LIMIT ?",
+                                  (MAX_VEHICLE_OPERATING_REFERENCES + 1,)).fetchall()
+                if len(rows) > MAX_VEHICLE_OPERATING_REFERENCES or any(v not in vehicle_ids or t not in targets for v, t in rows):
+                    raise ValueError("vehicle operating scope references invalid")
+                for vehicle, target in rows:
+                    members.setdefault(vehicle, []).append(encode_id(target))
     parent_names={r[0]:r[3] for r in stations}
     return {"site_name":None if profile is None else profile[0],"stations":[{"org_id":encode_id(i),"name":n,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,p,pname in stations],
         "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"from_station":names[a],"from_parent":parent_names[a],"to_station":names[b],"to_parent":parent_names[b],"direction":d} for i,a,b,d in segments],
         "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,k,p,pname in homes],
-        "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles],
+        "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h),
+                     "operating_scope":{"station_ids":operating[0].get(i, []), "segment_ids":operating[1].get(i, [])}} for i,code,h in vehicles],
         "vehicle_assignment_schema_enabled":assignment_table,
         "vehicle_assignments":[{"assignment_id":encode_id(i),"vehicle_id":encode_id(vehicle_id),"fleet_code":fleet_code,"device_id":encode_id(device_id),"device_name":device_name,"address_id":encode_id(address_id),"address":address,"role":role,"effective_from":effective_from,"effective_until":effective_until} for i,vehicle_id,fleet_code,device_id,device_name,address_id,address,role,effective_from,effective_until in assignments],
         "mr_addresses":[{"device_id":encode_id(device_id),"device_name":device_name,"address_id":encode_id(address_id),"address":address,"role":role} for device_id,device_name,address_id,address,role in mr_addresses]}
 
-def add_registered_vehicle(site,fleet_code,home):
+def add_registered_vehicle(site, fleet_code, home, *, operating_scope=None, allow_scope_schema=False):
     code=_name(fleet_code)
     if len(code)>80 or any(ord(c)<32 or ord(c)==127 for c in code):raise ValueError("vehicle fleet code invalid")
     read_rail_base_data(site)
-    with closing(site._open("static")) as db:
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         target=_validate_destination(db,home)
         if home is not None and home[2] not in ("depot","parking_yard"):raise ValueError("vehicle home must be a depot or parking yard")
         if db.execute("SELECT 1 FROM vehicles WHERE fleet_code=?",(code,)).fetchone():raise BatchScopeChanged("vehicle fleet code already registered")
         if db.execute("SELECT count(*) FROM vehicles").fetchone()[0]>=_MAX:raise ValueError("rail base-data workspace limit exceeded")
-    return site.register_vehicle(code,home_org_id=target)
+        identity = site.register_vehicle(code, home_org_id=target, _connection=db)
+        if operating_scope is not None:
+            _replace_vehicle_operating_scope(db, identity, operating_scope,
+                                             present=vehicle_operating_scope_schema_present(db), allow_schema=allow_scope_schema)
+        site._export_complete_static_snapshot(connection=db)
+        return identity
 
 
-def edit_registered_vehicle(site,vehicle_id,expected_code,expected_home,fleet_code,home):
+def edit_registered_vehicle(site, vehicle_id, expected_code, expected_home, fleet_code, home, *,
+                            expected_operating_scope=None, operating_scope=None, allow_scope_schema=False):
     """Change confirmed base attributes without replacing vehicle identity."""
     from netconsole.core.v2_integer_identity import require_id
     identity=require_id(vehicle_id)
@@ -236,6 +331,11 @@ def edit_registered_vehicle(site,vehicle_id,expected_code,expected_home,fleet_co
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT fleet_code,home_org_id FROM vehicles WHERE vehicle_id=?",(identity,)).fetchone()!=(expected_code,expected_home):
             raise BatchScopeChanged("vehicle base data changed; refresh")
+        if operating_scope is not None:
+            present = vehicle_operating_scope_schema_present(db)
+            if _vehicle_operating_scope(db, identity, present) != expected_operating_scope:
+                raise BatchScopeChanged("vehicle operating scope changed; refresh")
+            _replace_vehicle_operating_scope(db, identity, operating_scope, present=present, allow_schema=allow_scope_schema)
         target=_validate_destination(db,home)
         if home is not None and home[2] not in ("depot","parking_yard"):
             raise ValueError("vehicle home must be a depot or parking yard")
@@ -244,6 +344,7 @@ def edit_registered_vehicle(site,vehicle_id,expected_code,expected_home,fleet_co
         db.execute("UPDATE vehicles SET fleet_code=?,home_org_id=? WHERE vehicle_id=?",(code,target,identity))
         if db.execute("SELECT fleet_code,home_org_id FROM vehicles WHERE vehicle_id=?",(identity,)).fetchone()!=(code,target):
             raise BatchScopeChanged("vehicle update readback mismatch")
+        site._export_complete_static_snapshot(connection=db)
         return identity
 
 

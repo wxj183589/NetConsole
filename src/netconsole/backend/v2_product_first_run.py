@@ -16,7 +16,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapOperator,IntegerPersistentBootstrapPin,
 )
 from netconsole.application.rail_transit.v2_static_catalog_selected import _read_selected
-from netconsole.backend.v2_product_site_create import _canonical,_write_verified
+from netconsole.backend.v2_product_site_create import _canonical, _prepare_product_import_snapshot, _write_verified
 from netconsole.backend.v2_product_native_launch_prepare import stage_fixed_product_native_launch
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
@@ -75,15 +75,9 @@ def first_import_preview(operator:Path,parent:Path,package:Path):
             or op_parent.acl._owner!=data_parent.acl._owner):
             raise PermissionError("local first-run parents or owner changed")
         with _read_selected(package,operator=operator,data_root=target) as (selected,source):
-            value=json.loads(source); site_id=selected.preview.site_id
-            if value["schema"]==3:
-                value["schema"]=4
-                value["records"]["syslog_settings"]=[{"site_id":encode_id(site_id),"bind_address":"0.0.0.0",
-                    "port":514,"tcp_enabled":True,"udp_enabled":True}]
-                raw=_canonical(value)
-            else:
-                raw=source
-            preflight_static_snapshot(raw,expected_site_id=site_id)
+            site_id = selected.preview.site_id
+            snapshot = preflight_static_snapshot(source, expected_site_id=site_id)
+            raw = _prepare_product_import_snapshot(source, snapshot) if snapshot.base_schema == 3 else source
             offer={"display_name":selected.preview.display_name,"site_id":encode_id(site_id),
                    "devices":selected.preview.devices,"organizations":selected.preview.organizations,
                    "source_snapshot_sha256":selected.preview.snapshot_sha256,
