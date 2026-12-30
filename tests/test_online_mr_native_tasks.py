@@ -13,6 +13,7 @@ from netconsole.services.online_mr.native_tasks import (
     run_vehicle_mr_online_refresh_all,
     run_online_mr_collection_devices_refresh,
 )
+from netconsole.services.vehicle_mr_offline_excel_report import VehicleMrOfflineExcelReportExporter
 from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
 
 
@@ -100,3 +101,41 @@ def test_native_mr_handler_honors_cancellation_before_persistence(tmp_path) -> N
         )
 
     assert not (paths.online_mr_root("demo") / "parsed" / "vehicle_mr_online.sqlite").exists()
+
+
+def test_mr_report_export_cancellation_does_not_publish_partial_output(monkeypatch, tmp_path) -> None:
+    import netconsole.services.vehicle_mr_offline_excel_report as report_module
+
+    class FakeReportData:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def default_sheets(self):
+            return [("概览", ["字段"], [["值"]], "无数据")]
+
+        def detail_sheets(self):
+            return []
+
+        def trend_table_sheets(self):
+            return []
+
+    monkeypatch.setattr(report_module, "_VehicleMrReportData", FakeReportData)
+    output = tmp_path / "mr-report.xlsx"
+    output.write_bytes(b"previous-complete-artifact")
+    checks = 0
+
+    def cancel_after_sheet() -> None:
+        nonlocal checks
+        checks += 1
+        if checks >= 3:
+            raise BackgroundTaskCancelled("synthetic report cancellation")
+
+    with pytest.raises(BackgroundTaskCancelled, match="synthetic report cancellation"):
+        VehicleMrOfflineExcelReportExporter().export(
+            tmp_path / "session",
+            output,
+            check_cancelled=cancel_after_sheet,
+        )
+
+    assert output.read_bytes() == b"previous-complete-artifact"
+    assert not list(tmp_path.glob(".mr-report.xlsx.*.tmp"))

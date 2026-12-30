@@ -174,7 +174,11 @@ def run_online_mr_report_export(context: JobContext) -> dict[str, object]:
     session_dir = Path(_required_text(context, "session_dir"))
     output_path = Path(_required_text(context, "output_path"))
     context.progress("online_mr_report_prepare", 1, 3, "正在读取 parsed 数据")
-    result = VehicleMrOfflineExcelReportExporter().export(session_dir, output_path)
+    result = VehicleMrOfflineExcelReportExporter().export(
+        session_dir,
+        output_path,
+        check_cancelled=context.check_cancelled,
+    )
     context.check_cancelled()
     context.progress("online_mr_report_done", 3, 3, "在线 MR 分析报告导出完成")
     return {"path": str(result), "row_count": 1 if result.exists() else 0}
