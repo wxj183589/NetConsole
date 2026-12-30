@@ -2,18 +2,18 @@
 
 ## 使用范围
 
-本报告核对 `nc-v2@84d4066ac8b0303fbe497d17e5673ab1ef396003` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+本报告核对 `nc-v2@35a55ba664840f209eeaa7e185caf4250b9d98f9` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
-本轮核对的正式主线为 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，本地和 GitHub 已回读一致。原验收结果继续按各自源码 SHA 记录。
+本轮核对的正式主线为 `35a55ba664840f209eeaa7e185caf4250b9d98f9`，本地和 GitHub 已回读一致。原验收结果继续按各自源码 SHA 记录。
 
 | 本轮接管证据 | 进度与退出条件 |
 | --- | --- |
 | 统一引擎和无人值守 | J003 已合入，默认 16 SSH 租约占满时，两张端口/LLDP 原票保留，Quick Ping、Heartbeat 与独立 Syslog 可以运行或封账。四票占满 Raw 预算时仍有界拒绝，待核对混合长时间负载下锁内预算 I/O 的准入和取消延迟。A181 已合入，全部监听未准入且有完备证明的计划可冷启结清，旧 Run 不重新派发。46 项受管启停和冷启通过。[Gate A](V2-Collection-Engine-Acceptance.md) |
-| 四库和基础设备 | D188 和 B200 的首个联合候选 `c8b20bb96` 后端消费者 252 PASS、1 SKIP，Renderer 221 PASS。D188 来源 `31b238f3b` 的纯 Static 和带 Facts 机器包重放各通过，旧 Resident Plan 确认令牌的角色版本保护仍在复验。B201 已接通批准历史范围的原角色预填，主线 160 项 Renderer 消费者回归和类型检查通过。F193/B202 继续接通直接选择设备的历史角色发现，历史导出仍需核验时点角色。[Gate B](V2-Four-Store-Acceptance.md) |
+| 四库和基础设备 | D188、B200/B201、F193/B202、C187 已进入主线。主备互换和换回、旧令牌拒绝、时点角色回放及导出均通过。独立 Syslog Backend 验证 Raw 收据写入失败时准确结算，保护原有效数据且冷启零重复。八类场景 PASS，公共 Gate B 关闭。轻量包重放既有缺口由 D189 单列。[Gate B](V2-Four-Store-Acceptance.md) |
 | 常驻计划和任务中心 | F192 `140f4d57b` 与 C186 `aa820ec14` 已合入。最新已完成执行使用原 Task 持久化的结束时间和可核证证据，前端仍按后端运行快照显示当前状态及下次可执行时间。组合候选隔离后端 61 PASS、Renderer 206 PASS、类型检查 PASS。历史分页、计划删除后的原代次回读继续复用正式接口。[生命周期契约](V2-Resident-Plan-Lifecycle.md) |
-| V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
+| V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。F194/F195 的 Product 构建已排除四个旧页分块，主线 Renderer 定向 65 PASS。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
 
 各行均为**部分接管**。表中“接通”和“通过”只适用于列出的生产链路及隔离场景。四库列记录每源适用范围。Windows 受管 Backend 用例独立计证。十源的当前主线 Electron 窗口、真实设备、生产数据及长稳均待验。隔离 Windows 客体已核对固定 Windows Known Folder 的独立合成登记、DATA 与 CONTROL，以及交互桌面。现存 H019 安装绑定 `b830db370bbf6322e353cdca72de074e5fc0adec`，继承该 SHA 的正式窗口、合成局点回读、正常退出与冷重开证据。缺少绑定当前主线的 GUI 候选，十源窗口仍为 BLOCKED。
 
@@ -354,14 +354,14 @@ A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地�
 | --- | --- | --- |
 | A178 / E200 | 删除、暂停和恢复，复用 Owner 排空、持久意图和精确状态条件 | `304634689` / `07c431f3b` 已合入 |
 | B198 / B199 | 原 Task/Run/Session 分页、删除后读回、常驻 Quick Ping 和 Heartbeat 归因 | `389426dbe` / `50f8c680a` 已合入，B199 定向 144 PASS |
-| D187 / F | 活动计划权威执行时间、轮次与结果 | `3aa30211d` 已合入，55 PASS。冷启及暂停后最近已完成结果仍待补 |
+| D187 / F | 活动计划权威执行时间、轮次与结果 | `3aa30211d` 已合入，55 PASS。F192/C186 已接通持久最近完成结果 |
 | F190 | 原生父子任务进度和业务 `PARTIAL_SUCCESS` | `22141e392` 已合入 |
 | C181 / C184 | 正式任务中心管理、历史回读与关闭地址的已保存计划 | `90b6d5123` / `b29ca68cc` 已合入 |
 
-E199 的 Radio 草稿保留，等待公共接口。受管 Backend 在 `a31eae4b` 的 14 项验证覆盖暂停强退恢复、删除后 LLDP Raw 回读和 Syslog 生命周期。当前 SHA 的原生 Windows GUI 待验。
+E203 的 MR Radio 原凭证恢复已通过 44 项驻留回归和 3 项手动 Windows 受管 Backend 验证。D188 完成后 E 负责用现有 Catalog、Static 计划和 Owner 接通正式 Ground 周期。`a31eae4b` 的 14 项暂停强退恢复、删除后 LLDP Raw 回读和 Syslog 生命周期证据保留原 SHA。当前 SHA 的原生 Windows GUI 待验。
 
 ## 当前最高优先级
 
-1. 四库连续性。D188 用正式入口和隔离 SQLite 验证现有主备地址原子互换。原地址 ID 及历史角色按原 Task/Session、Raw 与 History 回读，新采集按新角色解析，活动或未确认任务仍阻止变更。
-2. 统一采集引擎。J003 先消除已复现的满载阻塞，复验原 SSH Owner 等待时探测可派发、已超期票可取消、局部停止和排空均释放原连接及租约。A181 用持久正向证据结算未准入的 Syslog 绑定失败，缺证仍保留待确认。
-3. V1 运行隔离。G035 复核冻结代码、保全清单和已有恢复证据。使用与主线同源的正式制品，在独立 CONTROL 和合成四库下补 Windows 原生窗口与 Backend 身份运行回执；H019 的历史制品证据按原 SHA 保留。
+1. 核心业务接管。E 接通 MR Radio 正式 Ground 方案保存、逐轮派发与冷启续采。D189 单列轻量包的合法原证据重放。四库公共 Gate 已在八类代表场景关闭。
+2. 统一采集引擎。继承 D176、A181、J003 和跨源回环验证，由 A、F 和 ROG 核对局点切换、跨账户和实际设备资源释放，再执行正式负载长稳。
+3. V1 运行隔离。J005 处理正式 prepared-dir 的 Backend 归档检查。ROG 在同源制品补实际运行身份、Windows GUI/DPI、Portable/NSIS 和现场保全回执，H019 的历史制品证据保留原 SHA。

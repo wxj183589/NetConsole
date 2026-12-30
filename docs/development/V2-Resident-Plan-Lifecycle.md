@@ -14,7 +14,7 @@
 | `POST /plan/resume` | `{expected_revision, action_token, syslog_revision}`，无 Syslog 使用 `null`。202 附 `start_results`，需继续核对各 Owner 的准入与后续结果。 |
 | `DELETE /plan` | `{expected_revision, action_token}`。排空可确认且动作获准时删除，回读 `plan: null`。原执行证据仍可用历史接口读取。 |
 
-任务中心使用 Host 返回的 `can_pause`、`can_resume`、`can_delete`。状态包括 `ABSENT`、`READY`、`STOPPED`、`PAUSED`、`STARTING`、`ACTIVE`、`PAUSE_PENDING`、`STOP_PENDING` 和 `BLOCKED`。动作 token 绑定当前启动、计划代次、计划摘要和生命周期日志版本，按回包原样提交。代次从 1 起，线上使用十进制字符串。保存和修改用计划修订号做条件写入，删除在同一 Static 事务中推进代次。409 时重读后再判断能否操作，400 表示请求形状无效，401 表示桌面会话欠缺，403 表示写入权限不可用，503 表示租约或读链暂不可用。[计划事务](../../src/netconsole/repositories/v2_persistent_unattended_plan.py) · [Renderer API](../../apps/desktop_renderer/src/api/v2IntegerUnattended.ts)
+任务中心使用 Host 返回的 `can_pause`、`can_resume`、`can_delete`。状态包括 `ABSENT`、`READY`、`STOPPED`、`PAUSED`、`STARTING`、`ACTIVE`、`PAUSE_PENDING`、`STOP_PENDING` 和 `BLOCKED`。动作 token 绑定当前启动、计划代次、计划摘要、生命周期日志版本和所选管理地址的角色版本，按回包原样提交。主备互换及换回会使相关令牌失效，恢复前需重新读取审查结论。代次从 1 起，线上使用十进制字符串。保存和修改用计划修订号做条件写入，删除在同一 Static 事务中推进代次。409 时重读后再判断能否操作，400 表示请求形状无效，401 表示桌面会话欠缺，403 表示写入权限不可用，503 表示租约或读链暂不可用。[计划事务](../../src/netconsole/repositories/v2_persistent_unattended_plan.py) · [Renderer API](../../apps/desktop_renderer/src/api/v2IntegerUnattended.ts)
 
 Quick Ping、Heartbeat 和 MR 的目标地址已关闭时，审查回包保留原 `address`、`role` 和整数身份，状态为 `UNAVAILABLE`，原因是 `ADDRESS_CLOSED`。桌面可读取计划及其管理权限。保存或恢复时，正式 Owner 仍按当前有效端点审查。计划暂停操作处理原计划意图并保留配置。`POST /cycle/stop` 对应当前有限轮次的精确 `generation`，`POST /stop` 对应当前启动的全局排空，Syslog 专用停止操作接受原 Run 和 Session。[目标审查](../../src/netconsole/backend/v2_unattended_plan.py) · [关闭地址消费者回归](../../apps/desktop_renderer/src/views/job-center/ResidentPlanManager.test.ts)
 
