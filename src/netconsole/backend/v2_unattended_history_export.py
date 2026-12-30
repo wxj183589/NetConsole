@@ -353,9 +353,11 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     from contextlib import ExitStack
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_utc_millis, history_epoch_millis
-    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     from netconsole.repositories.v2_persistent_history_index import (
         MeshHistoryIndexSelection, read_history_index, read_mesh_history_index,
+    )
+    from netconsole.repositories.v2_persistent_management_address import (
+        management_address_role_at, read_management_address_period, read_management_address_role_revision,
     )
     from netconsole.repositories.v2_persistent_collection_tasks import (
         CollectionHistoryItem, read_collection_history, read_collection_raw_evidence, read_collection_task,
@@ -488,7 +490,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         }, bound.fact_count)
 
     try:
-        with runtime.hold_site(exclusive=True) as (site, root, _held):
+        with runtime.hold_site(exclusive=True) as (site, root, _held), ExitStack() as indexes:
             header = {
                 "model":"netconsole-v2-unattended-history-export","schema_version":1,
                 "evidence":"V2_TASKS_HISTORY_RAW_FACTS_RECONCILED","authority":"NATIVE_ENROLLED_RUNTIME",
@@ -512,21 +514,31 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 if selected[0][0] != role:
                     raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
                 header["interval"]["time_basis"] = "COMPLETED_AT"
-            if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}:
-                catalog=IntegerCatalog(site)
+            if probe:
+                static = indexes.enter_context(closing(site._open("static")))
+                static.execute("BEGIN")
+                address_history = {}
                 for selected_device,selected_address in selections_requested:
-                    detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
-                    if detail is None or len(detail.addresses.items)!=1 or detail.addresses.items[0].address_id!=selected_address:
+                    registration = static.execute(
+                        """SELECT a.role FROM management_addresses a JOIN devices d USING(device_id)
+                           WHERE d.device_id=? AND a.address_id=?""",
+                        (selected_device, selected_address),
+                    ).fetchone()
+                    if registration is None:
                         raise PermissionError("设备和管理地址不属于当前局点")
                     selected_role = expected_roles[selected_device, selected_address]
-                    if detail.addresses.items[0].role != selected_role:
+                    current_role, = registration
+                    revision = read_management_address_role_revision(static, selected_device, selected_address)
+                    if current_role != selected_role and revision is None:
                         raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
+                    period = read_management_address_period(static, selected_address)
+                    address_history[selected_device, selected_address] = (current_role, revision, period)
                     for kind in probe_kinds:
                         scope=HistoryIndexSelection(kind,selected_device,selected_address,selected_role,start_text,end_text,
                                                      collection_id)
                         other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if selected_role=="PRIMARY" else "PRIMARY",start_text,end_text,collection_id)
                         if read_history_index(site,other,limit=1)[0]:
-                            raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
+                            raise PermissionError("所选范围含有同一地址的不同历史角色，拒绝不完整导出")
                         selections.append(scope)
                 if targets is not None:
                     header["targets"]=[{"device_id":scope.device_id,"address_id":scope.address_id,"role":scope.role,
@@ -595,6 +607,18 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 for kind,row in merge(*(pages(scope) for scope in selections),
                         key=lambda entry:(entry[1].received_utc,entry[0],entry[1].collection_id,entry[1].sequence,entry[1].device_id,entry[1].address_id)):
                     device_id,address_id,role=row.device_id,row.address_id,row.role
+                    current_role, revision, period = address_history[device_id, address_id]
+                    received_ns = history_epoch_millis(row.received_utc) * 1_000_000
+                    if period is not None:
+                        opened, closed = period
+                        if (opened is not None and received_ns < opened) or (closed is not None and received_ns >= closed):
+                            raise PermissionError("历史事实的接收时间不在管理地址有效期内")
+                    historical_role = (
+                        management_address_role_at(static, address_id, current_role, received_ns)
+                        if revision is not None and received_ns < revision else current_role
+                    )
+                    if historical_role != role:
+                        raise PermissionError("历史地址角色与事实接收时的登记不一致")
                     if kind == "QUICK_PING":
                         key = (row.task_id,row.collection_id,row.capture_launch_id)
                         observation = (*key,row.sequence,row.source_id,row.generation_id,row.device_id,row.address_id,row.role,row.received_at)
