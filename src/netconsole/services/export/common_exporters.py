@@ -1030,7 +1030,11 @@ def export_online_mr_report_xlsx(path: Path, payload: Mapping[str, Any], progres
     session_dir = Path(str(payload.get("session_dir") or ""))
     _emit(progress, "online_mr_report_prepare", 1, 3, "正在读取 parsed 数据")
     _check_cancel(should_cancel)
-    output_path = VehicleMrOfflineExcelReportExporter().export(session_dir, path)
+    output_path = VehicleMrOfflineExcelReportExporter().export(
+        session_dir,
+        path,
+        check_cancelled=lambda: _check_cancel(should_cancel),
+    )
     _emit(progress, "online_mr_report_save", 2, 3, "正在保存 Excel 报告")
     _check_cancel(should_cancel)
     _emit(progress, "online_mr_report_done", 3, 3, "离线分析报告导出完成")
