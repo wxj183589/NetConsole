@@ -14,6 +14,8 @@ AC_MESH_PLAN_FIELD = "ac_mesh_link"
 AC_MESH_WIRE_FIELD = "ac_mesh_targets"
 DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
 OPTICAL_TARGET_LIMIT = 32
+AC_MESH_TARGET_LIMIT = 2
+DEDICATED_TARGET_LIMIT = OPTICAL_TARGET_LIMIT + AC_MESH_TARGET_LIMIT
 OPTICAL_TARGET_IDS = ("device_id", "address_id", "ac_id", "ac_address_id")
 OPTICAL_TARGET_FIELDS = (*OPTICAL_TARGET_IDS, "role", "address", "ac_address")
 DEDICATED_PLAN_FIELDS = ("operation", "position", *OPTICAL_TARGET_FIELDS)
@@ -106,7 +108,7 @@ def validate_unattended_optical_targets(targets):
 
 
 def validate_unattended_ac_mesh_targets(targets):
-    if type(targets) is not list or len(targets) > 2:
+    if type(targets) is not list or len(targets) > AC_MESH_TARGET_LIMIT:
         raise ValueError("select at most two exact AC Mesh-Link endpoints")
     selected = [validate_unattended_ac_target(target) for target in targets]
     if len({target["device_id"] for target in selected}) != len(selected) or any(
