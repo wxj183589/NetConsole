@@ -153,6 +153,9 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
     if proof == "missing_raw_slot":
         (folder / "1.receipt").unlink()
     if proof in {"replaced", "replaced_changed_endpoint"}:
+        line_id = f.site.register_organization("Ground switch test line", "line")
+        f.site.register_site_profile("Ground switch test site", line_id)
+        f.site.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
         primary = f.site.register_management_address(interrupted.device_id, "PRIMARY", "192.0.2.68")
         assert f.site.retire_managed_device(interrupted.device_id)
         replacement = register_device_replacement(
