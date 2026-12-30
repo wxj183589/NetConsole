@@ -41,7 +41,8 @@ const catalog = ref<RailBaseData | null>(null)
 const assignmentId = ref('')
 const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS' | 'ALL_SOURCES'>('QUICK_PING')
 const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
-const eventPages = ref<VehicleTimelineEvent[][]>([])
+const eventPages = shallowRef<VehicleTimelineEvent[][]>([])
+const timelineEvents = shallowRef<VehicleTimelineEvent[]>([])
 const markerPageIndex = ref(0)
 const cursor = ref<VehicleTimelineCursor | null>(null)
 const allSourceCursors = ref<Partial<Record<AllSourceKind, NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor | ApConnectionCursor | CopySyslogCursor>>>({})
@@ -75,7 +76,7 @@ function compareTimelineEvents(left: VehicleTimelineEvent, right: VehicleTimelin
   if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) return Number.isFinite(leftTime) ? -1 : 1
   return left.event_id.localeCompare(right.event_id)
 }
-const events = computed(() => [...eventPages.value.flat()].sort(compareTimelineEvents))
+const events = computed(() => timelineEvents.value)
 const markerEvents = computed(() => eventPages.value[markerPageIndex.value] ?? [])
 const markerTime = computed(() => markerEvents.value.find(row => row.event_id === selectedEventId.value)?.timestamp)
 const selectedEvent = computed(() => events.value.find(row => row.event_id === selectedEventId.value) ?? null)
@@ -101,6 +102,41 @@ const viewport = computed<HistoryV2Viewport | null>(() => {
   const [start, end] = range.value || []
   return start && end ? { start_time: start.toISOString(), end_time: end.toISOString() } : null
 })
+
+function mergeTimelineEvents(left: readonly VehicleTimelineEvent[], right: readonly VehicleTimelineEvent[]): VehicleTimelineEvent[] {
+  const merged: VehicleTimelineEvent[] = []
+  let leftIndex = 0
+  let rightIndex = 0
+  while (leftIndex < left.length || rightIndex < right.length) {
+    if (leftIndex >= left.length) {
+      merged.push(right[rightIndex++]!)
+      continue
+    }
+    if (rightIndex >= right.length) {
+      merged.push(left[leftIndex++]!)
+      continue
+    }
+    const comparison = compareTimelineEvents(left[leftIndex]!, right[rightIndex]!)
+    if (comparison < 0) {
+      merged.push(left[leftIndex++]!)
+    } else if (comparison > 0) {
+      merged.push(right[rightIndex++]!)
+    } else if (left[leftIndex]!.event_id === right[rightIndex]!.event_id) {
+      merged.push(left[leftIndex++]!)
+      rightIndex++
+    } else {
+      merged.push(left[leftIndex++]!, right[rightIndex++]!)
+    }
+  }
+  return merged
+}
+
+function appendTimelinePage(rows: VehicleTimelineEvent[]): void {
+  if (!rows.length) return
+  eventPages.value = [...eventPages.value, rows]
+  timelineEvents.value = mergeTimelineEvents(timelineEvents.value, rows)
+  markerPageIndex.value = eventPages.value.length - 1
+}
 
 function sourceStateLabel(state: AllSourceState | undefined): string {
   return state === 'ready' ? '已接入' : state === 'loading' ? '读取中' : state === 'not_queried' ? '未查询' : '不可用'
@@ -294,8 +330,7 @@ async function loadAllSources(query: {
   }
   merged.sort(compareTimelineEvents)
   if (merged.length) {
-    eventPages.value.push(merged)
-    markerPageIndex.value = eventPages.value.length - 1
+    appendTimelinePage(merged)
   }
   cursor.value = hasMore ? { all_sources: true } : null
 }
@@ -354,8 +389,7 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
       nextCursor = page.next_cursor
     }
     if (rows.length) {
-      eventPages.value.push(rows)
-      markerPageIndex.value = eventPages.value.length - 1
+      appendTimelinePage(rows)
     }
     cursor.value = nextCursor
   } catch (cause) {
@@ -412,6 +446,7 @@ function resetQuery(): void {
   loadingMore.value = false
   pageError.value = ''
   eventPages.value = []
+  timelineEvents.value = []
   markerPageIndex.value = 0
   cursor.value = null
   allSourceCursors.value = {}
