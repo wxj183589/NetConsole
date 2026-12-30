@@ -2791,10 +2791,7 @@ def open_v2_persistent_catalog(
                     "replacement_address": payload[new_address_field],
                 }
 
-                def change(current, **options):
-                    if runtime_terminal is not None and runtime_terminal.has_live_device(selected_device):
-                        raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
-                    resident = _read_pinned_resident_plan_intent(runtime_metadata)
+                def require_resident_address_unselected(resident):
                     if resident is not None and any(
                         selected_device in (target["device_id"], target.get("ac_id"))
                         for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
@@ -2802,6 +2799,11 @@ def open_v2_persistent_catalog(
                         for target in resident.plan.get(source, ())
                     ):
                         raise DeviceEditConflict("stop and drain the resident plan for this device before changing its address")
+
+                def change(current, **options):
+                    if runtime_terminal is not None and runtime_terminal.has_live_device(selected_device):
+                        raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
+                    require_resident_address_unselected(_read_pinned_resident_plan_intent(runtime_metadata))
                     with hold_profile(runtime_metadata) as (_, __, local, file_id):
                         if file_id != runtime_metadata._local_profile_id:
                             raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
@@ -2817,6 +2819,8 @@ def open_v2_persistent_catalog(
                         if not aggregate_start_lock.acquire(blocking=False):
                             raise DeviceEditConflict("unattended plan admission is in progress")
                         try:
+                            if runtime_admission is not None and resident_cycle_launch_id is not None:
+                                require_resident_address_unselected(runtime_admission.read_resident_plan_intent())
                             with live_targets_lock:
                                 if ((unattended_cycles.reserved or aggregate_switch_cycle is not None)
                                         and any(device == selected_device for _, device, _ in live_targets)):
@@ -4371,6 +4375,7 @@ def open_v2_persistent_catalog(
             switch_cycle = None
             retained = None
             resident_intent = None
+            failed_generation = None
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
@@ -5218,6 +5223,13 @@ def open_v2_persistent_catalog(
                             activate_resident_intent()
                         if resident_active is not None:
                             resident_activation_confirmed.set()
+                        elif mixed_dedicated:
+                            cycle = unattended_cycles.snapshot()
+                            if cycle["local_stop_available"]:
+                                failed_generation = cycle["generation"]
+                                if not any(result["status"] == "UNCONFIRMED" for result in results):
+                                    results.append({"owner": "resident_plan", "status": "UNCONFIRMED"})
+                                unattended_cycles.retain_start_failure(failed_generation, results)
                         resident_activation_gate.set()
                     return results
 
@@ -5270,6 +5282,8 @@ def open_v2_persistent_catalog(
                     if resident_cycle_launch_id is None and not unattended_cycles.reserved:
                         resident_dedicated_owners = ()
                     aggregate_start_lock.release()
+                    if failed_generation is not None:
+                        drain_failed_finite_start(failed_generation)
 
         @app.get("/api/v2/integer/unattended/live-summary")
         def unattended_live_summary(request: Request, response: Response, site_id: str, launch_id: str,
@@ -5454,6 +5468,8 @@ def open_v2_persistent_catalog(
                     if aggregate_start_lock.locked():
                         raise HTTPException(409,"finite plan start pending",headers=_NO_STORE)
                     cycle_status = unattended_cycles.snapshot()
+                    if unattended_cycles.drained_failed_start(generation):
+                        return True
                     if not cycle_status["local_stop_available"] or cycle_status["generation"] != generation:
                         raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE)
                 resident_stop = None
@@ -5566,6 +5582,30 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
             finally:
                 finite_plan_stop_lock.release()
+
+        def drain_failed_finite_start(generation):
+            def drain():
+                deadline = monotonic() + 20.0
+                while not quick_ping_stopping.is_set():
+                    try:
+                        if stop_finite_unattended_plan(generation):
+                            return
+                    except HTTPException:
+                        cycle = unattended_cycles.snapshot()
+                        if cycle["generation"] != generation or not cycle["local_stop_available"]:
+                            return
+                    if monotonic() >= deadline:
+                        return
+                    quick_ping_stopping.wait(.1)
+
+            try:
+                Thread(target=drain, daemon=True, name="native-unattended-failed-start-drain").start()
+            except RuntimeError:
+                # The exact pending generation remains available if a retry worker cannot start.
+                try:
+                    stop_finite_unattended_plan(generation)
+                except HTTPException:
+                    _logger.warning("RESIDENT_FAILED_START_DRAIN_PENDING site=%s generation=%s", site.site_id, generation)
 
         def recover_resident_unattended_plan():
             nonlocal resident_cycle_launch_id, resident_stop_pending, resident_recovery_fault

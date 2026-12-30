@@ -113,3 +113,21 @@ def test_native_absolute_round_counts_preserve_skipped_prefix_and_fault():
     assert failed["state"] == "FAILED" and failed["fault"] == "MR_MESH_ROUND_INCOMPLETE"
     assert failed["rounds_started"] == 3 and failed["rounds_completed"] == 2
     assert failed["local_stop_available"] and owner.reserved
+
+
+def test_failed_mixed_start_keeps_the_admission_results_after_drain():
+    owner = UnattendedCycleOwner(Event())
+    plan_stop = Event()
+    owner.start(5, lambda: ([], "RESIDENT_ADMISSION_UNCONFIRMED"), local_stop=plan_stop)
+    owner._thread.join(timeout=5)
+    generation = owner.snapshot()["generation"]
+    results = [{"owner": "syslog", "status": "ACCEPTED"}, {"owner": "ac_mesh_link", "status": "UNCONFIRMED"}]
+    owner.retain_start_failure(generation, results)
+    owner.request_local_stop(generation)
+    assert owner.snapshot()["state"] == "STOPPING"
+    assert owner.confirm_local_stop()
+    drained = owner.snapshot()
+    assert drained["state"] == "FAILED" and drained["last_results"] == results
+    assert not drained["local_stop_available"] and not owner.reserved
+    assert owner.drained_failed_start(generation)
+    assert not owner.drained_failed_start(generation + 1)

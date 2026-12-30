@@ -199,6 +199,7 @@ class UnattendedCycleOwner:
         self._generation = 0
         self._local_stop = None
         self._local_pending = False
+        self._start_failure = None
 
     @property
     def reserved(self) -> bool:
@@ -212,6 +213,16 @@ class UnattendedCycleOwner:
             self._local_pending=True
             self._local_stop.set()
 
+    def retain_start_failure(self, generation, results):
+        with self._lock:
+            if self._generation == generation and self._local_stop is not None:
+                self._start_failure = [dict(result) for result in results]
+
+    def drained_failed_start(self, generation):
+        with self._lock:
+            return (self._generation == generation and self._local_stop is None
+                    and self._start_failure is not None and self._state == "FAILED")
+
     def mark_local_drain_fault(self,fault):
         with self._lock:
             if self._local_pending:self._fault=fault
@@ -224,7 +235,7 @@ class UnattendedCycleOwner:
                 self._local_pending = False
                 self._local_stop = None
                 if self._fault=="SYSLOG_ARCHIVE_UNCONFIRMED":self._fault=None
-                self._state="STOPPED"
+                self._state = "FAILED" if self._start_failure is not None else "STOPPED"
                 return True
             if self._stop.is_set():
                 self._local_stop = None
@@ -253,10 +264,14 @@ class UnattendedCycleOwner:
     def snapshot(self) -> dict:
         with self._lock:
             active = self._thread is not None and self._thread.is_alive()
-            state = "STOPPING" if self._local_pending or active and self._stop.is_set() else self._state
+            start_failure = self._start_failure
+            state = ("STOPPING" if self._local_pending or active and self._stop.is_set()
+                     else "FAILED" if start_failure is not None else self._state)
             return {"active": active, "state": state, "period_seconds": self._period,
                     "rounds_started": self._started, "rounds_completed": self._completed,
-                    "last_results": [dict(result) for result in self._last], "fault": self._fault,
+                    "last_results": [dict(result) for result in (self._last if start_failure is None else start_failure)],
+                    "fault": self._fault if start_failure is None or self._fault == "SYSLOG_ARCHIVE_UNCONFIRMED"
+                    else "RESIDENT_ADMISSION_UNCONFIRMED",
                     "generation": self._generation, "local_stop_available": self._local_stop is not None and not self._stop.is_set(),
                     "local_stop_pending": self._local_pending}
 
@@ -278,6 +293,7 @@ class UnattendedCycleOwner:
             self._started = self._completed = 0
             self._last = []
             self._fault = None
+            self._start_failure = None
             self._state = "RUNNING"
             try:
                 thread = self._thread = Thread(
