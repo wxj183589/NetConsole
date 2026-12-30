@@ -476,10 +476,6 @@ def test_local_overview_terminal_payload_is_bounded(monkeypatch: pytest.MonkeyPa
 
 
 def test_local_overview_job_does_not_delegate_to_legacy_task(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_legacy(*_args, **_kwargs):
-        raise AssertionError("AC 在线概览不应再调用 legacy_tasks")
-
-    monkeypatch.setattr(ac_jobs.legacy_tasks, "_ac_overview_refresh", fail_legacy)
     monkeypatch.setattr(
         ac_jobs,
         "build_ac_overview",

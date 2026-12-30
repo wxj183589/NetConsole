@@ -9,7 +9,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.services.ac.ac_identity_adapter import AcApIdentityAdapter
 from netconsole.services.ap_identity import ApMatchStatus
-from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+from netconsole.services.job_center.handlers import ac_jobs
 from netconsole.services.job_center.job_context import JobContext
 
 

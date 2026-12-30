@@ -24,7 +24,7 @@ from netconsole.repositories.ac_repository import AcRepository
 
 from netconsole.repositories.device_repository import DeviceRepository
 
-from netconsole.services.job_center.handlers.legacy_tasks import run_background_task
+from netconsole.services.job_center.job_runner import run_job
 
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 
@@ -138,7 +138,7 @@ def test_ac_omnipeek_preview_and_export_are_scoped_to_current_ac_selection(tmp_p
     preview_job = normal.jobs[preview.task_id]
     assert preview_job.params["selected_fit_ap_ids"] == ["ap-online"]
     assert preview_job.params["include_device_mr"] is False
-    result = run_background_task(preview_job, should_cancel=lambda: False)
+    result = run_job(preview_job, should_cancel=lambda: False).result
     assert result["source_counts"]["AP扩展信息"] == 1
     assert all(item["name"] != "Other-AC-AP" for item in result["items"])
     normal.complete(preview.task_id, result)
@@ -165,7 +165,7 @@ def test_ac_omnipeek_preview_and_export_are_scoped_to_current_ac_selection(tmp_p
             "onboard_radio_mode": "r1_only",
         },
     )
-    mr_result = run_background_task(normal.jobs[mr_preview.task_id], should_cancel=lambda: False)
+    mr_result = run_job(normal.jobs[mr_preview.task_id], should_cancel=lambda: False).result
     normal.complete(mr_preview.task_id, mr_result)
     mr_ready = service.get_omnipeek_preview("demo", mr_preview.task_id, status_filter="all", search="列车01")
     assert mr_ready.config["line_name"] == "测试线路"
@@ -175,7 +175,7 @@ def test_ac_omnipeek_preview_and_export_are_scoped_to_current_ac_selection(tmp_p
     assert mr_ready.items[0].type_label == "车载MR"
 
     all_preview = service.start_omnipeek_preview("demo", ac_id="ac-1", ap_ids=[])
-    all_result = run_background_task(normal.jobs[all_preview.task_id], should_cancel=lambda: False)
+    all_result = run_job(normal.jobs[all_preview.task_id], should_cancel=lambda: False).result
     assert all_result["source_counts"]["AC FIT-AP资源"] == 3
     assert all_result["source_counts"]["AP扩展信息"] == 1
     assert all(item["name"] != "Other-AC-AP" for item in all_result["items"])
