@@ -95,7 +95,7 @@ const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 const { addressListRequired, addressListNotice, editorAddresses, replacementAllowed, replaceRetired } = writer
-const { changeManagementAddress, addressChangeAllowed } = writer
+const { changeManagementAddress, addressChangeAllowed, swapManagementAddressRoles, addressRoleSwapAllowed } = writer
 const addressEditor = ref<{ detail: InventoryDetail; role: ManagementAddressRole }>()
 const replacementAddress = ref('')
 const addressDialog = computed({
@@ -107,6 +107,9 @@ const activeAddress = (role: ManagementAddressRole) => computed(() => {
 })
 const selectedPrimary = activeAddress('PRIMARY')
 const selectedBackup = activeAddress('BACKUP')
+const canSwapAddressRoles = computed(() => addressRoleSwapAllowed.value && detail.value?.addresses.items.length === 2
+  && selectedPrimary.value && selectedBackup.value && selectedPrimary.value.address !== selectedBackup.value.address)
+let addressDetailGeneration = 0
 const editorCurrentAddress = computed(() => addressEditor.value && activeManagementAddress(addressEditor.value.detail, addressEditor.value.role))
 const editorAddressLabel = computed(() => addressEditor.value?.role === 'BACKUP' ? '备用管理地址' : '主管理地址')
 const editorRoleName = computed(() => addressEditor.value?.role.toLowerCase() ?? 'primary')
@@ -460,7 +463,19 @@ async function submitAddress() {
   if (!result.detail) closeInventoryDetail()
   else if (presentVerifiedDetail(result.detail, previous)) savedDetailId.value = identity(result.detail.device.device_id)
 }
+async function swapAddressRoles() {
+  const previous = detail.value
+  if (!previous || !canSwapAddressRoles.value || loading.value || sshConfigBusy.value || addressEditor.value) return
+  const generation = addressDetailGeneration
+  const isCurrent = () => addressDetailGeneration === generation && detail.value === previous
+    && !detailError.value && currentDetailScope()
+  const result = await swapManagementAddressRoles(previous, isCurrent, () => load(false, undefined, true))
+  if (!result || !isCurrent()) return
+  if (!result.detail) await showDetail(previous.device)
+  else if (presentVerifiedDetail(result.detail, previous)) savedDetailId.value = identity(result.detail.device.device_id)
+}
 watch([() => props.expectedSiteId, () => props.expectedLaunchId, detail, detailLoading], () => {
+  addressDetailGeneration++
   addressEditor.value = undefined
 }, { flush: 'sync' })
 watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
@@ -756,6 +771,8 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
+                <el-button v-if="canSwapAddressRoles" type="primary" link data-testid="inventory-swap-address-roles"
+                  :disabled="busy || loading || sshConfigBusy" @click="swapAddressRoles">互换主备管理地址</el-button>
                 <SwitchManagementAddressHistory v-if="enrolledHistoryRead && supportsManagementAddressChange(detail.device.kind) && currentDetailScope() && !detailError"
                   :key="[selected, selectedPrimary?.address_id, selectedBackup?.address_id].join(':')" :site-id="expectedSiteId"
                   :launch-id="expectedLaunchId" :device-id="selected" :device-kind="detail.device.kind" />

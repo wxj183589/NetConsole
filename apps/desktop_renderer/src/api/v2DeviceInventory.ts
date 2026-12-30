@@ -184,6 +184,41 @@ export function changeDeviceBackupAddress(siteId: string, launchId: string, devi
   )
 }
 
+export interface DeviceManagementAddressRoles {
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  role_revision: string | null
+  primary_address_id: IntegerWireId
+  primary_address: string
+  backup_address_id: IntegerWireId
+  backup_address: string
+}
+
+export interface DeviceManagementAddressRoleSwap {
+  expected_role_revision: string | null
+  expected_primary_address_id: string
+  expected_primary_address: string
+  expected_backup_address_id: string
+  expected_backup_address: string
+}
+
+export function getDeviceManagementAddressRoles(siteId: string, launchId: string, deviceId: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<DeviceManagementAddressRoles>(
+    '/api/v2/integer/catalog/devices/' + encodeURIComponent(deviceId) + '/management-address-roles?' + params,
+    { signal, coalesce: false },
+  )
+}
+
+export function swapDeviceManagementAddressRoles(siteId: string, launchId: string, deviceId: string, payload: DeviceManagementAddressRoleSwap) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<DeviceManagementAddressRoles>(
+    '/api/v2/integer/catalog/devices/' + encodeURIComponent(deviceId) + '/swap-management-address-roles?' + params,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string|null;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
 export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:IntegerWireId|null }
