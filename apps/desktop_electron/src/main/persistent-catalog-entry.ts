@@ -344,6 +344,8 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
+  let windowCloseRequested = false
+  window.once('close', () => { windowCloseRequested = true })
   let fileActionPending: Promise<unknown> | undefined
   const savedSftpReceipts=createNativeSftpSavedReceipts()
   const nativeCollectionScope = createPersistentNativeCollectionScope()
@@ -1860,10 +1862,18 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       }
     } catch { /* Reject malformed reports without logging caller payload. */ }
   })
+  const recoverInterruptedWriter = () => {
+    if (!isCurrent() || windowCloseRequested || fileActionPending || owned.interruptedWriterExited?.() !== true) return
+    nextSite = 'recover-interrupted-site'
+    window.destroy()
+  }
   const removeStatus = owned.onBackendStatusChanged(status => {
+    recoverInterruptedWriter()
     if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.backendStatusChanged, status)
   })
   try {
+    recoverInterruptedWriter()
+    if (nextSite === 'recover-interrupted-site') return nextSite
     await partition.cookies.set({
       url: owned.baseUrl, name: 'netconsole_desktop_session', value: owned.token,
       path: '/', httpOnly: true, sameSite: 'strict',
@@ -1872,6 +1882,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     if (!window.isDestroyed()) window.show()
     await closing
     return nextSite
+  } catch (error) {
+    if (nextSite === 'recover-interrupted-site') return nextSite
+    throw error
   } finally {
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)

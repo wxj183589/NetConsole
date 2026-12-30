@@ -516,6 +516,47 @@ test('confirmed configuration maintenance reopens exact same site and checks act
   }),/Unconfirmed/)
 })
 
+test('an interrupted writer reopens its own site once after the exact child exits', async () => {
+  const order = []
+  let launches = 0
+  await assert.rejects(runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async request => {
+      const current = ++launches
+      order.push(['launch', request])
+      return { siteId: a, siteChoices: [a, b], copyReadonly: false, launchId: `launch-${current}`,
+        token: `token-${current}`, interruptedWriterExited: () => true, close: async () => {
+          order.push(['exit', current])
+          throw Object.assign(new Error('exit without close proof'), { childExited: true })
+        } }
+    },
+    present: async () => 'recover-interrupted-site',
+    onCloseUnconfirmed: async context => order.push(['terminal', context.terminal]),
+  }), /exit without close proof/)
+  assert.deepEqual(order, [['launch', undefined], ['exit', 1], ['launch', a], ['exit', 2], ['terminal', true]])
+})
+
+test('an interrupted restart requires trusted writer exit and waits for the native child close observation', async () => {
+  for (const [copyReadonly, writerExited, childExited, switchInProgress] of [
+    [true, true, true, false], [false, false, true, false],
+    [false, true, false, false], [false, true, true, true],
+  ]) {
+    let launches = 0
+    await assert.rejects(runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => {
+        ++launches
+        return { siteId: a, siteChoices: [a, b], copyReadonly, launchId: 'original', token: 'token',
+          interruptedWriterExited: () => writerExited, close: async () => {
+            throw Object.assign(new Error('native close unconfirmed'), { childExited })
+          } }
+      },
+      present: async () => switchInProgress ? b : 'recover-interrupted-site',
+    }), /native close unconfirmed/)
+    assert.equal(launches, 1)
+  }
+})
+
 
 for (const reuseToken of [false,true]) test('confirmed stopped native site '+(reuseToken?'rejects reused token':'reopens only after actual owned close, fresh tokens and cold SQLite data'), async () => {
   const {spawn}=await import('node:child_process')
