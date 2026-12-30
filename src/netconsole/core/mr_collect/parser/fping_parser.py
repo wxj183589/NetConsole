@@ -26,6 +26,7 @@ SUMMARY_LATENCY_RE = re.compile(
 @dataclass
 class FpingSampleClock:
     session_date: date
+    session_started_at: datetime | None = None
     last_time: time | None = None
     day_offset: int = 0
 
@@ -38,6 +39,23 @@ class FpingSampleClock:
                 self.day_offset += 1
         self.last_time = current
         return datetime.combine(self.session_date + timedelta(days=self.day_offset), current)
+
+    def resolve_missing_time(self) -> datetime:
+        """Keep untimestamped failures inside the captured session window.
+
+        Some legacy fping wrappers emit ``Request timed out`` without the
+        timestamp prefix.  Falling back to ``datetime.now()`` assigns that
+        observation to the machine's current day, which can move it outside
+        the MR session and corrupt time-window aggregation.  The latest
+        parsed sample is the narrowest available bound; for a first sample,
+        the session start is the only deterministic clock we have.
+        """
+
+        if self.last_time is not None:
+            return datetime.combine(self.session_date + timedelta(days=self.day_offset), self.last_time)
+        if self.session_started_at is not None:
+            return self.session_started_at
+        return datetime.combine(self.session_date, time.min)
 
 
 def parse_fping_line(raw_line: str, clock: FpingSampleClock, default_target: str = "") -> dict[str, object] | None:
@@ -58,7 +76,7 @@ def parse_fping_line(raw_line: str, clock: FpingSampleClock, default_target: str
         }
     if FAIL_RE.search(line):
         match = TIME_RE.match(line)
-        collected_at = clock.resolve(match.group("time")) if match else datetime.combine(clock.session_date + timedelta(days=clock.day_offset), datetime.now().time())
+        collected_at = clock.resolve(match.group("time")) if match else clock.resolve_missing_time()
         return {
             "local_time_text": match.group("time") if match else "",
             "collected_at": collected_at.isoformat(sep=" ", timespec="milliseconds"),
@@ -74,7 +92,7 @@ def parse_fping_line(raw_line: str, clock: FpingSampleClock, default_target: str
 
 
 def parse_fping_lines(lines: Iterable[str], session_started_at: datetime, default_target: str = "") -> list[dict[str, object]]:
-    clock = FpingSampleClock(session_started_at.date())
+    clock = FpingSampleClock(session_started_at.date(), session_started_at=session_started_at)
     rows: list[dict[str, object]] = []
     for line in lines:
         parsed = parse_fping_line(line, clock, default_target=default_target)

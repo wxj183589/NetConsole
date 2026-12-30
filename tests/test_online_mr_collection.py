@@ -1256,6 +1256,19 @@ def test_fping_success_and_failure_lines_parse_with_midnight_rollover() -> None:
     assert str(rows[1]["collected_at"]).startswith("2025-12-21")
 
 
+def test_fping_untimestamped_failure_stays_in_session_clock() -> None:
+    session_started_at = datetime(2025, 12, 20, 12, 34, 56, 789000)
+
+    rows = parse_fping_lines(
+        ["Request timed out"],
+        session_started_at,
+        default_target="10.62.90.252",
+    )
+
+    assert rows[0]["success"] is False
+    assert rows[0]["collected_at"] == "2025-12-20 12:34:56.789"
+
+
 def test_fping_summary_parse() -> None:
     summary = parse_fping_summary(
         "Packets: Sent = 97358, Received = 96573, Lost = 785 (0.806% loss)\n"
