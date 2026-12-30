@@ -6,9 +6,9 @@ import {
 } from '../../api/v2NativeVehicleHistory'
 import { getV2PersistedTaskRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { vehicleHeartbeatRawReplay } from './vehicleHeartbeatRawReplay'
-import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type MrHistoryTarget, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
 import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
-import { getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
+import { getEnrolledSyslogHistory, readEnrolledSyslogRaw, syslogHistoryDateNs, type CopySyslogCursor, type MappedSyslogFact, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 import { downloadBackendResource } from '../../platform/runtime'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
@@ -18,6 +18,7 @@ import type { HistoryV2Viewport } from '../../types/historyV2'
 import { nativeVehicleHistoryTimelineResult, nativeVehicleHistoryTimestampNs, type NativeVehicleHistoryTimelineEvent } from '../../adapters/historyV2NativeVehicle'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
+type VehicleAssignment = RailBaseData['vehicle_assignments'][number]
 type VehicleTimelineEvent = Omit<NativeVehicleHistoryTimelineEvent, 'raw_reference'> & {
   raw_reference?: NativeVehicleHistoryTimelineEvent['raw_reference']
   readHeartbeatRaw?: ReturnType<typeof vehicleHeartbeatRawReplay>
@@ -158,14 +159,23 @@ function nanosecondTimestamp(value: string): string {
   return new Date(Number(milliseconds)).toISOString().replace(/\.\d{3}Z$/, '') + '.' + fraction + 'Z'
 }
 
-function mrHistoryTarget(query: { siteId: string; launchId: string; vehicleId: string; assignmentId: string }, assignment: NonNullable<typeof selectedAssignment.value>, viewport: HistoryV2Viewport) {
+function assignmentReceiveWindow(assignment: VehicleAssignment, viewport: HistoryV2Viewport) {
+  const viewportFrom = syslogHistoryDateNs(viewport.start_time)
+  const viewportBefore = syslogHistoryDateNs(viewport.end_time)
+  const assignmentFrom = syslogHistoryDateNs(assignment.effective_from)
+  const assignmentEnd = assignment.effective_until === null ? viewport.end_time : assignment.effective_until
+  const assignmentBefore = syslogHistoryDateNs(assignmentEnd)
+  if (viewportFrom >= viewportBefore || (assignment.effective_until !== null && assignmentFrom >= assignmentBefore)) {
+    throw new Error('车辆地址分配或查询时间范围无效。')
+  }
+  if (assignmentFrom >= viewportBefore || assignmentBefore <= viewportFrom) return null
   return {
-    siteId: query.siteId, launchId: query.launchId, deviceId: String(assignment.device_id), addressId: String(assignment.address_id),
-    role: assignment.role, from: viewport.start_time, before: viewport.end_time,
-  } as const
+    from: assignmentFrom > viewportFrom ? assignment.effective_from : viewport.start_time,
+    before: assignmentBefore < viewportBefore ? assignmentEnd : viewport.end_time,
+  }
 }
 
-function apConnectionTimelineEvent(row: ApConnectionEvent, target: ReturnType<typeof mrHistoryTarget>, after?: ApConnectionCursor): VehicleTimelineEvent {
+function apConnectionTimelineEvent(row: ApConnectionEvent, target: MrHistoryTarget, after?: ApConnectionCursor): VehicleTimelineEvent {
   const eventLabel = row.event_kind || row.reported_event_type
   const subject = row.ap_name || row.peer_mac || row.interface_name || '未记录端点'
   return {
@@ -207,7 +217,7 @@ function syslogTimelineEvent(row: MappedSyslogFact, selection: SyslogReplaySelec
   }
 }
 
-function assignmentLabel(item: RailBaseData['vehicle_assignments'][number]): string {
+function assignmentLabel(item: VehicleAssignment): string {
   const endpoint = item.role === 'PRIMARY' ? '主用' : '备用'
   const effectivePeriod = item.effective_until
     ? item.effective_from + ' 至 ' + item.effective_until
@@ -267,15 +277,13 @@ function onlineMrRoundEvent(row: VehicleOnlineMrRound, page: VehicleOnlineMrRoun
 
 async function loadAllSources(query: {
   siteId: string; launchId: string; vehicleId: string; assignmentId: string; limit: number
-}, queryViewport: HistoryV2Viewport, controller: AbortController): Promise<void> {
+}, assignment: VehicleAssignment, queryViewport: HistoryV2Viewport, controller: AbortController): Promise<void> {
   const sourceResults = await Promise.all(allSourceKinds.map(async source => {
     if (allSourceDone.value[source]) return { source, rows: [] as VehicleTimelineEvent[], next: null, skipped: true }
     allSourceStates.value = { ...allSourceStates.value, [source]: 'loading' }
     const sourceAfter = allSourceCursors.value[source]
     try {
       if (source === 'ONLINE_MR_ROUNDS') {
-        const assignment = selectedAssignment.value
-        if (!assignment) throw new Error('车辆地址分配不可用')
         const page = await getVehicleOnlineMrRounds({
           ...query, deviceId: String(assignment.device_id), addressId: String(assignment.address_id), role: assignment.role,
           admittedFrom: queryViewport.start_time, admittedBefore: queryViewport.end_time,
@@ -283,22 +291,23 @@ async function loadAllSources(query: {
         }, controller.signal)
         return { source, rows: page.items.map(row => onlineMrRoundEvent(row, page)), next: page.next_cursor }
       }
-      if (source === 'AP_CONNECTION_EVENTS') {
-        const assignment = selectedAssignment.value
-        if (!assignment) throw new Error('车辆地址分配不可用')
-        const target = mrHistoryTarget(query, assignment, queryViewport)
-        const page = await readApConnectionEvents(target, { after: sourceAfter as ApConnectionCursor | undefined, signal: controller.signal })
-        return { source, rows: page.items.map(row => apConnectionTimelineEvent(row, target, sourceAfter as ApConnectionCursor | undefined)), next: page.next_cursor }
-      }
-      if (source === 'SYSLOG') {
-        const assignment = selectedAssignment.value
-        if (!assignment) throw new Error('车辆地址分配不可用')
-        const selection: SyslogReplaySelection = {
-          siteId: query.siteId, launchId: query.launchId, kind: 'SYSLOG', deviceId: String(assignment.device_id),
-          addressId: String(assignment.address_id), from: queryViewport.start_time, before: queryViewport.end_time,
+      if (source === 'AP_CONNECTION_EVENTS' || source === 'SYSLOG') {
+        const window = assignmentReceiveWindow(assignment, queryViewport)
+        if (!window) return { source, rows: [], next: null }
+        const target = {
+          siteId: query.siteId, launchId: query.launchId, deviceId: String(assignment.device_id),
+          addressId: String(assignment.address_id), ...window,
         }
-        const page = await getEnrolledSyslogHistory(selection, { after: sourceAfter as CopySyslogCursor | undefined, limit: query.limit, signal: controller.signal })
-        return { source, rows: page.items.map(row => syslogTimelineEvent(row, selection, sourceAfter as CopySyslogCursor | undefined)), next: page.next_cursor }
+        if (source === 'AP_CONNECTION_EVENTS') {
+          const apTarget: MrHistoryTarget = { ...target, role: assignment.role }
+          const after = sourceAfter as ApConnectionCursor | undefined
+          const page = await readApConnectionEvents(apTarget, { after, signal: controller.signal })
+          return { source, rows: page.items.map(row => apConnectionTimelineEvent(row, apTarget, after)), next: page.next_cursor }
+        }
+        const selection: SyslogReplaySelection = { ...target, kind: 'SYSLOG' }
+        const after = sourceAfter as CopySyslogCursor | undefined
+        const page = await getEnrolledSyslogHistory(selection, { after, limit: query.limit, signal: controller.signal })
+        return { source, rows: page.items.map(row => syslogTimelineEvent(row, selection, after)), next: page.next_cursor }
       }
       const factsQuery = {
         ...query, kind: source, receivedFrom: queryViewport.start_time, receivedBefore: queryViewport.end_time,
@@ -366,7 +375,7 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
   try {
     const selectedKind = kind.value
     if (selectedKind === 'ALL_SOURCES') {
-      await loadAllSources(query, queryViewport, controller)
+      await loadAllSources(query, assignment, queryViewport, controller)
       return
     }
     let rows: VehicleTimelineEvent[]
