@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -350,7 +351,7 @@ class MeshAnalysisReportService:
             clauses.append("event_time <= ?")
             values.append(options.end_time)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(f"SELECT * FROM switch_events {where} ORDER BY event_time ASC, id ASC", values).fetchall()
         return [dict(row) for row in rows]
 
@@ -361,7 +362,7 @@ class MeshAnalysisReportService:
             clauses.append("source_file_id = ?")
             values.append(options.source_file_id)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"""
                 SELECT *,
@@ -381,7 +382,7 @@ class MeshAnalysisReportService:
             clauses.append("id = ?")
             values.append(options.source_file_id)
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(f"SELECT * FROM source_files {where} ORDER BY COALESCE(first_sample_time, imported_at) ASC, id ASC", values).fetchall()
         return [dict(row) for row in rows]
 
