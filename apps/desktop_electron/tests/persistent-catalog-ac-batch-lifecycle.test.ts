@@ -29,6 +29,7 @@ vi.mock('electron', () => ({
   },
   BrowserWindow: class extends EventEmitter {
     destroyed = false
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { super() }
     menu: Electron.MenuItemConstructorOptions[] = []
     webContents = Object.assign(new EventEmitter(), {
       mainFrame: { url: '' },
@@ -126,5 +127,56 @@ it('rebinds AC resource batches and isolates MESH checkpoints when product windo
   expect(visited).toEqual(visits)
   expect(startBatch.mock.calls).toEqual(visits.map(site => [site, targets]))
   expect(closed.mock.calls).toEqual(visits.map(site => [site]))
+  expect(handlers.size).toBe(0)
+})
+
+it('retires the interrupted Product window and its IPC scope before reopening the same site', async () => {
+  vi.clearAllMocks()
+  let statusChanged: ((event: { state: string }) => void) | undefined
+  let interrupted = false
+  let firstWindow: Electron.BrowserWindow | undefined
+  let retiredSender: { sender: Electron.WebContents; senderFrame: Electron.WebFrameMain } | undefined
+  const requested: (string | undefined)[] = []
+  launchApprovedCatalog.mockImplementation(async (_, { requestedSiteId }) => {
+    requested.push(requestedSiteId)
+    const index = requested.length
+    const crashed = index === 1
+    if (firstWindow) {
+      expect(firstWindow.isDestroyed()).toBe(true)
+      expect(firstWindow.webContents.session.clearStorageData).toHaveBeenCalledOnce()
+      expect(firstWindow.webContents.session.closeAllConnections).toHaveBeenCalledOnce()
+      expect(handlers.size).toBe(0)
+    }
+    return { siteId: '1', siteChoices: ['1', '2'], copyReadonly: false,
+      baseUrl: `http://127.0.0.1:${8710 + index}`, launchId: `process-${index}`, token: `token-${index}`,
+      interruptedWriterExited: () => crashed && interrupted,
+      onBackendStatusChanged(listener: typeof statusChanged) { statusChanged = listener; return vi.fn() },
+      close: async () => {
+        if (crashed) throw Object.assign(new Error('native child exited'), { childExited: true })
+      },
+    }
+  })
+  render.mockImplementation(async window => {
+    const sender = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
+    const runtime = handlers.get('netconsole:v2-catalog:runtime')!
+    expect(runtime(sender)).toMatchObject({ integerPersistentReadOnly: { siteId: '1' } })
+    expect(window.options.webPreferences.partition).toBe(`v2-catalog-process-${requested.length}`)
+    if (!firstWindow) {
+      firstWindow = window
+      retiredSender = sender
+      interrupted = true
+      statusChanged?.({ state: 'failed' })
+    } else {
+      expect(() => runtime(retiredSender)).toThrow('Untrusted V2 Catalog renderer')
+      window.close()
+    }
+  })
+
+  await startSelectedPersistentCatalog(async () => ({
+    operatorDirectory: process.env.NETCONSOLE_DATA_ROOT!, backendExecutable: 'unused-test-backend.exe',
+  }), 'product')
+
+  expect(appExit).toHaveBeenCalledWith(0)
+  expect(requested).toEqual([undefined, '1'])
   expect(handlers.size).toBe(0)
 })

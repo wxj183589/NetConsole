@@ -29,8 +29,82 @@ import {
 } from './persistent-catalog-launch.mjs'
 import { requestDeviceDiagnosticBatch, runDeviceDiagnosticBatch } from '../src/main/device-diagnostic-batch.ts'
 import { runSelectedStaticImport, runStaticCatalogImport } from './persistent-catalog-import-action.mjs'
+import { runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const flag = '--v2-persistent-catalog'
+
+test('actual unexpected Product writer exit creates a fresh owned same-site child', { timeout: 5000 }, async context => {
+  const backend = `
+    const { createServer } = require('node:http')
+    const { createInterface } = require('node:readline')
+    const input = createInterface({ input: process.stdin })
+    let server
+    input.on('line', line => {
+      if (line === 'test-exit') process.exit(7)
+      const wire = JSON.parse(line)
+      if (wire.command === 'shutdown') {
+        input.close()
+        server.close(() => console.log(JSON.stringify({ event: 'closed' })))
+        server.closeAllConnections()
+        return
+      }
+      if (wire.requested_site_id !== undefined && wire.requested_site_id !== 8) process.exit(8)
+      server = createServer((request, response) => {
+        if (request.url !== '/api/v2/integer/ready' || request.headers['x-netconsole-session'] !== wire.session_token) {
+          response.writeHead(403).end()
+          return
+        }
+        response.setHeader('Cache-Control', 'no-store')
+        response.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+          profile: 'persistent-readonly', site_id: '8', launch_id: wire.launch_id,
+          site_create_enabled: true, metadata_edit_enabled: true }))
+      })
+      server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ event: 'listening',
+        port: server.address().port, site_id: '8', site_choices: ['8'],
+        requested_launch_id: wire.launch_id, launch_id: wire.launch_id })))
+    })
+  `
+  const originalSpawn = childProcess.spawn
+  const children = []
+  const mockedSpawn = context.mock.method(childProcess, 'spawn', (executable, _args, options) => {
+    const child = originalSpawn(executable, ['-e', backend], options)
+    children.push(child)
+    return child
+  })
+  syncBuiltinESMExports()
+  const approved = { operatorDirectory: resolve('NetConsole-V2-Operator'),
+    pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }
+  const requested = [], owners = []
+  try {
+    await runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async requestedSiteId => {
+        if (children.length) assert.equal(children[0].exitCode, 7)
+        requested.push(requestedSiteId)
+        return launchApprovedCatalog(approved, { surface: 'product', requestedSiteId })
+      },
+      present: async owned => {
+        owners.push(owned)
+        assert.equal(owned.interruptedWriterExited(), false)
+        if (owners.length === 2) return undefined
+        const status = new Promise(done => owned.onBackendStatusChanged(done))
+        children[0].stdin.write('test-exit\n')
+        assert.deepEqual(await status, { state: 'failed' })
+        assert.equal(owned.interruptedWriterExited(), true)
+        return 'recover-interrupted-site'
+      },
+    })
+    assert.deepEqual(requested, [undefined, '8'])
+    assert.notEqual(owners[0].launchId, owners[1].launchId)
+    assert.notEqual(owners[0].token, owners[1].token)
+    assert.equal(owners[1].interruptedWriterExited(), false)
+    assert.equal((await owners[1].getBackendStatus()).state, 'stopped')
+  } finally {
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    for (const child of children) if (child.exitCode === null) child.kill()
+  }
+})
 
 test('save force preserves its exact preview, admission and one-shot recovery identity', async () => {
   const requestId = 'b'.repeat(32)

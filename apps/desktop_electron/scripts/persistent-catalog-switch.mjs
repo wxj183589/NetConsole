@@ -229,15 +229,13 @@ export async function requestReopenStoppedCatalog({owned,isCurrent,confirm}) {
   } catch { return undefined }
 }
 
-/** A new window never opens before the previous child has proved clean closure. */
+/** A new window requires the prior child to close or a verified interrupted-writer exit. */
 export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed, onReturnUnavailable }) {
-  async function proveClose(close, copyReadonly = false) {
-    if (!onCloseUnconfirmed) return close()
+  async function proveClose(close, copyReadonly = false, recoveringWriter = false) {
     for (;;) {
       try { await close(); return } catch (error) {
-        // Once the exact child has exited, it cannot supply a missing close
-        // proof. End the desktop session without handing off to another child.
-        // An alive or unknown child still retains ownership.
+        if (recoveringWriter && error?.childExited === true) return
+        if (!onCloseUnconfirmed) throw error
         if (error?.childExited === true) {
           try { await onCloseUnconfirmed({ copyReadonly, terminal: true }) } catch { /* already exited */ }
           throw error
@@ -266,6 +264,7 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   let copyReaderSelection
   let configRestartSite
   let sameSiteRestart
+  let writerRestartUsed = false
   for (;;) {
     if (isStopping()) return
     let owned
@@ -311,12 +310,25 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
     }
     const canReturnToSource = owned.copyReadonly === true && copyOrigin !== undefined
     let choice
+    let recoveringWriter = false
     try {
       if (!isStopping()) choice = await present(owned, canReturnToSource ? { canReturnToSource: true } : undefined)
     } finally {
-      await proveClose(owned.close, owned.copyReadonly === true)
+      recoveringWriter = choice === 'recover-interrupted-site' && !writerRestartUsed && !isStopping()
+        && owned.copyReadonly === false && owned.siteChoices.includes(owned.siteId)
+        && !!owned.launchId && !!owned.token && owned.interruptedWriterExited?.() === true
+      await proveClose(owned.close, owned.copyReadonly === true, recoveringWriter)
     }
     if (isStopping() || choice === undefined) return
+    if (choice === 'recover-interrupted-site') {
+      if (!recoveringWriter) throw new Error('Interrupted Catalog writer restart unconfirmed')
+      writerRestartUsed = true
+      sameSiteRestart = { siteId: owned.siteId, launchId: owned.launchId, token: owned.token }
+      request = owned.siteId
+      previous = undefined
+      copyOrigin = undefined
+      continue
+    }
     if(choice==='reopen-current-site'){
       if(!approvedStoppedReopens.delete(owned) || owned.copyReadonly!==false || !owned.siteChoices.includes(owned.siteId) || !owned.launchId || !owned.token)
         throw new Error('Unapproved Catalog reopen')

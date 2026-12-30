@@ -145,6 +145,7 @@ export interface OwnedPersistentCatalog {
   }>>
   getBackendStatus(): Promise<BackendStatus>
   onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
+  interruptedWriterExited?(): boolean
   readonly importSiteId?: string
   readonly importPreview?: StaticCatalogImportPreview
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>

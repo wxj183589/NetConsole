@@ -432,7 +432,7 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   return result
 }
 
-export async function confirmCatalogReadiness({ port, token, launchId, siteId, signal, copyReadonly = false }) {
+async function readCatalogReadiness({ port, token, launchId, siteId, signal, copyReadonly = false }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Catalog listener')
   const baseUrl = `http://127.0.0.1:${port}`
   const response = await fetch(baseUrl + '/api/v2/integer/ready', {
@@ -450,7 +450,12 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
     || (copyReadonly ? ready?.stopped_copy_readonly !== true : ready?.stopped_copy_readonly === true)
     || (BigInt(siteId) > BigInt(Number.MAX_SAFE_INTEGER) && typeof ready?.site_id !== 'string')
   ) throw new Error('Catalog readiness scope mismatch')
-  return baseUrl
+  // The Product backend only exposes site creation to its ordinary primary writer.
+  return { baseUrl, primaryWriter: ready.site_create_enabled === true && ready.metadata_edit_enabled === true }
+}
+
+export async function confirmCatalogReadiness(options) {
+  return (await readCatalogReadiness(options)).baseUrl
 }
 
 // This map is first-party code, not a module name or environment supplied
@@ -1704,10 +1709,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     statusListeners.add(listener)
     return () => statusListeners.delete(listener)
   }
+  let unexpectedExit = false
   child.once(copyReadonly ? 'close' : 'exit', (code, signal) => {
     childExited = true
     childExitClean = code === 0 && signal === null
     startupRefusalExited = code === 1 && signal === null
+    unexpectedExit = !shutdown.requested() && !protocolFailure && !copyRequest && !configUpgradeRequest
     for (const listener of statusListeners) {
       try { listener({ state: childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0) ? 'stopped' : 'failed' }) } catch { /* owner closed */ }
     }
@@ -1723,11 +1730,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     while (!deadline.aborted && !protocolFailure && !childExited && startupReason === undefined) {
       if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
-          const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline, copyReadonly })
+          const { baseUrl, primaryWriter } = await readCatalogReadiness({
+            port: announced, token, launchId, siteId, signal: deadline, copyReadonly,
+          })
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             get siteLabels(){return siteLabels},onSiteLabelsChanged,
             getBackendStatus, onBackendStatusChanged, copyReadonly,
+            ...(surface === 'product' && primaryWriter && !copyReadonly
+              ? { interruptedWriterExited: () => unexpectedExit } : {}),
             get copyReaderScope(){return copyReaderScope},
             ...(selectedStaticExport ? { exportSelectedStatic } : {}),
             ...(selectedStaticImport ? { previewSelectedStatic, importSelectedStatic } : {}),
