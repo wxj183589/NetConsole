@@ -50,7 +50,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
                 reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True,
                 record_override=None, capture_connection_record=True, name="AP-01", serial="SN-01",
-                duplicate_ap_mac=False, extra_address_rows=""):
+                duplicate_ap_mac=False, extra_address_rows="", extra_inventory_rows=""):
         session = index + 100
         observed = index * 1_000
         endpoint = reused_address_id or address_ids[role]
@@ -68,7 +68,8 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             records += f"{name} 192.0.2.99 Offline 12-28 15:00:00\n"
         outputs = {
             "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
-                                  f"{name} 7 {inventory_state} WA6624X {serial} default 1:00:00\n",
+                                  f"{name} 7 {inventory_state} WA6624X {serial} default 1:00:00\n"
+                                  f"{extra_inventory_rows}",
             "display wlan ap all address": f"AP name IP address MAC address\n{extra_address_rows}{name} 192.0.2.41 {mac}\n",
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
                                         f"{name} 1 Up 149 40 27 17 0\n",
@@ -363,6 +364,37 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
                 issue, = [item for item in response.json()["unresolved"] if item.get("apid") == 7]
                 assert issue["reason"] == "AP_MAC_CONFLICT"
 
+        # Reused APID and name cannot supply continuity. A serial shared with
+        # another AP in either capture cannot supply it either. A connection
+        # record selector alone does not prove a physical MAC.
+        duplicate_serial = "Other physical AP 8 R/M WA6624X SN-08 default 1:00:00\n"
+        for index, name, serial, previous_rows, current_rows in (
+            (35, "AP-01", "-", "", ""),
+            (37, "AP-01", "SN-08", duplicate_serial, ""),
+            (39, "AP-01", "SN-08", "", duplicate_serial),
+            (41, "0011-2233-4455", "-", "", ""),
+        ):
+            previous = publish(index, **new_capture, name=name, mac="-", serial=serial,
+                               extra_inventory_rows=previous_rows)
+            current = publish(index + 1, **new_capture, name=name, mac="-", serial=serial,
+                              offline=True, extra_inventory_rows=current_rows)
+            observed = (index + 1) * 1000
+            window = {"from_ns": str(observed), "before_ns": str(observed + 1)}
+            response = client.get(events_path, params=event_scope | window, headers=headers)
+            assert response.status_code == 200, response.text
+            page = response.json()
+            assert page["scanned_snapshots"] == 1
+            assert page["events"] == []
+            prior_row, current_row = read(primary | new_scope | window | {
+                "from_ns": str(index * 1000),
+            })["observations"]
+            assert page["unresolved"] == [{
+                "task_id": int(current_row["task_id"]), "apid": 7, "reason": "AP_IDENTITY_UNPROVEN",
+            }]
+            for row, original in ((prior_row, previous), (current_row, current)):
+                assert (row["record"], row["reason"]) == (None, "AP_IDENTITY_UNPROVEN")
+                verify_download(row, original, attributed=False)
+
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
@@ -411,12 +443,15 @@ def test_snapshot_events_need_inventory_state_to_infer_a_transition():
     snapshots = [
         {"task_id": index, "session_id": index, "ac_id": 1, "address_id": 2, "source_id": 3,
          "generation_id": 4, "observed_at_ns": index, "evidence": "a" * 64, "raw_receipt_sha256": "b" * 64,
-         "resources": [resource]}
+         "resources": [{**resource, "ap_mac": "001122334455"}]}
         for index, resource in enumerate(resources, start=1)
     ]
     endpoint = capture.IntegerAcResourceCapture(1, 3, 4, 1, 2, "PRIMARY", "192.0.2.13")
     captures = dict.fromkeys((row["task_id"] for row in snapshots), endpoint)
-    assert project_fit_ap_snapshot_events(snapshots, captures=captures, address_conflicts={})["events"] == []
+    identities = dict.fromkeys(captures, {7: ("001122334455", "")})
+    assert project_fit_ap_snapshot_events(
+        snapshots, captures=captures, address_conflicts={}, identities=identities,
+    )["events"] == []
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
