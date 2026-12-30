@@ -47,6 +47,7 @@ _OPTICAL_CYCLE_ID = "optical_cycle_id"
 _AC_MESH_CYCLE_ID = "ac_mesh_cycle_id"
 _DEDICATED_CYCLES = ((OPTICAL_PLAN_FIELD, _OPTICAL_CYCLE_ID), (AC_MESH_PLAN_FIELD, _AC_MESH_CYCLE_ID))
 _SWITCH_SYSLOG_RUN_ID = "switch_syslog_run_id"
+_SWITCH_SYSLOG_RETIREMENT_PREFIX = "resident-switch-syslog-retired-"
 _FIELDS = {
     "kind", "schema", "site_id", "root_volume_id", "root_file_id", "static_file_id",
     "site_schema", "source_schema", "source_id", "generation_id", "plan", "plan_digest",
@@ -491,7 +492,29 @@ def _require_mixed_switch_owner_drained(runtime, site, root, data_held, control,
 
 
 def _switch_syslog_retirement_path(control, stop):
-    return control.canonical_root / f"resident-switch-syslog-retired-{sha256(_canonical(stop)).hexdigest()}.proof"
+    return control.canonical_root / f"{_SWITCH_SYSLOG_RETIREMENT_PREFIX}{sha256(_canonical(stop)).hexdigest()}.proof"
+
+
+def _switch_syslog_retirement_stages(path):
+    prefix = f"{path.stem}.stage-"
+    return [entry for entry in path.parent.iterdir() if entry.name.startswith(prefix)]
+
+
+def _require_retired_switch_syslog_listener(runtime, control, held, pending, owner):
+    run_id = owner.get(_SWITCH_SYSLOG_RUN_ID)
+    if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
+        raise PermissionError("retired Switch and Syslog plan lacks its exact original listener")
+
+
+def _switch_syslog_retirement_proof(runtime, control, owner, stop):
+    pins = runtime.pins
+    return {
+        "kind": "netconsole-v2-resident-switch-syslog-retired", "schema": 1,
+        "stop_sha256": sha256(_canonical(stop)).hexdigest(), "owner_launch_id": owner["launch_id"],
+        "site_id": owner["site_id"], "source_id": owner["source_id"], "generation_id": owner["generation_id"],
+        "control_file_id": control.file_id, "tasks_file_id": pins.tasks_file_id,
+        "history_file_id": pins.history_file_id, "raw_layer_id": pins.raw_layer_id,
+    }
 
 
 def _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held, pending, owner, stop,
@@ -502,18 +525,11 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
     )
     from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
-    run_id = owner.get(_SWITCH_SYSLOG_RUN_ID)
-    if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
-        raise PermissionError("retired Switch and Syslog plan lacks its exact original listener")
+    _require_retired_switch_syslog_listener(runtime, control, held, pending, owner)
     path = _switch_syslog_retirement_path(control, stop)
-    pins = runtime.pins
-    proof = {
-        "kind": "netconsole-v2-resident-switch-syslog-retired", "schema": 1,
-        "stop_sha256": sha256(_canonical(stop)).hexdigest(), "owner_launch_id": owner["launch_id"],
-        "site_id": owner["site_id"], "source_id": owner["source_id"], "generation_id": owner["generation_id"],
-        "control_file_id": control.file_id, "tasks_file_id": pins.tasks_file_id,
-        "history_file_id": pins.history_file_id, "raw_layer_id": pins.raw_layer_id,
-    }
+    if _switch_syslog_retirement_stages(path):
+        raise PermissionError("resident Switch and Syslog retirement publication is incomplete")
+    proof = _switch_syslog_retirement_proof(runtime, control, owner, stop)
     forbidden = _claim_syslog_forbidden(runtime, control)
     if not require_existing_close and runtime.is_recovered_writer(owner["launch_id"]) and not lexists(path):
         # Preserve the verified retirement across another exit before journal publication.
@@ -530,18 +546,62 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
         seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner, settle_interrupted=False)
 
 
+def _is_switch_syslog_retirement_plan(plan):
+    return is_unattended_switch_syslog_plan(plan) and not any(
+        plan.get(field) for field in (AC_PLAN_FIELD, "mr_mesh_link", OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
+    )
+
+
+def _recover_staged_switch_syslog_retirement(runtime, site, root, data_held, control, held):
+    from netconsole.backend.v2_product_launch_rotation import _move_ticket, _rename_ticket, require_retired_writer_exited
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+    records = _read_history(runtime, control, held=held)
+    if (len(records) < 3 or records[-1]["action"] != "STOP_REQUESTED" or records[-2]["action"] != "ACTIVE"
+            or not _is_switch_syslog_retirement_plan(records[-2]["plan"])):
+        return
+    pending, owner, stop = records[-3:]
+    final = _switch_syslog_retirement_path(control, stop)
+    stages = _switch_syslog_retirement_stages(final)
+    if not stages:
+        return
+    if (len(stages) != 1 or owner["launch_id"] == runtime.launch_id or lexists(final)
+            or re.fullmatch(r".stage-[0-9a-f]{24}", stages[0].name[len(final.stem):]) is None):
+        raise PermissionError("resident Switch and Syslog staged retirement identity is unconfirmed")
+    expected = _canonical(_switch_syslog_retirement_proof(runtime, control, owner, stop))
+    with _rename_ticket(control, stages[0]) as (handle, staged_id), runtime.hold_local_source(site) as source:
+        staged_bytes = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+        if (staged_id in _claim_syslog_forbidden(runtime, control) or staged_bytes != expected
+                or (source.source_id, source.generation_id) != (stop["source_id"], stop["generation_id"])):
+            raise PermissionError("resident Switch and Syslog staged retirement differs from the original stop")
+        require_retired_writer_exited(runtime._selection, runtime._receipt, site, control, held,
+                                      launch_id=owner["launch_id"], static_file_id=runtime.pins.static_file_id)
+        _require_retired_switch_syslog_listener(runtime, control, held, pending, owner)
+        require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, verify_archive=True)
+        _move_ticket(handle, final)
+    reader, final_id = _pin_raw_object(control, final, held)
+    if final_id != staged_id or control.api.read_snapshot(reader, control.api.snapshot_length(reader, 4096)) != expected:
+        raise PermissionError("resident Switch and Syslog recovered retirement readback differs")
+
+
 def recover_staged_switch_syslog_revocation(runtime) -> None:
-    """Publish a retired writer's verified revocation after an interrupted rename."""
+    """Recover exact retired Switch and Syslog stop evidence after an interrupted rename."""
     from netconsole.backend.v2_product_launch_rotation import _move_ticket, _rename_ticket
 
     location = runtime._selection.location
     prefix = _stage_prefix(runtime.enrollment.site_id)
-    with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
+    # An archived writer needs exclusive DATA. This precheck only chooses the guard;
+    # publication still requires the journal and stage under CONTROL and DATA pins.
+    staged_retirement = any(path.name.startswith(_SWITCH_SYSLOG_RETIREMENT_PREFIX) and ".stage-" in path.name
+                            for path in location.directory.iterdir())
+    with (runtime.hold_site(exclusive=staged_retirement) as (site, root, data_held), site.transaction_guard(),
           _protected_profile(location.directory) as control, ExitStack() as held):
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         stages = [path for path in location.directory.iterdir() if path.name.startswith(prefix)]
         if not stages:
+            if staged_retirement:
+                _recover_staged_switch_syslog_retirement(runtime, site, root, data_held, control, held)
             return
         if len(stages) != 1 or re.fullmatch(r"[0-9a-f]{24}\.json", stages[0].name[len(prefix):]) is None:
             raise PermissionError("resident plan staged revocation identity is unconfirmed")
@@ -552,9 +612,7 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
         ):
             raise PermissionError("resident plan staged revocation lacks its exact stopped owner")
         pending, owner, stop = records[-3:]
-        plan = owner["plan"]
-        if (not is_unattended_switch_syslog_plan(plan)
-                or any(plan.get(field) for field in (AC_PLAN_FIELD, "mr_mesh_link", OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD))):
+        if not _is_switch_syslog_retirement_plan(owner["plan"]):
             raise PermissionError("resident plan staged revocation is outside Switch and Syslog recovery")
         with _rename_ticket(control, stage) as (handle, staged_id):
             if staged_id in _claim_syslog_forbidden(runtime, control):
