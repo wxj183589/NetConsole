@@ -4,14 +4,17 @@ from contextlib import closing
 import hashlib
 import json
 import sqlite3
+from time import time_ns
 
 import pytest
 
 from netconsole.application.rail_transit import v2_persistent_quick_ping_raw as raw
 from netconsole.application.rail_transit import v2_persistent_quick_ping_raw_provision as provision
 from netconsole.backend import v2_product_runtime_admission as runtime
+from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
     add_interrupted_quick_ping_receipts, read_interrupted_quick_ping_raw, recover_verified_writer_quick_ping,
+    require_retired_resident_quick_ping_terminal,
 )
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page
@@ -19,6 +22,48 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import _claim_di
 from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping, resolve_runtime_target
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
+
+
+@pytest.mark.parametrize("case", ("never-admitted", "known-orphan", "orphan-control", "changed-admission"))
+def test_retired_quick_ping_empty_selection_requires_absence_of_admission_evidence(monkeypatch, tmp_path, enrolled, case):
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    admitted_from_ns = time_ns()
+    if case != "never-admitted":
+        monkeypatch.setattr("netconsole.backend.electron_integer_quick_ping.runtime_mode", lambda: RuntimeMode.DESKTOP)
+        monkeypatch.setattr("netconsole.application.rail_transit.v2_persistent_quick_ping_native.runtime_mode",
+                            lambda: RuntimeMode.DESKTOP)
+        for module in (provision, raw):
+            monkeypatch.setattr(module, "pin_persistent_windows_root", runtime.pin_persistent_windows_root)
+            monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        owned.prepare_quick_ping(11, 22)
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+            if case == "changed-admission":
+                db.execute("UPDATE collection_admissions SET address_id=address_id+1")
+            else:
+                db.execute("DELETE FROM collection_admissions")
+            if case == "orphan-control":
+                db.execute("DELETE FROM quick_ping_runtime_origins")
+    successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    successor._recovered_writer_launch_id = owned.launch_id
+    with (successor.hold_site() as (site, root, _),
+          hold_profile(successor) as (control, _, identity, _)):
+        owner = {"launch_id": owned.launch_id, "source_id": identity.source_id,
+                 "generation_id": identity.generation_id,
+                 "plan": {"quick_ping": [{"device_id": 11, "address_id": 22}]}}
+        def verify(**options):
+            require_retired_resident_quick_ping_terminal(
+                successor, site, root, control, owner, admitted_from_ns=admitted_from_ns, **options,
+            )
+
+        if case == "never-admitted":
+            with pytest.raises(PermissionError, match="lacks its original Tasks bindings"):
+                verify()
+            verify(allow_unadmitted=True)
+        else:
+            expected = "CONTROL origin" if case == "orphan-control" else "Quick Ping origin"
+            with pytest.raises(PermissionError, match=f"{expected} lacks its original collection admission"):
+                verify(allow_unadmitted=True)
 
 
 @pytest.mark.parametrize("case", ["unclaimed", "captured", "raw-without-receipt"])
@@ -31,6 +76,7 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
     for module in (provision, raw):
         monkeypatch.setattr(module, "pin_persistent_windows_root", runtime.pin_persistent_windows_root)
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    admitted_from_ns = time_ns()
     approval = owned.prepare_quick_ping(11, 22).approval
     start = approval.start
     admitted = start.approved_admission
@@ -52,6 +98,23 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
     assert recover_verified_writer_quick_ping(successor) == (1 - pending, pending)
     assert recover_verified_writer_quick_ping(successor) == (0, pending)
     assert {path: path.read_bytes() for path in folder.iterdir()} == expected
+    with (successor.hold_site() as (site, root, _),
+          hold_profile(successor) as (protected_control, _, identity, _)):
+        owner = {"launch_id": owned.launch_id, "source_id": identity.source_id,
+                 "generation_id": identity.generation_id,
+                 "plan": {"quick_ping": [{"device_id": 11, "address_id": 22}, {"device_id": 33, "address_id": 23}]}}
+        def verify(**options):
+            require_retired_resident_quick_ping_terminal(
+                successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns, **options,
+            )
+
+        if pending:
+            with pytest.raises(PermissionError, match="lacks its terminal History record"):
+                verify(allow_unadmitted=True)
+        else:
+            with pytest.raises(PermissionError, match="complete target selection"):
+                verify()
+            verify(allow_unadmitted=True)
     with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
         assert db.execute("SELECT task_id,session_id,state FROM tasks JOIN sessions USING (task_id)").fetchall() == [
             (admitted.task_id, admitted.session_id, "DISPATCH_CLAIMED" if pending else "CANCELLED"),

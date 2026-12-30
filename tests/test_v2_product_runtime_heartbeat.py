@@ -2636,6 +2636,7 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
                          "plan": {"heartbeat": [{"device_id": 11, "address_id": 22}]}}
                 require_retired_resident_heartbeat_terminal(
                     successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
+                    allow_unadmitted=True,
                 )
         else:
             with pytest.raises(PermissionError, match="differs from its original Task scope"):
@@ -2690,10 +2691,22 @@ def test_proven_writer_exit_recovers_exact_heartbeat_window(monkeypatch, tmp_pat
             require_retired_resident_heartbeat_terminal(
                 successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
             )
+            additional = {"device_id": 33, "address_id": 23}
+            for selected in ([additional], [*owner["plan"]["heartbeat"], additional]):
+                selection = owner | {"plan": {"heartbeat": selected}}
+                with pytest.raises(PermissionError, match="lacks complete exact window evidence"):
+                    require_retired_resident_heartbeat_terminal(
+                        successor, site, root, protected_control, selection, admitted_from_ns=admitted_from_ns,
+                    )
+                require_retired_resident_heartbeat_terminal(
+                    successor, site, root, protected_control, selection, admitted_from_ns=admitted_from_ns,
+                    allow_unadmitted=True,
+                )
         else:
             with pytest.raises((PermissionError, ValueError), match=terminal_error):
                 require_retired_resident_heartbeat_terminal(
                     successor, site, root, protected_control, owner, admitted_from_ns=admitted_from_ns,
+                    allow_unadmitted=True,
                 )
     assert {path: path.read_bytes() for path in files} == before_gate
     if expected_pending:

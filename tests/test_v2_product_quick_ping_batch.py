@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 import sqlite3
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, time_ns
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,10 +21,23 @@ from netconsole.application.rail_transit import (
 from netconsole.backend import electron_integer_quick_ping as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_product_quick_ping_batch as batch_module
+from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch, _TargetOutcome
+from netconsole.backend.v2_product_runtime_quick_ping_recovery import require_retired_resident_quick_ping_terminal
 from test_v2_persistent_collector_lease import enrolled as enrolled
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+
+def _require_retired_probe(owned, successor, admitted_from_ns, *, allow_unadmitted=False):
+    with (successor.hold_site() as (site, root, _),
+          hold_profile(successor) as (control, _, identity, _)):
+        owner = {"launch_id": owned.launch_id, "source_id": identity.source_id,
+                 "generation_id": identity.generation_id,
+                 "plan": {"quick_ping": [{"device_id": 11, "address_id": 22}]}}
+        require_retired_resident_quick_ping_terminal(
+            successor, site, root, control, owner, admitted_from_ns=admitted_from_ns, allow_unadmitted=allow_unadmitted,
+        )
 
 
 @pytest.mark.parametrize(("during_claim", "busy", "shutdown"), [
@@ -185,6 +198,7 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
     route = base + ("quick-ping/batch" if entry == "batch" else "quick-ping")
     request = {"targets": [target]} if entry == "batch" else target
     expected_failure = fault in {"verified-prefix", "busy-after-commit", "unproven-exit"}
+    admitted_from_ns = time_ns()
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
         runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
@@ -282,6 +296,12 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
         assert (empty_page.json()["raw_receipts"], empty_page.json()["has_more"], empty_page.json()["next_cursor"]) == ([], False, None)
 
     successor = type(owned)(owned._selection, owned._receipt, "b" * 32)
+    successor._recovered_writer_launch_id = owned.launch_id
+
+    def require_terminal():
+        _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
+
+    require_terminal()
     with catalog.open_v2_persistent_catalog(
         successor.enrollment, session_token="a" * 32, launch_id=successor.launch_id,
         runtime_admission=successor, live_static_enrollment=successor.live_static_enrollment,
@@ -304,9 +324,23 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
         forged_origin["generation_id"] += 1
         origin.write_bytes(json.dumps(forged_origin, sort_keys=True, separators=(",", ":")).encode())
         assert client.get(raw_route, params=raw_query | capture_scope, headers=headers).status_code == 403
+        with pytest.raises(PermissionError, match="origin differs from the recovered writer scope"):
+            require_terminal()
         origin.write_bytes(original_origin)
         (folder / "1.raw").write_bytes(b"Raw no longer matches its original receipt")
         assert client.get(raw_route, params=raw_query | capture_scope, headers=headers).status_code == 403
+        with pytest.raises(PermissionError, match="receipt differs from its original probe"):
+            require_terminal()
+        (folder / "1.raw").write_bytes(b"")
+        (folder / "1.receipt").write_bytes(b"")
+        with pytest.raises(PermissionError, match="no matching verified Raw receipt"):
+            require_terminal()
+        (folder / "1.raw").write_bytes(original_raw["1.raw"])
+        (folder / "1.receipt").write_bytes(original_raw["1.receipt"])
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+            db.execute("UPDATE collection_admissions SET error_code='QUICK_PING_UNCONFIRMED' WHERE task_id=?", (task,))
+        with pytest.raises(PermissionError, match="lacks a verified terminal Task"):
+            require_terminal()
 
 @pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
     pytest.param(False, False, False, id="raw-preflight-exact-task-stop"),
@@ -328,6 +362,7 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(
     paused, resume = Event(), Event()
     publish_pair = runner._publish_pair
     launches = []
+    admitted_from_ns = time_ns()
 
     def pause_after(operation):
         def paused_operation(*args):
@@ -453,6 +488,20 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(
                                  (int(item["task_id"]),)).fetchall()
             assert history == ([("CANCELLED", None)] if during_claim else [])
 
+    successor = type(owned)(owned._selection, owned._receipt, "b" * 32)
+    successor._recovered_writer_launch_id = owned.launch_id
+    _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
+    if during_claim:
+        with pytest.raises(PermissionError, match="interruption differs from its terminal admission"):
+            _require_retired_probe(owned, successor, admitted_from_ns)
+    else:
+        with pytest.raises(PermissionError, match="preparation already has a Raw allocation"):
+            _require_retired_probe(owned, successor, admitted_from_ns)
+        folder = leaf / "raw" / "quick_ping" / f"task-{item['task_id']}-session-{item['session_id']}"
+        (folder / "1.raw").write_bytes(b"unconfirmed abandoned preparation bytes")
+        with pytest.raises(PermissionError, match="unconfirmed Raw tail"):
+            _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
+
 
 @pytest.mark.parametrize("cause", [None, "receipt", "occupied-tail", "exit", "exit-incomplete", "exit-immediate"])
 def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_path, enrolled, cause):
@@ -468,6 +517,7 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
     delayed_exit = cause in {"exit", "exit-incomplete"}
     immediate_retry = cause == "exit-immediate"
     finish_calls = 0
+    admitted_from_ns = time_ns()
 
     class Child:
         def request_stop(self):
@@ -567,6 +617,17 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             stop_child.set()
             drain_records.set()
             recover_exit.set()
+
+    successor = type(owned)(owned._selection, owned._receipt, "b" * 32)
+    successor._recovered_writer_launch_id = owned.launch_id
+    if recovered_state == "CANCELLED":
+        _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
+        (folder / "2.raw").write_bytes(b"unreceipted evidence after terminal commit")
+        with pytest.raises(PermissionError, match="unconfirmed Raw tail"):
+            _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
+    else:
+        with pytest.raises(PermissionError, match="lacks its terminal History record"):
+            _require_retired_probe(owned, successor, admitted_from_ns, allow_unadmitted=True)
 
 
 @pytest.mark.parametrize(("entry", "fault"), [

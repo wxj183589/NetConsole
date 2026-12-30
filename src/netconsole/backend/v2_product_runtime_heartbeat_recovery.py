@@ -388,8 +388,9 @@ def _read_retired_window_tasks(db, identity, target, bindings):
     return rows[0][8], [row[9] for row in rows]
 
 
-def require_retired_resident_heartbeat_terminal(runtime, site, root, control, owner, *, admitted_from_ns):
-    """Prove all selected Heartbeat slots are terminal under an exactly retired writer."""
+def require_retired_resident_heartbeat_terminal(runtime, site, root, control, owner, *, admitted_from_ns,
+                                                allow_unadmitted=False):
+    """Prove the exact retired writer's admitted Heartbeat slots are terminal."""
     prior_writer = owner["launch_id"]
     if (not _hex(prior_writer, 32) or prior_writer == runtime.launch_id
             or not runtime.is_recovered_writer(prior_writer)):
@@ -432,7 +433,7 @@ def require_retired_resident_heartbeat_terminal(runtime, site, root, control, ow
                 _require_retired_slot(runtime, site, root, control, identity, prior_writer, item, window, error_code)
             checked.update(task for task, _, _ in bindings)
             seen_targets.add(target[:2])
-        if not checked or len(checked) != selected or seen_targets != targets:
+        if len(checked) != selected or (not allow_unadmitted and (not checked or seen_targets != targets)):
             raise PermissionError("retired Heartbeat plan lacks complete exact window evidence")
 
 
