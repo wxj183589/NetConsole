@@ -628,3 +628,24 @@ it.each(['RETAINED','RETAINED_PARTIAL'])('accepts explicit existing Syslog owner
   fetchMock.mockResolvedValueOnce(json({...response,start_results:[{owner:'quick_ping',status:reused},{owner:'syslog',status:'ACCEPTED'}]},202))
   await expect(startIntegerUnattended(scope,selection)).rejects.toThrow('启动结果未确认')
 })
+
+it('accepts a standalone MR Radio cycle result and rejects mixed sources before dispatch', async () => {
+  const radio = { device_id:'4', address_id:'5', role:'BACKUP' as const, address:'192.0.2.10', radio:2 as const }
+  const response = {
+    ...ready, aggregate_start_available: false, aggregate_reserved_owners: ['mr_radio_statistics'],
+    owners: { ...ready.owners, mr_mesh_link: { configured:true, state:'QUEUED', drain:'NOT_PROBED' } },
+    cycle: { active:true, state:'RUNNING', period_seconds:5, rounds_started:0, rounds_completed:0, fault:null,
+      last_results:[{owner:'mr_radio_statistics', status:'QUEUED'}] },
+    start_results:[{ owner:'mr_radio_statistics', status:'QUEUED' }],
+  }
+  const fetchMock = vi.fn(async () => json(response, 202))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(startIntegerUnattended(scope, {
+    quick_ping_targets:[], heartbeat_targets:[], mr_radio_targets:[radio], syslog:false, syslog_revision:null, period_seconds:5,
+  })).resolves.toEqual(response)
+  await expect(startIntegerUnattended(scope, {
+    quick_ping_targets:[{device_id:'7',address_id:'8'}], heartbeat_targets:[], mr_radio_targets:[radio],
+    syslog:false, syslog_revision:null, period_seconds:5,
+  })).rejects.toThrow('管理地址')
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})

@@ -11,10 +11,10 @@ from netconsole.backend.v2_ground_switch_cycle import parse_unattended_switch_ta
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
 from netconsole.backend.v2_unattended_plan import (
     parse_reviewed_switch_targets, parse_unattended_ac_mesh_targets, parse_unattended_ac_targets,
-    parse_unattended_optical_targets,
+    parse_unattended_mr_radio_targets, parse_unattended_optical_targets,
 )
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.core.v2_unattended_plan_contract import AC_MESH_WIRE_FIELD, OPTICAL_PLAN_FIELD
+from netconsole.core.v2_unattended_plan_contract import AC_MESH_WIRE_FIELD, MR_RADIO_PLAN_FIELD, MR_RADIO_WIRE_FIELD, OPTICAL_PLAN_FIELD
 import re
 from threading import Event, Lock, Thread
 from time import monotonic, time_ns
@@ -137,14 +137,15 @@ def install_persistent_unattended_routes(
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
                 (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets,
-                 switch_endpoints, optical_targets, ac_mesh_targets) = parse_unattended_selection(payload)
+                 switch_endpoints, optical_targets, ac_mesh_targets, mr_radio_targets) = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
             results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision,
                                  period, ac_targets=ac_targets, switch_targets=switch_targets,
                                  **({"switch_endpoints": switch_endpoints} if switch_endpoints is not None else {}),
                                  **({"optical_targets": optical_targets} if optical_targets else {}),
-                                 **({"ac_mesh_targets": ac_mesh_targets} if ac_mesh_targets else {}))
+                                 **({"ac_mesh_targets": ac_mesh_targets} if ac_mesh_targets else {}),
+                                 **({"mr_radio_targets": mr_radio_targets} if mr_radio_targets else {}))
             return {**binding, **snapshot(), "start_results": results}
 
 
@@ -164,6 +165,7 @@ def parse_saved_resident_start(plan, syslog_revision):
         SWITCH_PLAN_FIELD: [endpoint_plan_wire(row) for row in plan.get(SWITCH_PLAN_FIELD, ())],
         OPTICAL_PLAN_FIELD: [optical_plan_wire(row) for row in plan.get(OPTICAL_PLAN_FIELD, ())],
         AC_MESH_WIRE_FIELD: [endpoint_plan_wire(row) for row in plan.get(AC_MESH_PLAN_FIELD, ())],
+        MR_RADIO_WIRE_FIELD: [endpoint_plan_wire(row) for row in plan.get(MR_RADIO_PLAN_FIELD, ())],
     })
 
 
@@ -172,7 +174,7 @@ def parse_unattended_selection(payload):
     required = {"quick_ping_targets", "syslog", "syslog_revision"}
     if (type(payload) is not dict or set(payload) - {"heartbeat_target", "heartbeat_targets", "mr_mesh_targets",
                                                      "ac_resource_targets", "switch_targets", "period_seconds",
-                                                     OPTICAL_PLAN_FIELD, AC_MESH_WIRE_FIELD} != required
+                                                     OPTICAL_PLAN_FIELD, AC_MESH_WIRE_FIELD, MR_RADIO_WIRE_FIELD} != required
         or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
@@ -217,15 +219,19 @@ def parse_unattended_selection(payload):
     optical_targets = parse_unattended_optical_targets(payload.get(OPTICAL_PLAN_FIELD, []))
     ac_mesh_targets = parse_unattended_ac_mesh_targets(payload.get(AC_MESH_WIRE_FIELD, []))
     finite = bool(targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets)
-    if not (finite or optical_targets or ac_mesh_targets or syslog):
+    mr_radio_targets = parse_unattended_mr_radio_targets(payload.get(MR_RADIO_WIRE_FIELD, []))
+    if not (finite or optical_targets or ac_mesh_targets or mr_radio_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
+    if mr_radio_targets and (finite or optical_targets or ac_mesh_targets or syslog
+                             or type(period) is not int or not 5 <= period <= 3600):
+        raise ValueError("MR radio requires a standalone periodic plan of 5–3600 seconds")
     if optical_targets and (period is None or heartbeat is not None):
         raise ValueError("trackside FIT-AP requires a periodic plan and batch Heartbeat selection")
     if ac_mesh_targets and (type(period) is not int or period < 5 or heartbeat is not None):
         raise ValueError("AC Mesh-Link requires a periodic plan of at least five seconds and batch Heartbeat selection")
     if period is not None and (type(period) is not int or not 1 <= period <= 3600
-                               or not (finite or optical_targets or ac_mesh_targets)):
+                               or not (finite or optical_targets or ac_mesh_targets or mr_radio_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
     if mesh_targets and (period is None or period<5):raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
     if ac_targets and (period is None or heartbeat is not None):
@@ -233,7 +239,7 @@ def parse_unattended_selection(payload):
     if switch_targets and (period is None or heartbeat is not None):
         raise ValueError("switch collection plans require a cycle and batch Heartbeat selection")
     return (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets,
-            switch_endpoints, optical_targets, ac_mesh_targets)
+            switch_endpoints, optical_targets, ac_mesh_targets, mr_radio_targets)
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.

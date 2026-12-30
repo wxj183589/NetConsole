@@ -4,13 +4,18 @@ from dataclasses import dataclass, replace
 
 from netconsole.backend.v2_product_runtime_heartbeat import _SLOT_COUNT
 from netconsole.backend.v2_product_runtime_heartbeat_recovery import read_resident_heartbeat_window
+from netconsole.backend.v2_product_runtime_mr_mesh_recovery import require_mr_radio_cycle_raw
 from netconsole.backend.v2_product_runtime_resident_optical import _OPERATIONS
 from netconsole.backend.v2_product_runtime_resident_switch import _require_switch_cycle
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, OPTICAL_PLAN_FIELD
+from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, MR_RADIO_PLAN_FIELD, OPTICAL_PLAN_FIELD
 from netconsole.repositories import v2_ac_mesh_runtime_origins as ac_mesh
 from netconsole.repositories import v2_ac_resource_resident_origins as ac_resource
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_dispatch_origins
 from netconsole.repositories.v2_integer_foundation import _ground_switch_ac_round_schema_ready
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+    _radio_cycle_digest, _radio_cycle_schema, _read_resident_cycle, _resident_cycle_digest,
+    require_mr_radio_round_terminal,
+)
 from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 from netconsole.repositories.v2_parent_child_journal import (
     ResidentOpticalRound,
@@ -22,6 +27,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission,
     _COLLECTION_TASK_STATUS_SELECT,
     _collection_task_status,
+    _require_committed_admission,
+    _validate_scope,
 )
 from netconsole.repositories.v2_resident_probe_execution import resident_probe_execution_schema
 from netconsole.storage.v2_catalog_operator_receipt import _hex
@@ -210,6 +217,48 @@ def mr_units(site, db, owner, _activation_sha256, before):
             confirmed += row[2]
         yield ExecutionUnit(number, tuple(members), round_number=number,
                             state=None if confirmed == len(sessions) else "RUNNING")
+
+
+def mr_radio_units(runtime, site, root, db, history, owner, before):
+    cycle_id = owner.get("mr_radio_cycle_id")
+    targets = owner["plan"].get(MR_RADIO_PLAN_FIELD)
+    if cycle_id is None or not targets:
+        return
+    target, = targets
+    endpoint = _endpoint(target)
+    launch = owner["launch_id"]
+    address, radio, period = target["address"], target["radio"], owner["plan"]["period_seconds"]
+    scope = _validate_scope(site, "MR_RADIO_STATISTICS", None, owner["source_id"], owner["generation_id"], *endpoint[:3])
+    # ACTIVE's predecessor is the exact claim used to bind the original cycle.
+    digest = _resident_cycle_digest(scope, launch, cycle_id, address, radio, period, owner["previous_sha256"])
+    count = _read_resident_cycle(db, launch, cycle_id, digest)
+    if not _radio_cycle_schema(db):
+        raise PermissionError("resident MR radio cycle lacks its round schema")
+    rows = db.execute(
+        """SELECT r.round_number,r.task_id,a.session_id,r.address,r.radio,r.period_seconds,r.scope_sha256,t.state
+           FROM mr_radio_statistics_cycle_rounds r
+           JOIN collection_admissions a USING(task_id)
+           JOIN tasks t USING(task_id)
+           WHERE r.launch_id=? AND r.cycle_id=?
+             AND (? IS NULL OR r.round_number<?)
+           ORDER BY r.round_number DESC""",
+        (launch, cycle_id, before, before),
+    )
+    expected = _starting_round(count, before)
+    for number, task_id, session_id, saved_address, saved_radio, saved_period, saved_digest, state in rows:
+        member = _member(owner, task_id, session_id, "MR_RADIO_STATISTICS", endpoint)
+        if (number != expected or (saved_address, saved_radio, saved_period) != (address, radio, period)
+                or saved_digest != _radio_cycle_digest(member.admission, launch, cycle_id, number, address, radio, period)):
+            raise PermissionError("resident MR radio round differs from its original selection")
+        if state in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}:
+            item, origin = require_mr_radio_round_terminal(db, history, member.admission, launch, address, radio)
+            require_mr_radio_cycle_raw(runtime, site, root, item, origin)
+        else:
+            _require_committed_admission(db, member.admission)
+        yield ExecutionUnit(number, (member,), round_number=number)
+        expected -= 1
+    if expected > 0:
+        raise PermissionError("resident MR radio cycle lacks an original round")
 
 
 def ac_mesh_units(_site, db, owner, _activation_sha256, before):

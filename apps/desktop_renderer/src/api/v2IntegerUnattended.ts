@@ -23,10 +23,10 @@ export interface IntegerUnattendedOwnerStatus {
   state: typeof OWNER_STATES[number]
   drain: typeof DRAIN_STATES[number]
 }
-const RESERVED_OWNERS = ['quick_ping', 'heartbeat', 'mr_mesh_link', 'ac_fit_ap_resources',
+const RESERVED_OWNERS = ['quick_ping', 'heartbeat', 'mr_mesh_link', 'mr_radio_statistics', 'ac_fit_ap_resources',
   'switch_lldp', 'switch_port_inventory', 'fit_ap_optical', 'ac_mesh_link'] as const
 const SWITCH_CYCLE_OWNERS = { SWITCH_LLDP: 'switch_lldp', SWITCH_PORT_INVENTORY: 'switch_port_inventory' } as const
-const ROUND_RESULT_OWNERS = ['quick_ping', 'heartbeat', 'ac_fit_ap_resources', 'switch_collection', 'fit_ap_optical', 'ac_mesh_link'] as const
+const ROUND_RESULT_OWNERS = ['quick_ping', 'heartbeat', 'ac_fit_ap_resources', 'switch_collection', 'fit_ap_optical', 'ac_mesh_link', 'mr_radio_statistics'] as const
 export type IntegerUnattendedReservedOwner = typeof RESERVED_OWNERS[number]
 export interface IntegerMrMeshCycleStatus {
   cycle_id: string | null
@@ -148,7 +148,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>RESERVED_OWNERS.length
     || reserved.some(owner=>!RESERVED_OWNERS.includes(owner))
     || new Set(reserved).size!==reserved.length
-    || reserved.some(owner=>!result.owners[owner].configured)
+    || reserved.some(owner=>!result.owners[owner === 'mr_radio_statistics' ? 'mr_mesh_link' : owner].configured)
     || (cycleReserved && reserved.length===0)
     || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved))) throw new Error('无人值守预约所有者范围未确认')
   const switchOperations = result.switch_cycle_operations
@@ -210,7 +210,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || !Array.isArray(cycle.last_results) || cycle.last_results.length > ROUND_RESULT_OWNERS.length
     || new Set(cycle.last_results.map(item => item.owner)).size !== cycle.last_results.length
     || cycle.last_results.some(item => !ROUND_RESULT_OWNERS.includes(item.owner)
-      || (!['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status) && !(item.owner === 'ac_mesh_link' && item.status === 'QUEUED')))
+      || (!['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status)
+        && !((item.owner === 'ac_mesh_link' || item.owner === 'mr_radio_statistics') && item.status === 'QUEUED')))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
     || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
@@ -453,6 +454,7 @@ export async function stopIntegerSyslogRun(scope:IntegerUnattendedScope,runId:st
   return result
 }
 
+export interface IntegerUnattendedMrRadioTarget extends IntegerUnattendedAcTarget { radio: 1 | 2 | 3 }
 export interface IntegerUnattendedAcTarget {
   device_id: string
   address_id: string
@@ -487,6 +489,10 @@ function usablePlanAddress(value: unknown): boolean {
 function validExactEndpoint(target: IntegerUnattendedAcTarget): boolean {
   return !!target && validSavedId(target.device_id) && validSavedId(target.address_id)
     && validAcEndpoint(target) && usablePlanAddress(target.address)
+}
+export function validIntegerUnattendedMrRadioTargets(targets: IntegerUnattendedMrRadioTarget[]): boolean {
+  return Array.isArray(targets) && targets.length <= 1
+    && targets.every(row => validExactEndpoint(row) && Object.keys(row).length === 5 && (row.radio === 1 || row.radio === 2 || row.radio === 3))
 }
 export function validIntegerUnattendedAcMeshTargets(targets: IntegerUnattendedAcTarget[]): boolean {
   return Array.isArray(targets) && targets.length <= 2
@@ -545,6 +551,7 @@ export interface IntegerUnattendedSelection {
   switch_targets?: Array<IntegerUnattendedSwitchTarget | IntegerReviewedSwitchTarget>
   fit_ap_optical_targets?: IntegerUnattendedOpticalTarget[]
   ac_mesh_targets?: IntegerUnattendedAcTarget[]
+  mr_radio_targets?: IntegerUnattendedMrRadioTarget[]
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -553,7 +560,7 @@ export interface IntegerUnattendedSelection {
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
-    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'switch_collection' | 'fit_ap_optical' | 'ac_mesh_link' | 'resident_plan'
+    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'switch_collection' | 'fit_ap_optical' | 'ac_mesh_link' | 'mr_radio_statistics' | 'resident_plan'
     status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
@@ -565,8 +572,10 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   const switchTargets=selection.switch_targets === undefined ? [] : selection.switch_targets
   const opticalTargets = selection.fit_ap_optical_targets === undefined ? [] : selection.fit_ap_optical_targets
   const acMeshTargets = selection.ac_mesh_targets === undefined ? [] : selection.ac_mesh_targets
+  const mrRadioTargets = selection.mr_radio_targets === undefined ? [] : selection.mr_radio_targets
   const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
   const finiteTargets = targets.length + heartbeatTargets.length + meshTargets.length + acTargets.length
+    + mrRadioTargets.length
     + [switchTargets, opticalTargets, acMeshTargets].reduce((count, rows) => count + (Array.isArray(rows) ? rows.length : 0), 0)
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
@@ -578,8 +587,10 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
     || acTargets.some(target=>!targetValid(target) || !validAcEndpoint(target))
     || !validSwitchTargets(switchTargets)
     || !validIntegerUnattendedOpticalTargets(opticalTargets) || !validIntegerUnattendedAcMeshTargets(acMeshTargets)
-    || !validRequiredCycle(!!(opticalTargets.length || acMeshTargets.length || meshTargets.length),
-      !!(acMeshTargets.length || meshTargets.length), selection.period_seconds)
+    || !validIntegerUnattendedMrRadioTargets(mrRadioTargets)
+    || (mrRadioTargets.length > 0 && (finiteTargets !== mrRadioTargets.length || selection.syslog || selection.period_seconds === undefined || selection.period_seconds < 5))
+    || !validRequiredCycle(!!(opticalTargets.length || acMeshTargets.length || meshTargets.length || mrRadioTargets.length),
+      !!(acMeshTargets.length || meshTargets.length || mrRadioTargets.length), selection.period_seconds)
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
     || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < 1
       || selection.period_seconds > 3600 || !finiteTargets))
@@ -591,7 +602,8 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),
     ...(meshTargets.length ? ['mr_mesh_link'] : []), ...(acTargets.length ? ['ac_fit_ap_resources'] : []),
     ...(switchTargets.length ? ['switch_collection'] : []), ...(selection.syslog ? ['syslog'] : []),
-    ...(opticalTargets.length ? ['fit_ap_optical'] : []), ...(acMeshTargets.length ? ['ac_mesh_link'] : [])])
+    ...(opticalTargets.length ? ['fit_ap_optical'] : []), ...(acMeshTargets.length ? ['ac_mesh_link'] : []),
+    ...(mrRadioTargets.length ? ['mr_radio_statistics'] : [])])
   const results = result.start_results
   const resident = Array.isArray(results) && results.find(item => item.owner === 'resident_plan')
   if (resident && resident.status === 'UNCONFIRMED') expected.add('resident_plan')
@@ -689,6 +701,7 @@ export interface IntegerSavedUnattendedPlan {
   switch_targets?:IntegerReviewedSwitchTarget[]
   fit_ap_optical_targets?: IntegerUnattendedOpticalTarget[]
   ac_mesh_targets?: IntegerUnattendedAcTarget[]
+  mr_radio_targets?: IntegerUnattendedMrRadioTarget[]
   syslog:boolean
   period_seconds:number|null
 }
@@ -712,11 +725,10 @@ interface ResidentPlanExecutionTiming {
   next_eligible_time_ns: string | null
 }
 
-interface ResidentPlanExecutionMember extends ResidentPlanExecutionTiming {
-  owner: 'mr_mesh_link' | 'ac_mesh_link'
-  target: IntegerUnattendedAcTarget
-  last: { outcome: string } | null
-}
+type ResidentPlanExecutionMember = ResidentPlanExecutionTiming & { last: { outcome: string } | null } & (
+  { owner: 'mr_mesh_link' | 'ac_mesh_link'; target: IntegerUnattendedAcTarget }
+  | { owner: 'mr_radio_statistics'; target: IntegerUnattendedMrRadioTarget }
+)
 
 interface ResidentPlanExecutionSummary extends ResidentPlanExecutionTiming {
   last_execution_results: Array<{ owner: typeof ROUND_RESULT_OWNERS[number]; status: string }>
@@ -746,7 +758,8 @@ function validResidentExecutionSummary(value: ResidentPlanExecutionSummary): boo
   return !!value && validResidentExecutionTiming(value) && Array.isArray(value.last_execution_results)
     && value.last_execution_results.every(result => !!result && ROUND_RESULT_OWNERS.includes(result.owner) && residentStatus(result.status))
     && Array.isArray(value.members) && value.members.every(member => !!member
-      && (member.owner === 'mr_mesh_link' || member.owner === 'ac_mesh_link') && validExactEndpoint(member.target)
+      && (member.owner === 'mr_radio_statistics' ? validIntegerUnattendedMrRadioTargets([member.target])
+        : (member.owner === 'mr_mesh_link' || member.owner === 'ac_mesh_link') && validExactEndpoint(member.target))
       && validResidentExecutionTiming(member) && (member.last === null || (!!member.last && residentStatus(member.last.outcome))))
 }
 
@@ -774,6 +787,7 @@ export interface IntegerSavedUnattendedPlanResponse {
     switch_targets?:Array<IntegerSavedPlanReviewedTarget & Pick<IntegerReviewedSwitchTarget, 'operation' | 'role' | 'address'>>
     fit_ap_optical_targets?: IntegerSavedPlanReviewedOpticalTarget[]
     ac_mesh_targets?: Array<IntegerSavedPlanReviewedTarget & Pick<IntegerUnattendedAcTarget, 'role' | 'address'>>
+    mr_radio_targets?: Array<IntegerSavedPlanReviewedTarget & Pick<IntegerUnattendedMrRadioTarget, 'role' | 'address' | 'radio'>>
     syslog:boolean
     period_seconds:number|null
   }
@@ -785,12 +799,14 @@ function validSavedOptions(plan: IntegerSavedUnattendedPlan | NonNullable<Intege
   const switches = plan.switch_targets?.length ?? 0
   const optical = plan.fit_ap_optical_targets?.length ?? 0
   const acMesh = plan.ac_mesh_targets?.length ?? 0
+  const mrRadio = plan.mr_radio_targets?.length ?? 0
   const ordinary = plan.quick_ping_targets.length + plan.heartbeat_targets.length + mesh + ac + switches
-  const finite = ordinary + optical + acMesh
+  const finite = ordinary + optical + acMesh + mrRadio
   const { syslog, period_seconds: period } = plan
   return typeof syslog==='boolean'&&(finite>0||syslog)
+    && (!mrRadio || (!ordinary && !optical && !acMesh && !syslog))
     &&(period===null || typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&finite>0)
-    &&validRequiredCycle(!!(ac || switches || mesh || optical || acMesh), !!(mesh || acMesh), period)
+    &&validRequiredCycle(!!(ac || switches || mesh || optical || acMesh || mrRadio), !!(mesh || acMesh || mrRadio), period)
 }
 function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
   if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
@@ -817,6 +833,7 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
   const switchTargets=plan?.switch_targets === undefined ? [] : plan.switch_targets
   const opticalTargets = plan?.fit_ap_optical_targets === undefined ? [] : plan.fit_ap_optical_targets
   const acMeshTargets = plan?.ac_mesh_targets === undefined ? [] : plan.ac_mesh_targets
+  const mrRadioTargets = plan?.mr_radio_targets === undefined ? [] : plan.mr_radio_targets
   if(!plan||!validReviewRows(plan.quick_ping_targets)||!validReviewRows(plan.heartbeat_targets)||!validReviewRows(meshTargets)||!validReviewRows(acTargets,true)
     ||!Array.isArray(switchTargets)||!switchTargets.every(row=>validReview(row,true))
     ||!validSwitchTargets(switchTargets.map(row=>({operation:row.operation,device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address})),true)
@@ -827,6 +844,9 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
       ({device_id,address_id,role,address,ac_id,ac_address_id,ac_address})))
     ||!validReviewRows(acMeshTargets,true)||!validIntegerUnattendedAcMeshTargets(acMeshTargets.map(row => ({
       device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address,
+    })))
+    ||!validReviewRows(mrRadioTargets,true)||!validIntegerUnattendedMrRadioTargets(mrRadioTargets.map(row => ({
+      device_id:String(row.device_id),address_id:String(row.address_id),role:row.role,address:row.address,radio:row.radio,
     })))
     ||meshTargets.length>2||new Set(meshTargets.map(row=>String(row.device_id))).size!==meshTargets.length
     ||!validSavedOptions(plan))
@@ -851,6 +871,7 @@ export function matchesIntegerSavedUnattendedPlan(saved: IntegerSavedUnattendedP
     && idsMatch(saved.switch_targets, plan.switch_targets)
     && idsMatch(saved.fit_ap_optical_targets, plan.fit_ap_optical_targets)
     && idsMatch(saved.ac_mesh_targets, plan.ac_mesh_targets)
+    && idsMatch(saved.mr_radio_targets, plan.mr_radio_targets)
     && (saved.ac_resource_targets ?? []).every((row, i) => endpointMatch(row, plan.ac_resource_targets?.[i]))
     && (saved.switch_targets ?? []).every((row, i) => {
       const target = plan.switch_targets?.[i]
@@ -862,6 +883,7 @@ export function matchesIntegerSavedUnattendedPlan(saved: IntegerSavedUnattendedP
         && row.ac_address_id === target.ac_address_id && row.ac_address === target.ac_address
     })
     && (saved.ac_mesh_targets ?? []).every((row, i) => endpointMatch(row, plan.ac_mesh_targets?.[i]))
+    && (saved.mr_radio_targets ?? []).every((row, i) => endpointMatch(row, plan.mr_radio_targets?.[i]) && row.radio === plan.mr_radio_targets?.[i]?.radio)
 }
 
 export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
@@ -869,7 +891,8 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
   const normalizedPlan={...plan,mr_mesh_targets:plan.mr_mesh_targets??[],ac_resource_targets:plan.ac_resource_targets??[],
     switch_targets:plan.switch_targets === undefined ? [] : plan.switch_targets,
     fit_ap_optical_targets:plan.fit_ap_optical_targets === undefined ? [] : plan.fit_ap_optical_targets,
-    ac_mesh_targets:plan.ac_mesh_targets === undefined ? [] : plan.ac_mesh_targets}
+    ac_mesh_targets:plan.ac_mesh_targets === undefined ? [] : plan.ac_mesh_targets,
+    mr_radio_targets:plan.mr_radio_targets === undefined ? [] : plan.mr_radio_targets}
   const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
     &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
     &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
@@ -881,6 +904,7 @@ export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,pla
     ||!validSwitchTargets(normalizedPlan.switch_targets,true)
     ||!validIntegerUnattendedOpticalTargets(normalizedPlan.fit_ap_optical_targets)
     ||!validIntegerUnattendedAcMeshTargets(normalizedPlan.ac_mesh_targets)
+    ||!validIntegerUnattendedMrRadioTargets(normalizedPlan.mr_radio_targets)
     ||!validSavedOptions(normalizedPlan)
     ||!(expectedRevision===null||validPlanRevision(expectedRevision))
     ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')

@@ -11,7 +11,7 @@ import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnatt
   matchesIntegerSavedUnattendedPlan, validIntegerUnattendedAcMeshTargets, validIntegerUnattendedOpticalTargets } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlan, IntegerSavedUnattendedPlanResponse,
   IntegerSavedPlanReviewedTarget, IntegerUnattendedAcTarget, IntegerUnattendedSwitchTarget,
-  IntegerReviewedSwitchTarget, IntegerUnattendedOpticalTarget } from '../../api/v2IntegerUnattended'
+  IntegerReviewedSwitchTarget, IntegerUnattendedOpticalTarget, IntegerUnattendedMrRadioTarget } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean; acResourceAvailable?: boolean;
   switchLldpAvailable?: boolean; switchPortsAvailable?: boolean; fitApOpticalAvailable?: boolean;
@@ -24,6 +24,8 @@ const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<In
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
 const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const meshTargets=ref<Selected[]>([])
+const mrRadio = ref<1 | 2 | 3>(1)
+const mrRadioTargets = ref<Array<Selected & IntegerUnattendedMrRadioTarget>>([])
 const acTargets=ref<Array<Selected & IntegerUnattendedAcTarget>>([])
 const switchTargets=ref<Array<Selected & IntegerReviewedSwitchTarget>>([])
 const opticalTargets = ref<Array<Selected & IntegerUnattendedOpticalTarget>>([])
@@ -42,7 +44,7 @@ const savedPlan=ref<IntegerSavedUnattendedPlanResponse>(),planEnabled=ref(false)
 const planNotice=ref(''),planError=ref('')
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
-const residentSelected = computed(() => opticalTargets.value.length > 0 || acMeshTargets.value.length > 0)
+const residentSelected = computed(() => opticalTargets.value.length > 0 || acMeshTargets.value.length > 0 || mrRadioTargets.value.length > 0)
 const cycleRequired = computed(() => residentSelected.value || meshTargets.value.length > 0
   || acTargets.value.length > 0 || switchTargets.value.length > 0)
 const finiteSelected = computed(() => cycleRequired.value || pingTargets.value.length > 0 || heartbeatTargets.value.length > 0)
@@ -200,7 +202,7 @@ function reset() {
   savedPlan.value=undefined;planEnabled.value=false;planLoading.value=false;planSaving.value=false;planNotice.value='';planError.value=''
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
   pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];switchTargets.value=[];listener.value=undefined;useSyslog.value=false
-  opticalTargets.value=[];acMeshTargets.value=[];exactEndpointDevice.value='';opticalAc.value=undefined;opticalSelectionError.value=''
+  opticalTargets.value=[];acMeshTargets.value=[];mrRadioTargets.value=[];mrRadio.value=1;exactEndpointDevice.value='';opticalAc.value=undefined;opticalSelectionError.value=''
   result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
@@ -212,9 +214,16 @@ function addPing() {
 function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
 const canAddMesh = computed(() => selectedDevice.value?.kind === 'mr' && !!selected.value
   && meshTargets.value.length < 2 && !meshTargets.value.some(row => row.device_id === selected.value?.device_id))
+const canAddMrRadio = computed(() => selectedDevice.value?.kind === 'mr' && !!selected.value
+  && mrRadioTargets.value.length === 0)
 function addMesh() {
   if (!canAddMesh.value || !selected.value) return
   meshTargets.value.push({...selected.value})
+  repeat.value = true
+}
+function addMrRadio() {
+  if (!canAddMrRadio.value || !selected.value || !selectedAddress.value) return
+  mrRadioTargets.value.push({ ...selected.value, role: selectedAddress.value.role, address: selectedAddress.value.address, radio: mrRadio.value })
   repeat.value = true
 }
 function addAc(){
@@ -266,6 +275,7 @@ function switchWire(target: Selected & IntegerReviewedSwitchTarget): IntegerRevi
 const draftPlan = computed<IntegerSavedUnattendedPlan>(() => ({
   quick_ping_targets: pingTargets.value.map(wire), heartbeat_targets: heartbeatTargets.value.map(wire),
   mr_mesh_targets: meshTargets.value.map(wire),
+  ...(mrRadioTargets.value.length ? {mr_radio_targets: mrRadioTargets.value.map(row => ({device_id:row.device_id,address_id:row.address_id,role:row.role,address:row.address,radio:row.radio}))} : {}),
   ...(acTargets.value.length ? {ac_resource_targets: acTargets.value.map(acWire)} : {}),
   ...(switchTargets.value.length ? {switch_targets: switchTargets.value.map(switchWire)} : {}),
   ...(opticalTargets.value.length ? {fit_ap_optical_targets: opticalTargets.value.map(opticalWire)} : {}),
@@ -341,6 +351,9 @@ async function loadSavedPlan(){
     return { ...opticalWire(row), ...selected, label: selected.label + ' · ' + (row.ac_name || 'AC ' + row.ac_id) + ' ' + row.ac_address }
   })
   acMeshTargets.value = (plan.ac_mesh_targets ?? []).map(row => ({ ...selectedFromReview(row), role: row.role, address: row.address }))
+  mrRadioTargets.value = (plan.mr_radio_targets ?? []).map(row => ({
+    ...selectedFromReview(row), role: row.role, address: row.address, radio: row.radio,
+  }))
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -380,9 +393,9 @@ async function savePlan(){
 }
 function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
-function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];switchTargets.value=[];opticalTargets.value=[];acMeshTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];mrRadioTargets.value=[];mrRadio.value=1;acTargets.value=[];switchTargets.value=[];opticalTargets.value=[];acMeshTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
 const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',switch_collection:'交换机采集',
-  fit_ap_optical:'轨旁 FIT-AP 光衰',ac_mesh_link:'AC Mesh-Link',syslog:'Syslog',resident_plan:'常驻采集方案'}
+  fit_ap_optical:'轨旁 FIT-AP 光衰',ac_mesh_link:'AC Mesh-Link',mr_radio_statistics:'MR 射频统计',syslog:'Syslog',resident_plan:'常驻采集方案'}
 const selectionConflicts = computed(() => {
   const targets = {
     fit_ap_optical: opticalTargets.value.map(row => row.device_id),
@@ -457,6 +470,15 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-tag v-for="(target,index) in meshTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="meshTargets.splice(index,1)">{{target.label}}</el-tag>
         <span v-if="meshTargets.length">MR Mesh 每轮串行采集，最短间隔 5 秒。</span>
       </div>
+      <div class="ground-plan-row">
+        <el-select v-model="mrRadio" placeholder="选择 MR Radio" :disabled="starting || !selected || selectedDevice?.kind !== 'mr'">
+          <el-option v-for="radio in [1,2,3]" :key="radio" :label="'Radio '+radio" :value="radio" />
+        </el-select>
+        <el-button :disabled="starting || !canAddMrRadio" data-testid="ground-plan-add-mr-radio" @click="addMrRadio">加入 MR 射频统计</el-button>
+        <el-tag v-for="(target,index) in mrRadioTargets" :key="target.device_id+'/'+target.address_id+'/'+target.radio" :closable="!starting"
+          @close="mrRadioTargets.splice(index,1)">{{target.label}} · Radio {{target.radio}}</el-tag>
+        <span v-if="mrRadioTargets.length">MR 射频统计独立周期运行，最短间隔 5 秒。</span>
+      </div>
       <div v-if="acResourceAvailable || acTargets.length" class="ground-plan-row">
         <el-button :disabled="starting || !canAddAc" data-testid="ground-plan-add-ac" @click="addAc">加入 AC 资源</el-button>
         <el-tag v-for="(target,index) in acTargets" :key="target.device_id" :closable="!starting" @close="acTargets.splice(index,1)">{{target.label}}</el-tag>
@@ -500,7 +522,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
       </div>
       <p v-for="conflict in selectionConflicts" :key="conflict" role="alert">{{ conflict }}。请移除一个冲突目标。</p>
       <p v-if="unavailableTargets" role="alert">有 {{ unavailableTargets }} 个目标未通过当前局点核实；请移除后重新选择设备和管理地址。</p>
-      <p v-if="needsSavedPlan && !starting" role="status">含轨旁 FIT-AP 光衰或 AC Mesh-Link 的周期需要先保存并核对当前方案。</p>
+      <p v-if="needsSavedPlan && !starting" role="status">含轨旁 FIT-AP 光衰、AC Mesh-Link 或 MR 射频统计的周期需要先保存并核对当前方案。</p>
       <div v-if="!planEnabled && planError" class="ground-plan-row">
         <p role="alert">{{planError}}</p><el-button :disabled="planLoading || starting" @click="readPlanInfo">重试读取已保存方案</el-button>
       </div>
