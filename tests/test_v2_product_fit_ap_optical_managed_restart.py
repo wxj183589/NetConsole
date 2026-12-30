@@ -33,7 +33,9 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.repositories.v2_parent_child_journal import read_parent_journal
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_collection_history, read_collection_raw_evidence, read_collection_task, read_unfinished_collection_admissions_page,
+)
 from test_v2_native_launch_lifecycle_child import _HEADERS, _LAUNCH, _process
 from test_v2_product_runtime_ac_resources import _OUTPUTS
 from test_v2_product_quick_ping_native_control import _acl, control_temp
@@ -147,9 +149,12 @@ def _prepare_trackside(patch, fixture):
     _patch_transport(patch)
 
 
-def _patch_transport(patch, *, unconfirmed=True):
+def _patch_transport(patch, *, unconfirmed=True, park_second_capture=None, unconfirmed_second=False):
+    captures = 0
+
     @contextmanager
     def optical_transport(slot, *, credential_provider, **_options):
+        nonlocal captures
         assert credential_provider(slot.target).target == slot.target
 
         def send(command, **_kwargs):
@@ -160,7 +165,12 @@ def _patch_transport(patch, *, unconfirmed=True):
                     "43       3.31       6.10     -7.55         -6.09\r\n")
 
         yield SimpleNamespace(host="192.0.2.12", send_command_timing=send)
-        if unconfirmed:
+        captures += 1
+        if park_second_capture is not None and captures == 2:
+            park_second_capture.touch(exist_ok=False)
+            Event().wait(timeout=25)
+            pytest.fail("standalone optical fixture did not terminate the parked Backend")
+        if unconfirmed or (unconfirmed_second and captures == 2):
             raise HostFitApSshCloseUnconfirmed("synthetic close pending", lambda: False)
 
     @contextmanager
@@ -352,7 +362,7 @@ def _patch_switch_transport(patch, interrupted):
     ))
 
 
-def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=None):
+def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=None, standalone=None):
     from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
 
@@ -360,7 +370,9 @@ def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=
         if switch_kind:
             _patch_switch_transport(patch, switch_kind if first else None)
         else:
-            _patch_transport(patch, unconfirmed=first)
+            park = operator.parent / "standalone-optical-captured" if standalone == "RAW_ONLY" and first else None
+            _patch_transport(patch, unconfirmed=first and not standalone, park_second_capture=park,
+                             unconfirmed_second=first and standalone == "FAILED")
         if first:
             initializer = admission.ProductRuntimeAdmission.__init__
 
@@ -380,15 +392,140 @@ def _serve_fixed_trackside(operator, renderer, resources, *, first, switch_kind=
         )
 
 
+def _assert_fixed_standalone_recovery(running, control, site, resources, recovered_state):
+    base = "/api/v2/integer"
+    route = f"{base}/catalog/fit-ap-optical"
+    (ac, _), (ap, address) = resources
+
+    def scope(event):
+        return {"site_id": str(site.site_id), "requested_launch_id": event["launch_id"]}
+
+    def ap_scope(event):
+        return scope(event) | {"fit_ap_id": str(ap), "address_id": str(address)}
+
+    def private(child, events, message):
+        child.stdin.write(json.dumps(message) + "\n")
+        child.stdin.flush()
+        reply = events.get(timeout=10)
+        assert reply["request_id"] == message["request_id"], reply
+        return reply
+
+    def prepare(child, events, event, request_id):
+        prepared = private(child, events, {
+            "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": request_id,
+            "site_id": str(site.site_id), "launch_id": event["launch_id"],
+            "device_id": str(ap), "address_id": str(address),
+        })
+        assert prepared["status"] == "prepared", prepared
+        credential = private(child, events, {
+            "command": "provide-fit-ap-credential", "request_id": request_id,
+            "scope": prepared["scope"], "username": "fixture", "password": "synthetic", "port": 22,
+        })
+        assert credential["status"] == "accepted", credential
+        return _HEADERS | {"x-netconsole-optical-request": request_id}
+
+    def close(child, events):
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
+
+    with running(True) as (child, events, event):
+        assert "fit-ap" in event["runtime_collection_operations"], event
+        deadline = monotonic() + 8
+        while True:
+            try:
+                status, ready = _request(event, "GET", base + "/ready")
+                assert status == 200 and ready["metadata_edit_enabled"], ready
+                break
+            except ConnectionRefusedError:
+                if monotonic() >= deadline:
+                    raise
+                sleep(0.025)
+        headers = prepare(child, events, event, "8" * 32)
+        status, initial = _request(event, "POST", route + "/collect", ap_scope(event), headers=headers)
+        assert status == 200 and initial["status"] == "observed", initial
+        status, before = _request(event, "GET", route, ap_scope(event))
+        assert status == 200 and len(before["items"]) == 1 and int(before["items"][0]["ac_id"]) == ac, before
+        headers = prepare(child, events, event, "9" * 32)
+        returned = Queue()
+
+        def collect_interrupted():
+            try:
+                returned.put(_request(event, "POST", route + "/collect", ap_scope(event), headers=headers))
+            except OSError as error:
+                returned.put(error)
+
+        thread = Thread(target=collect_interrupted, daemon=True)
+        thread.start()
+        marker = control / "standalone-optical-captured"
+        deadline = monotonic() + 10
+        if recovered_state == "FAILED":
+            status, result = returned.get(timeout=10)
+            assert status == 503, result
+            interrupted, = (item for item in read_collection_history(
+                site, operation="FIT_AP_OPTICAL", device_id=ap, address_id=address, limit=4,
+            ) if item.outcome == "DRAIN_UNCONFIRMED")
+        else:
+            while not marker.exists() and monotonic() < deadline and returned.empty():
+                sleep(0.025)
+            assert marker.exists(), returned.get_nowait() if not returned.empty() else "Raw was not sealed"
+            interrupted, = read_unfinished_collection_admissions_page(site, operation="FIT_AP_OPTICAL", limit=4)
+        assert (interrupted.device_id, interrupted.address_id, interrupted.role) == (ap, address, "PRIMARY")
+        assert read_collection_task(site, interrupted.task_id).state == (
+            "DRAIN_UNCONFIRMED" if recovered_state == "FAILED" else "RUNNING"
+        )
+        folder = site.directory / "raw" / "fit_ap_optical" / f"session-{interrupted.session_id}"
+        raw, receipt = (folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()
+        assert raw and receipt
+        child.kill()
+        assert child.wait(timeout=10) != 0
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    original_path = f"{base}/tasks/history/{interrupted.task_id}/raw"
+    raw_identity = {"session_id": str(interrupted.session_id), "receipt_sha256": sha256(receipt).hexdigest()}
+    with running(False) as (child, events, event):
+        status, ready = _request(event, "GET", base + "/ready")
+        assert status == 200 and ready["metadata_edit_enabled"], ready
+        old = read_collection_task(site, interrupted.task_id)
+        assert (old.state, old.outcome, old.session_id) == (recovered_state, recovered_state, interrupted.session_id), old
+        history, retained, sealed = read_collection_raw_evidence(site, interrupted.task_id)
+        if recovered_state == "FAILED":
+            assert history == replace(interrupted, outcome="FAILED")
+        assert (history.device_id, history.address_id, history.role, history.source_id, history.generation_id) == (
+            ap, address, interrupted.role, interrupted.source_id, interrupted.generation_id,
+        )
+        assert (retained, sealed) == (raw, receipt)
+        assert _request(event, "GET", original_path, scope(event) | raw_identity) == (200, raw)
+        assert _request(event, "GET", original_path, scope(event) | raw_identity | {"session_id": "99999"})[0] == 409
+        status, after = _request(event, "GET", route, ap_scope(event))
+        assert status == 200 and after["items"] == before["items"], after
+        headers = prepare(child, events, event, "7" * 32)
+        status, fresh = _request(event, "POST", route + "/collect", ap_scope(event), headers=headers)
+        assert status == 200 and fresh["status"] == "observed" and int(fresh["task_id"]) != old.task_id, fresh
+        assert read_collection_task(site, int(fresh["task_id"])).state == "COMPLETED"
+        close(child, events)
+
+    with running(False) as (child, events, event):
+        assert _request(event, "GET", original_path, scope(event) | raw_identity) == (200, raw)
+        assert read_collection_task(site, interrupted.task_id) == old
+        assert read_collection_task(site, int(fresh["task_id"])).state == "COMPLETED"
+        assert not read_unfinished_collection_admissions_page(site, operation="FIT_AP_OPTICAL", limit=4)
+        close(child, events)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows writer identity")
 @pytest.mark.skipif(not hasattr(admission.ProductRuntimeAdmission, "recovered_writer_launch_id"),
                     reason="requires interrupted Product writer rotation")
-@pytest.mark.parametrize("switch_kind", (None, "SWITCH_PORT_INVENTORY", "SWITCH_LLDP"))
-def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime, switch_kind):  # noqa: F811
+@pytest.mark.parametrize("case", (None, "SWITCH_PORT_INVENTORY", "SWITCH_LLDP",
+                                  "STANDALONE_FIT_AP_OPTICAL", "STANDALONE_FIT_AP_OPTICAL_DRAIN"))
+def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_temp, route_runtime, case):  # noqa: F811
     from netconsole.repositories.v2_parent_child_journal import read_parent_children
     from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
 
     source, _ = route_runtime
+    standalone = {"STANDALONE_FIT_AP_OPTICAL": "RAW_ONLY", "STANDALONE_FIT_AP_OPTICAL_DRAIN": "FAILED"}.get(case)
+    switch_kind = None if standalone else case
     if switch_kind:
         from test_v2_product_trackside_optical_parent_route import _SWITCH_ID
 
@@ -445,7 +582,7 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
             "from pathlib import Path; import sys; "
             "from test_v2_product_fit_ap_optical_managed_restart import _serve_fixed_trackside; "
             f"raise SystemExit(_serve_fixed_trackside(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, "
-            f"first={first!r}, switch_kind={switch_kind!r}))"
+            f"first={first!r}, switch_kind={switch_kind!r}, standalone={standalone!r}))"
         )
         events = Queue()
         stderr = control_temp / ("first.log" if first else "successor.log")
@@ -473,6 +610,10 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
                     child.kill()
                     child.wait(timeout=10)
                 reader.join(timeout=2)
+
+    if standalone:
+        _assert_fixed_standalone_recovery(running, control_temp, site, resources, standalone)
+        return
 
     def await_state(event, scope, state, *, child_kind=None):
         deadline = monotonic() + 15

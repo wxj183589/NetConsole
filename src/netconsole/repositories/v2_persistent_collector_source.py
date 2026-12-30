@@ -112,6 +112,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
             raise ValueError("Syslog reporter role schema has unexpected indexes")
         expected.add("syslog_reporter_roles")
     if domain == "tasks":
+        from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
         from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
         try:
             if "product_export_tasks" in tables and _check_product_export_tasks_schema(db):
@@ -122,6 +123,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("ac_resource_batch_origins")
             if _optical_batch_origin_schema_ready(db):
                 expected.add("fit_ap_optical_batch_origins")
+            if optical_runtime_origin_schema_ready(db):
+                expected.add("fit_ap_optical_runtime_origins")
             if _mr_runtime_dispatch_origin_schema_ready(db):
                 expected.add("mr_runtime_dispatch_origins")
             if _mr_channel_busy_dispatch_radio_schema_ready(db):

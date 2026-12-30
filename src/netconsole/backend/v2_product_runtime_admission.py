@@ -98,6 +98,8 @@ class ProductRuntimeAdmission:
             self._recover_quick_ping_completions()
             self._recover_syslog_interruption()
             self._recover_ac_resource_tasks()
+            if self._recovered_writer_launch_id is not None:
+                self._recover_standalone_optical_tasks()
             self._recover_mr_mesh_pre_dispatch_tasks()
             if ac_mesh_origin_schema:
                 self._recover_ac_mesh_pre_dispatch_tasks()
@@ -159,6 +161,14 @@ class ProductRuntimeAdmission:
             _logger.warning("AC resource terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("AC resource terminal recovery restored %d task(s)", recovered)
+
+    def _recover_standalone_optical_tasks(self):
+        from netconsole.backend.v2_product_runtime_optical_recovery import recover_retired_optical_tasks
+
+        try:
+            recover_retired_optical_tasks(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("Standalone FIT-AP optical recovery unavailable: %s", type(exc).__name__)
 
     def _recover_mr_mesh_pre_dispatch_tasks(self):
         from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
