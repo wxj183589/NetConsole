@@ -10,8 +10,11 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_quick_ping_raw as raw
 from netconsole.application.rail_transit import v2_persistent_quick_ping_raw_provision as provision
 from netconsole.backend import v2_product_runtime_admission as runtime
-from netconsole.backend.v2_product_runtime_quick_ping_recovery import recover_verified_writer_quick_ping
+from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
+    add_interrupted_quick_ping_receipts, read_interrupted_quick_ping_raw, recover_verified_writer_quick_ping,
+)
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_persistent_collection_tasks import read_persisted_task_page
 from netconsole.repositories.v2_persistent_quick_ping_admission import _claim_dispatch_under_held_pins
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
@@ -68,3 +71,39 @@ def test_quick_ping_writer_exit_preserves_original_claim_and_probe_raw(monkeypat
         )
         admitted_next = successor.prepare_quick_ping(11, 22).approval.start.approved_admission
         assert admitted_next.task_id > admitted.task_id and admitted_next.session_id > admitted.session_id
+
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "c" * 32)
+    with restarted.hold_site() as (site, root, _):
+        rows, _, _ = read_persisted_task_page(site, operation="QUICK_PING")
+        add_interrupted_quick_ping_receipts(restarted, site, rows)
+        original, = (row for row in rows if row["task_id"] == admitted.task_id)
+        assert original["quick_ping_fact_evidence"] is None
+        if case == "captured":
+            receipt = hashlib.sha256((folder / "1.receipt").read_bytes()).hexdigest()
+            assert original["quick_ping_interrupted_raw"] == {
+                "capture_launch_id": owned.launch_id, "probes": [{"sequence": 0, "receipt_sha256": receipt}],
+            }
+            query = dict(task=admitted.task_id, session=admitted.session_id, launch=owned.launch_id,
+                         probe_sequence=0, receipt_sha256=receipt)
+            assert read_interrupted_quick_ping_raw(restarted, site, root, **query) == payload
+            assert read_interrupted_quick_ping_raw(restarted, site, root, **(query | {"session": admitted.session_id + 1})) is None
+            for forged in ({"receipt_sha256": "d" * 64}, {"probe_sequence": 1}):
+                with pytest.raises(PermissionError, match="no matching verified probe"):
+                    read_interrupted_quick_ping_raw(restarted, site, root, **(query | forged))
+            original_proof = proof_path.read_bytes()
+            proof_path.write_bytes(original_proof.replace(b'"generation_id":', b'"wrong_generation_id":'))
+            with pytest.raises(PermissionError, match="retirement evidence differs"):
+                read_interrupted_quick_ping_raw(restarted, site, root, **query)
+            proof_path.write_bytes(original_proof)
+            (folder / "1.raw").write_bytes(b"changed timed probe output!")
+            with pytest.raises(PermissionError, match="receipt differs"):
+                read_interrupted_quick_ping_raw(restarted, site, root, **query)
+        else:
+            assert "quick_ping_interrupted_raw" not in original
+            query = dict(task=admitted.task_id, session=admitted.session_id, launch=owned.launch_id,
+                         probe_sequence=0, receipt_sha256="d" * 64)
+            if pending:
+                assert read_interrupted_quick_ping_raw(restarted, site, root, **query) is None
+            else:
+                with pytest.raises(PermissionError, match="no matching verified probe"):
+                    read_interrupted_quick_ping_raw(restarted, site, root, **query)

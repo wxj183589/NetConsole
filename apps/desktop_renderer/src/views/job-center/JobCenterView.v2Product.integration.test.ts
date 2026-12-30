@@ -1421,6 +1421,40 @@ it('loads committed Quick Ping probe receipts on click and uses the existing Mai
   }finally{wrapper.unmount()}
 })
 
+it('downloads only receipted probes from an interrupted Quick Ping task', async () => {
+  const wrapper = mount(PersistentTaskHistory, { props: scope })
+  const captureLaunchId = 'c'.repeat(32)
+  const receiptSha256 = 'a'.repeat(64)
+  const empty = { session_id: 29, task_id: 28, operation: 'QUICK_PING', state: 'CANCELLED',
+    source_id: 31, generation_id: 32, device_id: 11, address_id: 22, role: 'PRIMARY',
+    device_name: '历史设备', current_address: '192.0.2.9', admitted_at_ns: 100, completed_at_ns: 200,
+    outcome: 'CANCELLED', fact_count: null, raw_receipt_sha256: null, quick_ping_fact_evidence: null,
+    first_probe_received_at: null, last_probe_received_at: null }
+  const captured = { ...empty, session_id: 31, task_id: 30, quick_ping_interrupted_raw: {
+    capture_launch_id: captureLaunchId, probes: [{ sequence: 0, receipt_sha256: receiptSha256 }],
+  } }
+  mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+    items: [captured, empty], next_cursor: null, unknown_time_count: 0 })
+  mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+  try {
+    await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="v2-quick-ping-raw-receipts"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid^="v2-quick-ping-raw-"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="v2-quick-ping-raw-0"]').trigger('click')
+    await flushPromises()
+    expect(mocks.apiRequest).toHaveBeenCalledTimes(1)
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/quick-ping/history/30/raw',
+      query: { site_id: scope.siteId, launch_id: scope.launchId, session_id: '31', probe_sequence: '0',
+        receipt_sha256: receiptSha256, prior_launch_id: captureLaunchId },
+      suggestedName: 'NetConsole-V2-Quick-Ping-30-probe-1.raw',
+    })
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('rejects malformed Quick Ping Raw receipts before exposing probe downloads',async()=>{
   const wrapper=mount(PersistentTaskHistory,{props:scope})
   const row={session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'PRIMARY',
@@ -1494,19 +1528,29 @@ it('uses the independently sealed Syslog task exact historical endpoint and neve
   }finally{wrapper.unmount()}
 })
 
-it('labels persisted unsealed Syslog task evidence as confirmed Raw, never Facts or downloadable sealed archive',async()=>{
+it('offers an interrupted Syslog download only for a verified persisted receipt',async()=>{
   const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
   try{
     await flushPromises()
     const row={session_id:29,task_id:28,operation:'SYSLOG',state:'DRAIN_UNCONFIRMED',device_id:null,address_id:null,role:null,
       device_name:null,current_address:null,admitted_at_ns:null,completed_at_ns:null,outcome:'DRAIN_UNCONFIRMED',fact_count:3,
       raw_receipt_sha256:null,quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
-    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    const verified = { ...row, session_id: 31, task_id: 30, completed_at_ns: 200, raw_receipt_sha256: 'e'.repeat(64) }
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[verified,row],next_cursor:null,unknown_time_count:0})
     const table=wrapper.get('[data-testid="v2-task-history"]')
     await table.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
     expect(table.text()).toContain('已记录 Raw 条目数（未封存 / Facts 未确认） 3')
-    expect(table.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+    expect(table.findAll('[data-testid="v2-persisted-task-raw"]')).toHaveLength(1)
     expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+    const button = table.get('[data-testid="v2-persisted-task-raw"]')
+    expect(button.text()).toBe('校验并保存中断封段 Raw')
+    await button.trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/30/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '31', receipt_sha256: 'e'.repeat(64) },
+      suggestedName: 'NetConsole-V2-SYSLOG-30.raw',
+    })
   }finally{wrapper.unmount()}
 })
 

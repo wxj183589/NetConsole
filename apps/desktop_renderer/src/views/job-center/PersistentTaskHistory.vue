@@ -210,6 +210,12 @@ async function saveRaw(row:PersistedTaskRow){
   }catch{if(current())rawNotice.value='历史 Raw 保存未确认，请核对证据。'}
   finally{if(current())savingRaw.value=''}
 }
+function taskRawSaveLabel(row: PersistedTaskRow) {
+  if (row.operation === 'SYSLOG') {
+    return row.state === 'DRAIN_UNCONFIRMED' ? '校验并保存中断封段 Raw' : '校验并保存完整原始封段'
+  }
+  return row.state === 'CANCELLED' ? '校验并保存已取消任务 Raw' : '校验并保存 Raw'
+}
 function canReadAcConnection(row: PersistedTaskRow) {
   return !props.copyReadonly && !props.closedRawReplay && row.operation === 'AC_FIT_AP_RESOURCES'
     && row.device_id !== null && row.address_id !== null && row.role !== null
@@ -296,6 +302,13 @@ async function loadQuickPingRawReceipts(row:PersistedTaskRow){
     if(generation===version)rawNotice.value=apiErrorDetail(cause).message||'Quick Ping 探测 Raw 收据无法核实。'
   }finally{if(generation===version)loadingQuickPingRaw.value=''}
 }
+function availableQuickPingRawReceipts(row: PersistedTaskRow) {
+  const interrupted = row.quick_ping_interrupted_raw
+  if (interrupted) return interrupted.probes.map(probe => ({
+    sequence: probe.sequence, digest: probe.receipt_sha256, priorLaunchId: interrupted.capture_launch_id,
+  }))
+  return quickPingRawReceipts.value[String(row.session_id)]
+}
 async function saveQuickPingRaw(row:PersistedTaskRow,receipt:{sequence:number;digest:string;priorLaunchId?:string}){
   const scope=getRuntimeConfig().integerPersistentReadOnly,task=integerQuickPingIdText(row.task_id),session=integerQuickPingIdText(row.session_id)
   if(props.copyReadonly||loading.value||savingRaw.value||!rows.value.includes(row)||row.operation!=='QUICK_PING'
@@ -369,7 +382,7 @@ onDeactivated(leave)
             :disabled="loading||priorBatchLoading===row" :loading="priorBatchLoading===row" @click="openPriorBatch(row)">查看跨启动批次</el-button>
           <el-button v-if="canReadAcConnection(row)" data-testid="v2-task-ac-connection-raw" :disabled="loading||acConnectionLoading===row"
             :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接与切换回显</el-button>
-          <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&row.state==='COMPLETED'&&row.quick_ping_fact_evidence==='COMMITTED_HISTORY'"><el-button v-if="!quickPingRawReceipts[String(row.session_id)]" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in quickPingRawReceipts[String(row.session_id)]||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
+          <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{taskRawSaveLabel(row)}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&(row.quick_ping_fact_evidence==='COMMITTED_HISTORY'||row.quick_ping_interrupted_raw)"><el-button v-if="!availableQuickPingRawReceipts(row)" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in availableQuickPingRawReceipts(row)||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>

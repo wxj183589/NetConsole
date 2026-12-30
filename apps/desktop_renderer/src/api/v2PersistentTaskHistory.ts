@@ -31,6 +31,10 @@ export interface PersistedTaskRow {
   quick_ping_capture_launch_id?: string | null
   quick_ping_source_id?: IntegerWireId | null
   quick_ping_generation_id?: IntegerWireId | null
+  quick_ping_interrupted_raw?: {
+    capture_launch_id: string
+    probes: { sequence: number; receipt_sha256: string }[]
+  }
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
 export type TaskHistoryTarget = {deviceId:IntegerWireId; addressId?:IntegerWireId; role?:'PRIMARY'|'BACKUP'}
@@ -89,8 +93,11 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     const unconfirmedHeartbeatRaw = row.operation === 'HEARTBEAT' && row.state === 'DRAIN_UNCONFIRMED' &&
       row.outcome === 'DRAIN_UNCONFIRMED' && row.fact_count === null && row.completed_at_ns !== null &&
       row.device_id !== null && row.address_id !== null && row.role !== null
+    const interruptedSyslogRaw = row.operation === 'SYSLOG' && row.state === 'DRAIN_UNCONFIRMED' &&
+      row.outcome === 'DRAIN_UNCONFIRMED' && row.fact_count !== null && row.fact_count > 0 && row.completed_at_ns !== null &&
+      row.device_id === null && row.address_id === null && row.role === null
     if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
-      !(unconfirmedSave||unconfirmedHeartbeatRaw||(row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
+      !(unconfirmedSave||unconfirmedHeartbeatRaw||interruptedSyslogRaw||(row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
       throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
@@ -108,6 +115,19 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null ||
       row.quick_ping_capture_launch_id != null || row.quick_ping_source_id != null || row.quick_ping_generation_id != null)
       throw Error('任务证据类型不匹配')
+    if (row.quick_ping_interrupted_raw !== undefined) {
+      const evidence = row.quick_ping_interrupted_raw
+      if (row.operation !== 'QUICK_PING' || row.state !== 'CANCELLED' || row.outcome !== 'CANCELLED' ||
+          row.fact_count !== null || row.completed_at_ns === null || !evidence ||
+          !integerQuickPingIdText(row.device_id) || !integerQuickPingIdText(row.address_id) || row.role === null ||
+          typeof evidence.capture_launch_id !== 'string' || !/^[a-f0-9]{32}$/.test(evidence.capture_launch_id) ||
+          evidence.capture_launch_id === scope.launchId || !Array.isArray(evidence.probes) ||
+          evidence.probes.length < 1 || evidence.probes.length > 3 ||
+          evidence.probes.some((probe, sequence) => !probe || probe.sequence !== sequence ||
+            typeof probe.receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(probe.receipt_sha256)) ||
+          new Set(evidence.probes.map(probe => probe.receipt_sha256)).size !== evidence.probes.length)
+        throw Error('Quick Ping 中断探测的 Raw 收据无效')
+    }
     if (options.time) {
       const lower=BigInt(Date.parse(options.time.from))*1000000n, upper=BigInt(Date.parse(options.time.before))*1000000n
       if (options.time.kind==='QUICK_PING_PROBE') {
