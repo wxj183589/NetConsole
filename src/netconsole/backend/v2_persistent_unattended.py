@@ -165,10 +165,10 @@ def parse_unattended_selection(payload):
     if not (finite or optical_targets or ac_mesh_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
-    if optical_targets and (period is None or finite or syslog or ac_mesh_targets):
-        raise ValueError("trackside FIT-AP requires a dedicated periodic plan")
-    if ac_mesh_targets and (type(period) is not int or period < 5 or finite or syslog):
-        raise ValueError("AC Mesh-Link requires a dedicated periodic plan of at least five seconds")
+    if optical_targets and (period is None or heartbeat is not None):
+        raise ValueError("trackside FIT-AP requires a periodic plan and batch Heartbeat selection")
+    if ac_mesh_targets and (type(period) is not int or period < 5 or heartbeat is not None):
+        raise ValueError("AC Mesh-Link requires a periodic plan of at least five seconds and batch Heartbeat selection")
     if period is not None and (type(period) is not int or not 1 <= period <= 3600
                                or not (finite or optical_targets or ac_mesh_targets)):
         raise ValueError("continued finite rounds require a bounded interval")

@@ -23,6 +23,7 @@ from netconsole.core.v2_unattended_plan_contract import (
     OPTICAL_PLAN_FIELD,
     SWITCH_OPERATIONS,
     SWITCH_PLAN_FIELD,
+    is_combined_dedicated_plan,
     is_unattended_switch_ac_plan,
     is_unattended_switch_syslog_plan,
     plan_digest,
@@ -127,7 +128,8 @@ def is_resident_syslog_only_plan(plan: dict) -> bool:
 
 def _uses_bound_syslog_listener(plan: dict) -> bool:
     return (is_resident_syslog_only_plan(plan) or is_unattended_switch_syslog_plan(plan)
-            or _is_mixed_syslog_probe_plan(plan))
+            or _is_mixed_syslog_probe_plan(plan)
+            or plan["syslog_enabled"] and is_combined_dedicated_plan(plan))
 
 
 def _is_resident_plan(plan: dict) -> bool:
@@ -213,6 +215,8 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
         if record["action"] != "ACTIVE" or not _uses_bound_syslog_listener(plan):
             raise ValueError("resident Syslog run requires an active bound Syslog plan")
         require_id(record[_SWITCH_SYSLOG_RUN_ID])
+    elif record["action"] == "ACTIVE" and plan["syslog_enabled"] and is_combined_dedicated_plan(plan):
+        raise PermissionError("active mixed resident plan lacks its exact listener")
     return record
 
 
@@ -515,7 +519,40 @@ def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
         records = _read_history(runtime, control, held=held)
         if not records or sha256(_canonical(records[-1])).hexdigest() != prior.record_sha256:
             raise PermissionError("resident plan event changed before recovery")
-        _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
+        if is_combined_dedicated_plan(prior.plan):
+            _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 1)
+        else:
+            _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
+
+
+def _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, index):
+    """Prove the exact native owners of one mixed claim before replacing or revoking it."""
+    from netconsole.backend.v2_product_runtime_resident_switch import (
+        require_resident_switch_terminal, seal_retired_resident_switch_cycle,
+    )
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_archive
+
+    owner = records[index]
+    active = owner["action"] == "ACTIVE"
+    pending = records[index - 1] if active else owner
+    plan = owner["plan"]
+    retired = owner["launch_id"] != runtime.launch_id
+    _require_resident_terminal(runtime, site, root, control, held, owner)
+    if active and (plan["quick_ping"] or plan["heartbeat"]):
+        _require_mixed_switch_probes_drained(site, owner, admitted_from_ns=pending["created_at_ns"])
+    if plan["syslog_enabled"]:
+        run_id = _owned_syslog_run(runtime, control, held, owner, pending)
+        if run_id is not None:
+            if _read_claim_syslog_run(runtime, control, held, pending) != run_id:
+                raise PermissionError("resident mixed plan listener differs from its original binding")
+            require_resident_syslog_archive(runtime, site, root, data_held, control, held,
+                                           {**owner, _SWITCH_SYSLOG_RUN_ID: run_id}, admitted_from_ns=pending["created_at_ns"])
+        elif active:
+            raise PermissionError("active mixed resident plan lacks its exact listener")
+    if plan.get(SWITCH_PLAN_FIELD):
+        if retired:
+            seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner)
+        require_resident_switch_terminal(runtime, site, root, data_held, owner)
 
 
 def _require_resident_terminal(runtime, site, root, control, held, owner):
@@ -534,12 +571,17 @@ def _require_resident_terminal(runtime, site, root, control, held, owner):
     if owner["plan"].get(AC_MESH_PLAN_FIELD):
         from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
 
-        require_resident_ac_mesh_terminal(
+        evidence = require_resident_ac_mesh_terminal(
             site, origin_launch_id=owner["launch_id"], cycle_id=owner[_AC_MESH_CYCLE_ID],
             source_id=owner["source_id"], generation_id=owner["generation_id"],
             endpoints=tuple(tuple(row[key] for key in ("device_id", "address_id", "role", "address"))
                             for row in owner["plan"][AC_MESH_PLAN_FIELD]),
         )
+        if retired and is_combined_dedicated_plan(owner["plan"]):
+            from netconsole.backend.v2_product_runtime_ac_mesh_recovery import require_resident_ac_mesh_round_raw
+
+            for row in evidence:
+                require_resident_ac_mesh_round_raw(runtime, site, root, row)
     if owner["plan"].get(AC_PLAN_FIELD):
         from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
 
@@ -614,6 +656,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     has_switches = bool(plan.get(SWITCH_PLAN_FIELD))
     has_optical = bool(plan.get(OPTICAL_PLAN_FIELD))
     dedicated = has_optical or bool(plan.get(AC_MESH_PLAN_FIELD))
+    mixed_dedicated = is_combined_dedicated_plan(plan)
     if switch_syslog_run_id is not None:
         if action != "ACTIVE" or not _uses_bound_syslog_listener(plan):
             raise ValueError("resident Syslog run requires an active bound Syslog plan")
@@ -641,7 +684,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             binding = {"cycle_id": token_hex(16), "targets": mr_targets}
             _validate_mr_cycle(binding, plan)
         if action == "RECOVERY_CLAIM" and latest is not None:
-            if has_switches:
+            if mixed_dedicated:
+                _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 1)
+            elif has_switches:
                 _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
             elif latest["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(plan):
                 _require_pending_syslog_recovery(runtime, site, root, data_held, control, held, records)
@@ -679,9 +724,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             ):
                 raise PermissionError("resident MR activation lacks matching native Sessions")
         if (action == "ACTIVE" and latest is not None and latest["action"] in _PENDING_ACTIONS
-                and is_unattended_switch_syslog_plan(plan)):
+                and (mixed_dedicated and plan["syslog_enabled"] or is_unattended_switch_syslog_plan(plan))):
             run_id = _read_claim_syslog_run(runtime, control, held, latest)
-            if run_id != switch_syslog_run_id or (run_id is None and latest["action"] == "RECOVERY_CLAIM"):
+            if run_id != switch_syslog_run_id or (run_id is None and (mixed_dedicated or latest["action"] == "RECOVERY_CLAIM")):
                 raise PermissionError("resident activation differs from the pending plan listener")
         if (action == "ACTIVE" and latest is not None and latest["action"] in _PENDING_ACTIONS
                 and _is_mixed_syslog_probe_plan(plan)
@@ -693,7 +738,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
-            if has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
+            if mixed_dedicated:
+                _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
+            elif has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
                 _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
                 _require_resident_terminal(runtime, site, root, control, held, owner)
