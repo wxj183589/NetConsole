@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
-  analyzeLocalMeshLog, inspectLocalMeshLog, MAX_LOCAL_MESH_BYTES, type LocalMeshAnalysisResult, type LocalMeshInspection,
+  analyzeLocalMeshLog, inspectLocalMeshLog, localMeshHistory, MAX_LOCAL_MESH_BYTES, replayLocalMeshHistory,
+  type LocalMeshAnalysisResult, type LocalMeshHistoryItem, type LocalMeshHistoryPage, type LocalMeshInspection,
 } from '../../api/v2LocalMeshLog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
@@ -16,6 +17,7 @@ const error = ref('')
 const busy = ref(false)
 const searchEnd = shallowRef<LocalMeshInspection>()
 const analysis = shallowRef<LocalMeshAnalysisResult>()
+const historyPage = shallowRef<LocalMeshHistoryPage>()
 const saving = ref(false)
 let request: AbortController | undefined
 
@@ -162,8 +164,44 @@ async function analyze() {
       throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
     }
     analysis.value = value
+    historyPage.value = undefined
   } catch (cause) {
     if (current()) error.value = cause instanceof Error ? cause.message : 'MESH 分析失败。'
+  } finally {
+    if (request === own) { request = undefined; busy.value = false }
+  }
+}
+
+const historyState: Record<LocalMeshHistoryItem['state'], string> = {
+  COMPLETED: '分析完成', RAW_ONLY: '已保留原始日志', STAGING_RAW: '正在封存原始日志',
+  RAW_READY: '正在分析', CANCELLED: '已取消', UNCONFIRMED: '结果待确认',
+}
+
+function historyStatus(item: LocalMeshHistoryItem) {
+  if (item.failure_code === 'PARSE_FAILED') return '解析失败，已保留原始日志'
+  if (item.failure_code === 'REPORT_FAILED') return '报告生成失败，已保留原始日志'
+  if (item.state === 'RAW_ONLY' && item.failure_code === 'INTERRUPTED') return '分析中断，已保留原始日志'
+  return historyState[item.state]
+}
+
+async function readHistory(selection?: LocalMeshHistoryItem | string) {
+  const binding = scope.value
+  if (!binding || busy.value || saving.value || readScope() !== binding) return
+  const own = request = new AbortController()
+  const current = () => request === own && !own.signal.aborted && readScope() === binding
+  busy.value = true
+  error.value = ''
+  try {
+    if (selection && typeof selection !== 'string') {
+      analysis.value = undefined
+      const value = await replayLocalMeshHistory(binding, selection, own.signal)
+      if (current()) analysis.value = value
+    } else {
+      const value = await localMeshHistory(binding, own.signal, selection)
+      if (current()) historyPage.value = value
+    }
+  } catch (cause) {
+    if (current()) error.value = cause instanceof Error ? cause.message : '无法读取 MESH 分析历史。'
   } finally {
     if (request === own) { request = undefined; busy.value = false }
   }
@@ -213,6 +251,7 @@ function eventLabel(eventType: string): string {
 
 watch(scope, async (binding, _previous, onCleanup) => {
   resetInspection()
+  historyPage.value = undefined
   file.value = undefined
   expected.value = ''
   checkpoint.value = binding ? restoreLocalCheckpoint(binding.siteId) : undefined
@@ -237,7 +276,6 @@ onBeforeUnmount(resetInspection)
 <template>
   <section class="local-mesh-log">
     <h1>{{ t('mesh_local.title', 'MR 原始 MESH 日志预览') }}</h1>
-    <p>{{ t('mesh_local.scope', '读取一个本机日志。预览和观测仅使用日志原文，不写入历史，也不生成切换事件。') }}</p>
     <form @submit.prevent="inspect()">
       <label>
         {{ t('mesh_local.choose', '选择日志') }}
@@ -257,13 +295,33 @@ onBeforeUnmount(resetInspection)
     </form>
     <p v-if="busy" role="status">{{ t('mesh_local.reading', '正在读取日志并计算摘要…') }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <button type="button" data-testid="mesh-full-analysis-button" :disabled="busy || !file || !scope" @click="analyze">完整分析</button>
+    <div class="actions">
+      <button type="button" data-testid="mesh-full-analysis-button" :disabled="busy || !file || !scope" @click="analyze">完整分析</button>
+      <button type="button" data-testid="mesh-analysis-history" :disabled="busy || saving || !scope" @click="readHistory()">分析历史</button>
+    </div>
     <section v-if="analysis" aria-label="完整 MESH 分析" data-testid="mesh-full-analysis">
       <h2>完整分析</h2>
+      <p v-if="analysis.task_id">任务 {{ analysis.task_id }} · 会话 {{ analysis.session_id }} · {{ analysis.source.name }}</p>
       <p>记录 {{ analysis.record_count }} · 事件 {{ analysis.event_count }} · 解析问题 {{ analysis.issue_count }}</p>
       <p>原始 SHA-256 {{ analysis.source.raw_sha256 }}</p>
       <pre>{{ JSON.stringify(analysis.summary, null, 2) }}</pre>
       <button type="button" :disabled="saving" @click="saveAnalysis">保存 {{ analysis.report_format.toUpperCase() }} 报告</button>
+    </section>
+    <section v-if="historyPage" aria-label="MESH 分析历史">
+      <p v-if="!historyPage.available">当前局点的持久分析历史不可用。</p>
+      <p v-else-if="!historyPage.items.length">当前局点尚无分析历史。</p>
+      <table v-else>
+        <thead><tr><th>原始日志</th><th>任务</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr v-for="item in historyPage.items" :key="item.task_id">
+            <td>{{ item.source_name }}</td><td>{{ item.task_id }}</td><td>{{ historyStatus(item) }}</td>
+            <td><button v-if="item.state === 'COMPLETED'" type="button" :disabled="busy || saving"
+              @click="readHistory(item)">回放分析</button></td>
+          </tr>
+        </tbody>
+      </table>
+      <button v-if="historyPage.next_before_task" type="button" :disabled="busy || saving"
+        @click="readHistory(historyPage.next_before_task)">更早记录</button>
     </section>
     <template v-if="result">
       <details>

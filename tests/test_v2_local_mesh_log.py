@@ -3,8 +3,10 @@ import gzip
 import json
 import time
 from datetime import datetime, timedelta
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from io import BytesIO
+import os
 from threading import Event
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -18,6 +20,8 @@ from starlette.requests import ClientDisconnect, Request
 
 from netconsole.application.rail_transit import v2_local_mesh_log as mesh
 from netconsole.backend import v2_local_mesh_log as backend_mesh
+from netconsole.backend import v2_local_mesh_log_history as durable_mesh
+from netconsole.backend import v2_persistent_catalog
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_local_mesh_log import (
     LOCAL_MESH_INSPECT_PATH,
@@ -26,6 +30,9 @@ from netconsole.backend.v2_local_mesh_log import (
 from netconsole.core.mr_collect.parser.online_mr_parser import parse_mesh_link_text
 from netconsole.models.mesh_log_models import PAIRED_METRICS
 from netconsole.parsers.mesh_log_parser import MeshLogParser, inspect_mesh_log_bytes
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 _SCOPE = {"site_id": "41", "requested_launch_id": "a" * 32, "format": "text"}
 _HEADERS = {"X-NetConsole-Session": "synthetic", "Content-Type": "application/octet-stream"}
@@ -108,6 +115,164 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         assert client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
             "site_id": "41", "requested_launch_id": "a" * 32,
         }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 404
+
+
+@pytest.mark.parametrize("native_raw", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="native NTFS Raw"))])
+def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinary, monkeypatch, native_raw):  # noqa: F811
+    from netconsole.backend import v2_product_local_source
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    site, runtime = ordinary.site, ordinary.runtime
+
+    @contextmanager
+    def live_scope(*args, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    def write_and_flush(path, chunks):
+        with path.open("r+b") as stream:
+            for chunk in chunks:
+                assert len(chunk) <= 64 * 1024
+                stream.write(chunk)
+
+    def snapshot_chunks(api, path, length):
+        with path.open("rb") as stream:
+            remaining = length
+            while remaining:
+                chunk = stream.read(min(remaining, 64 * 1024))
+                assert chunk
+                yield chunk
+                remaining -= len(chunk)
+            assert not stream.read(1)
+
+    monkeypatch.setattr(v2_persistent_catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    monkeypatch.setattr(durable_mesh, "_protected_profile", v2_product_local_source._protected_profile)
+    if native_raw:
+        from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
+        from netconsole.storage.v2_windows_capture_probe import _Win32
+        from test_v2_integer_trackside_switch_application import _set_owner_private_acl
+
+        _set_owner_private_acl(site.directory / "raw")
+        original_hold = ProductRuntimeAdmission.hold_site
+
+        @contextmanager
+        def hold_with_native_raw(owner, **kwargs):
+            with original_hold(owner, **kwargs) as (current, _, held), ExitStack() as fixture_pins:
+                api = _Win32()
+                _, identity = api.open_checked(site.root, fixture_pins, directory=True)
+                yield current, SimpleNamespace(api=api, acl=_PrivateCaptureAcl(),
+                    volume_id=f"{int(identity.volume):016x}", file_id=bytes(identity.file_id).hex()), held
+
+        monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", hold_with_native_raw)
+    else:
+        monkeypatch.setattr(durable_mesh, "_write_and_flush_new_file", write_and_flush)
+        with runtime.hold_site() as (_, root, __):
+            monkeypatch.setattr(type(root.api), "snapshot_chunks", snapshot_chunks)
+
+    @contextmanager
+    def open_client(owner):
+        with v2_persistent_catalog.open_v2_persistent_catalog(
+            owner.enrollment, session_token="b" * 32, launch_id=owner.launch_id,
+            live_static_enrollment=owner.live_static_enrollment, runtime_admission=owner,
+        ) as product_app, TestClient(product_app, raise_server_exceptions=False) as client:
+            scope = dict(site_id=str(site.site_id), requested_launch_id=owner.launch_id)
+            yield client, scope
+
+    headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
+    text = _CLOCK + _ACTIVE + _STANDBY + b"\n" * (130 * 1024)
+    raw = gzip.compress(text, compresslevel=0, mtime=1)
+    history = LOCAL_MESH_INSPECT_PATH + "/history"
+    invalid = b"incomplete gzip fixture"
+    interrupted = gzip.compress(text + b"\r\n", mtime=1)
+
+    with open_client(runtime) as (client, scope):
+        assert client.get(history, params=scope, headers=headers).json()["items"] == []
+        query = scope | dict(format="gzip", source_name="mr.log.gz", expected_sha256=sha256(raw).hexdigest())
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query, headers=headers, content=raw)
+        assert response.status_code == 200, response.text
+        saved = response.json()
+        assert saved["record_count"] == 2
+        assert saved["source"]["content_sha256"] == sha256(text).hexdigest()
+        assert client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query | {"source_name": "other.gz"},
+                           headers=headers, content=raw).json() == saved
+        bad_query = query | {"expected_sha256": sha256(invalid).hexdigest()}
+        assert client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=bad_query, headers=headers,
+                           content=invalid).status_code == 422
+        assert client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query, headers=headers,
+                           content=b"incorrect digest").status_code == 422
+        first = client.get(history, params=scope | {"limit": 1}, headers=headers).json()
+        assert len(first["items"]) == 1 and first["items"][0]["state"] == "RAW_ONLY"
+        failed_session = first["items"][0]["session_id"]
+        assert client.get(history, params=scope | {"before_task": first["next_before_task"]},
+                          headers=headers).json()["items"][0]["task_id"] == saved["task_id"]
+        transition = durable_mesh.LocalMeshLogHistory._transition
+
+        def interrupted_before_raw_ready(site, row, state, **updates):
+            if state == "RAW_READY":
+                raise RuntimeError("simulated loss before recording the sealed Raw result")
+            return transition(site, row, state, **updates)
+
+        with monkeypatch.context() as stopping:
+            stopping.setattr(durable_mesh.LocalMeshLogHistory, "_transition", staticmethod(interrupted_before_raw_ready))
+            response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=query | {
+                "expected_sha256": sha256(interrupted).hexdigest(),
+            }, headers=headers, content=interrupted)
+            assert response.status_code == 503
+        interrupted_task = client.get(history, params=scope, headers=headers).json()["items"][0]
+        assert interrupted_task["state"] == "STAGING_RAW"
+
+    raw_root = site.directory / "raw" / "local_mesh_log"
+    assert (raw_root / f"session-{failed_session}" / "input.raw").read_bytes() == invalid
+    raw_path = raw_root / f"session-{saved['session_id']}" / "input.raw"
+    assert raw_path.read_bytes() == raw
+    report_id = saved["report_id"]
+    report_route = LOCAL_MESH_INSPECT_PATH + f"/reports/{report_id}"
+    report_path = raw_path.with_name(report_id + ".json")
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT t.state,s.source_id,s.generation_id FROM tasks t JOIN sessions s USING(task_id) "
+                          "WHERE t.task_id=? AND s.session_id=?", (saved["task_id"], saved["session_id"])).fetchone() == (
+            "COMPLETED", None, None,
+        )
+    cold = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "d" * 32)
+    with open_client(cold) as (client, scope):
+        last = client.get(history, params=scope, headers=headers).json()["items"][0]
+        assert last["task_id"] == interrupted_task["task_id"] and last["state"] == "UNCONFIRMED"
+        retry = scope | dict(format="gzip", source_name="another-name.log.gz",
+                             expected_sha256=sha256(interrupted).hexdigest())
+        blocked = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry, headers=headers, content=interrupted)
+        assert blocked.status_code == 503, blocked.text
+        replay_path = history + f"/{saved['task_id']}"
+        assert client.get(replay_path, params=scope, headers=headers).json() == saved | {
+            "site_id": scope["site_id"], "launch_id": cold.launch_id,
+        }
+        assert client.get(replay_path, params=scope | {"requested_launch_id": runtime.launch_id},
+                          headers=headers).status_code == 409
+        assert client.get(report_route, params=scope).status_code == 401
+        report = client.get(report_route, params=scope, headers=headers)
+        assert report.status_code == 200 and sha256(report.content).hexdigest() == saved["report_sha256"]
+        assert report.json()["records"][0]["source_line_number"] == 2
+        assert report.json()["evidence"] == {"task_id": saved["task_id"], "session_id": saved["session_id"],
+            "site_id": scope["site_id"], "origin_launch_id": runtime.launch_id, "input_format": "gzip"}
+        original_report = report_path.read_bytes()
+        report_path.write_bytes(original_report[:-1] + b" ")
+        assert client.get(report_route, params=scope, headers=headers).status_code == 503
+        report_path.write_bytes(original_report)
+        raw_path.write_bytes(raw[:-1] + bytes((raw[-1] ^ 1,)))
+        assert client.get(replay_path, params=scope, headers=headers).status_code == 503
+
+    recovered = ProductRuntimeAdmission(runtime._selection, runtime._receipt, "e" * 32,
+                                        recovered_writer_launch_id=runtime.launch_id)
+    with open_client(recovered) as (client, scope):
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params=retry | scope,
+                               headers=headers, content=interrupted)
+        assert response.status_code == 200, response.text
+        assert response.json()["task_id"] == interrupted_task["task_id"]
+        assert response.json()["session_id"] == interrupted_task["session_id"]
+        assert response.json()["origin_launch_id"] == runtime.launch_id
+        assert response.json()["source"]["name"] == "mr.log.gz"
 
 
 @pytest.mark.parametrize("encoding", ("utf-8-sig", "gb18030"))

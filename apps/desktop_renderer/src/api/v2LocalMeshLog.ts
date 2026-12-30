@@ -4,6 +4,14 @@ import { t } from '../i18n/runtime'
 export const MAX_LOCAL_MESH_BYTES = 100 * 1024 * 1024
 const sha256 = /^[a-f0-9]{64}$/
 const previewLimit = 64 * 1024
+const meshPath = '/api/v2/integer/local-mesh-log/inspect'
+const reportId = /^[a-f0-9]{32}$/
+const integerId = /^[1-9][0-9]{0,18}$/
+type MeshScope = { siteId: string; launchId: string }
+
+function scopeQuery(scope: MeshScope) {
+  return new URLSearchParams({ site_id: scope.siteId, requested_launch_id: scope.launchId })
+}
 
 export interface LocalMeshInspection {
   site_id: string
@@ -114,6 +122,11 @@ export async function inspectLocalMeshLog(
 }
 
 export interface LocalMeshAnalysisResult {
+  site_id?: string
+  launch_id?: string
+  task_id?: string
+  session_id?: string
+  origin_launch_id?: string
   report_id: string
   report_sha256: string
   report_size: number
@@ -123,6 +136,77 @@ export interface LocalMeshAnalysisResult {
   issue_count: number
   source: { name: string; raw_size: number; expanded_size: number; raw_sha256: string; content_sha256: string }
   summary: Record<string, unknown>
+}
+
+function validAnalysis(result: LocalMeshAnalysisResult | undefined): result is LocalMeshAnalysisResult {
+  return Boolean(result && reportId.test(result.report_id) && sha256.test(result.report_sha256)
+    && ['json', 'zip'].includes(result.report_format)
+    && Number.isSafeInteger(result.report_size) && result.report_size > 0 && result.report_size <= MAX_LOCAL_MESH_BYTES
+    && [result.record_count, result.event_count, result.issue_count].every(count => Number.isSafeInteger(count) && count >= 0)
+    && result.source && typeof result.source.name === 'string' && sha256.test(result.source.raw_sha256)
+    && sha256.test(result.source.content_sha256) && result.summary && typeof result.summary === 'object')
+}
+
+function invalidResult() {
+  return Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+}
+
+function validTask(value: unknown): value is string {
+  return typeof value === 'string' && integerId.test(value) && BigInt(value) <= 9223372036854775807n
+}
+
+export interface LocalMeshHistoryItem {
+  task_id: string
+  session_id: string
+  origin_launch_id: string
+  source_name: string
+  raw_size: number
+  raw_sha256: string
+  report_id: string | null
+  failure_code?: 'INTERRUPTED' | 'PARSE_FAILED' | 'REPORT_FAILED' | 'RAW_UNCONFIRMED' | null
+  state: 'STAGING_RAW' | 'RAW_READY' | 'COMPLETED' | 'RAW_ONLY' | 'CANCELLED' | 'UNCONFIRMED'
+}
+
+export interface LocalMeshHistoryPage {
+  site_id: string
+  launch_id: string
+  available: boolean
+  items: LocalMeshHistoryItem[]
+  next_before_task: string | null
+}
+
+export async function localMeshHistory(scope: MeshScope, signal: AbortSignal, before?: string): Promise<LocalMeshHistoryPage> {
+  const query = scopeQuery(scope)
+  if (before !== undefined) {
+    if (!validTask(before)) throw invalidResult()
+    query.set('before_task', before)
+  }
+  const result = await apiRequest<LocalMeshHistoryPage>(meshPath + '/history?' + query, { signal })
+  signal.throwIfAborted()
+  if (result?.site_id !== scope.siteId || result.launch_id !== scope.launchId || typeof result.available !== 'boolean'
+    || !Array.isArray(result.items) || result.items.length > 20
+    || result.items.some(item => !item || !validTask(item.task_id) || !validTask(item.session_id)
+      || !reportId.test(item.origin_launch_id) || !sha256.test(item.raw_sha256) || typeof item.source_name !== 'string'
+      || !Number.isSafeInteger(item.raw_size) || item.raw_size < 1 || item.raw_size > MAX_LOCAL_MESH_BYTES
+      || !['STAGING_RAW', 'RAW_READY', 'COMPLETED', 'RAW_ONLY', 'CANCELLED', 'UNCONFIRMED'].includes(item.state)
+      || !(item.state === 'COMPLETED' ? item.report_id && reportId.test(item.report_id) : item.report_id === null))
+    || (result.next_before_task !== null && (!validTask(result.next_before_task)
+      || result.next_before_task !== result.items.at(-1)?.task_id))) throw invalidResult()
+  return result
+}
+
+export async function replayLocalMeshHistory(scope: MeshScope, item: LocalMeshHistoryItem, signal: AbortSignal): Promise<LocalMeshAnalysisResult> {
+  if (!validTask(item.task_id) || item.state !== 'COMPLETED') throw invalidResult()
+  const result = await apiRequest<LocalMeshAnalysisResult & { site_id: string; launch_id: string }>(
+    meshPath + '/history/' + item.task_id + '?' + scopeQuery(scope), { signal },
+  )
+  signal.throwIfAborted()
+  if (!validAnalysis(result) || result.site_id !== scope.siteId || result.launch_id !== scope.launchId
+    || result.task_id !== item.task_id || result.session_id !== item.session_id || result.origin_launch_id !== item.origin_launch_id
+    || result.report_id !== item.report_id || result.source.raw_size !== item.raw_size || result.source.raw_sha256 !== item.raw_sha256) {
+    throw invalidResult()
+  }
+  return result
 }
 
 export async function analyzeLocalMeshLog(
@@ -138,16 +222,12 @@ export async function analyzeLocalMeshLog(
     method: 'POST', body: file, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
   })
   signal.throwIfAborted()
-  if (!result || !/^[a-f0-9]{32}$/.test(result.report_id) || !sha256.test(result.report_sha256)
-    || (result.report_format !== 'json' && result.report_format !== 'zip')
-    || !Number.isSafeInteger(result.report_size) || result.report_size < 1 || result.report_size > MAX_LOCAL_MESH_BYTES
-    || !Number.isSafeInteger(result.record_count) || result.record_count < 0
-    || !Number.isSafeInteger(result.event_count) || result.event_count < 0
-    || !Number.isSafeInteger(result.issue_count) || result.issue_count < 0
-    || result.source?.raw_size !== file.size || !sha256.test(result.source.raw_sha256)
+  if (!validAnalysis(result) || result.source.raw_size !== file.size
     || (expectedSha && result.source.raw_sha256 !== expectedSha)
-    || !sha256.test(result.source.content_sha256) || !result.summary || typeof result.summary !== 'object') {
-    throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+    || (result.task_id !== undefined && (result.site_id !== scope.siteId || result.launch_id !== scope.launchId
+      || !validTask(result.task_id) || !validTask(result.session_id)
+      || typeof result.origin_launch_id !== 'string' || !reportId.test(result.origin_launch_id)))) {
+    throw invalidResult()
   }
   return result
 }
