@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from threading import Event
 from time import monotonic, sleep
+from weakref import ref
 
 import pytest
 
@@ -90,6 +91,46 @@ def test_scheduler_prioritizes_urgent_work_and_keeps_equal_priority_fifo():
         urgent.result(timeout=2)
         low.result(timeout=2)
         assert calls == ["urgent", "low"]
+    finally:
+        release.set()
+        scheduler.shutdown()
+
+
+def test_scheduler_preserves_fifo_at_equal_clock_without_retaining_completed_devices(monkeypatch):
+    from netconsole.core import v2_collection_scheduler
+
+    class DeviceKey(str):
+        pass
+
+    monkeypatch.setattr(v2_collection_scheduler, "monotonic", lambda: 1.0)
+    scheduler = CollectionScheduler(max_active=1, max_queue=4)
+    entered, release = Event(), Event()
+    completed_devices = []
+    ordered = []
+
+    def occupy(_stop):
+        entered.set()
+        assert release.wait(2)
+
+    try:
+        for device_id in range(100):
+            device_key = DeviceKey(f"site:{device_id}")
+            completed_devices.append(ref(device_key))
+            admission, future = scheduler.submit(f"task-{device_id}", device_key, lambda _stop: None)
+            assert admission == ScheduleAdmission.ACCEPTED and future is not None
+            future.result(timeout=2)
+        del device_key
+
+        _, blocker = scheduler.submit("blocker", "blocker", occupy)
+        assert entered.wait(2)
+        assert all(device() is None for device in completed_devices)
+        _, first = scheduler.submit("first", "site:0", lambda _stop: ordered.append("first"))
+        _, second = scheduler.submit("second", "site:new", lambda _stop: ordered.append("second"))
+        release.set()
+        for task in (blocker, first, second):
+            task.result(timeout=2)
+        assert ordered == ["first", "second"]
+        assert scheduler.active_count == scheduler.pending_count == 0
     finally:
         release.set()
         scheduler.shutdown()
