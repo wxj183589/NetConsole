@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,50 @@ def test_global_cursor_round_trip_and_scope_binding():
     assert composite.decode_global_cursor(cursor, scope) == key
     with pytest.raises(ValueError, match="scope"):
         composite.decode_global_cursor(cursor, "b" * 32)
+
+
+def test_global_cursor_carries_independent_native_stream_positions():
+    scope = "c" * 32
+    positions = {
+        "QUICK_PING": {"kind": "probe", "received_utc": "2026-01-01T00:00:00.000Z",
+                       "collection_id": "11", "sequence": "2"},
+        "MR:MR_CHANNEL_BUSY": {"kind": "mr", "received_ns": "1000", "task_id": "12"},
+    }
+    cursor = composite.encode_global_cursor(scope, (1_000, composite._SOURCE_ORDER["MR"], "mr:1"), positions)
+    key, decoded = composite._decode_global_cursor_state(cursor, scope)
+    assert key == (1_000, composite._SOURCE_ORDER["MR"], "mr:1")
+    assert decoded == positions
+
+
+def test_continuation_can_skip_full_stats_and_use_bounded_reader(monkeypatch):
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=1), launch_id="a" * 32)
+    first_event = _event("QUICK_PING", 60_000_000_000, "quick-ping:1", outcome="REPLY", rtt_ms=0)
+    second_event = _event("QUICK_PING", 60_100_000_000, "quick-ping:2", outcome="REPLY", rtt_ms=1)
+
+    monkeypatch.setattr(composite, "_read_all", lambda *args, **kwargs: ([
+        composite._with_stream_cursor(first_event), composite._with_stream_cursor(second_event),
+    ], {
+        source: {"state": "AVAILABLE", "count": 1} for source in composite._SOURCES
+    }))
+    first = composite.query_cross_source_vehicle_quality(
+        runtime, vehicle_id=11, assignment_id=22,
+        received_from="2026-01-01T00:00:00.000Z", received_before="2026-01-01T01:00:00.000Z",
+        limit=1, sources=("QUICK_PING",),
+    )
+    assert first["stats_complete"] is True and first["stats"] is not None
+    assert first["next_cursor"]
+
+    calls = []
+    monkeypatch.setattr(composite, "_read_bounded_page", lambda *args, **kwargs: (
+        calls.append(kwargs) or ([second_event], {"QUICK_PING": {"state": "AVAILABLE", "count": 1}}, False)
+    ))
+    second = composite.query_cross_source_vehicle_quality(
+        runtime, vehicle_id=11, assignment_id=22,
+        received_from="2026-01-01T00:00:00.000Z", received_before="2026-01-01T01:00:00.000Z",
+        limit=1, after=first["next_cursor"], sources=("QUICK_PING",), include_stats=False,
+    )
+    assert calls and second["stats_complete"] is False and second["stats"] is None
+    assert second["events"][0]["event_id"] == "quick-ping:2"
 
 
 def test_stats_keep_unknown_out_of_probe_denominator():
