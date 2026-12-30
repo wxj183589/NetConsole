@@ -49,6 +49,38 @@ from netconsole.services.mesh_quality_analysis import (
 )
 
 
+class _TrackingReportConnection:
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, *_args, **_kwargs):
+        return self
+
+    def fetchall(self):
+        return []
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def test_mesh_report_read_connections_are_closed_after_each_query():
+    service = MeshAnalysisReportService(Path("mesh.sqlite"))
+    options = MeshReportOptions()
+
+    for loader in (service._load_events, service._load_parse_issues, service._load_source_files):
+        connection = _TrackingReportConnection()
+        service._connect = lambda connection=connection: connection  # type: ignore[method-assign]
+
+        assert loader(options) == []
+        assert connection.close_calls == 1
+
+
 PEER_A = "30f5277a5a2f"
 PEER_B = "30f5277a5a30"
 PEER_C = "30f5277a5a31"
