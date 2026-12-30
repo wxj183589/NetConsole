@@ -13,7 +13,7 @@ import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
   listIntegerCatalogDevices, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing, quickPingHistoryTarget, integerQuickPingIdText, type IntegerCatalogDevicePage, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
-  type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingStatus,
+  quickPingDeadlineReceipts, type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingRawReceipt, type IntegerQuickPingStatus,
   startIntegerQuickPingBatch, getIntegerQuickPingBatchStatus, stopIntegerQuickPingBatch, getIntegerQuickPingBatchHistory,
   type IntegerQuickPingBatch, type IntegerQuickPingBatchItem,
 } from '../../api/v2IntegerCatalog'
@@ -40,13 +40,15 @@ const nativeDevice = ref<IntegerCatalogDeviceDetail>()
 const nativeDeviceId = ref('')
 const nativeAddressId = ref('')
 const nativeFacts = ref<IntegerQuickPingFact[]>([])
-const nativeRawSaving = shallowRef<{ fact: IntegerQuickPingFact } | null>(null)
+const nativeDeadlineRaw = ref<IntegerQuickPingRawReceipt[]>([])
+const nativeRawSaving = shallowRef<{ fact: IntegerQuickPingFact | IntegerQuickPingRawReceipt } | null>(null)
 const nativeRawNotice = ref('')
 const nativeState = ref('未开始')
 const nativeError = ref('')
 const nativeLoading = ref(false)
 const nativeHistoryRange = ref<Date[] | null>([])
-const nativeHistoryState = ref<'idle' | 'loading' | 'verified' | 'failed'>('idle')
+const nativeHistoryState = ref<'idle' | 'loading' | 'verified' | 'raw_verified' | 'failed'>('idle')
+const nativeCanReadHistory = computed(() => nativeState.value.startsWith('已完成') || nativeState.value === '采集超时')
 const nativeCompletionWitness = ref<IntegerQuickPingStatus['completion_witness']>()
 const nativeTaskId = ref('')
 const nativeSessionId = ref('')
@@ -73,7 +75,7 @@ const batchSubmitting = ref(false)
 const batchRequestToken = ref<string>()
 const batchStopPending = ref(false)
 const batchUnknown = ref(false)
-const batchHistory = ref<{ item:IntegerQuickPingBatchItem; facts:IntegerQuickPingFact[]; address:string; role:'PRIMARY'|'BACKUP' }>()
+const batchHistory = ref<{ item:IntegerQuickPingBatchItem; facts:IntegerQuickPingFact[]; rawReceipts:IntegerQuickPingRawReceipt[]; address:string; role:'PRIMARY'|'BACKUP' }>()
 const batchHistoryLoading = ref(false)
 const batchHistoryFailure = ref('')
 const batchRawNotice = ref('')
@@ -106,7 +108,7 @@ const nativeCanSetup = computed(() => Boolean(nativeLocalSourceSetup.value && !n
 const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '停止未确认'].includes(nativeState.value)))
 const nativeSelectionLocked = computed(() => batchBusy.value || nativeState.value !== '未开始')
 const nativeCanPrepareNext = computed(() => !batchBusy.value && nativeRuntimeAdmission.value && !props.nativeStartBlocked && !nativeLoading.value
-  && ['已完成', '已完成，结果待确认', '已取消', '失败'].includes(nativeState.value))
+  && ['已完成', '已完成，结果待确认', '已取消', '失败', '采集超时'].includes(nativeState.value))
 const nativeProbeChart = computed(() => nativeHistoryState.value === 'verified' && nativeApprovedTarget.value
   ? completeQuickPingProbeChart(nativeFacts.value, nativeApprovedTarget.value.role === 'PRIMARY' ? '主用' : '备用', nativeApprovedTarget.value.address)
   : undefined)
@@ -415,7 +417,7 @@ async function initializeNative(): Promise<void> {
   } catch (cause) {
     if (current()) {
       if (nativeState.value.startsWith('已完成')) nativeState.value = '已完成，结果待确认'
-      else if (!['检测中', '停止未确认', '已取消', '失败'].includes(nativeState.value)) nativeState.value = '暂不可用'
+      else if (!['检测中', '停止未确认', '已取消', '失败', '采集超时'].includes(nativeState.value)) nativeState.value = '暂不可用'
       nativeError.value = nativeErrorText(cause, '快速检测暂时不可用，请稍后重试。')
     }
   } finally { if (nativeController === controller) nativeLoading.value = false }
@@ -439,7 +441,7 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
   nativeHistoryController?.abort()
   const controller = parentSignal ? undefined : nativeHistoryController = new AbortController()
   const signal = parentSignal || controller!.signal
-  nativeLoading.value = true; nativeFacts.value = []; nativeHistoryState.value = 'loading'; nativeError.value = ''
+  nativeLoading.value = true; nativeFacts.value = []; nativeDeadlineRaw.value = []; nativeHistoryState.value = 'loading'; nativeError.value = ''
   try {
     const range = nativeReceiveRange()
     const history = await getIntegerQuickPingHistory(scope.siteId, scope.launchId, taskId, sessionId, {
@@ -458,9 +460,23 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
       || history.prior_launch_id !== undefined || !observed
       || observed.deviceId !== String(approved.device_id) || observed.addressId !== String(approved.address_id)
       || observed.role !== approved.role || observed.approvedAddress !== approved.address
-      || approved.configuration.probe_count !== 3 || history.has_more !== false || history.next_cursor !== null
-      || !Array.isArray(history.facts) || history.facts.length > 3 || (!range.receivedFrom && history.facts.length !== 3)) {
+      || approved.configuration.probe_count !== 3 || history.has_more !== false || history.next_cursor !== null) {
       throw new Error('Quick Ping 历史身份、范围或完整性未通过验证')
+    }
+    if (nativeState.value === '采集超时') {
+      const receipts = quickPingDeadlineReceipts(history)
+      if (!receipts || (!range.receivedFrom && (!receipts.length || receipts.some((receipt, index) => receipt.sequence !== index)))
+        || receipts.some(receipt => {
+          const utc = historyReceiptUtc(receipt.received_at)
+          return !utc || (range.receivedFrom !== undefined && (utc < range.receivedFrom || utc >= range.receivedBefore!))
+        })) throw new Error('Quick Ping 超时原始证据未通过验证')
+      nativeDeadlineRaw.value = receipts
+      nativeHistoryState.value = 'raw_verified'
+      return true
+    }
+    if (history.reason !== undefined || history.raw_receipts !== undefined || !Array.isArray(history.facts)
+      || history.facts.length > 3 || (!range.receivedFrom && history.facts.length !== 3)) {
+      throw new Error('Quick Ping 历史探测事实不完整')
     }
     let previous = -1
     for (const fact of history.facts) {
@@ -494,12 +510,14 @@ function hasProbeRaw(digest: unknown): digest is string {
   return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
 }
 
-async function saveNativeRaw(fact: IntegerQuickPingFact, fromBatch = false): Promise<void> {
+async function saveNativeRaw(fact: IntegerQuickPingFact | IntegerQuickPingRawReceipt, fromBatch = false): Promise<void> {
   const scope = nativeScope.value
   const batch = fromBatch ? batchHistory.value : undefined
   const taskId = batch ? integerQuickPingIdText(batch.item.task_id) : nativeTaskId.value
   const sessionId = batch ? integerQuickPingIdText(batch.item.session_id) : nativeSessionId.value
-  const { probe_sequence: sequence, raw_receipt_sha256: digest } = fact
+  const isReceipt = 'sequence' in fact
+  const sequence = isReceipt ? fact.sequence : fact.probe_sequence
+  const digest = isReceipt ? fact.receipt_sha256 : fact.raw_receipt_sha256
   if (!scope || (fromBatch && !batch) || !taskId || !sessionId || nativeRawSaving.value !== null
     || !/^[1-9][0-9]{0,18}$/.test(taskId) || BigInt(taskId) > 9223372036854775807n
     || !/^[1-9][0-9]{0,18}$/.test(sessionId) || BigInt(sessionId) > 9223372036854775807n
@@ -507,9 +525,11 @@ async function saveNativeRaw(fact: IntegerQuickPingFact, fromBatch = false): Pro
     || !hasProbeRaw(digest)) return
   const generation = nativeGeneration
   const current = () => generation === nativeGeneration && exactNativeScope(scope) && (batch
-    ? batchHistory.value === batch && batchHistoryReadable(batch.item) && batch.facts.includes(fact)
-    : nativeHistoryState.value === 'verified' && !nativeLoading.value
-      && nativeTaskId.value === taskId && nativeSessionId.value === sessionId && nativeFacts.value.includes(fact))
+    ? batchHistory.value === batch && batchHistoryReadable(batch.item)
+      && (isReceipt ? batch.rawReceipts.includes(fact) : batch.facts.includes(fact))
+    : !nativeLoading.value && nativeTaskId.value === taskId && nativeSessionId.value === sessionId
+      && (isReceipt ? nativeHistoryState.value === 'raw_verified' && nativeDeadlineRaw.value.includes(fact)
+        : nativeHistoryState.value === 'verified' && nativeFacts.value.includes(fact)))
   if (!current()) return
   const request = { fact }
   const notice = batch ? batchRawNotice : nativeRawNotice
@@ -540,7 +560,7 @@ async function readRuntimeAdmittedTarget(scope: { siteId: string; launchId: stri
 }
 async function retryNativeHistory(): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || !exactNativeScope(scope) || nativeLoading.value || !nativeState.value.startsWith('已完成')
+  if (!scope || !exactNativeScope(scope) || nativeLoading.value || !nativeCanReadHistory.value
     || !nativeTaskId.value || !nativeSessionId.value) return
   if (nativeRuntimeAdmission.value && !nativeApprovedTarget.value) {
     const generation = nativeGeneration, request = nativeHistoryController = new AbortController()
@@ -776,10 +796,14 @@ async function stopNativeBatch():Promise<void> {
     }
   }
 }
+function batchHistoryTerminal(item:IntegerQuickPingBatchItem):boolean {
+  return (item.state==='COMPLETED' && item.persisted_state==='COMPLETED' && item.facts===3)
+    || (item.state==='FAILED' && item.persisted_state==='FAILED' && item.reason==='QUICK_PING_NATIVE_DEADLINE' && item.facts===null)
+}
 function batchHistoryReadable(item:IntegerQuickPingBatchItem):boolean {
-  return item.state==='COMPLETED'&&item.persisted_state==='COMPLETED'&&item.facts===3
+  return batchHistoryTerminal(item)
     &&!!integerQuickPingIdText(item.task_id)&&!!integerQuickPingIdText(item.session_id)
-    &&(batchResult.value?.items||[]).some(row=>row.state==='COMPLETED'&&row.persisted_state==='COMPLETED'&&row.facts===3
+    &&(batchResult.value?.items||[]).some(row=>batchHistoryTerminal(row)&&row.state===item.state
       &&batchKey(row.device_id,row.address_id)===batchKey(item.device_id,item.address_id)
       &&String(row.task_id)===String(item.task_id)&&String(row.session_id)===String(item.session_id))
 }
@@ -808,10 +832,15 @@ async function readNativeBatchHistory(item:IntegerQuickPingBatchItem):Promise<vo
        ||history.launch_id!==scope.launchId||String(history.task_id)!==String(item.task_id)||String(history.session_id)!==String(item.session_id)
        ||!target||target.deviceId!==String(item.device_id)||target.addressId!==String(item.address_id)
        ||target.role!==item.role||target.approvedAddress!==item.address||!target.approvedAddress
-       ||history.has_more!==false||history.next_cursor!==null||!Array.isArray(history.facts)||history.facts.length!==3
+       ||history.prior_launch_id!==undefined||history.has_more!==false||history.next_cursor!==null) throw new Error('检测历史范围未确认')
+    const receipts=item.state==='FAILED'?quickPingDeadlineReceipts(history):[]
+    if(item.state==='FAILED') {
+      if(!receipts?.length||receipts.some((receipt,index)=>receipt.sequence!==index||!historyReceiptUtc(receipt.received_at)))
+        throw new Error('超时原始证据未确认')
+    } else if(history.reason!==undefined||history.raw_receipts!==undefined||!Array.isArray(history.facts)||history.facts.length!==3
        ||history.facts.some((fact,index)=>fact.probe_sequence!==index||!historyReceiptUtc(fact.received_at)
          ||(fact.outcome==='REPLY'?typeof fact.rtt_ms!=='number'||!Number.isFinite(fact.rtt_ms)||fact.rtt_ms<0:fact.outcome!=='NO_REPLY'||fact.rtt_ms!==null))) throw new Error('检测事实未确认')
-    batchHistory.value={item,facts:history.facts,role:target.role,address:target.approvedAddress}
+    batchHistory.value={item,facts:history.facts,rawReceipts:receipts??[],role:target.role,address:target.approvedAddress}
   }catch {
     if(current()) batchHistoryFailure.value=key
   }finally {
@@ -972,8 +1001,9 @@ function selectNativeAddress(addressId: unknown): void {
 }
 watch(nativeAddressId, () => { if (nativeSelectionMode.value && !nativeSelectionLocked.value) void previewNativeTarget() }, { flush: 'sync' })
 watch(nativeHistoryRange, () => {
-  if (nativeTaskId.value && nativeSessionId.value && nativeScope.value && nativeState.value.startsWith('已完成')) {
-    void readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+  if (nativeTaskId.value && nativeSessionId.value && nativeScope.value && nativeCanReadHistory.value) {
+    if (nativeApprovedTarget.value) void readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+    else void retryNativeHistory()
   }
 })
 const runs = ref<GroundQuickPingRun[]>([])
@@ -1351,14 +1381,19 @@ onBeforeUnmount(() => {
           <td>Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</td>
           <td>
             <span v-if="batchHistoryFailure === batchHistoryKey(item)" role="alert" data-testid="native-batch-history-error">{{ t('ground.quick.batch_history_failed', '此地址的检测结果暂未确认。') }}</span>
-            <el-button text :disabled="!batchHistoryReadable(item) || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">{{ batchHistoryFailure === batchHistoryKey(item) ? t('common.retry', '重试') : '查看结果' }}</el-button>
+            <el-button text :disabled="!batchHistoryReadable(item) || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">{{ batchHistoryFailure === batchHistoryKey(item) ? t('common.retry', '重试') : item.state === 'FAILED' ? '查看 Raw' : '查看结果' }}</el-button>
           </td>
         </tr></tbody>
       </table>
       <div v-if="batchHistory" data-testid="native-batch-history-result">
         <h3>{{ batchName(batchHistory.item) }} · {{ batchHistory.address }}</h3>
         <QuickPingChart v-if="batchChart" :rows="batchChart.rows" :interval-ms="0" :active="active" :start="batchChart.start" :end="batchChart.end" discrete-samples />
-        <table><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>Raw</th></tr></thead>
+        <ul v-if="batchHistory.rawReceipts.length" data-testid="native-batch-quick-ping-deadline-raw">
+          <li v-for="receipt in batchHistory.rawReceipts" :key="receipt.sequence">
+            {{ receipt.received_at }} <el-button text :disabled="nativeRawSaving !== null" :loading="nativeRawSaving?.fact === receipt" :data-testid="`native-batch-quick-ping-raw-${receipt.sequence}`" @click="saveNativeRaw(receipt, true)">保存 Raw {{ receipt.sequence + 1 }}</el-button>
+          </li>
+        </ul>
+        <table v-else><thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>Raw</th></tr></thead>
           <tbody><tr v-for="fact in batchHistory.facts" :key="fact.probe_sequence">
             <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td>
             <td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td>
@@ -1370,7 +1405,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="nativeTaskId" class="detail">
       <div class="metrics"><span>有效样本 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.length : '—' }}</b></span><span>成功 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'REPLY').length : '—' }}</b></span><span>丢包 <b>{{ nativeHistoryState === 'verified' ? nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length : '—' }}</b></span><span>最新 RTT <b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }} ms</b></span></div>
-      <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" :disabled="!nativeState.startsWith('已完成')" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><el-button v-if="nativeState.startsWith('已完成')" :disabled="!nativeSessionId || nativeLoading" :loading="nativeHistoryState === 'loading'" data-testid="native-quick-ping-history-retry" @click="retryNativeHistory">{{ nativeHistoryState === 'failed' ? '重试读取结果' : '刷新检测结果' }}</el-button><span class="muted">按所选接收时间读取已确认事实（结束不含）</span></div>
+      <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" :disabled="!nativeCanReadHistory" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><el-button v-if="nativeCanReadHistory" :disabled="!nativeSessionId || nativeLoading" :loading="nativeHistoryState === 'loading'" data-testid="native-quick-ping-history-retry" @click="retryNativeHistory">{{ nativeState === '采集超时' ? '查看 Raw' : nativeHistoryState === 'failed' ? '重试读取结果' : '刷新检测结果' }}</el-button><span class="muted">按接收时间读取（结束不含）</span></div>
       <QuickPingChart v-if="nativeProbeChart" :rows="nativeProbeChart.rows" :interval-ms="0" :active="active" :start="nativeProbeChart.start" :end="nativeProbeChart.end" discrete-samples />
       <p v-else-if="nativeHistoryState === 'verified' && nativeFacts.length" class="muted">仅显示本范围已确认事实；未构成完整可区分的三点，不绘制推测曲线。</p>
       <table v-if="nativeFacts.length" data-testid="native-quick-ping-facts">
@@ -1381,9 +1416,15 @@ onBeforeUnmount(() => {
           <td><el-button v-if="hasProbeRaw(fact.raw_receipt_sha256)" text :disabled="nativeLoading || nativeRawSaving !== null" :loading="nativeRawSaving?.fact === fact" :data-testid="`native-quick-ping-raw-${fact.probe_sequence}`" @click="saveNativeRaw(fact)">保存</el-button><span v-else>无可核证 Raw</span></td>
         </tr></tbody>
       </table>
+      <ul v-if="nativeHistoryState === 'raw_verified' && nativeDeadlineRaw.length" data-testid="native-quick-ping-deadline-raw">
+        <li v-for="receipt in nativeDeadlineRaw" :key="receipt.sequence">
+          {{ receipt.received_at }} <el-button text :disabled="nativeLoading || nativeRawSaving !== null" :loading="nativeRawSaving?.fact === receipt" :data-testid="`native-quick-ping-raw-${receipt.sequence}`" @click="saveNativeRaw(receipt)">保存 Raw {{ receipt.sequence + 1 }}</el-button>
+        </li>
+      </ul>
       <p v-if="nativeRawNotice" role="status" data-testid="native-quick-ping-raw-status">{{ nativeRawNotice }}</p>
-      <p v-if="!nativeFacts.length && nativeHistoryState === 'verified'" class="empty">当前时间范围没有已保存探测事实。</p>
-      <p v-else-if="!nativeFacts.length" class="empty">当前历史事实尚未确认；不据此判定丢包或空记录。</p>
+      <p v-if="nativeHistoryState === 'raw_verified' && !nativeDeadlineRaw.length" class="empty">当前时间范围没有保留的 Raw。</p>
+      <p v-else-if="!nativeFacts.length && nativeHistoryState === 'verified'" class="empty">当前时间范围没有已保存探测事实。</p>
+      <p v-else-if="!nativeFacts.length && nativeHistoryState !== 'raw_verified'" class="empty">当前历史事实尚未确认；不据此判定丢包或空记录。</p>
     </div>
     <p v-else class="empty">开始后显示检测曲线；当前局点不可用时不会启动检测。</p>
   </section>

@@ -149,6 +149,49 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it.each(['direct', 'batch'])('replays only the verified deadline Raw in the %s result', async (entry) => {
+    enableNative()
+    const batch = entry === 'batch'
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true,
+      quick_ping_batch_supported: batch, quick_ping_batch_admission: batch })
+    if (batch) {
+      nativeApi.batchStatus.mockResolvedValue({ ...nativeTarget, status: 'partial', batch_sequence: 1, drain_unconfirmed: false,
+        items: [{ device_id: 11, address_id: 22, role: 'PRIMARY', address: '127.0.0.1', state: 'FAILED',
+          persisted_state: 'FAILED', admission: 'DURABLY_ADMITTED', task_id: 101, session_id: 202,
+          reason: 'QUICK_PING_NATIVE_DEADLINE', raw_records: 1, facts: null, raw_receipt_sha256: null }] })
+    } else {
+      nativeApi.status.mockResolvedValue({ ...nativeTarget, status: 'failed', reason: 'QUICK_PING_NATIVE_DEADLINE',
+        task_id: 101, session_id: 202, raw_records: 1, drain_unconfirmed: false })
+    }
+    const digest = 'b'.repeat(64)
+    const history = { ...nativeVerifiedHistory([]), evidence: 'ENROLLED_TASKS_RAW_DEADLINE_RECONCILED',
+      reason: 'QUICK_PING_NATIVE_DEADLINE', raw_receipts: [{ sequence: 0, received_at: '2026-12-22T05:00:00Z', receipt_sha256: digest }] }
+    const historyApi = batch ? nativeApi.batchHistory : nativeApi.history
+    historyApi.mockResolvedValueOnce({ ...history, facts: nativeVerifiedFacts }).mockResolvedValueOnce(history)
+    fileDownload.download.mockResolvedValueOnce({ status: 'saved' })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const read = batch ? 'native-batch-history' : 'native-quick-ping-history-retry'
+      const save = batch ? 'native-batch-quick-ping-raw-0' : 'native-quick-ping-raw-0'
+      await wrapper.get('[data-testid="' + read + '"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="' + save + '"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="' + read + '"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="native-quick-ping-facts"]').exists()).toBe(false)
+      expect(fileDownload.download).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="' + save + '"]').trigger('click')
+      expect(fileDownload.download).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/quick-ping/history/101/raw',
+        query: { site_id: nativeScope.siteId, launch_id: nativeScope.launchId, session_id: '202', probe_sequence: '0', receipt_sha256: digest },
+        suggestedName: 'NetConsole-V2-Quick-Ping-101-probe-1.raw',
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('admits the actual selected primary/backup target in a normal enrolled runtime without a manual per-task grant', async () => {
     enableNative()
     nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })

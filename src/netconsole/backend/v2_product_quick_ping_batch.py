@@ -25,6 +25,7 @@ from netconsole.backend.v2_persistent_collection_admission import (
     _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id,
 )
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+from netconsole.backend.v2_product_runtime_quick_ping_recovery import read_failed_quick_ping_history
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -171,6 +172,19 @@ class ProductQuickPingBatch:
         with self._runtime.hold_site() as (site,root,held):
             return read_enrolled_quick_ping_completion(
                 site,root,held,task_id=task_id,session_id=session_id,capture_launch_id=self._runtime.launch_id,
+            )
+
+    def read_failed(self, task_id: int, session_id: int):
+        require_id(task_id)
+        require_id(session_id)
+        with self._lock:
+            if not any((row.task_id, row.session_id, row.state, row.persisted_state) == (
+                task_id, session_id, "FAILED", "FAILED",
+            ) for row in self._rows):
+                return None
+        with self._runtime.hold_site() as (site, root, held):
+            return read_failed_quick_ping_history(
+                self._runtime, site, root, held, launch=self._runtime.launch_id, task=task_id, session=session_id,
             )
 
     def _update(self, row, **changes):

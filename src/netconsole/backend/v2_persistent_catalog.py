@@ -42,6 +42,9 @@ from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_
 from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
+from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
+    read_failed_quick_ping_history, read_interrupted_quick_ping_raw,
+)
 from netconsole.repositories.v2_unattended_live_summary import read_unattended_live_summary, BUCKET_MS, WINDOW_SECONDS
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
@@ -115,6 +118,11 @@ def _select_enrolled_quick_ping_raw(probes, raw_pairs, *, origin, probe_sequence
     if origin != "NATIVE_CAPTURE" or matching_fact is None or matching_fact.receipt_sha256 != receipt_sha256:
         raise PermissionError("Quick Ping Raw differs from enrolled completion Facts")
     return _select_verified_quick_ping_raw(raw_pairs, receipt_sha256)
+
+
+def _quick_ping_failed_history_fields(raw_receipts):
+    return {"evidence": "ENROLLED_TASKS_RAW_DEADLINE_RECONCILED", "reason": "QUICK_PING_NATIVE_DEADLINE",
+            "raw_receipts": raw_receipts}
 
 
 _logger = getLogger(__name__)
@@ -2498,13 +2506,20 @@ def open_v2_persistent_catalog(
         def quick_ping_batch_history(response: Response, site_id: str, launch_id: str, task_id: str, session_id: str):
             batch = batch_scope(site_id,launch_id,response)
             task, session = _optional_id(task_id), _optional_id(session_id)
+            evidence = {}
             try:
-                target, probes, address = batch.read_completed(task,session)
+                failed = batch.read_failed(task, session)
+                if failed is None:
+                    target, probes, address = batch.read_completed(task, session)
+                else:
+                    target, address, raw_receipts, _ = failed
+                    probes = ()
+                    evidence = _quick_ping_failed_history_fields(raw_receipts)
             except PermissionError:
                 raise HTTPException(403,"batch item completion not confirmed",headers=_NO_STORE) from None
             except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503,"batch item History unavailable",headers=_NO_STORE) from None
-            return {**binding,"task_id":encode_id(task),"session_id":encode_id(session),
+            return {**binding,**evidence,"task_id":encode_id(task),"session_id":encode_id(session),
                     "target":{"device_id":encode_id(target.device_id),"address_id":encode_id(target.address_id),
                               "role":target.role,"approved_address":address},
                     "has_more":False,"next_cursor":None,
@@ -2553,6 +2568,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid Quick Ping History receive range", headers=_NO_STORE) from None
             page_meta = {}
             evidence_meta = {}
+            failed = None
             try:
                 if enrolled_read:
                     # Ordinary enrolled history is a cold proof lookup of
@@ -2565,14 +2581,31 @@ def open_v2_persistent_catalog(
                     capture_launch = prior_launch_id or launch_id
                     from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
                     with runtime_admission.hold_site() as (read_site, root, held):
-                        verified, origin = read_enrolled_quick_ping_completion(
-                            read_site, root, held, task_id=requested_task, session_id=requested_session,
-                            capture_launch_id=capture_launch, include_origin=True,
+                        failed = read_failed_quick_ping_history(
+                            runtime_admission, read_site, root, held, launch=capture_launch,
+                            task=requested_task, session=requested_session,
                         )
-                        target, probes, approved_address = verified
-                        _require_enrolled_history_target(read_site, target.device_id, target.address_id, target.role)
-                    evidence_meta = {"evidence": "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
-                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
+                        if failed is None:
+                            verified, origin = read_enrolled_quick_ping_completion(
+                                read_site, root, held, task_id=requested_task, session_id=requested_session,
+                                capture_launch_id=capture_launch, include_origin=True,
+                            )
+                            target, probes, approved_address = verified
+                            _require_enrolled_history_target(read_site, target.device_id, target.address_id, target.role)
+                            evidence_meta = {"evidence": "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
+                                             if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
+                        else:
+                            target, approved_address, receipts, _ = failed
+                            probes = ()
+                            if paged:
+                                eligible = [receipt for receipt in receipts
+                                            if (after_probe_sequence is None or receipt["sequence"] > after_probe_sequence)
+                                            and (received_range is None or received_range[0] <=
+                                                 datetime.fromisoformat(receipt["received_at"]) < received_range[1])]
+                                receipts = eligible[:(3 if limit is None else limit)]
+                                has_more = len(eligible) > len(receipts)
+                                page_meta = {"has_more": has_more, "next_cursor": receipts[-1]["sequence"] if has_more else None}
+                            evidence_meta = _quick_ping_failed_history_fields(receipts)
                 elif prior_launch_id is None:
                     probes = reader.read()
                     target = reader.approval.start.scope.approved_request
@@ -2586,7 +2619,7 @@ def open_v2_persistent_catalog(
                     # address identity, not the original literal IP. Never infer
                     # a historical address from current mutable Static.
                     approved_address = None
-                if paged:
+                if paged and failed is None:
                     probes, cursor = page_verified_quick_ping_history(
                         probes, after=after_probe_sequence, limit=3 if limit is None else limit,
                         received_range=received_range,
@@ -2639,10 +2672,11 @@ def open_v2_persistent_catalog(
             except (TypeError, ValueError):
                 raise HTTPException(400, "invalid exact Quick Ping Raw identity", headers=_NO_STORE) from None
             reader = runtime_quick_ping_history if runtime_admission is not None else quick_ping_history
+            live_approval_matches = (reader is not None and prior_launch_id is None
+                                     and (task, session) == (reader.approval.start.approved_admission.task_id,
+                                                              reader.approval.start.approved_admission.session_id))
             try:
-                if (reader is not None and prior_launch_id is None
-                        and (task, session) == (reader.approval.start.approved_admission.task_id,
-                                               reader.approval.start.approved_admission.session_id)):
+                if live_approval_matches and (runtime_admission is None or quick_ping_prior_history is not None):
                     payload = read_approved_quick_ping_raw(reader.approval, probe_sequence, receipt_sha256)
                 elif quick_ping_prior_history is not None:
                     if prior_launch_id is not None and prior_launch_id != quick_ping_prior_history.prior_launch_id:
@@ -2651,14 +2685,21 @@ def open_v2_persistent_catalog(
                 elif runtime_admission is not None:
                     capture_launch = prior_launch_id or launch_id
                     with runtime_admission.hold_site() as (read_site, root, held):
-                        payload = None
-                        if prior_launch_id is not None:
-                            from netconsole.backend.v2_product_runtime_quick_ping_recovery import read_interrupted_quick_ping_raw
-
+                        failed = read_failed_quick_ping_history(
+                            runtime_admission, read_site, root, held, launch=capture_launch, task=task, session=session,
+                            probe_sequence=probe_sequence, receipt_sha256=receipt_sha256,
+                        )
+                        if failed is not None:
+                            payload = failed[3]
+                        elif live_approval_matches:
+                            payload = read_approved_quick_ping_raw(reader.approval, probe_sequence, receipt_sha256)
+                        elif prior_launch_id is not None:
                             payload = read_interrupted_quick_ping_raw(
                                 runtime_admission, read_site, root, launch=prior_launch_id, task=task, session=session,
                                 probe_sequence=probe_sequence, receipt_sha256=receipt_sha256,
                             )
+                        else:
+                            payload = None
                         if payload is None:
                             verified, origin = read_enrolled_quick_ping_completion(
                                 read_site, root, held, task_id=task, session_id=session,

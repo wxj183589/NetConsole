@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
+import json
 import sqlite3
 from threading import Event, Lock
 from time import monotonic
@@ -134,7 +136,7 @@ def test_direct_quick_ping_stop_settles_original_prelaunch_task(monkeypatch, tmp
 @pytest.mark.parametrize("entry", ["direct", "batch"])
 @pytest.mark.parametrize("fault", ["verified-prefix", "empty-prefix", "damaged-receipt", "busy-after-commit", "unproven-exit"])
 def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, enrolled, entry, fault):
-    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, control, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
     for module in (raw, provision):
@@ -201,9 +203,15 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
             original_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
             assert original_raw["1.raw"] == (b"" if fault == "empty-prefix" else payload)
             exact_task = {**scope, "session_id": str(session), "operation": "QUICK_PING"}
+            history_query = {**scope, "task_id": str(task), "session_id": str(session)}
+            raw_route = base + f"quick-ping/history/{task}/raw"
+            receipt_digest = sha256(original_raw["1.receipt"]).hexdigest()
+            raw_query = {**scope, "session_id": str(session), "probe_sequence": 0, "receipt_sha256": receipt_digest}
             if needs_retry:
                 assert status["status"] == "drain_unconfirmed"
                 if not exit_confirmed:
+                    assert client.get(route + "/history", params=history_query, headers=headers).status_code in {403, 503}
+                    assert client.get(raw_route, params=raw_query, headers=headers).status_code in {403, 503}
                     with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
                         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == ("DISPATCH_CLAIMED",)
         finally:
@@ -245,6 +253,60 @@ def test_native_quick_ping_deadline_settles_exact_task(monkeypatch, tmp_path, en
                 [(session, "FAILED", None)] if expected_failure else []
             )
             assert db.execute("SELECT COUNT(*) FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone() == (0,)
+
+        history = client.get(route + "/history", params=history_query, headers=headers)
+        download = client.get(raw_route, params=raw_query, headers=headers)
+        if not expected_failure:
+            assert history.status_code in {403, 503}
+            assert download.status_code in {403, 503}
+            return
+        assert history.status_code == 200, history.text
+        assert history.json()["facts"] == []
+        assert history.json()["reason"] == "QUICK_PING_NATIVE_DEADLINE"
+        assert history.json()["raw_receipts"] == [{"sequence": 0, "received_at": "2026-12-28T12:00:00.000+00:00",
+                                                  "receipt_sha256": receipt_digest}]
+        assert download.status_code == 200 and download.content == payload
+        assert download.headers["X-NetConsole-Raw-Receipt-SHA256"] == receipt_digest
+        assert download.headers["X-NetConsole-Raw-Payload-SHA256"] == sha256(payload).hexdigest()
+        if fault != "verified-prefix":
+            return
+        assert client.get(raw_route, params=raw_query).status_code == 401
+        for mismatch in ({"receipt_sha256": "e" * 64}, {"probe_sequence": 1}, {"session_id": str(session + 1)},
+                         {"prior_launch_id": "f" * 32}):
+            assert client.get(raw_route, params=raw_query | mismatch, headers=headers).status_code in {403, 503}
+        assert client.get(route + "/history", params=history_query | {"session_id": str(session + 1)},
+                          headers=headers).status_code in {403, 503}
+        empty_page = client.get(base + "quick-ping/history", params=history_query | {"after_probe_sequence": 0},
+                                headers=headers)
+        assert empty_page.status_code == 200
+        assert (empty_page.json()["raw_receipts"], empty_page.json()["has_more"], empty_page.json()["next_cursor"]) == ([], False, None)
+
+    successor = type(owned)(owned._selection, owned._receipt, "b" * 32)
+    with catalog.open_v2_persistent_catalog(
+        successor.enrollment, session_token="a" * 32, launch_id=successor.launch_id,
+        runtime_admission=successor, live_static_enrollment=successor.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        capture_scope = {"launch_id": successor.launch_id, "prior_launch_id": owned.launch_id}
+        cold_history = client.get(base + "quick-ping/history", params=history_query | capture_scope, headers=headers)
+        assert cold_history.status_code == 200 and cold_history.json()["raw_receipts"] == history.json()["raw_receipts"]
+        cold_download = client.get(raw_route, params=raw_query | capture_scope, headers=headers)
+        assert cold_download.status_code == 200 and cold_download.content == payload
+        task_page = client.get(base + "tasks/history", headers=headers, params={
+            "site_id": scope["site_id"], "requested_launch_id": successor.launch_id, "operation": "QUICK_PING", "state": "FAILED",
+        })
+        assert task_page.status_code == 200, task_page.text
+        saved_task, = task_page.json()["items"]
+        assert (saved_task["task_id"], saved_task["session_id"], saved_task["quick_ping_deadline_capture_launch_id"],
+                saved_task["quick_ping_fact_evidence"], saved_task["fact_count"]) == (task, session, owned.launch_id, None, None)
+        origin, = control.glob("quick-ping-runtime-*-origin.proof")
+        original_origin = origin.read_bytes()
+        forged_origin = json.loads(original_origin)
+        forged_origin["generation_id"] += 1
+        origin.write_bytes(json.dumps(forged_origin, sort_keys=True, separators=(",", ":")).encode())
+        assert client.get(raw_route, params=raw_query | capture_scope, headers=headers).status_code == 403
+        origin.write_bytes(original_origin)
+        (folder / "1.raw").write_bytes(b"Raw no longer matches its original receipt")
+        assert client.get(raw_route, params=raw_query | capture_scope, headers=headers).status_code == 403
 
 @pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
     pytest.param(False, False, False, id="raw-preflight-exact-task-stop"),

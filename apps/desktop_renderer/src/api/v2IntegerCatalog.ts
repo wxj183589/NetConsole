@@ -262,6 +262,12 @@ export interface IntegerQuickPingHistoryTarget {
   approved_address: string | null
 }
 
+export interface IntegerQuickPingRawReceipt {
+  sequence: number
+  received_at: string
+  receipt_sha256: string
+}
+
 export interface IntegerQuickPingHistory {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -270,13 +276,29 @@ export interface IntegerQuickPingHistory {
   task_id: IntegerWireId
   session_id: IntegerWireId
   prior_launch_id?: string
-  evidence?: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' | 'MANIFEST_BOUND_COMMITTED_FACTS'
+  evidence?: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' | 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_DEADLINE_RECONCILED'
+  reason?: 'QUICK_PING_NATIVE_DEADLINE'
+  raw_receipts?: IntegerQuickPingRawReceipt[]
   source_id?: IntegerWireId
   generation_id?: IntegerWireId
   has_more?: boolean
   next_cursor?: number | null
   target?: IntegerQuickPingHistoryTarget
   facts: IntegerQuickPingFact[]
+}
+
+export function quickPingDeadlineReceipts(history: IntegerQuickPingHistory): IntegerQuickPingRawReceipt[] | null {
+  const receipts = history.raw_receipts
+  if (history.evidence !== 'ENROLLED_TASKS_RAW_DEADLINE_RECONCILED' || history.reason !== 'QUICK_PING_NATIVE_DEADLINE'
+    || !Array.isArray(history.facts) || history.facts.length !== 0 || !Array.isArray(receipts) || receipts.length > 3) return null
+  let previous = -1
+  for (const receipt of receipts) {
+    if (!receipt || !Number.isInteger(receipt.sequence) || receipt.sequence <= previous || receipt.sequence > 2
+      || typeof receipt.received_at !== 'string' || !Number.isFinite(Date.parse(receipt.received_at))
+      || typeof receipt.receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.receipt_sha256)) return null
+    previous = receipt.sequence
+  }
+  return receipts
 }
 
 /** Decode the backend's compact numeric ID or canonical >2^53-1 decimal ID without precision loss. */

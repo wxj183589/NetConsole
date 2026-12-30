@@ -100,9 +100,12 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
                     verify_interrupted_syslog=verify_interrupted_syslog,
                 )
                 if runtime is not None:
-                    from netconsole.backend.v2_product_runtime_quick_ping_recovery import add_interrupted_quick_ping_receipts
+                    from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
+                        add_failed_quick_ping_capture_launches, add_interrupted_quick_ping_receipts,
+                    )
 
                     add_interrupted_quick_ping_receipts(runtime, owned, rows)
+                    add_failed_quick_ping_capture_launches(owned, rows)
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
         if not site.active():
