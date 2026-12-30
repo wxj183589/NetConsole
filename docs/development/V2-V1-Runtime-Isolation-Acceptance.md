@@ -52,6 +52,10 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 
 在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
 
+F194 来源 `4f75dbd0038e40a36e9826ee5882efb849b4ab05`，正式集成 `5c1262d668dcab218e01a16372739e6a4df8c8de`。[归档入口](../../apps/desktop_renderer/src/views/rail-transit/OnlineMrAnalysisEntry.vue)和[实时入口](../../apps/desktop_renderer/src/views/rail-transit/OnlineMrRealtimeEntry.vue)在 Product 构建排除旧 MR 视图动态导入。来源 Renderer 构建的 manifest 和产物均无两个旧分块，正式主线 Renderer 文件与该构建相同，定向四文件 45 PASS。普通 Backend 和非 Product 页面继续通过原入口。证据 `F194-mr-product-entry/integrated-5c1262d6.xml`。AC Web Parity 和设备诊断下载的旧分块仍由 Product 路由守卫隔离，当前构建移出验证在途。
+
+[Product Backend 构建图](../../scripts/build/clean_build_spec.py)在 `48bfb98e7dae9ac4f7f12550590b77631306349c` 纳入 448 个项目模块，退役名单命中 0。`5c1262d66` 的构建源码相同，在该版本的入口图和归档拒绝测试 7 PASS。历史 H020 后端身份及 EXE 摘要匹配 `20ea4681`，检查实际 PYZ 和 `_internal` 均发现后来由 `23d881bc4` 迁出的旧 WMESH 转换模块，因此当前归档规则会拒绝该旧制品。本次没有验证当前 SHA 的实际安装包内资源。证据 `J003-runtime-review/gatec-freeze-70972ce4`。
+
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
 在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。

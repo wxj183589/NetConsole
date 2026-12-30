@@ -54,6 +54,7 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | H Windows 原生 fping 回环，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **3 PASS**。本机批准的随包 fping 5.5 和 Cygwin DLL 与来源清单匹配。Quick Ping 通过正式 Catalog 路由运行，子进程退出码为 0，三条回应和原 Task/Session、Raw 回执绑定，独立批准的新启动可回读相同 Facts，进程预算归还。Heartbeat 的两项 Windows 组件探针验证正常回读与停止后仅保留已确认前缀、子进程退出。证据 `H-GateA-native-fping/f8f8b8f4-1798659076898/pytest.xml`。 |
 | H Heartbeat 正式路由，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **2 PASS**。Windows 本机回环和真实随包 fping 子进程，Catalog 授权及 DATA/CONTROL 句柄使用隔离夹具。自然结束 16 条回应，精确停止保留 1 条回应并取消 15 个任务。冷启后原 16 对 Task/Session 与 Facts、Current、History 回执和 Raw 对账一致。子进程及输出流关闭，进程预算和调度槽归零。证据 `H-GateA-heartbeat-catalog/f8f8b8f4-1798659759778/pytest.xml`。 |
 | A 单设备握手超时，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。隔离 Catalog 在真实 TCP 回环故意不发送 SSH banner，端口采集由实际 Netmiko 握手进入生产连接超时处理（测试缩短超时至 3 秒）。端口原 Task/Session 持久为失败，未执行命令，因此无 Raw 回执或 Facts。独立 LLDP 等到连接容量后以原任务完成，回放 214 字节合成 Raw。两个套接字关闭，等待票、活跃槽和 Raw 预留归零，SSH 容量立即可重取。证据 `A-GateA-faults/f083156bc-mixed-ssh-setup-timeout-01/results.xml`。 |
+| A 同 Catalog 命令中断，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。真实 TCP 回环 SSH 中，FIT-AP 光衰收到部分回显后断开，原 Task/Session 结算为 `RAW_ONLY / FIT_AP_OPTICAL_SSH_DISCONNECTED`，保留 34 字节 Raw 和收据及原有效 Current。LLDP 在光衰独占期间保留 Scheduler 准入，随后以原 Task/Session 完成 1 条 Fact 和 210 字节 Raw。两条连接均观察到客户端 EOF，等待、派发和 Raw 预留归零。重放光衰令牌返回 403，Task/Session、History 和拨号数未增加。证据 `A-GateA-faults/f083156bc-mixed-real-ssh-disconnect-04/results.xml`。 |
 
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
