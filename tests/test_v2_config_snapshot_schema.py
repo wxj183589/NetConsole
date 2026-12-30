@@ -580,6 +580,9 @@ def test_mr_radio_statistics_stopped_upgrade_rolls_back_and_preserves_other_coll
         MR_RADIO_STATISTICS_SCHEMA, mr_radio_statistics_schema_upgrade_needed,
         require_mr_radio_statistics_schema, require_mr_switch_history_schema, require_quick_ping_history_schema,
     )
+    from netconsole.repositories.v2_persistent_quick_ping_admission import (
+        QuickPingAdmission, _abandon_preparation_under_held_pins, _admit_under_held_pins,
+    )
 
     view, backup, old = prior
     for step, capability in enumerate(("MR_SWITCH_HISTORY_SCHEMA_V1", "QUICK_PING_HISTORY_SCHEMA_V1",
@@ -609,3 +612,15 @@ def test_mr_radio_statistics_stopped_upgrade_rolls_back_and_preserves_other_coll
             (old.task_id, "HEARTBEAT", "FAILED"),
         ]
         assert db.execute("SELECT count(*) FROM mr_radio_statistics_facts").fetchone() == (0,)
+
+    with sqlite3.connect(view.directory / "tasks.sqlite3") as db:
+        db.execute(f._FORMAL_QUICK_PING_SCHEMA["tasks"][1])
+    request = QuickPingAdmission(1, 1, 31, 41, 11, 21, "PRIMARY")
+    launch = "a" * 32
+    probe = _admit_under_held_pins(view, request, approved_address="192.0.2.11", runtime_launch_id=launch)
+    with sqlite3.connect(view.directory / "tasks.sqlite3") as db:
+        assert db.execute(
+            "SELECT session_id,operation,source_id,generation_id,device_id,address_id,role "
+            "FROM collection_admissions WHERE task_id=?", (probe.task_id,),
+        ).fetchone() == (probe.session_id, "QUICK_PING", 31, 41, 11, 21, "PRIMARY")
+    assert _abandon_preparation_under_held_pins(view, request, probe, recovered_launch_id=launch)

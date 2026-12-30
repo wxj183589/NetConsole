@@ -21,6 +21,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _verify_collection_schema,
     _verify_formal_quick_ping_schema,
     _with_config_save_force,
+    _with_mr_radio_statistics,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
@@ -187,7 +188,7 @@ def _admit_many_under_held_pins(
             if row is not None and any(
                 " ".join(row[0].split()) == " ".join(contract.split())
                 for base in quick_ping_contracts
-                for contract in (base, _with_config_save_force(base))
+                for contract in (base, _with_config_save_force(base), _with_mr_radio_statistics(_with_config_save_force(base)))
             ):
                 db.execute(
                     """INSERT INTO collection_admissions(
