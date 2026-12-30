@@ -601,6 +601,41 @@ describe('QuickPingPage', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('replays the exact completed address after a change and requires a current address for the next run', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    nativeApi.status.mockResolvedValue({ ...nativeTarget, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    const detail = nativeDetail(11, 'AC-1')
+    const newAddress = { address_id: 44, role: 'PRIMARY', address: '127.0.0.3' }
+    nativeApi.device.mockResolvedValue({ ...detail, addresses: { ...detail.addresses, items: [detail.addresses.items[1], newAddress] } })
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeState: string; nativeCanStart: boolean; nativeFacts: unknown[];
+        nativeAddressId: string; prepareNextNative: () => Promise<void>; selectNativeAddress: (id: string) => void }
+      expect(nativeApi.history).toHaveBeenCalledExactlyOnceWith(
+        nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
+      )
+      expect(vm.nativeState).toBe('已完成')
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(wrapper.text()).toContain('已接纳目标 · 主用 · 127.0.0.1')
+      expect(vm.nativeCanStart).toBe(false)
+
+      await vm.prepareNextNative()
+      vm.selectNativeAddress('22')
+      expect(vm.nativeAddressId).toBe('')
+      expect(vm.nativeCanStart).toBe(false)
+      nativeApi.target.mockResolvedValue({ ...nativeTarget, ...newAddress })
+      vm.selectNativeAddress('44')
+      await flushPromises()
+      expect(nativeApi.target).toHaveBeenLastCalledWith(nativeScope.siteId, nativeScope.launchId,
+        expect.any(AbortSignal), { deviceId: '11', addressId: '44' })
+      expect(vm.nativeCanStart).toBe(true)
+      expect(nativeApi.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('restores a running native task from the V2 status caller after page re-entry', async () => {
     enableNative()
     nativeApi.status.mockResolvedValue({
