@@ -13,6 +13,7 @@ from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.mesh_import_service import MeshImportResult
 from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
+from netconsole.services.online_mr import native_tasks
 from netconsole.services.rail_transit.online_mr_diagnosis_parser import (
     OnlineMrParseSummary,
 )
@@ -289,7 +290,7 @@ def test_online_shadow_rows_open_parsed_database_read_only(tmp_path: Path) -> No
         )
     before = db_path.read_bytes()
 
-    rows = legacy_tasks._online_mr_shadow_rows(db_path)
+    rows = native_tasks._online_mr_shadow_rows(db_path)
 
     assert rows[0]["peer_name"] == "AP-01"
     assert rows[0]["station"] == "A站"
@@ -306,19 +307,20 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
         legacy_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
+        native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
+    )
+    monkeypatch.setattr(
         legacy_tasks,
         "_offline_mesh_shadow_rows",
         lambda *_args: [{"peer_ap_name": "AP-01", "peer_ap_mac": "0011-2233-4455"}],
     )
     monkeypatch.setattr(
-        legacy_tasks,
+        native_tasks,
         "_online_mr_shadow_rows",
         lambda *_args: [{"peer_name": "AP-01", "belonging_source": "ap_name"}],
     )
 
     from netconsole.services import mesh_import_service
-    from netconsole.services.online_mr import parsed_database_upgrade
-    from netconsole.services.rail_transit import online_mr_diagnosis_parser
 
     monkeypatch.setattr(
         mesh_import_service.MeshImportService,
@@ -337,11 +339,9 @@ def test_three_job_results_append_shadow_without_changing_old_fields(
         def parse(self, **_kwargs) -> OnlineMrParseSummary:
             return OnlineMrParseSummary(mesh_samples=1, active_segments=1)
 
+    monkeypatch.setattr(native_tasks, "OnlineMrDiagnosisParser", FakeParser)
     monkeypatch.setattr(
-        online_mr_diagnosis_parser, "OnlineMrDiagnosisParser", FakeParser
-    )
-    monkeypatch.setattr(
-        parsed_database_upgrade.OnlineMrParsedDatabaseUpgradeService,
+        native_tasks.OnlineMrParsedDatabaseUpgradeService,
         "rebuild",
         lambda *_args, **_kwargs: {"mesh_samples": 1, "active_segments": 1},
     )
@@ -406,20 +406,21 @@ def test_shadow_failure_keeps_both_jobs_finished(
         legacy_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
     )
     monkeypatch.setattr(
+        native_tasks, "_mr_mesh_shadow_candidates", lambda *_args: candidates
+    )
+    monkeypatch.setattr(
         legacy_tasks,
         "_offline_mesh_shadow_rows",
         lambda *_args: [{"peer_mac": "0011-2233-4455"}],
     )
     monkeypatch.setattr(
-        legacy_tasks,
+        native_tasks,
         "_online_mr_shadow_rows",
         lambda *_args: [{"peer_mac": "0011-2233-4455"}],
     )
 
     from netconsole.services import mesh_import_service
     from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
-    from netconsole.services.online_mr import parsed_database_upgrade
-    from netconsole.services.rail_transit import online_mr_diagnosis_parser
 
     monkeypatch.setattr(
         mesh_import_service.MeshImportService,
@@ -436,11 +437,9 @@ def test_shadow_failure_keeps_both_jobs_finished(
         def parse(self, **_kwargs) -> OnlineMrParseSummary:
             return OnlineMrParseSummary(mesh_samples=3)
 
+    monkeypatch.setattr(native_tasks, "OnlineMrDiagnosisParser", FakeParser)
     monkeypatch.setattr(
-        online_mr_diagnosis_parser, "OnlineMrDiagnosisParser", FakeParser
-    )
-    monkeypatch.setattr(
-        parsed_database_upgrade.OnlineMrParsedDatabaseUpgradeService,
+        native_tasks.OnlineMrParsedDatabaseUpgradeService,
         "rebuild",
         lambda *_args, **_kwargs: {"mesh_samples": 3, "active_segments": 0},
     )
