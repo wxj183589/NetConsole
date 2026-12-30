@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -354,7 +355,7 @@ class MeshSourceIndexRepository:
             if not path.is_file():
                 continue
             try:
-                with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as detail:
+                with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as detail:
                     link_count += self._count(detail, "mesh_links")
                     session_count += self._count(detail, "mesh_sessions")
                     event_count += self._count(detail, "switch_events")
@@ -381,7 +382,7 @@ class MeshSourceIndexRepository:
     def _count_parsed_data_from_detail(path: Path) -> dict[str, int]:
         try:
             uri = f"{path.resolve().as_uri()}?mode=ro"
-            with sqlite3.connect(uri, uri=True) as connection:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
                 return {
                     "links": MeshSourceIndexRepository._count_table_rows(connection, "mesh_links"),
                     "events": MeshSourceIndexRepository._count_table_rows(connection, "switch_events"),

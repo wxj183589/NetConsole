@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import uuid
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from pathlib import Path
@@ -277,7 +278,7 @@ class RuntimeSelfCheckService:
                 "重新启动软件或检查当前局点。",
             )
         try:
-            with sqlite3.connect(path, timeout=2) as connection:
+            with closing(sqlite3.connect(path, timeout=2)) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("CREATE TEMP TABLE netconsole_self_check(value TEXT)")
                 connection.execute("INSERT INTO netconsole_self_check VALUES (?)", (_UNICODE_SAMPLE,))
@@ -337,7 +338,7 @@ class RuntimeSelfCheckService:
 
     @staticmethod
     def _unicode_round_trip() -> RuntimeSelfCheckItemDTO:
-        with sqlite3.connect(":memory:") as connection:
+        with closing(sqlite3.connect(":memory:")) as connection, connection:
             connection.execute("CREATE TABLE probe(value TEXT)")
             connection.execute("INSERT INTO probe VALUES (?)", (_UNICODE_SAMPLE,))
             value = connection.execute("SELECT value FROM probe").fetchone()

@@ -434,7 +434,7 @@ def _restore_ground_unattended_config(
     from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 
     GroundUnattendedRepository(database, site_id=site_id)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         for table, rows in tables.items():
             if not isinstance(rows, list):
                 raise SiteStorageError("SITE_IMPORT_GROUND_CONFIG_INVALID", "无人值守配置记录格式无效")
@@ -3465,7 +3465,7 @@ class SitePackageService:
                         "site_package_import_staging"
                     )
                     if package_type == LIGHTWEIGHT and bool(info.get("contains_credentials")):
-                        with sqlite3.connect(imported_database) as connection:
+                        with closing(sqlite3.connect(imported_database)) as connection:
                             device_ids = {
                                 str(row[0])
                                 for row in connection.execute(
