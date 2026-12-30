@@ -70,6 +70,13 @@ const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const roundMode = computed(() => kind.value === 'ONLINE_MR_ROUNDS')
 const allMode = computed(() => kind.value === 'ALL_SOURCES')
 const selectedAssignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
+
+function nativeHistoryCursor(value: VehicleTimelineCursor | undefined): NativeVehicleHistoryCursor | undefined {
+  if (!value || 'all_sources' in value || 'admitted_ns' in value) return undefined
+  if ('collection_id' in value || 'task_id' in value) return value
+  return undefined
+}
+
 function compareTimelineEvents(left: VehicleTimelineEvent, right: VehicleTimelineEvent): number {
   const leftTime = Date.parse(left.timestamp), rightTime = Date.parse(right.timestamp)
   if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime
@@ -375,7 +382,7 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
     } else {
       const factsQuery = {
         ...query, kind: selectedKind, receivedFrom: queryViewport.start_time, receivedBefore: queryViewport.end_time,
-        cursor: after && !('admitted_ns' in after) ? after : undefined,
+        cursor: nativeHistoryCursor(after),
       }
       const page = await getNativeVehicleHistory(factsQuery, controller.signal)
       if (controller.signal.aborted) return
@@ -466,16 +473,17 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
   rawRequest = controller
   rawOpen.value = true
   rawLoading.value = true
-  const operation = reference.kind
   const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
-    const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
     let mrDownload: Parameters<typeof downloadBackendResource>[0] | undefined
+    let decodeAsHistoryText = Boolean(event.readRawEvidence)
     if (event.readRawEvidence) {
       payload = await event.readRawEvidence(controller.signal)
     } else if (event.readHeartbeatRaw) {
       payload = await event.readHeartbeatRaw(controller.signal)
+    } else if (!reference) {
+      throw new Error('车辆 Raw 证据缺少身份。')
     } else if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
       const { task_id, collection_id, receipt_sha256 } = reference
       payload = await getV2PersistedTaskRawEvidence(scope, task_id, collection_id, receipt_sha256, controller.signal)
@@ -485,22 +493,24 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
         suggestedName: 'netconsole-v2-mr-mesh-link-' + task_id + '.raw',
         filters: [{ name: 'V2 MR Raw 原始证据', extensions: ['raw'] }],
       }
-    } else if (isMr) {
+      decodeAsHistoryText = true
+    } else if (reference.kind !== 'QUICK_PING' && reference.kind !== 'HEARTBEAT') {
       const { device_id, address_id, role } = event.details ?? {}
       if (typeof device_id !== 'string' || typeof address_id !== 'string' || (role !== 'PRIMARY' && role !== 'BACKUP')) {
         throw new Error('车辆 MR Raw 证据缺少设备、地址或历史角色。')
       }
       const mrTarget: NativeMrArchiveRawTarget = {
-        ...scope, deviceId: device_id, addressId: address_id, role, operation,
+        ...scope, deviceId: device_id, addressId: address_id, role, operation: reference.kind,
         taskId: reference.task_id, sessionId: reference.collection_id, receiptSha256: reference.receipt_sha256,
       }
       payload = await getNativeMrArchiveRawEvidence(mrTarget, controller.signal)
       mrDownload = nativeMrArchiveRawDownloadRequest(mrTarget)
+      decodeAsHistoryText = true
     } else {
       payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     }
     if (controller.signal.aborted) return
-    rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
+    rawText.value = decodeAsHistoryText ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
     verifiedMrDownload.value = mrDownload
   } catch (cause) {
     if (!controller.signal.aborted) rawError.value = cause instanceof Error ? cause.message : String(cause)
