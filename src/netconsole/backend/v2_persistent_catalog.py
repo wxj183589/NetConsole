@@ -5466,7 +5466,9 @@ def open_v2_persistent_catalog(
                                                 check_wait=inter_round_fault if (mesh_targets or ac_mesh_targets or syslog_revision is not None)
                                                 and not mesh_only_plan else None,
                                                 allow_resume_after_resource_hold=not (mesh_targets or ac_targets or switch_targets)
-                                                and resident_intent is None)
+                                                and resident_intent is None,
+                                                resident_pending_sha256=(resident_intent.record_sha256
+                                                                         if resident_intent is not None else None))
                         ac_cycle_started = ac_cycle_owner is not None
                         if resident_mr_targets is not None:
                             runtime_mr.cycle.start_resident(
@@ -5708,6 +5710,7 @@ def open_v2_persistent_catalog(
             result["management"] = {
                 "state": state,
                 "plan_generation": str(generation) if plan is not None else None,
+                "execution": None,
                 "action_token": resident_action_token(plan, generation, intent) if plan is not None and journal_available else None,
                 "can_pause": (available and not aggregate_start_lock.locked()
                               and state in {"ACTIVE", "STARTING", "PAUSE_PENDING"}),
@@ -5718,7 +5721,32 @@ def open_v2_persistent_catalog(
             return result, plan, generation, intent
 
         def read_saved_unattended_plan():
-            return read_resident_plan_view()[0]
+            from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
+            from netconsole.backend.v2_resident_plan_execution import read_resident_plan_execution
+            from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan_generation
+
+            view, _, generation, intent = read_resident_plan_view()
+            management = view["management"]
+            if management["state"] != "ACTIVE" or quick_ping_stopping.is_set():
+                return view
+            execution = read_resident_plan_execution(
+                intent, unattended_cycles, mr_cycle=runtime_mr.cycle if runtime_mr is not None else None,
+                ac_cycle=runtime_ac.cycle if runtime_ac is not None else None,
+            )
+            if execution is None:
+                return view
+            try:
+                # Mesh cycle locks can acquire the site transaction during
+                # dispatch. Recheck authority after releasing those locks.
+                with runtime_metadata.hold_site() as (current, _, __), current.transaction_guard():
+                    latest = _read_pinned_resident_plan_intent(runtime_metadata, include_revoked=True)
+                    if (latest is not None and latest.record_sha256 == intent.record_sha256
+                            and read_unattended_plan_generation(current) == generation and not quick_ping_stopping.is_set()):
+                        management["execution"] = execution
+            except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                # The saved configuration view remains useful without a verified live result.
+                pass
+            return view
 
         def require_resident_plan_action(operation, expected, token):
             view, plan, generation, intent = read_resident_plan_view()
