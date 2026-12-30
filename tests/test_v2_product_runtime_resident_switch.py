@@ -255,7 +255,11 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert not replace(with_listener, action="RECOVERY_CLAIM", switch_syslog_run_id=None).can_recover_in(other_launch)
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
             assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
-            assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
+            mixed_plan = syslog_plan | {field: [target]}
+            supported = field != "mr_mesh_link" and switch_plan is plan
+            assert replace(with_listener, plan=mixed_plan).can_recover_in(other_launch) == supported
+            assert replace(with_listener, plan=mixed_plan, action="START_PENDING").can_recover_in(other_launch) == supported
+            assert not replace(with_listener, plan=mixed_plan, switch_syslog_run_id=None).can_recover_in(other_launch)
     mr_cycle = {"cycle_id": "d" * 32, "targets": [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
     for operations in ((_LLDP_OPERATION,), (_PORT_OPERATION,), (_LLDP_OPERATION, _PORT_OPERATION)):
         selected_switches = [row for row in plan["switch_targets"] if row["operation"] in operations]

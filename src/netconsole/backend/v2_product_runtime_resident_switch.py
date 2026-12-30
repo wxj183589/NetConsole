@@ -14,7 +14,8 @@ from netconsole.repositories.v2_ac_resource_resident_origins import (
     read_resident_ac_batch_origins, require_resident_ac_claim_empty,
 )
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
-    read_ground_switch_ac_round_batch, read_ground_switch_cycle_origin,
+    close_ground_switch_cycle, finish_retired_ground_switch_dispatch, read_ground_switch_ac_round_batch,
+    read_ground_switch_cycle_origin,
 )
 from netconsole.repositories.v2_integer_foundation import (
     _ground_switch_ac_round_schema_ready, _ground_switch_dispatch_origin_schema_ready,
@@ -126,6 +127,22 @@ def require_resident_switch_terminal(runtime, site, root, held, owner):
     origin = _require_switch_cycle(site, owner)
     if origin.closed_at_ns is None:
         raise PermissionError("resident switch cycle has not confirmed its drain")
+    _require_terminal_round(runtime, site, root, held, origin)
+
+
+def seal_retired_resident_switch_cycle(runtime, site, root, held, owner):
+    """Close the original cycle after the caller proves the exact launch retirement."""
+    if owner["launch_id"] == runtime.launch_id:
+        raise PermissionError("resident Switch retirement requires a distinct launch")
+    origin = _require_switch_cycle(site, owner)
+    if owner["action"] != "ACTIVE" and origin.rounds_started:
+        raise PermissionError("pending resident Switch plan already owns a round")
+    _require_terminal_round(runtime, site, root, held, origin, settle_interrupted=origin.closed_at_ns is None)
+    if origin.closed_at_ns is None:
+        close_ground_switch_cycle(site, origin)
+
+
+def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False):
     if not origin.rounds_started:
         return
     try:
@@ -134,10 +151,17 @@ def require_resident_switch_terminal(runtime, site, root, held, owner):
         )
     except (LookupError, TypeError) as exc:
         raise PermissionError("resident switch original round evidence is unconfirmed") from exc
+    completed = origin.rounds_started == origin.rounds_completed
+    if completed and len(members) != len(origin.targets):
+        raise PermissionError("resident switch completed round lacks its original members")
     for dispatch, evidence in members:
         if not isinstance(evidence, ParentChildEvidence) or evidence.outcome not in _TERMINAL_OUTCOMES:
+            if settle_interrupted and not completed:
+                _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
+                finish_retired_ground_switch_dispatch(site, dispatch, current_launch_id=runtime.launch_id)
+                continue
             raise PermissionError("resident switch dispatch lacks its original terminal evidence")
-        if origin.rounds_started == origin.rounds_completed and evidence.outcome != "OBSERVED":
+        if completed and evidence.outcome != "OBSERVED":
             raise PermissionError("resident switch completed round differs from its original observation")
         if evidence.raw_receipt_sha256 is None:
             _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
