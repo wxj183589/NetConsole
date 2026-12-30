@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from netconsole.models.connection_target import ConnectionTarget
+from netconsole.services.v2_native_ssh_budget import reserve_native_ssh_slot
 
 
 KEEPALIVE_INTERVAL_SECONDS = 30
@@ -181,20 +182,18 @@ class NativeDirectSshInteractiveTransport(_SshShellTransport):
     def __init__(self, target: ConnectionTarget) -> None:
         super().__init__(target)
         self._close_witness = None
+        self._release_ssh_slot = None
         self._sftp = None
 
     def connect(self, cols: int, rows: int) -> None:
         import paramiko
 
-        if self._interrupted.is_set():
-            raise InterruptedError("native SSH connection cancelled")
-        client = paramiko.SSHClient()
-        # Match the existing native password-only Netmiko direct transport:
-        # no legacy known_hosts lookup, no persistent trust file mutation,
-        # no agent/private key discovery, no relay or arbitrary local command.
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self._client = client
         try:
+            # The private terminal command must remain responsive while a slot is held.
+            self._release_ssh_slot = reserve_native_ssh_slot(self._interrupted, wait=False)
+            client = self._client = paramiko.SSHClient()
+            # Match native password-only Netmiko without importing a legacy trust store.
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             sock = socket.create_connection((self.target.host, int(self.target.port)), timeout=4)
             self._direct_socket = sock
             _enable_tcp_keepalive(sock)
@@ -276,6 +275,9 @@ class NativeDirectSshInteractiveTransport(_SshShellTransport):
         self._stack.close()
         self._channel = self._client = self._direct_socket = self._probe = self._sftp = None
         self._close_witness = None
+        if self._release_ssh_slot is not None:
+            self._release_ssh_slot()
+            self._release_ssh_slot = None
 
 
 class _DirectTelnetTransport:
