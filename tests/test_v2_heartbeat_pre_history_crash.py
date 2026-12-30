@@ -301,22 +301,46 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
     assert {path: path.read_bytes() for path in retained} == retained
 
     # Only a separately admitted runtime can settle these abandoned slots.
-    # An unconfirmed drain must never manufacture a sample or a Raw binding.
+    # The verified capture survives without a Fact or a confirmed drain.
     successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
     assert successor.local_source_state() == "READY"
     with closing(sqlite3.connect((leaf / "tasks.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         abandoned = db.execute(
-            "SELECT task_id FROM tasks WHERE state='DRAIN_UNCONFIRMED' ORDER BY task_id"
+            "SELECT tasks.task_id, sessions.session_id FROM tasks JOIN sessions USING (task_id) "
+            "WHERE tasks.state='DRAIN_UNCONFIRMED' ORDER BY tasks.task_id"
         ).fetchall()
-        assert (int(binding["task_id"]),) in abandoned
-        assert len(abandoned) == db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+        assert abandoned[0] == (int(binding["task_id"]), int(binding["session_id"]))
+        assert len(abandoned) == db.execute("SELECT count(*) FROM tasks").fetchone()[0] > 1
     with closing(sqlite3.connect((leaf / "history.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
-        assert db.execute(
-            "SELECT task_id FROM collection_history_index WHERE operation='HEARTBEAT' "
-            "AND outcome='DRAIN_UNCONFIRMED' AND fact_count IS NULL AND raw_receipt_sha256 IS NULL "
-            "ORDER BY task_id"
-        ).fetchall() == abandoned
+        history = db.execute(
+            "SELECT task_id, session_id, raw_receipt_sha256 FROM collection_history_index "
+            "WHERE operation='HEARTBEAT' AND outcome='DRAIN_UNCONFIRMED' AND fact_count IS NULL ORDER BY task_id"
+        ).fetchall()
+        assert history == [(*pair, digest if pair == abandoned[0] else None) for pair in abandoned]
+    with catalog.open_v2_persistent_catalog(
+        successor.enrollment, session_token=_TOKEN, launch_id=successor.launch_id, runtime_admission=successor,
+        live_static_enrollment=successor.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        route = "/api/v2/integer/tasks/history"
+        scope = {"site_id": binding["site_id"], "requested_launch_id": successor.launch_id}
+        page = client.get(route, params={**scope, "operation": "HEARTBEAT"}, headers=_HEADERS)
+        assert page.status_code == 200, page.text
+        items = sorted(page.json()["items"], key=lambda item: int(item["task_id"]))
+        assert [(int(item["task_id"]), int(item["session_id"])) for item in items] == abandoned
+        assert {(item["state"], item["outcome"], item["fact_count"]) for item in items} == {
+            ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None),
+        }
+        fields = ("source_id", "generation_id", "device_id", "address_id", "role")
+        assert {tuple(str(item[field]) for field in fields) for item in items} == {tuple(binding[field] for field in fields)}
+        assert [item["raw_receipt_sha256"] for item in items] == [row[2] for row in history]
+        raw_route = f"{route}/{binding['task_id']}/raw"
+        raw_query = {**scope, "session_id": binding["session_id"], "receipt_sha256": digest}
+        result = client.get(raw_route, params=raw_query, headers=_HEADERS)
+        assert (result.status_code, result.content) == (200, retained[raw])
+        wrong_session = {**raw_query, "session_id": items[1]["session_id"]}
+        assert client.get(raw_route, params=wrong_session, headers=_HEADERS).status_code == 409
+        assert client.get(f"{route}/{items[1]['task_id']}/raw", params=wrong_session, headers=_HEADERS).status_code == 409
     for path, content in retained.items():
         if path.name not in {"tasks.sqlite3", "history.sqlite3"}:
             assert path.read_bytes() == content
