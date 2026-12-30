@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import DatabaseError
@@ -10,6 +11,7 @@ from threading import RLock
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+from netconsole.core.v2_integer_identity import require_id
 
 _MAX_RETAINED_BINDINGS = 128
 _TERMINAL_TASK_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
@@ -165,6 +167,12 @@ class CatalogSwitchParentChildAdapter:
         operation = getattr(identity, "child_kind", None)
         if operation not in {"SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}:
             raise PermissionError("exact switch child kind required")
+        device_id = require_id(identity.target_id)
+        targets = [target for target in scope.targets if target.device_id == str(device_id) and target.kind == "switch"]
+        if len(targets) != 1:
+            raise PermissionError("switch child target is absent or ambiguous in frozen Static scope")
+        organization_id = targets[0].organization_id
+        frozen_org = None if organization_id is None else require_id(int(organization_id))
         with self._lock:
             at_capacity = len(self._prepared) >= _MAX_RETAINED_BINDINGS
         if at_capacity:
@@ -173,10 +181,19 @@ class CatalogSwitchParentChildAdapter:
             if len(self._prepared) >= _MAX_RETAINED_BINDINGS:
                 raise RuntimeError("parent switch evidence bindings are full")
             coordinator = self._service._owner(operation)
-            prepared = coordinator.prepare_parent_child_target(
-                parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
-                request_id=request_id, admit=admit,
-            )
+            # The native site lease excludes Catalog metadata writes through
+            # task admission. Trackside dispatch keeps its lease until drain.
+            with coordinator._admission.hold_site() as (site, _, __):
+                with site.transaction_guard(), closing(site._open("static")) as db:
+                    current = db.execute(
+                        "SELECT org_id FROM devices WHERE device_id=? AND kind='switch' AND retired=0", (device_id,),
+                    ).fetchone()
+                if current != (frozen_org,):
+                    raise PermissionError("switch organization differs from frozen parent scope")
+                prepared = coordinator.prepare_parent_child_target(
+                    parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
+                    request_id=request_id, admit=admit,
+                )
             owner = prepared.owner
             admission = owner._drain_admission()
             if (admission.device_id, admission.address_id, admission.operation) != (
