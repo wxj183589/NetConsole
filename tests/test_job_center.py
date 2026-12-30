@@ -92,6 +92,26 @@ def test_all_native_background_job_entrypoints_are_registered() -> None:
     assert native_entrypoints <= set(registered_task_types())
 
 
+def test_omnipeek_preview_handler_uses_v2_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    from netconsole.services.job_center.handlers import ac_jobs
+
+    monkeypatch.setattr(
+        ac_jobs,
+        "build_omnipeek_name_table_preview",
+        lambda *_args: {
+            "items": [],
+            "source_counts": {},
+            "stats": {"total": 0},
+            "config": {},
+        },
+    )
+
+    result = run_job(BackgroundJob(job_id="omnipeek-native", task_type="omnipeek_name_table_preview"))
+
+    assert result.ok is True
+    assert result.result["stats"]["total"] == 0
+
+
 def test_task_state_transition_model_covers_every_state_and_rejects_late_overwrites() -> None:
     active = frozenset({TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING, TaskState.STOPPING})
     def snapshot(state: TaskState) -> TaskSnapshot:

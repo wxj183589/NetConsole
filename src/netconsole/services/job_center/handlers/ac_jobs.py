@@ -30,8 +30,7 @@ from netconsole.services.ac.ac_overview_service import (
     save_ac_overview_history_snapshot,
 )
 from netconsole.services.ac.ac_trackside_business_service import build_ac_trackside_business
-from netconsole.services.job_center.handlers import legacy_tasks
-from netconsole.services.job_center.handlers.common import legacy_handler
+from netconsole.services.ac.ac_omnipeek_service import build_omnipeek_name_table_preview
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.fit_ap_import_export import FitApImportExportService
 from netconsole.services.h3c_ac_collect_service import collect_h3c_fit_ap_optical
@@ -52,7 +51,12 @@ def _string_list(value: object, fallback: object = None) -> list[str]:
     return [str(item) for item in value if str(item or "").strip()]
 
 
-omnipeek_name_table_preview = legacy_handler(legacy_tasks._omnipeek_name_table_preview)
+def omnipeek_name_table_preview(context: JobContext) -> dict[str, object]:
+    return build_omnipeek_name_table_preview(
+        context.params,
+        context.progress_callback,
+        context.should_cancel,
+    )
 
 
 def _bounded_identity_shadow_payload(payload: object) -> dict[str, object]:
