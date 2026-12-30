@@ -83,6 +83,8 @@ export interface IntegerUnattendedStatus {
     syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
+    last_execution_time_ns?: string | null
+    next_eligible_time_ns?: string | null
     last_results: Array<{owner:typeof ROUND_RESULT_OWNERS[number];status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'|'QUEUED'}>
     fault: string | null
   }
