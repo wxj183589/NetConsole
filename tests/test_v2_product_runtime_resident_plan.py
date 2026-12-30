@@ -202,7 +202,7 @@ def test_mr_journal_preserves_ordered_endpoints_and_gives_each_launch_its_own_cy
 
 
 @pytest.mark.parametrize(("target_count", "with_heartbeat", "abrupt"), [
-    (1, False, False), (2, False, False), (2, True, False), (1, False, True),
+    (1, False, False), (2, False, False), (2, True, False), (1, False, True), (2, True, True),
 ])
 def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_original_cycle(
     monkeypatch, tmp_path, enrolled, target_count, with_heartbeat, abrupt,
@@ -223,6 +223,7 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
     from netconsole.backend import v2_product_native_launch as native
     from netconsole.backend import v2_product_runtime_admission as admission_module
+    from netconsole.backend import v2_product_runtime_heartbeat_recovery as heartbeat_recovery
     from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
     from netconsole.backend import v2_product_ssh_credentials as local_ssh
@@ -407,6 +408,20 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
 
     original_evidence = evidence()
     assert len(original_evidence[1]) == len(original_evidence[2]) == target_count
+    verified_heartbeat = []
+
+    def verify_heartbeat(admission, site, _root, _control, owner, *, admitted_from_ns):
+        assert site.site_id == runtime.enrollment.site_id
+        assert owner["launch_id"] == admission.recovered_writer_launch_id == runtime.launch_id
+        assert owner["action"] == "ACTIVE" and owner["plan"] == active.plan
+        assert (owner["source_id"], owner["generation_id"]) == (active.source_id, active.generation_id)
+        assert admitted_from_ns < owner["created_at_ns"]
+        verified_heartbeat.append(admission.launch_id)
+        if admission.launch_id == "d" * 32:
+            raise PermissionError("original Heartbeat slot could not be verified")
+
+    if abrupt and with_heartbeat:
+        monkeypatch.setattr(heartbeat_recovery, "require_retired_resident_heartbeat_terminal", verify_heartbeat)
 
     def reopen(launch_id, *, recovered_writer=None):
         return admission_module.ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, launch_id,
@@ -440,6 +455,10 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
         db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?", (task_id,))
     assert evidence() == original_evidence
 
+    if abrupt and with_heartbeat:
+        assert not verified_heartbeat
+        confirm_blocked("d" * 32, original_evidence, recovered_writer=recovered_writer)
+
     second = reopen("f" * 32, recovered_writer=recovered_writer)
     with open_catalog(second) as app, TestClient(app) as client:
         current = observe_round(client, second, 2 * target_count)
@@ -462,6 +481,7 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
 
     completed = evidence()
     assert all(rows[:target_count] == previous for rows, previous in zip(completed, original_evidence, strict=True))
+    assert verified_heartbeat == (["d" * 32, second.launch_id] if abrupt and with_heartbeat else [])
     third = reopen("9" * 32)
     with open_catalog(third) as app, TestClient(app) as client:
         assert cycle(client, third)["rounds_started"] == 0

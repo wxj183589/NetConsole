@@ -555,16 +555,23 @@ def _require_combined_dedicated_owner_drained(runtime, site, root, data_held, co
         require_resident_switch_terminal(runtime, site, root, data_held, owner)
 
 
-def _require_resident_terminal(runtime, site, root, control, held, owner):
+def _require_resident_terminal(runtime, site, root, control, held, owner, *, pending=None):
     retired = owner["launch_id"] != runtime.launch_id
     plan = owner["plan"]
-    mr_only = bool(plan["mr_mesh_link"]) and not any(plan.get(field) for field in (
-        "quick_ping", "heartbeat", "syslog_enabled", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
+    mr_with_optional_heartbeat = bool(plan["mr_mesh_link"]) and not any(plan.get(field) for field in (
+        "quick_ping", "syslog_enabled", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
         OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD,
     ))
+    abrupt_mr_heartbeat = (retired and mr_with_optional_heartbeat and bool(plan["heartbeat"])
+                           and owner["action"] == "ACTIVE"
+                           and owner["launch_id"] == runtime.recovered_writer_launch_id)
     # Managed rotation verifies the exact interrupted writer and holds its
     # successor guard. The exact cycle and terminal Tasks still gate recovery.
-    if plan.get(AC_MESH_PLAN_FIELD) or mr_only:
+    if abrupt_mr_heartbeat:
+        if pending is None:
+            raise PermissionError("retired MR and Heartbeat plan lacks its original pending event")
+        recovered_writer = True
+    elif plan.get(AC_MESH_PLAN_FIELD) or (mr_with_optional_heartbeat and not plan["heartbeat"]):
         recovered_writer = runtime.is_recovered_writer(owner["launch_id"])
     else:
         recovered_writer = (owner["launch_id"] == getattr(runtime, "recovered_writer_launch_id", None)
@@ -595,6 +602,12 @@ def _require_resident_terminal(runtime, site, root, control, held, owner):
         require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
     if plan.get("mr_mesh_link"):
         _require_resident_mr_terminal(site, owner, retired=retired)
+    if abrupt_mr_heartbeat:
+        from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
+
+        require_retired_resident_heartbeat_terminal(
+            runtime, site, root, control, owner, admitted_from_ns=pending["created_at_ns"],
+        )
 
 
 def _require_resident_mr_terminal(site, owner, *, retired, require_no_rounds=False):
@@ -714,7 +727,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                                                     {**latest, _SWITCH_SYSLOG_RUN_ID: run_id},
                                                     admitted_from_ns=(pending or latest)["created_at_ns"])
             elif latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link") or dedicated:
-                _require_resident_terminal(runtime, site, root, control, held, latest)
+                pending = records[-2] if latest["action"] == "ACTIVE" else None
+                _require_resident_terminal(runtime, site, root, control, held, latest, pending=pending)
         if action == "ACTIVE" and plan["mr_mesh_link"]:
             from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
 
@@ -750,7 +764,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             elif has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
                 _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
-                _require_resident_terminal(runtime, site, root, control, held, owner)
+                pending = records[-3] if owner["action"] == "ACTIVE" else None
+                _require_resident_terminal(runtime, site, root, control, held, owner, pending=pending)
                 if has_switches:
                     from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_terminal
 
