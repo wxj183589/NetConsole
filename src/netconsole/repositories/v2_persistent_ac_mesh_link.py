@@ -178,7 +178,7 @@ def commit_closed_ac_mesh_observations(
         raw_locator=f"ac_mesh_link/session-{admission.session_id}/{require_id(rows[0][1])}.raw",
         observed_at_ns=rows[0][7],
     )
-    with _tasks_history_transaction(site) as db:
+    with _tasks_history_transaction(site, wait_for_readers=True) as db:
         state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
         if state not in {("RUNNING",), ("COMPLETED",)}:
             raise PermissionError("AC Mesh-Link terminal publication requires an exact running task")
@@ -200,7 +200,7 @@ def index_closed_ac_mesh_raw_only(
         raw_locator=f"ac_mesh_link/session-{admission.session_id}/{require_id(sequence)}.raw",
         observed_at_ns=observed_at_ns,
     )
-    with _tasks_history_transaction(site) as db:
+    with _tasks_history_transaction(site, wait_for_readers=True) as db:
         _qualify(db, site.site_id, schema="history_db")
         if db.execute(
             "SELECT 1 FROM history_db.ac_mesh_link_observations WHERE session_id=? AND sequence=? LIMIT 1",

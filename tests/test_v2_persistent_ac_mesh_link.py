@@ -3,12 +3,14 @@
 No network, Windows platform behaviour or formal user data is asserted by this fixture.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import os
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 from threading import Event
 from types import SimpleNamespace
@@ -604,6 +606,75 @@ def test_separate_ac_owner_claims_and_completes_exact_task_once(formal_ac_owner)
         bind().run()
     owner.request_shutdown()
     assert owner.shutdown_drained
+
+
+@pytest.mark.parametrize(("transaction_scope", "locked_store"), [("Tasks", "tasks"), ("Tasks/History", "history")])
+@pytest.mark.parametrize("release_reader", [True, False])
+def test_closed_ac_mesh_commit_with_real_sqlite_reader(native_ac, monkeypatch, transaction_scope, locked_store, release_reader):
+    from netconsole.repositories import v2_persistent_collection_tasks as collection
+
+    site, slot, raw, receipt, _, host = native_ac
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (slot.task_id,))
+    projection = _capture(slot, host)
+    original_pair = raw.read_bytes(), receipt.read_bytes()
+    busy = Event()
+    commit = collection._commit_collection_transaction
+
+    class CommitObserver:
+        def __init__(self, connection):
+            self.connection = connection
+
+        @property
+        def in_transaction(self):
+            return self.connection.in_transaction
+
+        def execute(self, sql):
+            try:
+                return self.connection.execute(sql)
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    busy.set()
+                raise
+
+    def trace_commit(db, view, scope, *, wait_for_readers):
+        if scope == transaction_scope:
+            db = CommitObserver(db)
+        return commit(db, view, scope, wait_for_readers=wait_for_readers)
+
+    monkeypatch.setattr(collection, "_commit_collection_transaction", trace_commit)
+    locked_path = site.directory / f"{locked_store}.sqlite3"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with closing(sqlite3.connect(locked_path.as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT domain FROM site_meta").fetchone() == (locked_store,)
+            publication = executor.submit(mesh.publish_ac_mesh, projection, stop=Event(), finalize_closed_task=True)
+            assert busy.wait(3), publication.exception(timeout=1)
+            if not release_reader:
+                with pytest.raises(sqlite3.OperationalError) as blocked:
+                    publication.result(timeout=2)
+                assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        if release_reader:
+            assert publication.result(timeout=2) == 1
+
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    task = collection.read_collection_task(view, slot.task_id)
+    if release_reader:
+        assert (task.state, task.outcome, task.fact_count) == ("COMPLETED", "OBSERVED", 1)
+        assert mesh.verify_ac_mesh_completion(projection) == 1
+    else:
+        assert (task.state, task.outcome) == ("RUNNING", None)
+        assert collection.read_collection_history_task(view, slot.task_id) is None
+        with closing(site._open("history")) as reader:
+            assert reader.execute("SELECT COUNT(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+        mesh.retry_closed_ac_mesh_index(projection, error_code="AcMeshDispatchUnconfirmed")
+
+    item = collection.read_collection_history_task(view, slot.task_id)
+    expected = ("OBSERVED", 1) if release_reader else ("RAW_ONLY", None)
+    assert (item.task_id, item.session_id, item.raw_receipt_sha256, item.outcome, item.fact_count) == (
+        slot.task_id, slot.session_id, projection.receipt_sha256, *expected,
+    )
+    assert (raw.read_bytes(), receipt.read_bytes()) == original_pair and len(host.calls) == 1
 
 
 def test_closed_ac_mesh_rolls_back_facts_index_and_task_together(native_ac, monkeypatch):

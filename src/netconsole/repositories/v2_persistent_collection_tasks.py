@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from time import time_ns
+from time import monotonic, time_ns
 
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
 from netconsole.repositories.v2_integer_foundation import (
@@ -35,6 +35,7 @@ _COLLECTION_RECEIPT_MAX_BYTES = 4096
 # Syslog segments carry metadata for up to 64 records per receipt.
 _COLLECTION_SYSLOG_RECEIPT_MAX_BYTES = 32 * 1024
 MAX_NATIVE_HEARTBEAT_SLOTS = 32
+_COMMIT_READER_WAIT_SECONDS = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +138,30 @@ def _validate_scope(
     return tuple(values)
 
 
+def _commit_collection_transaction(
+    db: sqlite3.Connection, site: _ReadOnlySite, scope: str, *, wait_for_readers: bool,
+) -> None:
+    # A rollback-journal reader can block COMMIT after all rows are staged.
+    # SQLite leaves a BUSY COMMIT open. Retry that commit without rerunning writes.
+    deadline = monotonic() + _COMMIT_READER_WAIT_SECONDS if wait_for_readers else 0.0
+    while True:
+        if not site.active():
+            raise ValueError(f"persistent collection {scope} lease ended before commit")
+        try:
+            db.execute("COMMIT")
+            return
+        except sqlite3.OperationalError as error:
+            if (not wait_for_readers or getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                    or not db.in_transaction):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            site.closed.wait(min(0.025, remaining))
+
+
 @contextmanager
-def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+def _tasks_transaction(site: _ReadOnlySite, *, wait_for_readers: bool = False) -> Iterator[sqlite3.Connection]:
     with site.transaction_guard():
         _require_collection_domains(site, "tasks")
         path = site.directory / "tasks.sqlite3"
@@ -157,9 +180,7 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
             try:
                 _verify_collection_schema(db, "tasks")
                 yield db
-                if not site.active():
-                    raise ValueError("persistent collection Tasks lease ended before commit")
-                db.execute("COMMIT")
+                _commit_collection_transaction(db, site, "Tasks", wait_for_readers=wait_for_readers)
             except BaseException:
                 if db.in_transaction:
                     db.execute("ROLLBACK")
@@ -167,7 +188,9 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def _tasks_history_transaction(site: _ReadOnlySite, *, include_dynamic: bool = False) -> Iterator[sqlite3.Connection]:
+def _tasks_history_transaction(
+    site: _ReadOnlySite, *, include_dynamic: bool = False, wait_for_readers: bool = False,
+) -> Iterator[sqlite3.Connection]:
     """Commit the shared Tasks/History terminal state as one SQLite unit."""
     with site.transaction_guard():
         _require_collection_domains(site, "tasks", "history")
@@ -210,9 +233,7 @@ def _tasks_history_transaction(site: _ReadOnlySite, *, include_dynamic: bool = F
                 try:
                     _verify_collection_schema(db, "tasks")
                     yield db
-                    if not site.active():
-                        raise ValueError("persistent collection Tasks/History lease ended before commit")
-                    db.execute("COMMIT")
+                    _commit_collection_transaction(db, site, "Tasks/History", wait_for_readers=wait_for_readers)
                 except BaseException:
                     if db.in_transaction:
                         db.execute("ROLLBACK")
@@ -303,7 +324,7 @@ def bind_existing_collection_task(
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
     expected = (task, values[1], operation, values[2], values[3], values[4], values[5], role)
-    with _tasks_transaction(site) as db:
+    with _tasks_transaction(site, wait_for_readers=operation == "AC_MESH_LINK") as db:
         row = db.execute(
             """SELECT t.task_id,s.session_id,s.source_id,s.generation_id,ca.operation,ca.source_id,
                       ca.generation_id,ca.device_id,ca.address_id,ca.role
