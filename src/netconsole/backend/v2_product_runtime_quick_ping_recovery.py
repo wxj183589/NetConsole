@@ -359,11 +359,20 @@ def _require_no_orphaned_quick_ping_origins(runtime, site, control, identity, db
 def require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, *, admitted_from_ns,
                                                  allow_unadmitted=False):
     """Verify the retired writer's original Quick Ping admissions and terminal evidence."""
-    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
-
     launch = owner["launch_id"]
     if not _hex(launch, 32) or launch == runtime.launch_id or not runtime.is_recovered_writer(launch):
         raise PermissionError("resident Quick Ping requires the exact retired writer")
+    _require_retired_resident_quick_ping_evidence(
+        runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns, allow_unadmitted=allow_unadmitted,
+    )
+
+
+def _require_retired_resident_quick_ping_evidence(runtime, site, root, control, owner, *, admitted_from_ns,
+                                                  allow_unadmitted=False):
+    """Check terminal evidence after the caller has verified the exact writer's retirement."""
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import read_enrolled_quick_ping_completion
+
+    launch = owner["launch_id"]
     targets = {(row["device_id"], row["address_id"]) for row in owner["plan"]["quick_ping"]}
     seen = set()
     with site.transaction_guard(), runtime.hold_local_source(site) as identity, closing(site._open("tasks")) as db:

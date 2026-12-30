@@ -1,13 +1,14 @@
 """Read the persisted Ground switch cycle at the resident plan boundaries."""
 
 from contextlib import closing
+from hashlib import sha256
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     _native_capture_from_receipt, verify_ac_resource_readback,
 )
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import ParentChildEvidence
 from netconsole.backend.v2_product_runtime_ground_switch_recovery import (
-    _hold_empty_dispatch_raw, confirm_retired_ground_switch_drain,
+    _hold_empty_dispatch_raw, _pin_dispatch_raw_pair, confirm_retired_ground_switch_drain,
 )
 from netconsole.backend.v2_product_switch_cycle import _TERMINAL_OUTCOMES, read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
@@ -136,7 +137,7 @@ def require_resident_switch_terminal(runtime, site, root, held, owner, *, requir
     _require_terminal_round(runtime, site, root, held, origin, require_original_evidence=require_original_evidence)
 
 
-def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, settle_interrupted=True):
+def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, settle_interrupted=True, pin_original_raw=False):
     """Close the original cycle after the caller proves the exact launch retirement."""
     if owner["launch_id"] == runtime.launch_id:
         raise PermissionError("resident Switch retirement requires a distinct launch")
@@ -145,13 +146,14 @@ def seal_retired_resident_switch_cycle(runtime, site, root, held, owner, *, sett
         raise PermissionError("pending resident Switch plan already owns a round")
     _require_terminal_round(
         runtime, site, root, held, origin, require_original_evidence=not settle_interrupted,
-        settle_interrupted=settle_interrupted and origin.closed_at_ns is None,
+        settle_interrupted=settle_interrupted and origin.closed_at_ns is None, pin_original_raw=pin_original_raw,
     )
     if origin.closed_at_ns is None:
         close_ground_switch_cycle(site, origin, require_membership=not settle_interrupted)
 
 
-def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, require_original_evidence=False):
+def _require_terminal_round(runtime, site, root, held, origin, *, settle_interrupted=False, require_original_evidence=False,
+                            pin_original_raw=False):
     if not origin.rounds_started:
         # The exact cycle read rejects dispatch rows beyond its started rounds.
         return
@@ -182,3 +184,9 @@ def _require_terminal_round(runtime, site, root, held, origin, *, settle_interru
             _hold_empty_dispatch_raw(runtime, site, root, held, dispatch.admission)
         elif require_original_evidence and evidence.outcome == "OBSERVED":
             _require_original_switch_observation(runtime, dispatch, evidence)
+        elif pin_original_raw:
+            pair = _pin_dispatch_raw_pair(runtime, site, root, held, dispatch.admission)
+            for (handle, file_id), ref, limit in zip(pair, evidence.receipt_refs, (4 * 1024 * 1024, 4096), strict=True):
+                contents = root.api.read_snapshot(handle, root.api.snapshot_length(handle, limit))
+                if file_id != ref["id"] or sha256(contents).hexdigest() != ref["sha256"]:
+                    raise PermissionError("archived resident Switch Raw differs from the original dispatch")

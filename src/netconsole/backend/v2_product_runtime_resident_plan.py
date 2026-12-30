@@ -1,7 +1,7 @@
 """Durable admission history for explicitly started resident V2 plans."""
 import json
 import re
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
@@ -666,9 +666,34 @@ def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):
                 raise PermissionError("retired mixed Switch plan has an unfinished Quick Ping admission")
 
 
-def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, index):
+@contextmanager
+def _hold_archived_switch_quick_ping_writer(runtime, prior):
+    """Retain the original active writer's witnesses across a later cold recovery."""
+    if (prior is None or prior.action != "ACTIVE" or prior.launch_id == runtime.launch_id
+            or runtime.is_recovered_writer(prior.launch_id) or not _is_switch_probe_plan_without_syslog(prior.plan)
+            or not prior.plan["quick_ping"] or prior.plan["heartbeat"]):
+        yield None
+        return
+
+    from netconsole.backend.v2_product_launch_rotation import require_retired_writer_exited
+
+    # The witness requires exclusive DATA. Release that guard before the shared
+    # evidence readers reenter it, while keeping CONTROL and the witnesses pinned.
+    with ExitStack() as held:
+        with runtime.hold_site(exclusive=True) as (site, _, _), runtime.hold_local_source(site) as source:
+            if (source.source_id, source.generation_id) != (prior.source_id, prior.generation_id):
+                raise PermissionError("archived resident Switch and Quick Ping source generation changed")
+            control = held.enter_context(_protected_profile(runtime._selection.location.directory))
+            require_retired_writer_exited(runtime._selection, runtime._receipt, site, control, held,
+                                          launch_id=prior.launch_id, static_file_id=runtime.pins.static_file_id)
+        yield prior.launch_id
+
+
+def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, index, *, archived_writer=None):
     from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
-    from netconsole.backend.v2_product_runtime_quick_ping_recovery import require_retired_resident_quick_ping_terminal
+    from netconsole.backend.v2_product_runtime_quick_ping_recovery import (
+        _require_retired_resident_quick_ping_evidence, require_retired_resident_quick_ping_terminal,
+    )
     from netconsole.backend.v2_product_runtime_resident_switch import seal_retired_resident_switch_cycle
 
     claims = []
@@ -683,7 +708,10 @@ def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, 
         index -= 1
 
     owner, pending = records[index], records[index - 1]
-    if (owner["action"] != "ACTIVE" or owner["launch_id"] in launches or not runtime.is_recovered_writer(owner["launch_id"])
+    launch_id = owner["launch_id"]
+    archived_owner = archived_writer == launch_id
+    if (owner["action"] != "ACTIVE" or launch_id in launches
+            or not (archived_owner or runtime.is_recovered_writer(launch_id))
             or pending["launch_id"] != owner["launch_id"] or not _same_intent(pending, owner)):
         raise PermissionError("resident switch probes require an exact retired active writer")
     if claims:
@@ -700,15 +728,17 @@ def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, 
                 raise PermissionError("unactivated resident switch probe claim overlaps a probe admission")
     admitted_from_ns = pending["created_at_ns"]
     if owner["plan"]["quick_ping"]:
-        require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns)
+        require_quick_ping = (_require_retired_resident_quick_ping_evidence if archived_owner
+                              else require_retired_resident_quick_ping_terminal)
+        require_quick_ping(runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns)
     if owner["plan"]["heartbeat"]:
         require_retired_resident_heartbeat_terminal(runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns)
     for claim in claims:
         seal_retired_resident_switch_cycle(runtime, site, root, data_held, claim)
-    seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner)
+    seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner, pin_original_raw=archived_owner)
 
 
-def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records):
+def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records, *, archived_writer=None):
     from netconsole.backend.v2_product_runtime_resident_switch import (
         require_resident_switch_claim_empty, require_resident_switch_completed,
     )
@@ -720,7 +750,8 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
                                       switch_syslog_run_id=latest.get(_SWITCH_SYSLOG_RUN_ID))):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
     if _is_switch_probe_plan_without_syslog(latest["plan"]):
-        _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 1)
+        _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 1,
+                                          archived_writer=archived_writer)
         return
     # Every interrupted launch needs its own close and a zero-dispatch switch
     # cycle. An already listening Syslog run must also prove its archive.
@@ -760,7 +791,8 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
 
 def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
     """Check the prior cycle before reserving a successor. The claim checks it again."""
-    with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
+    with (_hold_archived_switch_quick_ping_writer(runtime, prior) as archived_writer,
+          runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
           _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
         if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
@@ -770,7 +802,8 @@ def verify_resident_switch_recovery(runtime, prior: ResidentPlanIntent):
         if is_combined_dedicated_plan(prior.plan):
             _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 1)
         else:
-            _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
+            _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records,
+                                              archived_writer=archived_writer)
 
 
 def _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, index):
@@ -967,7 +1000,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raise ValueError("resident plan requires an exact native switch cycle binding")
     if (has_switches or dedicated) and action != "START_PENDING" and prior is None:
         raise PermissionError("resident transition requires the exact prior event")
-    with (runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
+    with (_hold_archived_switch_quick_ping_writer(runtime, prior if action == "RECOVERY_CLAIM" else None) as archived_writer,
+          runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
           runtime.hold_local_source(site) as source,
           _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
         if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
@@ -988,7 +1022,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             if mixed_dedicated:
                 _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 1)
             elif has_switches:
-                _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records)
+                _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records,
+                                                  archived_writer=archived_writer)
             elif latest["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(plan):
                 _require_pending_syslog_recovery(runtime, site, root, data_held, control, held, records)
             elif _uses_bound_syslog_listener(plan):

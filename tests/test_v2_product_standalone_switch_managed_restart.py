@@ -114,7 +114,15 @@ def _serve_switch(operator, renderer, resources, *, first, operation, window, re
         return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=operation)
 
 
-def _serve_ground_switch(operator, renderer, resources, *, first, operation, reader_lock):
+def _replace_with_same_bytes(path):
+    original_id = path.stat().st_ino
+    replacement = path.with_suffix(".replacement")
+    replacement.write_bytes(path.read_bytes())
+    replacement.replace(path)
+    assert path.stat().st_ino != original_id
+
+
+def _serve_ground_switch(operator, renderer, resources, *, first, operation, reader_lock, replace_before_claim=None):
     from netconsole.application.rail_transit import (
         v2_persistent_quick_ping_native, v2_persistent_switch_lldp, v2_persistent_switch_port_capture,
     )
@@ -146,6 +154,22 @@ def _serve_ground_switch(operator, renderer, resources, *, first, operation, rea
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(v2_persistent_quick_ping_native, "_spawn_desktop", lambda target, *_: Probe(target))
+        if replace_before_claim:
+            from netconsole.backend import v2_product_runtime_resident_plan as resident
+
+            verify = resident.verify_resident_switch_recovery
+
+            def replace_after_verification(runtime, prior):
+                verify(runtime, prior)
+                if replace_before_claim == "receipt":
+                    directory = runtime.enrollment.root / str(runtime.enrollment.site_id) / "raw" / operation.lower()
+                    witness, = directory.glob("session-*/1.receipt")
+                else:
+                    witness = runtime._selection.location.directory / f"product-native-launch-{prior.launch_id}-consumed.proof"
+                _replace_with_same_bytes(witness)
+                (operator.parent / "replaced-before-claim").write_text(witness.name, encoding="utf-8")
+
+            patch.setattr(resident, "verify_resident_switch_recovery", replace_after_verification)
         if first:
             patch.setattr(module, "_publish_approved_empty_pair", publish_then_park)
         if reader_lock:
@@ -192,9 +216,9 @@ def fixed_switch(control_temp, route_runtime):  # noqa: F811
     site = _ReadOnlySite(business / "NetConsoleData-v2" / str(source.site_id), source.site_id, Event())
 
     @contextmanager
-    def running(operation, window, *, first=False, reader_lock=None, ground=False):
+    def running(operation, window, *, first=False, reader_lock=None, ground=False, replace_before_claim=None):
         serve = "_serve_ground_switch" if ground else "_serve_switch"
-        window_arg = "" if ground else f"window={window!r}, "
+        window_arg = f"replace_before_claim={replace_before_claim!r}, " if ground else f"window={window!r}, "
         entry = (
             "from pathlib import Path; import sys; "
             f"from test_v2_product_standalone_switch_managed_restart import {serve}; "
@@ -404,6 +428,10 @@ def test_standalone_switch_recovers_after_managed_writer_exits(
     ("SWITCH_PORT_INVENTORY", "exact", "hold", "abrupt"),
     ("SWITCH_LLDP", "exact", "hold", "replaced-consumed"),
     ("SWITCH_PORT_INVENTORY", "exact", "hold", "invalid-writer"),
+    ("SWITCH_LLDP", "exact", "hold", "wrong-quick-ping-writer"),
+    ("SWITCH_LLDP", "exact", "hold", "stop-requested"),
+    ("SWITCH_PORT_INVENTORY", "exact", "hold", "replace-consumed-before-claim"),
+    ("SWITCH_LLDP", "exact", "hold", "replace-receipt-before-claim"),
     ("SWITCH_PORT_INVENTORY", "replaced-receipt", None, None),
     ("SWITCH_LLDP", "missing-binding", None, None),
 ])
@@ -440,6 +468,51 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
         assert child.wait(timeout=15) == 0
         assert events.get(timeout=5) == {"event": "closed"}
 
+    def admissions():
+        with closing(site._open("tasks")) as db:
+            return db.execute(
+                """SELECT a.operation,a.task_id,a.session_id,t.state,s.task_id
+                   FROM collection_admissions a JOIN tasks t ON a.task_id=t.task_id
+                   JOIN sessions s ON a.session_id=s.session_id ORDER BY a.task_id""",
+            ).fetchall()
+
+    def original_ping_facts():
+        with closing(site._open("history")) as db:
+            return db.execute(
+                "SELECT * FROM quick_ping_facts WHERE session_id=? ORDER BY probe_sequence", (ping_session,),
+            ).fetchall()
+
+    def original_ping_raw():
+        folder = site.directory / "raw" / "quick_ping" / f"task-{ping_task}-session-{ping_session}"
+        return [(path.name, path.stat().st_ino, path.read_bytes()) for path in sorted(folder.iterdir())]
+
+    def journal():
+        events = (json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json")))
+        return [(event["action"], event["launch_id"]) for event in events]
+
+    def drain(event):
+        def request_stop():
+            code, stopped = _request(event, "POST", ground + "/stop", scope(event))
+            assert code in {200, 202}, stopped
+            return stopped if code == 200 else None
+
+        assert wait_for(request_stop)["state"] == "DRAINED"
+
+    def assert_successor(event, recovered):
+        assert status(event)["cycle"]["fault"] != "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+        wait_for(lambda: status(event)["cycle"]["rounds_completed"] == 1)
+        retained, fresh = history()
+        assert retained == recovered
+        assert fresh.outcome == "OBSERVED" and fresh.task_id > old.task_id and fresh.session_id > old.session_id
+        original_ping, original_switch, new_ping, new_switch = admissions()
+        assert original_ping == ("QUICK_PING", ping_task, ping_session, "COMPLETED", ping_task)
+        assert original_switch == (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)
+        assert new_ping[0] == "QUICK_PING" and new_ping[1] == new_ping[4] and new_ping[3] == "COMPLETED"
+        assert new_ping[1] > old.task_id and new_ping[2] > old.session_id
+        assert new_switch == (operation, fresh.task_id, fresh.session_id, "COMPLETED", fresh.task_id)
+        assert journal() == original_journal + [("RECOVERY_CLAIM", event["launch_id"]), ("ACTIVE", event["launch_id"])]
+        return fresh
+
     with running(operation, window, first=True, ground=True) as (child, _, event):
         wait_for(lambda: _request(event, "GET", base + "/ready")[0] == 200)
         request_headers = _HEADERS | {"Idempotency-Key": "5" * 32, "Content-Type": "application/json"}
@@ -454,6 +527,16 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
         assert read_collection_task(site, old.task_id).state == "RUNNING"
         assert history() == ()
         old_launch = event["launch_id"]
+        ping, switch = initial_admissions = admissions()
+        assert switch == (operation, old.task_id, old.session_id, "RUNNING", old.task_id)
+        assert ping[0] == "QUICK_PING" and ping[3] == "COMPLETED" and ping[1] == ping[4]
+        ping_task, ping_session = ping[1:3]
+        ping_history = read_collection_history_task(site, ping_task)
+        ping_facts = original_ping_facts()
+        ping_raw = original_ping_raw()
+        assert ping_history.outcome == "OBSERVED" and ping_history.session_id == ping_session
+        assert len(ping_facts) == ping_history.fact_count == 3
+        assert ping_raw
         child.kill()
         assert child.wait(timeout=10) != 0
 
@@ -461,11 +544,7 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
     raw, receipt = (folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()
     assert raw and receipt
     if window == "replaced-receipt":
-        original_receipt_id = (folder / "1.receipt").stat().st_ino
-        replacement = folder / "replacement.receipt"
-        replacement.write_bytes(receipt)
-        replacement.replace(folder / "1.receipt")
-        assert (folder / "1.receipt").stat().st_ino != original_receipt_id
+        _replace_with_same_bytes(folder / "1.receipt")
     if window == "missing-binding":
         with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
             assert db.execute("DELETE FROM switch_runtime_origins WHERE task_id=?", (old.task_id,)).rowcount == 1
@@ -475,39 +554,50 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
     current_table = "switch_port_current" if operation == "SWITCH_PORT_INVENTORY" else "switch_lldp_current"
     raw_scope = {"session_id": str(old.session_id), "receipt_sha256": sha256(receipt).hexdigest()}
     control = read_fixed_catalog_selection(marker.parent / "NetConsole-V2-Operator").location.directory
+    original_journal = [("START_PENDING", old_launch), ("ACTIVE", old_launch)]
+    assert journal() == original_journal
+
+    def assert_original_switch(event, *, replaced_receipt=False):
+        task = read_collection_task(site, old.task_id)
+        assert (task.state, task.session_id, task.fact_count) == ("RAW_ONLY", old.session_id, None)
+        recovered, original_raw, original_receipt = read_collection_raw_evidence(site, old.task_id)
+        assert (recovered.outcome, recovered.fact_count) == ("RAW_ONLY", None)
+        assert (original_raw, original_receipt) == (raw, receipt)
+        response = _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope)
+        if replaced_receipt:
+            assert response[0] == 409
+        else:
+            assert response == (200, raw)
+        facts_route = "switch-port-facts" if operation == "SWITCH_PORT_INVENTORY" else "switch-lldp-neighbors"
+        assert _request(event, "GET", history_route + "/" + facts_route,
+                        scope(event, "requested_launch_id") | raw_scope)[0] == 409
+        return task, recovered
+
     with running(operation, window, reader_lock=reader_lock, ground=True) as (child, events, event):
         task = read_collection_task(site, old.task_id)
         recovered = read_collection_history_task(site, old.task_id)
         current = []
         if exact:
-            assert (task.state, task.session_id, task.fact_count) == ("RAW_ONLY", old.session_id, None)
-            assert recovered.outcome == "RAW_ONLY" and recovered.fact_count is None
-            assert read_collection_raw_evidence(site, old.task_id) == (recovered, raw, receipt)
-            assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope) == (200, raw)
-            facts_route = "switch-port-facts" if operation == "SWITCH_PORT_INVENTORY" else "switch-lldp-neighbors"
-            assert _request(event, "GET", history_route + "/" + facts_route,
-                            scope(event, "requested_launch_id") | raw_scope)[0] == 409
-            wait_for(lambda: status(event)["cycle"]["rounds_completed"] == 1)
-            retained, fresh = history()
-            assert retained == recovered
-            assert fresh.outcome == "OBSERVED" and fresh.task_id > old.task_id and fresh.session_id > old.session_id
+            task, recovered = assert_original_switch(event)
+            fresh = assert_successor(event, recovered)
             current = [(fresh.observed_at_ns,)]
-            def drain():
-                code, stopped = _request(event, "POST", ground + "/stop", scope(event))
-                assert code in {200, 202}, stopped
-                return stopped if code == 200 else None
-
-            assert wait_for(drain)["state"] == "DRAINED"
+            drain(event)
         else:
             assert task.state == "RUNNING" and recovered is None
             assert status(event)["cycle"]["fault"] == "RESIDENT_SWITCH_RECOVERY_BLOCKED"
             assert read_unfinished_collection_admissions_page(site, operation=operation, limit=4) == (old,)
+            assert admissions() == initial_admissions
+            assert journal() == original_journal
         with closing(site._open("dynamic")) as db:
             assert db.execute(f"SELECT observed_at_ns FROM {current_table}").fetchall() == current
         assert ((folder / "1.raw").read_bytes(), (folder / "1.receipt").read_bytes()) == (raw, receipt)
         final_history = history()
         successor_launch = event["launch_id"]
-        if recovery_exit == "abrupt":
+        if recovery_exit == "stop-requested":
+            code, stopped = _request(event, "POST", ground + "/stop", scope(event))
+            assert code == 202, stopped
+            assert journal() == original_journal + [("STOP_REQUESTED", successor_launch)]
+        if recovery_exit in {"abrupt", "stop-requested"}:
             child.kill()
             assert child.wait(timeout=10) != 0
         else:
@@ -516,35 +606,56 @@ def test_ground_switch_recovers_sealed_raw_from_original_dispatch(
     if recovery_exit:
         assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
         assert (control / f"product-native-launch-{successor_launch}-closed.proof").exists() == (
-            recovery_exit != "abrupt"
+            recovery_exit not in {"abrupt", "stop-requested"}
         )
     if recovery_exit == "replaced-consumed":
-        consumed = control / f"product-native-launch-{old_launch}-consumed.proof"
-        replacement = consumed.with_suffix(".replacement")
-        replacement.write_bytes(consumed.read_bytes())
-        replacement.replace(consumed)
+        _replace_with_same_bytes(control / f"product-native-launch-{old_launch}-consumed.proof")
     if recovery_exit == "invalid-writer":
         writer = control / f"product-native-launch-{old_launch}-writer.proof"
         proof = json.loads(writer.read_bytes())
         proof["launch_id"] = successor_launch
         writer.write_bytes(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode())
+    if recovery_exit == "wrong-quick-ping-writer":
+        with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
+            assert db.execute("UPDATE quick_ping_runtime_origins SET launch_id=? WHERE task_id=?",
+                              (successor_launch, ping_task)).rowcount == 1
 
-    if recovery_exit in {"closed", "abrupt"}:
-        with running(operation, window, ground=True) as (child, events, event):
-            task = read_collection_task(site, old.task_id)
-            assert (task.state, task.session_id, task.fact_count) == ("RAW_ONLY", old.session_id, None)
-            recovered, original_raw, original_receipt = read_collection_raw_evidence(site, old.task_id)
-            assert (original_raw, original_receipt) == (raw, receipt)
-            assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope) == (200, raw)
-            assert history() == (recovered,)
+    replace_before_claim = {"replace-consumed-before-claim": "consumed", "replace-receipt-before-claim": "receipt"}.get(
+        recovery_exit,
+    )
+    resumes = recovery_exit in {"closed", "abrupt"}
+    if resumes or replace_before_claim or recovery_exit in {"wrong-quick-ping-writer", "stop-requested"}:
+        with running(operation, window, ground=True, replace_before_claim=replace_before_claim) as (child, events, event):
+            task, recovered = assert_original_switch(event, replaced_receipt=replace_before_claim == "receipt")
+            current = []
+            if resumes:
+                fresh = assert_successor(event, recovered)
+                current = [(fresh.observed_at_ns,)]
+                drain(event)
+            else:
+                if replace_before_claim:
+                    assert (marker.parent / "replaced-before-claim").exists()
+                expected_journal = original_journal.copy()
+                if recovery_exit == "stop-requested":
+                    expected_journal += [("STOP_REQUESTED", successor_launch)]
+                assert journal() == expected_journal
+                assert history() == (recovered,)
+                assert admissions() == [ping, (operation, old.task_id, old.session_id, "RAW_ONLY", old.task_id)]
+            with closing(site._open("dynamic")) as db:
+                assert db.execute(f"SELECT observed_at_ns FROM {current_table}").fetchall() == current
             final_history = history()
             close(child, events)
         exact = True
 
+    final_admissions, final_journal = admissions(), journal()
     with running(operation, window, ground=True) as (child, events, event):
         assert history() == final_history
         assert read_collection_task(site, old.task_id) == task
-        assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope)[0] == (
-            200 if exact else 404
-        )
+        assert admissions() == final_admissions
+        assert journal() == final_journal
+        assert read_collection_history_task(site, ping_task) == ping_history
+        assert original_ping_facts() == ping_facts
+        assert original_ping_raw() == ping_raw
+        raw_status = 409 if replace_before_claim == "receipt" else 200 if exact else 404
+        assert _request(event, "GET", raw_route, scope(event, "requested_launch_id") | raw_scope)[0] == raw_status
         close(child, events)
