@@ -1180,6 +1180,12 @@ def serve_from_parent(
         if is_fixed:
             operator = _path(request["operator_directory"])
             selection = read_fixed_catalog_selection(operator)
+            recover_static_publication = (product_approval_provider is not None and valid_native_session
+                                          and private_credential is None and "return_origin_binding" not in request)
+            if recover_static_publication:
+                from netconsole.backend.v2_product_device_replacement_recovery import recover_pending_replacement
+
+                recover_pending_replacement(operator, selection)
             site_id = selection.site_id
             receipt = read_approved_catalog_receipt(
                 selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
@@ -1204,6 +1210,8 @@ def serve_from_parent(
                     alternative = roster.get(selected_id)
                     if alternative is None:
                         raise ValueError("Catalog site is not in the protected roster")
+                    if recover_static_publication:
+                        recover_pending_replacement(operator, ApprovedCatalogSelection(alternative, selected_id, True))
                     candidate = read_approved_catalog_receipt(
                         alternative, expected_site_id=selected_id, expected_site_schema=_SCHEMA_VERSION, additive=True,
                     )

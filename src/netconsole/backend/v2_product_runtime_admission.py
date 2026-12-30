@@ -581,7 +581,7 @@ class ProductRuntimeAdmission:
             self._check_receipt()
             yield
 
-    def accept_static_successor(self, previous, successor):
+    def accept_static_successor(self, previous, successor, *, replacement_publication=False):
         """Renew only the selected fully published and independently re-read generation."""
         from hashlib import sha256
         from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
@@ -617,7 +617,7 @@ class ProductRuntimeAdmission:
                 raise PermissionError("ordinary metadata successor native Static identity differs")
             if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
                 raise PermissionError("ordinary metadata successor Static digest differs")
-            publish_site_static_successor(self._selection, previous, successor)
+            publish_site_static_successor(self._selection, previous, successor, atomic=replacement_publication)
         self._receipt = successor
         self.enrollment = renewed
         guard_id = self.pins.reservation.guard_file_id

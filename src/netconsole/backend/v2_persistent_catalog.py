@@ -1469,6 +1469,7 @@ def open_v2_persistent_catalog(
                         return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
                                               unattended_plan=unattended_plan, device_engineering=device_engineering,
                                               device_replacement=device_replacement,
+                                              **({"recover_replacement": True} if device_replacement else {}),
                                               **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
                                               **({"management_address_periods": True} if management_address_periods else {}),
                                               **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),

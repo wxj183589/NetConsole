@@ -189,6 +189,9 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
     with _hold_launch_record(selection, receipt, **({"current_receipt":catalog_successor} if selection.additive and catalog_successor is not None else {})) as (
         record, control,
     ), ExitStack() as readers:
+        from netconsole.backend.v2_product_device_replacement_recovery import require_no_pending_replacement
+
+        require_no_pending_replacement(control.canonical_root)
         if (
             not _hex(launch_id, 32) or launch_id == "0"*32 or record["launch_id"] != launch_id
             or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256
