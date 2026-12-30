@@ -1,4 +1,4 @@
-"""Settle standalone optical Tasks after their native writer has exited."""
+"""Settle standalone and ordinary batch optical Tasks after their writer exits."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -10,6 +10,7 @@ from time import time_ns
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _read_verified_native_optical_pair
 from netconsole.backend.v2_product_trackside_optical_recovery import _pin_raw_pair
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_fit_ap_optical_batch_origins import read_retired_optical_batch_origins
 from netconsole.repositories.v2_fit_ap_optical_runtime_origins import read_retired_optical_origins
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, confirm_collection_drain, finish_collection_task, read_collection_history_task,
@@ -25,18 +26,25 @@ def recover_retired_optical_tasks(runtime):
     if predecessor is None or predecessor == runtime.launch_id:
         return
     with runtime.hold_site(exclusive=True) as (site, root, _), runtime.hold_local_source(site) as source:
-        after_task_id = 0
-        while origins := read_retired_optical_origins(
-            site, launch_id=predecessor, source_id=source.source_id, generation_id=source.generation_id,
-            after_task_id=after_task_id,
-        ):
-            for origin in origins:
-                after_task_id = origin.admission.task_id
-                try:
-                    _recover_optical_task(runtime, site, root, origin)
-                except (OSError, ValueError, TypeError, RuntimeError, LookupError, DatabaseError) as exc:
-                    _LOG.warning("Standalone FIT-AP optical recovery unconfirmed task_id=%s reason=%s",
-                                 after_task_id, type(exc).__name__)
+        for reader in (read_retired_optical_origins, read_retired_optical_batch_origins):
+            try:
+                _recover_optical_origin_pages(runtime, site, root, source, predecessor, reader)
+            except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+                _LOG.warning("FIT-AP optical recovery origins unavailable: %s %s", reader.__name__, type(exc).__name__)
+
+
+def _recover_optical_origin_pages(runtime, site, root, source, predecessor, reader):
+    after_task_id = 0
+    while origins := reader(
+        site, launch_id=predecessor, source_id=source.source_id, generation_id=source.generation_id,
+        after_task_id=after_task_id,
+    ):
+        for origin in origins:
+            after_task_id = origin.admission.task_id
+            try:
+                _recover_optical_task(runtime, site, root, origin)
+            except (OSError, ValueError, TypeError, RuntimeError, LookupError, DatabaseError) as exc:
+                _LOG.warning("FIT-AP optical recovery unconfirmed task_id=%s reason=%s", after_task_id, type(exc).__name__)
 
 
 def _recover_optical_task(runtime, site, root, origin):
@@ -50,11 +58,11 @@ def _recover_optical_task(runtime, site, root, origin):
             if history is None or history.outcome != "DRAIN_UNCONFIRMED" or (
                 history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id, history.raw_locator
             ) != _raw_binding(captured) or captured is None and any_payload:
-                raise PermissionError("standalone optical drain differs from its original evidence")
+                raise PermissionError("optical drain differs from its original evidence")
             confirm_collection_drain(site, admission, confirmed_at_ns=time_ns())
             return
         if history is not None or (origin.state != "RUNNING" and any_payload):
-            raise PermissionError("standalone optical Task has unexpected History or Raw")
+            raise PermissionError("optical Task has unexpected History or Raw")
         if captured is None:
             outcome = "FAILED" if origin.state == "RUNNING" else "CANCELLED"
             finish_collection_task(site, admission, outcome=outcome, error_code=_EXITED)
@@ -80,12 +88,12 @@ def _read_sealed_optical_pair(site, root, origin, files):
         return None
     _, raw_id, raw_length = files.get("1.raw", (None, None, 0))
     if not raw_length:
-        raise PermissionError("standalone optical receipt has no original Raw")
+        raise PermissionError("optical receipt has no original Raw")
     receipt = root.api.read_snapshot(receipt_handle, receipt_length)
     record = loads(receipt)
     stamp = require_id(record.get("observed_at_ns") if type(record) is dict else None)
     if not origin.admitted_at_ns <= stamp <= time_ns():
-        raise PermissionError("standalone optical receipt lies outside its original Task lifetime")
+        raise PermissionError("optical receipt lies outside its original Task lifetime")
     admission = origin.admission
     item = CollectionHistoryItem(
         admission.task_id, admission.session_id, admission.site_id, admission.operation, admission.source_id,
@@ -95,5 +103,5 @@ def _read_sealed_optical_pair(site, root, origin, files):
     )
     request, address, _, _, _ = _read_verified_native_optical_pair(site, root, item)
     if (request.ac_id, address) != (origin.ac_id, origin.address):
-        raise PermissionError("standalone optical receipt differs from the original AC or address")
+        raise PermissionError("optical receipt differs from the original AC or address")
     return item
