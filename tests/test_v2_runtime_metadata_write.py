@@ -18,6 +18,7 @@ from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_primary_anchor as primary_anchor
+from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_persistent_catalog as repo_catalog
 from netconsole.storage import v2_catalog_operator_receipt as controls
@@ -90,7 +91,8 @@ def admitted(tmp_path,monkeypatch):
         monkeypatch.setattr(module,"pin_persistent_windows_root",root_pin)
     from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
     monkeypatch.setattr(storage_bootstrap,"pin_persistent_windows_root",root_pin)
-    for module in (writer,controls,local_source,primary_anchor,resident_plan):
+    # Bind the already imported recovery consumer so teardown restores its native pin.
+    for module in (writer, controls, local_source, primary_anchor, resident_plan, syslog_history):
         monkeypatch.setattr(module,"_protected_profile",control_pin)
     for module in (writer,controls,repo_catalog):
         monkeypatch.setattr(module,"_Win32",Native)
