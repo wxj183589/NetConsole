@@ -251,10 +251,10 @@ class ProductRuntimeSyslog:
                 raise PermissionError("Syslog current local source provenance changed")
             with site.transaction_guard():
                 config = _listener(site)
-                high = read_native_syslog_high_water(site)
             revision = syslog_listener_revision(site.site_id, config)
             if config != self._config:
                 raise PermissionError("saved Syslog listener changed; refresh current configuration")
+            high = 0
             proof_pattern = re.compile(rf"syslog-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
             # Every protected marker still participates in high-water
             # recovery. Stream names so a long-lived CONTROL directory does
@@ -297,9 +297,10 @@ class ProductRuntimeSyslog:
                                     more_runs = True
                                     if ids[0] > unclosed[0]:
                                         heapreplace(unclosed, ids[0])
-            run_id = require_id(high + 1)
             with site.transaction_guard():
-                require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+                # In this History snapshot all three identity columns are
+                # below the new ID. Keep the later checks on fresh views.
+                run_id = require_id(max(high, read_native_syslog_high_water(site)) + 1)
             # The independent marker reserves all three integers; an interrupted
             # prepare never recycles them on subsequent starts or DATA restore.
             path = control.canonical_root / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
