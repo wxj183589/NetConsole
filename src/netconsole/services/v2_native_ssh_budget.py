@@ -2,7 +2,9 @@
 
 import ctypes
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from ctypes import wintypes
 from pathlib import Path
 from threading import BoundedSemaphore, Event, Lock
@@ -26,6 +28,18 @@ _ERROR_LOCK_VIOLATION = 33
 _slots = BoundedSemaphore(_CAPACITY)
 _binding_lock = Lock()
 _operator_budget = None
+
+
+class _NativeSshBudgetUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(slots=True)
+class _DispatchLease:
+    release: Callable[[], None] | None
+
+
+_dispatch_lease: ContextVar[_DispatchLease | None] = ContextVar("native_ssh_dispatch_lease", default=None)
 
 
 class _OperatorSshBudget:
@@ -127,7 +141,41 @@ def reserve_native_ssh_slot(stop: Event, *, wait: bool) -> Callable[[], None]:
 
             return release
         if not wait:
-            raise RuntimeError("native SSH connection budget unavailable")
+            raise _NativeSshBudgetUnavailable("native SSH connection budget unavailable")
         if budget is not None:
             stop.wait(_WAIT_SECONDS)
     raise InterruptedError("native SSH connection wait cancelled")
+
+
+@contextmanager
+def _hold_dispatch_lease(lease: _DispatchLease) -> Iterator[None]:
+    token = _dispatch_lease.set(lease)
+    try:
+        yield
+    finally:
+        _dispatch_lease.reset(token)
+        if lease.release is not None:
+            lease.release()
+
+
+def try_reserve_native_ssh_dispatch(stop: Event) -> AbstractContextManager[None] | None:
+    """Acquire before using a finite worker. Return None while the shared budget is full."""
+    try:
+        release = reserve_native_ssh_slot(stop, wait=False)
+    except _NativeSshBudgetUnavailable:
+        return None
+    return _hold_dispatch_lease(_DispatchLease(release))
+
+
+def take_native_ssh_dispatch_slot(stop: Event) -> Callable[[], None] | None:
+    """Transfer the scheduled lease to the exact transport that proves its close."""
+    lease = _dispatch_lease.get()
+    if lease is None:
+        return None
+    if stop.is_set():
+        raise InterruptedError("native SSH dispatch cancelled")
+    release = lease.release
+    if release is None:
+        raise RuntimeError("native SSH dispatch lease already consumed")
+    lease.release = None
+    return release

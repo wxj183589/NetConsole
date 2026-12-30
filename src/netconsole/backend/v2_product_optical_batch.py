@@ -433,6 +433,7 @@ class ProductOpticalBatch:
                 self.scheduler, operation="FIT_AP_OPTICAL", site_id=site_id, device_id=device,
                 lease_active=self.lease_active, owner_token=active.owner, exclusive=False,
                 dependency_keys=(f"{site_id}:{target.ac_id}",), connection_hold_stop=active.stop,
+                native_ssh=True,
                 run=lambda: self._capture(index, target, key, store, active, scope),
             )
         except CatalogCollectionNotStarted as blocked:

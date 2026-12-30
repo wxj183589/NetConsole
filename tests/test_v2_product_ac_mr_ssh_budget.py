@@ -78,7 +78,7 @@ def test_ac_resources_and_mr_mesh_share_ssh_slot(ordinary, monkeypatch, stop_wai
     class Slots(BoundedSemaphore):
         def acquire(self, blocking=True, timeout=None):
             acquired = super().acquire(blocking=blocking, timeout=timeout)
-            if not acquired and timeout:
+            if not acquired:
                 mr_waited.set()
             return acquired
 
@@ -192,10 +192,13 @@ def test_ac_resources_and_mr_mesh_share_ssh_slot(ordinary, monkeypatch, stop_wai
                 active = client.get("/api/v2/integer/unattended/tasks", params=scope, headers=headers).json()
                 ac_task, = next(run["tasks"] for run in active["other_runs"] if run["owner"] == "ac_fit_ap_resources")
                 mr_task, = next(run["tasks"] for run in active["other_runs"] if run["owner"] == "mr_mesh_link")
-                assert ac_task["state"] == mr_task["state"] == "RUNNING"
+                assert ac_task["state"] == "RUNNING"
+                assert mr_task["state"] == "ADMITTED"
                 assert ac_task["session_id"] != mr_task["session_id"]
                 ready = client.get("/api/v2/integer/ready", headers=headers).json()
-                assert ready["collection_finite_budget"]["dispatched_slots"] == 2
+                assert ready["collection_finite_budget"]["dispatched_slots"] == 1
+                assert ready["collection_finite_budget"]["pending_tickets"] == 1
+                assert ready["collection_finite_budget"]["reserved_raw_bytes"] == 8 * 1024 * 1024
                 stopped = mr_task if stop_waiter else ac_task
                 cancellation = cancel(stopped)
                 assert cancellation.status_code in {200, 202}, cancellation.text

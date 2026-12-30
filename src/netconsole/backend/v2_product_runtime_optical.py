@@ -1006,6 +1006,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 lease_active=lambda: self.batch.lease_active() and not stop_requested(),
                 run=run, owner_token=owner, connection_hold_stop=owner._stop, exclusive=False,
                 dependency_keys=(f"{site_id}:{target_binding.ac_id}",),
+                native_ssh=True,
             )
         except CatalogCollectionNotStarted:
             owner.request_shutdown()

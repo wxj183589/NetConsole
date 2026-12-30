@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from threading import Condition, Event, Thread
 from time import monotonic
@@ -12,6 +13,7 @@ from time import monotonic
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 
 _START_ROLLBACK_TIMEOUT = 2.0
+_DISPATCH_RETRY_SECONDS = 0.05
 
 
 class ScheduleAdmission(str):
@@ -51,6 +53,9 @@ class _Job:
     exclusive: bool = False
     dependency_keys: tuple[str,...] = ()
     owner_token: object | None = None
+    reserve_dispatch: Callable[[Event], AbstractContextManager[object] | None] | None = None
+    retry_dispatch_at: float = 0.0
+    waited_for_dispatch: bool = False
 
 
 class CollectionScheduler:
@@ -125,6 +130,7 @@ class CollectionScheduler:
         owner_token: object | None = None,
         immediate_slot: bool = False,
         raise_resource_blocked: bool = False,
+        reserve_dispatch: Callable[[Event], AbstractContextManager[object] | None] | None = None,
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -132,6 +138,8 @@ class CollectionScheduler:
             raise ValueError("device_key is required")
         if not callable(run):
             raise ValueError("job runner is required")
+        if reserve_dispatch is not None and not callable(reserve_dispatch):
+            raise ValueError("dispatch reservation must be callable")
         if type(priority) is not int or not 0 <= priority <= 100:
             raise ValueError("priority must be between 0 and 100")
         if type(estimated_raw_bytes) is not int or not 0 <= estimated_raw_bytes <= self.raw_budget_bytes:
@@ -180,7 +188,7 @@ class CollectionScheduler:
             job = _Job(
                 job_id, device_key, priority, run, future, Event(), estimated_raw_bytes,
                 submitted_at=monotonic(), ticket=self._ticket, exclusive=exclusive,
-                dependency_keys=dependency_keys, owner_token=owner_token,
+                dependency_keys=dependency_keys, owner_token=owner_token, reserve_dispatch=reserve_dispatch,
             )
             self._jobs[job_id] = job
             self._queues[device_key] = deque((job,))
@@ -196,7 +204,11 @@ class CollectionScheduler:
         parked = self._parked_idle_locked()
         # A parked shared owner makes global-exclusive tickets ineligible.
         # Unrelated shared devices can use a free slot without bypassing eligible work.
-        queued_eligible = any(not queue[0].exclusive or not self._parked_devices for queue in self._queues.values() if queue)
+        now = monotonic()
+        queued_eligible = any(
+            queue[0].retry_dispatch_at <= now and (not queue[0].exclusive or not self._parked_devices)
+            for queue in self._queues.values() if queue
+        )
         if (job_id in self._jobs
                 or any(keys.intersection((job.device_key,*job.dependency_keys)) for job in self._jobs.values())
                 or queued_eligible or self._exclusive_device is not None
@@ -239,15 +251,18 @@ class CollectionScheduler:
             job.future.cancel()
         return True
 
-    def cancel_pending(self, job_id: str, future: Future[object]) -> bool:
+    def cancel_pending(self, job_id: str, future: Future[object], *, keep_dispatch_wait: bool = False) -> bool:
         """Cancel only the exact still-queued ticket, never a later retry.
 
         A running capture may already own durable Raw; callers must join it
-        instead of converting a queue deadline into a device interruption.
+        instead of converting a queue deadline into a device interruption. A
+        managed caller can retain a ticket already waiting on a dispatch lease.
         """
         with self._condition:
             job = self._jobs.get(job_id)
             if job is None or job.future is not future or job.device_key not in self._queues:
+                return False
+            if keep_dispatch_wait and job.waited_for_dispatch:
                 return False
             job.stop.set()
             self._queues.pop(job.device_key)
@@ -365,7 +380,7 @@ class CollectionScheduler:
             return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_INVALID",))
         return pressure
 
-    def _pick(self) -> _Job | None:
+    def _pick(self) -> tuple[_Job, AbstractContextManager[object], BaseException | None] | None:
         now = monotonic()
         candidates = [queue[0] for device, queue in self._queues.items() if device not in self._active_devices and queue]
         if self._parked_devices:
@@ -377,12 +392,29 @@ class CollectionScheduler:
         def score(job: _Job) -> tuple[float, float, int]:
             age_bonus = min(100.0, (now - job.submitted_at) / self.aging_seconds * 25.0)
             return job.priority + age_bonus, now - job.submitted_at, -job.ticket
-        candidate = max(candidates, key=score)
-        # A selected exclusive job is a drain barrier, not a competing
-        # worker: do not let newer shared jobs keep it waiting forever.
-        if candidate.exclusive and (self._active_devices or self._parked_devices):
-            return None
-        return candidate
+        for candidate in sorted(candidates, key=score, reverse=True):
+            if now < candidate.retry_dispatch_at:
+                continue
+            scope = nullcontext()
+            if candidate.reserve_dispatch is not None:
+                try:
+                    scope = candidate.reserve_dispatch(candidate.stop)
+                    if scope is None:
+                        candidate.waited_for_dispatch = True
+                        candidate.retry_dispatch_at = monotonic() + _DISPATCH_RETRY_SECONDS
+                        continue
+                except BaseException as error:
+                    return candidate, nullcontext(), error
+            candidate.retry_dispatch_at = 0.0
+            # Honor the drain barrier once the exclusive job can dispatch.
+            if candidate.exclusive and (self._active_devices or self._parked_devices):
+                try:
+                    with scope:
+                        return None
+                except BaseException as error:
+                    return candidate, nullcontext(), error
+            return candidate, scope, None
+        return None
 
     def _worker(self) -> None:
         while True:
@@ -391,10 +423,12 @@ class CollectionScheduler:
                     self._condition.wait()
                 if self._closed and not self._queues:
                     return
-                job = self._pick()
-                if job is None:
-                    self._condition.wait()
+                selected = self._pick()
+                if selected is None:
+                    waiting_resource = any(queue[0].retry_dispatch_at for queue in self._queues.values())
+                    self._condition.wait(_DISPATCH_RETRY_SECONDS if waiting_resource else None)
                     continue
+                job, scope, reservation_error = selected
                 queue = self._queues.pop(job.device_key)
                 queue.popleft()
                 self._active_devices.add(job.device_key)
@@ -402,17 +436,18 @@ class CollectionScheduler:
                     self._exclusive_device = job.device_key
             failure = None
             try:
-                if not job.future.set_running_or_notify_cancel():
-                    continue
                 try:
-                    # A pending ticket may wait behind a different device.
-                    # Re-sample before any owner/Raw/Task admission; never
-                    # interpret resource pressure as a request to kill a
-                    # capture that already started.
-                    pressure = self.resource_pressure()
-                    if not pressure.may_start_capture:
-                        raise CollectionPrelaunchResourceBlocked(pressure)
-                    result = job.run(job.stop)
+                    with scope:
+                        if not job.future.set_running_or_notify_cancel():
+                            continue
+                        if reservation_error is not None:
+                            raise reservation_error
+                        # Re-sample before owner start, including after waiting
+                        # for an unrelated task or dispatch resource.
+                        pressure = self.resource_pressure()
+                        if not pressure.may_start_capture:
+                            raise CollectionPrelaunchResourceBlocked(pressure)
+                        result = job.run(job.stop)
                 except BaseException as exc:
                     failure = exc
             finally:
