@@ -552,7 +552,7 @@ def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_
 
 
 def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, address_id, dispatch_id,
-                                 runtime_owner=None, fixed_owner=None):
+                                 runtime_owner=None, fixed_owner=None, connection_hold_stop=None):
     """Shared verified finite SSH route; exact private owner and fence."""
     if (runtime_owner is None) == (fixed_owner is None):
         raise PermissionError("one exact finite SSH owner required")
@@ -576,7 +576,8 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
 
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
-            device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,run=capture,owner_token=exact_owner)
+            device_id=device_id,lease_active=site.active,runtime_shared_owner=runtime_owner is not None,
+            run=capture,owner_token=exact_owner,connection_hold_stop=connection_hold_stop)
     except CatalogCollectionNotStarted:
         # Resource checks can reject a duplicate before the scheduler reports ALREADY_ACTIVE.
         if runtime_owner is not None and not scheduler.owns_job(

@@ -34,6 +34,7 @@ from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.backend.v2_persistent_collection_admission import (
     catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection, CatalogRuntimeResourceProbe,
+    wait_for_catalog_connection_capacity,
 )
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
@@ -4937,7 +4938,8 @@ def open_v2_persistent_catalog(
                     def round_admission_fault():
                         if round_stopping() or not site.active():
                             return "LEASE_ENDED"
-                        if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
+                        pressure = collection_scheduler.resource_pressure()
+                        if not pressure.may_start_capture and not pressure.connection_limited:
                             return "RESOURCE_HOLD"
                         if runtime_admission.local_source_state() != "READY":
                             return "SOURCE_UNAVAILABLE"
@@ -5157,11 +5159,18 @@ def open_v2_persistent_catalog(
                                 return "RESIDENT_ADMISSION_UNCONFIRMED"
                         return None
 
-                    def execute_admitted_round():
+                    def await_round_admission():
                         fault = resident_activation_fault()
+                        if fault is None and not wait_for_catalog_connection_capacity(
+                            collection_scheduler, plan_stop if plan_stop is not None else quick_ping_stopping,
+                            lambda: site.active() and not round_stopping(),
+                        ):
+                            fault = "LEASE_ENDED"
                         if fault is not None:
                             stop_native_mesh_cycles()
-                            return [], fault
+                        return fault
+
+                    def execute_admitted_round():
                         try:
                             outcomes, fault = execute_round()
                         except Exception:
@@ -5254,6 +5263,7 @@ def open_v2_persistent_catalog(
                         unattended_cycles.start(period, None if observation is not None else execute_admitted_round,
                                                 observe_rounds=observation,
                                                 local_stop=plan_stop,
+                                                await_round_admission=await_round_admission if observation is None else None,
                                                 check_renewal=renewal_fault if syslog_revision is not None and not mesh_only_plan else None,
                                                 check_wait=inter_round_fault if (mesh_targets or ac_mesh_targets or syslog_revision is not None)
                                                 and not mesh_only_plan else None,
