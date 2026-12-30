@@ -89,7 +89,7 @@ def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_
         if _is_mixed_syslog_probe_plan(plan):
             return action in _PENDING_ACTIONS or action == "ACTIVE" and switch_syslog_run_id is not None
         if _is_switch_probe_plan_without_syslog(plan):
-            return action == "ACTIVE"
+            return action in {"ACTIVE", "RECOVERY_CLAIM"}
         if action not in {"ACTIVE", "RECOVERY_CLAIM"}:
             return False
         if plan.get("syslog_enabled") and (
@@ -473,19 +473,45 @@ def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):
                 raise PermissionError("retired mixed Switch plan has an unfinished Quick Ping admission")
 
 
-def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, owner, pending):
+def _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, index):
     from netconsole.backend.v2_product_runtime_heartbeat_recovery import require_retired_resident_heartbeat_terminal
     from netconsole.backend.v2_product_runtime_quick_ping_recovery import require_retired_resident_quick_ping_terminal
     from netconsole.backend.v2_product_runtime_resident_switch import seal_retired_resident_switch_cycle
 
-    if (owner["action"] != "ACTIVE" or not runtime.is_recovered_writer(owner["launch_id"])
+    claims = []
+    launches = {runtime.launch_id}
+    while records[index]["action"] == "RECOVERY_CLAIM":
+        claim = records[index]
+        launch_id = claim["launch_id"]
+        if launch_id in launches or not runtime.is_recovered_writer(launch_id):
+            raise PermissionError("resident switch probes require exact retired recovery claims")
+        launches.add(launch_id)
+        claims.append(claim)
+        index -= 1
+
+    owner, pending = records[index], records[index - 1]
+    if (owner["action"] != "ACTIVE" or owner["launch_id"] in launches or not runtime.is_recovered_writer(owner["launch_id"])
             or pending["launch_id"] != owner["launch_id"] or not _same_intent(pending, owner)):
         raise PermissionError("resident switch probes require an exact retired active writer")
+    if claims:
+        selected = {(operation, row["device_id"], row["address_id"])
+                    for operation in ("QUICK_PING", "HEARTBEAT") for row in owner["plan"][operation.lower()]}
+        with closing(site._open("tasks")) as db:
+            db.execute("BEGIN")
+            _verify_collection_schema(db, "tasks")
+            if any(row in selected for row in db.execute(
+                """SELECT operation,device_id,address_id FROM collection_admissions
+                   WHERE operation IN ('QUICK_PING','HEARTBEAT') AND source_id=? AND generation_id=? AND admitted_at_ns>=?""",
+                (owner["source_id"], owner["generation_id"], min(claim["created_at_ns"] for claim in claims)),
+            )):
+                raise PermissionError("unactivated resident switch probe claim overlaps a probe admission")
     admitted_from_ns = pending["created_at_ns"]
     if owner["plan"]["quick_ping"]:
         require_retired_resident_quick_ping_terminal(runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns)
     if owner["plan"]["heartbeat"]:
         require_retired_resident_heartbeat_terminal(runtime, site, root, control, owner, admitted_from_ns=admitted_from_ns)
+    for claim in claims:
+        seal_retired_resident_switch_cycle(runtime, site, root, data_held, claim)
     seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner)
 
 
@@ -501,7 +527,7 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
                                       switch_syslog_run_id=latest.get(_SWITCH_SYSLOG_RUN_ID))):
         raise PermissionError("resident switch recovery requires a recoverable retired owner")
     if _is_switch_probe_plan_without_syslog(latest["plan"]):
-        _require_retired_switch_probe_plan(runtime, site, root, data_held, control, latest, records[-2])
+        _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 1)
         return
     # Every interrupted launch needs its own close and a zero-dispatch switch
     # cycle. An already listening Syslog run must also prove its archive.
@@ -825,9 +851,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                 _require_combined_dedicated_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
             elif has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
                 _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
-            elif (has_switches and _is_switch_probe_plan_without_syslog(plan) and owner["action"] == "ACTIVE"
+            elif (has_switches and _is_switch_probe_plan_without_syslog(plan) and owner["action"] in {"ACTIVE", "RECOVERY_CLAIM"}
                   and runtime.is_recovered_writer(owner["launch_id"])):
-                _require_retired_switch_probe_plan(runtime, site, root, data_held, control, owner, records[-3])
+                _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 2)
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
                 pending = records[-3] if owner["action"] == "ACTIVE" else None
                 _require_resident_terminal(runtime, site, root, control, held, owner, pending=pending)
