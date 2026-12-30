@@ -3,14 +3,21 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from netconsole.services.job_center.handlers import legacy_tasks
-from netconsole.services.job_center.handlers.common import legacy_handler
 from netconsole.services.job_center.job_context import JobContext
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.online_mr.application_service import OnlineMrApplicationService
 from netconsole.services.online_mr.collection_models import collection_config_from_payload
 from netconsole.services.online_mr.collection_packager import OnlineMrCollectionPackager
 from netconsole.services.online_mr.collection_service import OnlineMrCollectionService
+from netconsole.services.online_mr.native_tasks import (
+    run_online_mr_collection_devices_refresh,
+    run_online_mr_parse,
+    run_online_mr_report_export,
+    run_vehicle_mr_ap_mapping_refresh,
+    run_vehicle_mr_mapping_import,
+    run_vehicle_mr_mapping_save,
+    run_vehicle_mr_online_refresh_all,
+)
 from netconsole.services.online_mr.session_lifecycle import OnlineMrSessionLifecycleService
 from netconsole.services.online_mr_session_store import OnlineMrSessionStore
 
@@ -94,13 +101,13 @@ def _required_text(context: JobContext, key: str) -> str:
     return value
 
 
-vehicle_mr_mapping_import = legacy_handler(legacy_tasks._vehicle_mr_mapping_import)
-vehicle_mr_mapping_save = legacy_handler(legacy_tasks._vehicle_mr_mapping_save)
-vehicle_mr_online_refresh_all = legacy_handler(legacy_tasks._vehicle_mr_online_refresh_all)
-vehicle_mr_ap_mapping_refresh = legacy_handler(legacy_tasks._vehicle_mr_ap_mapping_refresh)
-online_mr_parse = legacy_handler(legacy_tasks._online_mr_parse)
-online_mr_report_export = legacy_handler(legacy_tasks._online_mr_report_export)
-online_mr_collection_devices_refresh = legacy_handler(legacy_tasks._online_mr_collection_devices_refresh)
+vehicle_mr_mapping_import = run_vehicle_mr_mapping_import
+vehicle_mr_mapping_save = run_vehicle_mr_mapping_save
+vehicle_mr_online_refresh_all = run_vehicle_mr_online_refresh_all
+vehicle_mr_ap_mapping_refresh = run_vehicle_mr_ap_mapping_refresh
+online_mr_parse = run_online_mr_parse
+online_mr_report_export = run_online_mr_report_export
+online_mr_collection_devices_refresh = run_online_mr_collection_devices_refresh
 
 HANDLERS = {
     name: globals()[name]
