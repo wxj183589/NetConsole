@@ -8,6 +8,7 @@ from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend import v2_product_runtime_resident_plan as resident
+from netconsole.backend.v2_product_trackside_optical_recovery import trackside_ac_parent_members
 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
 from netconsole.repositories.v2_ac_resource_batch_origins import ordinary_ac_resource_batch_task_ids
 from netconsole.repositories.v2_ac_resource_resident_origins import (
@@ -108,9 +109,12 @@ def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
                     task_ids = tuple(admission.task_id for admission in admissions)
                     origins = read_resident_ac_origins(site, task_ids)
                     ordinary_batch_tasks = ordinary_ac_resource_batch_task_ids(site, task_ids)
+                    trackside_parent_tasks = trackside_ac_parent_members(site, admissions)
                     for admission in admissions:
                         after_task_id = admission.task_id
                         try:
+                            if admission.task_id in trackside_parent_tasks:
+                                continue
                             if admission.task_id in ordinary_batch_tasks:
                                 # The batch origin proves membership. It provides no native exit witness.
                                 unconfirmed += 1

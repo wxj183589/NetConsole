@@ -1697,6 +1697,11 @@ def serve_from_parent(
                 except (OSError, ValueError, RuntimeError, TypeError):
                     # No independent approval does not affect read-only operation.
                     pass
+            # Product disables ASGI lifespan. Settle the prior Trackside
+            # owners while the new writer is held and before serving requests.
+            recover_trackside_parents = getattr(app.state, "recover_trackside_parents", None)
+            if callable(recover_trackside_parents):
+                recover_trackside_parents()
             listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
             listener.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(
