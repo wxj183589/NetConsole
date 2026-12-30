@@ -1,5 +1,7 @@
 """Recorded station membership of an ordinary V2 device over time."""
 
+from contextlib import closing
+from dataclasses import dataclass
 from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
@@ -7,6 +9,7 @@ from netconsole.core.v2_static_snapshot_validation import DEVICE_ORGANIZATION_PE
 
 
 _TABLE = "device_organization_periods"
+_PAGE_SIZE = 20
 DEVICE_ORGANIZATION_PERIOD_DDL = """CREATE TABLE device_organization_periods (
     period_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(period_id > 0),
     device_id INTEGER NOT NULL REFERENCES devices(device_id),
@@ -26,6 +29,46 @@ DEVICE_ORGANIZATION_PERIOD_PROJECTIONS = (
 
 class DeviceOrganizationPeriodSchemaRequired(ValueError):
     """The first witnessed placement requires the native writer's Static backup."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceStationAssignment:
+    period_id: int
+    org_id: int
+    org_name: str
+    station_org_id: int
+    station_name: str
+    effective_from_ns: int
+    effective_until_ns: int | None
+
+
+def read_device_station_assignments(
+    site, device_id: int, *, before_period_id: int | None = None,
+) -> tuple[list[DeviceStationAssignment], int | None] | None:
+    """Read witnessed station assignments for one exact device from a Static snapshot."""
+    require_id(device_id)
+    before = ""
+    args = [device_id]
+    if before_period_id is not None:
+        before = " AND p.period_id < ?"
+        args.append(require_id(before_period_id))
+    args.append(_PAGE_SIZE + 1)
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        device = db.execute("SELECT kind FROM devices WHERE device_id=?", (device_id,)).fetchone()
+        if device is None or device[0] == "fit_ap":
+            return None
+        if not device_organization_period_schema_present(db):
+            return [], None
+        rows = db.execute(
+            """SELECT p.period_id,p.org_id,o.name,p.station_org_id,s.name,p.effective_from_ns,p.effective_until_ns
+               FROM device_organization_periods p
+               JOIN organizations o ON o.org_id=p.org_id
+               JOIN organizations s ON s.org_id=p.station_org_id
+               WHERE p.device_id=?""" + before + " ORDER BY p.period_id DESC LIMIT ?", args,
+        ).fetchall()
+    items = [DeviceStationAssignment(*row) for row in rows[:_PAGE_SIZE]]
+    return items, items[-1].period_id if len(rows) > _PAGE_SIZE else None
 
 
 def create_device_organization_period_schema(db):

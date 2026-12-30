@@ -105,6 +105,42 @@ function assertNoLegacy() {
   expect(m.legacyGroups).not.toHaveBeenCalled(); expect(m.legacyTotals).not.toHaveBeenCalled()
 }
 
+it('reads witnessed station assignments in the exact retired device archive', async () => {
+  const original = await m.detail(site, device)
+  m.detail.mockResolvedValue({ ...original, device: { ...row, retired: true } })
+  const period = {
+    period_id: 1, org_id: 2, org_name: '旧站机房', station_org_id: 3, station_name: '旧站',
+    effective_from_ns: '1797990123456789012', effective_until_ns: '1797990123456789013',
+  }
+  const page = { ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device, next_cursor: null }
+  m.taskRequest.mockResolvedValueOnce({ ...page, device_id: '43', items: [period] }).mockResolvedValueOnce({
+    ...page, items: [
+      { ...period, period_id: 2, org_id: 4, org_name: '新站', station_org_id: 4, station_name: '新站',
+        effective_from_ns: period.effective_until_ns, effective_until_ns: '1797990123456789014' }, period,
+    ],
+  })
+  const wrapper = await render(site)
+  try {
+    await button(wrapper, '查看站点归属记录').trigger('click'); await flushPromises()
+    const section = wrapper.get('[aria-label="站点归属记录"]')
+    expect(section.get('[role="alert"]').text()).toContain('读取失败')
+    expect(section.text()).not.toContain('旧站')
+    await button(wrapper, '重试').trigger('click'); await flushPromises()
+    expect(section.findAll('li').map(item => item.text())).toEqual([
+      expect.stringContaining('新站 #4'), expect.stringMatching(/旧站 #3 +· 旧站机房 #2/),
+    ])
+    expect(section.text()).not.toContain('当前')
+    for (const [path, options] of m.taskRequest.mock.calls) {
+      const url = new URL(path, 'http://localhost')
+      expect(url.pathname).toBe('/api/v2/integer/catalog/devices/' + device + '/station-assignments')
+      expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: site, requested_launch_id: launch })
+      expect(options).toMatchObject({ signal: expect.any(AbortSignal), coalesce: false })
+    }
+    expect(m.taskRequest).toHaveBeenCalledTimes(2)
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
+})
+
 const persistedLldp = {
   task_id: task, session_id: 9, operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED',
   source_id: 1, generation_id: 1, device_id: device, address_id: backup, role: 'BACKUP',
