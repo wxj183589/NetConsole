@@ -1741,6 +1741,14 @@ def _validate_managed_device_addresses(primary_address, backup_address):
                 raise ValueError("ordinary device creation requires usable management addresses")
 
 
+def _installation_identity_role_filter(alias: str) -> str:
+    # PRIMARY remains registered through address cutovers. BACKUP is an
+    # installation identity only for devices without a registered PRIMARY.
+    return (f"({alias}.role='PRIMARY' OR ({alias}.role='BACKUP' AND NOT EXISTS ("
+            "SELECT 1 FROM management_addresses primary_endpoint "
+            f"WHERE primary_endpoint.device_id={alias}.device_id AND primary_endpoint.role='PRIMARY')))")
+
+
 def _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address):
     _validate_managed_device_addresses(primary_address, backup_address)
     if connection.execute("""SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
@@ -2454,9 +2462,10 @@ class IntegerSite:
                     f"""SELECT 1 FROM management_addresses a
                        JOIN devices peer ON peer.device_id <> a.device_id
                        JOIN management_addresses peer_address ON peer_address.device_id = peer.device_id
-                       WHERE a.device_id=? AND a.role='PRIMARY'{active}
+                       WHERE a.device_id=?{active} AND {_installation_identity_role_filter('a')}
                          AND peer.name = ? AND peer.kind = ? AND peer.org_id IS ?
-                         AND peer_address.role = 'PRIMARY' AND peer_address.address = a.address
+                         AND peer_address.role = a.role AND peer_address.address = a.address
+                         AND {_installation_identity_role_filter('peer_address')}
                        LIMIT 1""", (device_id, name, kind, org_id),
                 ).fetchone():
                     raise DeviceEditConflict("device identity already exists; reconcile before editing")

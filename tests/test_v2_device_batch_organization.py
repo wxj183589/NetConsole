@@ -214,27 +214,30 @@ def test_single_exact_retirement_rechecks_addresses_and_fit_ap_and_preserves_rep
 
 
 @pytest.mark.parametrize("collision", ["existing", "retired", "same_batch"])
-def test_atomic_move_rejects_identity_collisions_without_moving_other_targets(admitted, collision):
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_atomic_move_rejects_identity_collisions_without_moving_other_targets(admitted, collision, role):
     owner = admitted.owner
     name, kind, address = "Shared switch", "switch", "192.0.2.10"
+    addresses = {"primary_address": address if role == "PRIMARY" else None,
+                 "backup_address": address if role == "BACKUP" else None}
     with owner.metadata_writer().open(runtime=owner) as session:
         station = session.mutate(lambda s: s.register_organization("Station", "station", admitted.line))
-        source = session.mutate(lambda s: s.create_managed_device(
-            name, kind=kind, org_id=admitted.line, primary_address=address, backup_address=None))
+        spare = session.mutate(lambda s: s.register_organization("Spare station", "station", admitted.line))
+        source = session.mutate(lambda s: s.save_device(name, kind=kind, org_id=admitted.line, **addresses))
         peer_org = None if collision == "same_batch" else station
-        peer = session.mutate(lambda s: s.create_managed_device(
-            name, kind=kind, org_id=peer_org, primary_address=address, backup_address=None))
+        peer = session.mutate(lambda s: s.save_device(name, kind=kind, org_id=peer_org, **addresses))
         if collision == "retired":
             session.mutate(lambda s: s.retire_managed_device(peer))
 
-    def row(i, n, a, org):
+    def row(i, n, org, management):
         return {"device_id": str(i), "name": n, "kind": kind, "org_id": str(org) if org else None,
-                "primary_address": a, "backup_address": None}
+                **management}
 
-    targets = [row(admitted.device, "before", "192.0.2.1", admitted.line),
-               row(source, name, address, admitted.line)]
+    selected = row(source, name, admitted.line, addresses)
+    targets = [row(admitted.device, "before", admitted.line, {"primary_address": "192.0.2.1", "backup_address": None}),
+               selected]
     if collision == "same_batch":
-        targets.append(row(peer, name, address, None))
+        targets.append(row(peer, name, None, addresses))
     dest = {"org_id": str(station), "name": "Station", "kind": "station", "parent_org_id": str(admitted.line)}
     before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
     session_token = "a" * 32
@@ -242,10 +245,61 @@ def test_atomic_move_rejects_identity_collisions_without_moving_other_targets(ad
         owner.enrollment, session_token=session_token, launch_id=owner.launch_id,
         runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
     ) as app, TestClient(app) as client:
-        response = client.post("/api/v2/integer/catalog/devices/batch-organization",
-                               headers={"x-netconsole-session": session_token},
-                               params={"site_id": "8", "requested_launch_id": owner.launch_id},
+        base = "/api/v2/integer/catalog/devices"
+        headers = {"x-netconsole-session": session_token}
+        site_scope = {"site_id": "8"}
+        scope = site_scope | {"requested_launch_id": owner.launch_id}
+        before_device = client.get(f"{base}/{source}", params=site_scope, headers=headers).json()
+        response = client.post(f"{base}/batch-organization", headers=headers, params=scope,
                                json={"targets": targets, "destination": dest})
         assert response.status_code == 409, response.text
         assert response.json()["detail"] == "batch destination device identity conflict"
-    assert all(p.read_bytes() == raw for p, raw in before.items())
+        if collision != "same_batch":
+            response = client.put(f"{base}/{source}", headers=headers, params=site_scope,
+                                  json={"name": name, "kind": kind, "org_id": str(station)})
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "device identity already exists; reconcile before editing"
+        assert all(p.read_bytes() == raw for p, raw in before.items())
+
+        different_station = dest | {"org_id": str(spare), "name": "Spare station"}
+        accepted = client.post(f"{base}/batch-organization", headers=headers, params=scope,
+                               json={"targets": [selected], "destination": different_station})
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["changed_ids"] == [source]
+
+    cold = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        cold.enrollment, session_token=session_token, launch_id=cold.launch_id,
+        runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        reloaded = client.get(f"{base}/{source}", params=site_scope, headers=headers).json()
+        assert (reloaded["device"]["device_id"], reloaded["device"]["org_id"]) == (source, spare)
+        assert reloaded["addresses"] == before_device["addresses"]
+        peer_detail = client.get(f"{base}/{peer}", params=site_scope, headers=headers).json()["device"]
+        assert (peer_detail["org_id"], peer_detail["retired"]) == (peer_org, collision == "retired")
+    assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
+
+
+def test_organization_move_keeps_primary_and_backup_only_installations_distinct(admitted):
+    owner = admitted.owner
+    address = "192.0.2.10"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        station = session.mutate(lambda s: s.register_organization("Destination", "station", admitted.line))
+        source = session.mutate(lambda s: s.save_device(
+            "Switch", kind="switch", org_id=admitted.line, primary_address=None, backup_address=address))
+        session.mutate(lambda s: s.create_managed_device(
+            "Switch", kind="switch", org_id=station, primary_address="192.0.2.11", backup_address=address))
+    target = {"device_id": str(source), "name": "Switch", "kind": "switch", "org_id": str(admitted.line),
+              "primary_address": None, "backup_address": address}
+    destination = {"org_id": str(station), "name": "Destination", "kind": "station", "parent_org_id": str(admitted.line)}
+    token = "a" * 32
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=token, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.post("/api/v2/integer/catalog/devices/batch-organization",
+                               headers={"x-netconsole-session": token},
+                               params={"site_id": "8", "requested_launch_id": owner.launch_id},
+                               json={"targets": [target], "destination": destination})
+        assert response.status_code == 200, response.text
+        assert response.json()["changed_ids"] == [source]
