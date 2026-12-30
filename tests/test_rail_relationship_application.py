@@ -334,6 +334,25 @@ def test_ac_batch_is_atomic_and_does_not_mix_current_resources(tmp_path):
     assert "private-pass" not in str(service.catalog("demo"))
 
 
+def test_fit_ap_overview_does_not_truncate_resources_before_returning_total(tmp_path):
+    _paths, db_path, service = _service(tmp_path)
+    with closing(Database(db_path).connect()) as conn, conn:
+        conn.executemany(
+            """
+            INSERT INTO ac_fit_ap_resources(
+                ac_device_uuid, ap_uuid, ap_name, collected_at, updated_at
+            ) VALUES (?, ?, ?, '2026-12-30T00:00:00+00:00', '2026-12-30T00:00:00+00:00')
+            """,
+            [("mr-temp", f"ap-{index:03d}", f"AP-{index:03d}") for index in range(201)],
+        )
+
+    overview = service.fit_ap_overview("demo", "mr-temp")
+
+    assert overview["total"] == 201
+    assert len(overview["items"]) == 201
+    assert [item["ap_uuid"] for item in overview["items"][:2]] == ["ap-000", "ap-001"]
+
+
 def test_mr_replacement_preserves_intervals_asset_and_current_query(tmp_path):
     paths, db_path, service = _service(tmp_path)
     from netconsole.services.rail_transit.base_data_query_service import (
