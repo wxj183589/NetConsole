@@ -11,6 +11,8 @@
 | `3b357072d` 三项原生 GET 对照 | `fb0ec3222` |
 | `0688208c0` 交接文档及窗口取证脚本 | `66c392eb2` |
 
+GitHub `nc-v2@31c0fa82938c8de0a446943240f576d9e9718b3a` 回读确认上述六笔集成及独立 Backend Build ID 均为主线祖先。其后的 F192/C186 复验涉及常驻计划执行历史和任务中心显示。该组 61 项后端、206 项 Renderer 回归和类型检查通过，按组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 留证。[常驻计划契约](V2-Resident-Plan-Lifecycle.md)
+
 最终测试 SHA 为 `7d445584324dad9d3aaf95324c9a6dc8535212da`。第七笔修改既有 Node 构建测试，原断言把 `transformIndexHtml` 当字符串处理，新版本返回 `{ html, tags }`。修正后验证标题、HTML 标签与 JSON 清单的 Build ID 和构建时间、同次构建固定快照，以及新构建继续拒绝前后端来源元数据不一致。[构建契约](../../apps/desktop_renderer/vite.build-profile.node.mjs)
 
 ## 候选验证
