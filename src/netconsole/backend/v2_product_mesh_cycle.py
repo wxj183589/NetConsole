@@ -11,7 +11,9 @@ from time import sleep
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+from netconsole.backend.v2_persistent_collection_admission import (
+    catalog_collection_job_id, wait_for_catalog_connection_capacity,
+)
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
 from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationFailed, _is_sqlite_contention
@@ -277,7 +279,8 @@ class ProductMeshCycle:
         try:
             if gate is not None:gate.wait()
             for _ in range(_MAX_ROUNDS-self._lifetime_rounds):
-                if not self._running():break
+                if not wait_for_catalog_connection_capacity(self.scheduler, self._stop, self.site.active):
+                    break
                 dispatch=token_hex(16);owner=None;stage="TARGET_OR_CREDENTIAL_CHANGED";proof_started=False
                 try:
                     with self._lock:self._state="preparing"
@@ -304,7 +307,8 @@ class ProductMeshCycle:
                         self._state="running"
                     stage="COLLECTION_OR_TERMINAL_CHECK_FAILED"
                     result=run_native_finite_ssh_collection(self.scheduler,site=self.site,operation=self.coordinator.operation,
-                        device_id=device,address_id=address,dispatch_id=dispatch,runtime_owner=self.coordinator)
+                        device_id=device,address_id=address,dispatch_id=dispatch,runtime_owner=self.coordinator,
+                        connection_hold_stop=self._stop)
                     proof_started=True
                     evidence=self._prove_terminal_after_dispatch(owner,target)
                     if (result["status"],str(result["task_id"]),str(result["session_id"]),result["count"],result["raw_receipt_sha256"])!=(

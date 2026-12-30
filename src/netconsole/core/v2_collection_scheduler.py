@@ -26,12 +26,13 @@ class ScheduleAdmission(str):
 
 
 class CollectionPrelaunchResourceBlocked(RuntimeError):
-    """A queued ticket reached the worker but no owner was started."""
+    """Submission or worker preflight rejected the ticket before owner start."""
     def __init__(self, pressure: Pressure):
         self.admission = (
             ScheduleAdmission.RESOURCE_STOP if pressure.action is ResourceAction.STOP_CAPTURE
             else ScheduleAdmission.RESOURCE_HOLD
         )
+        self.pressure = pressure
         self.reasons = pressure.reasons
         super().__init__(self.admission)
 
@@ -125,6 +126,7 @@ class CollectionScheduler:
         dependency_keys: tuple[str,...] = (),
         owner_token: object | None = None,
         immediate_slot: bool = False,
+        raise_resource_blocked: bool = False,
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -136,7 +138,7 @@ class CollectionScheduler:
             raise ValueError("priority must be between 0 and 100")
         if type(estimated_raw_bytes) is not int or not 0 <= estimated_raw_bytes <= self.raw_budget_bytes:
             raise ValueError("estimated raw bytes exceed the scheduler budget")
-        if type(exclusive) is not bool or type(immediate_slot) is not bool:
+        if any(type(flag) is not bool for flag in (exclusive, immediate_slot, raise_resource_blocked)):
             raise ValueError("scheduler admission flags must be boolean")
         if (type(dependency_keys) is not tuple or len(dependency_keys) > 4
                 or any(type(key) is not str or not key.strip() or len(key) > 128 for key in dependency_keys)
@@ -151,11 +153,12 @@ class CollectionScheduler:
                 blocked = self._immediate_block_locked(job_id, keys, estimated_raw_bytes, exclusive)
                 if blocked is not None:
                     return blocked, None
-        pressure = self._pressure()
-        if pressure is ResourceAction.STOP_CAPTURE:
-            return ScheduleAdmission.RESOURCE_STOP, None
-        if pressure is ResourceAction.HOLD_NEW_CAPTURE:
-            return ScheduleAdmission.RESOURCE_HOLD, None
+        pressure = self.resource_pressure()
+        if not pressure.may_start_capture:
+            blocked = CollectionPrelaunchResourceBlocked(pressure)
+            if raise_resource_blocked:
+                raise blocked
+            return blocked.admission, None
         with self._condition:
             if immediate_slot:
                 blocked = self._immediate_block_locked(job_id, keys, estimated_raw_bytes, exclusive)
@@ -343,6 +346,11 @@ class CollectionScheduler:
         with self._condition:
             return len(self._jobs) - len(self._active_devices)
 
+    @property
+    def admission_closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
     def resource_pressure(self) -> Pressure:
         """Fresh typed evidence, without interrupting any admitted owner."""
         if self._resource_probe is None:
@@ -354,10 +362,6 @@ class CollectionScheduler:
         if type(pressure) is not Pressure:
             return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_INVALID",))
         return pressure
-
-    def _pressure(self) -> ResourceAction | None:
-        pressure = self.resource_pressure()
-        return None if pressure.may_start_capture else pressure.action
 
     def _pick(self) -> _Job | None:
         now = monotonic()
