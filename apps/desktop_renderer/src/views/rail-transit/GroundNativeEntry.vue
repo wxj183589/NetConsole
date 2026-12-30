@@ -272,7 +272,7 @@ const heartbeatBatchLabel = (state:string)=>({NOT_STARTED:'未启动',QUEUED:'�
 const cycleStateLabel = computed(() => ({
   IDLE:'未启动',RUNNING:'本轮处理中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
 }[unattendedStatus.value?.cycle?.state || 'IDLE']))
-const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'批次未完整结束，请核对结果',CANCELLED:'已取消',UNCONFIRMED:'未确认'} as Record<string,string>)[state] || '未确认'
+const cycleResultLabel = (state:string) => ({COMPLETED:'轮次已完成',PARTIAL:'批次未完整结束，请核对结果',CANCELLED:'已取消',UNCONFIRMED:'未确认',QUEUED:'等待首轮采集结果'} as Record<string,string>)[state] || '未确认'
 const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
@@ -280,6 +280,11 @@ const cycleFaultLabel = computed(() => ({
   AC_RESOURCE_ROUND_INCOMPLETE:'AC 资源批次未完整观测，已暂停自动续轮',
   SWITCH_ROUND_INCOMPLETE:'交换机采集批次未完整观测',
   SWITCH_ROUND_UNCONFIRMED:'交换机采集轮次未确认',
+  OPTICAL_ROUND_UNCONFIRMED:'轨旁 FIT-AP 光衰轮次未确认',
+  OPTICAL_ADMISSION_ENDED:'轨旁 FIT-AP 光衰采集资格已失效',
+  AC_MESH_PLAN_CHANGED:'AC Mesh-Link 采集方案已变更',
+  AC_MESH_CYCLE_CHANGED:'AC Mesh-Link 周期身份不一致',
+  AC_MESH_ROUND_INCOMPLETE:'AC Mesh-Link 轮次未完整结束',
   RESIDENT_SWITCH_ADMISSION_UNCONFIRMED:'交换机常驻计划启动记录未确认，请先确认停止和排空',
   RESIDENT_SWITCH_RECOVERY_BLOCKED:'上次常驻交换机计划未自动续跑，请先确认停止和排空',
   RESIDENT_MR_RECOVERY_UNCONFIRMED:'上次常驻计划的 MR 采集终态未确认',
@@ -419,6 +424,8 @@ async function changeTab(tab: string | number) {
       :ac-resource-available="unattendedStatus?.owners.ac_fit_ap_resources.configured === true"
       :switch-lldp-available="unattendedStatus?.switch_cycle_operations?.includes('SWITCH_LLDP') === true"
       :switch-ports-available="unattendedStatus?.switch_cycle_operations?.includes('SWITCH_PORT_INVENTORY') === true"
+      :fit-ap-optical-available="unattendedStatus?.owners.fit_ap_optical.configured === true"
+      :ac-mesh-available="unattendedStatus?.owners.ac_mesh_link.configured === true"
       @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>
