@@ -40,7 +40,7 @@ _CHILD = dedent("""
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, _bind_product_catalog_write_owner
 
     mode, arm = sys.argv[3], Path(sys.argv[4])
-    pending = recovery.pending_publication_path(Path(sys.argv[1]) / 'catalog-control', recovery.DEVICE_REPLACEMENT)
+    pending = recovery.pending_publication_path(Path(sys.argv[1]) / 'catalog-control', sys.argv[5])
     write = writer._write_marker_handle
     stage = recovery.stage_pending_publication
     retire = recovery.retire_pending_publication
@@ -99,9 +99,13 @@ _CHILD = dedent("""
 
 @pytest.fixture
 def product(control_temp):  # noqa: F811
-    _acl(control_temp)
-    operator = control_temp / "NetConsole-V2-Operator"
-    business, renderer = control_temp / "business", control_temp / "renderer"
+    return _native_publication_product(control_temp)
+
+
+def _native_publication_product(fixture_root, *, snapshot=None, operation=recovery.DEVICE_REPLACEMENT):
+    _acl(fixture_root)
+    operator = fixture_root / "NetConsole-V2-Operator"
+    business, renderer = fixture_root / "business", fixture_root / "renderer"
     business.mkdir()
     (renderer / "assets").mkdir(parents=True)
     (renderer / "index.html").write_text("<!doctype html><title>Synthetic</title>", encoding="utf-8")
@@ -116,8 +120,15 @@ def product(control_temp):  # noqa: F811
         "profiles._windows_operator_directory = lambda: Path(sys.argv[1]); "
         "first.token_hex = lambda n: 'a' * 32; raise SystemExit(first.main())"
     )
-    steps = [{"command": "preview-first-empty", "display_name": "Replacement fixture", "data_parent": str(business)},
-             {"command": "confirm-first-import", "preview_id": "a" * 32}]
+    preview = {"command": "preview-first-empty", "display_name": "Replacement fixture", "data_parent": str(business)}
+    if snapshot is not None:
+        inbox = fixture_root / "incoming"
+        inbox.mkdir()
+        _acl(inbox)
+        package = inbox / "Static.json"
+        package.write_bytes(snapshot)
+        preview = {"command": "preview-first-import", "data_parent": str(business), "package": str(package)}
+    steps = [preview, {"command": "confirm-first-import", "preview_id": "a" * 32}]
     created = subprocess.run([sys.executable, "-B", "-c", first, str(operator)],
                              input="".join(json.dumps(step) + "\n" for step in steps),
                              env=env, capture_output=True, encoding="utf-8", timeout=20)
@@ -128,13 +139,13 @@ def product(control_temp):  # noqa: F811
         return controls.read_approved_catalog_receipt(selection.location, expected_site_id=1,
                                                       expected_site_schema=_SCHEMA_VERSION)
 
-    arm = control_temp / "interrupt-publication"
+    arm = fixture_root / "interrupt-publication"
     wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
             "session_token": _TOKEN, "launch_id": "b" * 32}
 
     @contextmanager
     def start(mode):
-        command = [sys.executable, "-B", "-c", _CHILD, str(operator), str(renderer), mode, str(arm)]
+        command = [sys.executable, "-B", "-c", _CHILD, str(operator), str(renderer), mode, str(arm), operation]
         with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, encoding="utf-8") as child:
             events = Queue()
