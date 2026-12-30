@@ -2796,8 +2796,9 @@ def open_v2_persistent_catalog(
                         raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
                     resident = _read_pinned_resident_plan_intent(runtime_metadata)
                     if resident is not None and any(
-                        target["device_id"] == selected_device
-                        for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD)
+                        selected_device in (target["device_id"], target.get("ac_id"))
+                        for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
+                                       OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
                         for target in resident.plan.get(source, ())
                     ):
                         raise DeviceEditConflict("stop and drain the resident plan for this device before changing its address")
