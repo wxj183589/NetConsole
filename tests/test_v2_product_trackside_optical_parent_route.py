@@ -446,6 +446,53 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
 
 
+@pytest.mark.parametrize("race", ("before_cancel_intent", "before_pending_close"))
+def test_parent_stop_reconciles_concurrent_ownerless_result(route_runtime, monkeypatch, race):
+    from netconsole.repositories import v2_parent_child_journal as journal
+
+    site, runtime = route_runtime
+    request_cancel = journal.request_parent_cancel
+    finish_pending = journal.finish_pending_child
+    winning_result = None
+
+    def finish_before_cancel(view, task_id, *, expected_revision):
+        nonlocal winning_result
+        if winning_result is None:
+            child = journal.read_parent_children(view, task_id)[0]
+            finish_pending(view, task_id, child.child_ref, expected_revision=expected_revision, outcome="FAILED")
+            winning_result = child.child_ref
+        return request_cancel(view, task_id, expected_revision=expected_revision)
+
+    def finish_before_close(view, task_id, child_ref, *, expected_revision, outcome):
+        nonlocal winning_result
+        if winning_result is None:
+            finish_pending(view, task_id, child_ref, expected_revision=expected_revision, outcome="CANCELLED")
+            winning_result = child_ref
+        return finish_pending(view, task_id, child_ref, expected_revision=expected_revision, outcome=outcome)
+
+    if race == "before_cancel_intent":
+        monkeypatch.setattr(journal, "request_parent_cancel", finish_before_cancel)
+    else:
+        monkeypatch.setattr(journal, "finish_pending_child", finish_before_close)
+    client = _client(site, runtime, monkeypatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    query = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    start = client.post(base + "/start", params=query, headers={"Idempotency-Key": "c" * 32}, json={"role": "PRIMARY"})
+    assert start.status_code == 202, start.text
+    parent_id = int(start.json()["parent_task_id"])
+    query["parent_task_id"] = str(parent_id)
+    stopped = client.post(base + "/stop", params=query)
+    assert stopped.status_code == 200, stopped.text
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    children = journal.read_parent_children(view, parent_id)
+    winning_outcome = "FAILED" if race == "before_cancel_intent" else "CANCELLED"
+    assert [child.state for child in children] == [
+        winning_outcome if child.child_ref == winning_result else "CANCELLED" for child in children
+    ]
+    assert winning_result is not None and all(child.latest_attempt is None for child in children)
+    assert client.post(base + "/stop", params=query).json() == stopped.json()
+
+
 def test_archive_pages_terminal_parents_in_the_same_site_and_operation_across_launches(route_runtime, monkeypatch):
     from netconsole.backend import v2_product_trackside_optical_parent_route as route
     from netconsole.repositories.v2_parent_child_journal import (

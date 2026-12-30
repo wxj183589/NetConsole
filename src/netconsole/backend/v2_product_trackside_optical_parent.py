@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
+from netconsole.repositories.v2_parent_child_journal import ParentJournalConflict
+
 
 class TracksideOpticalChildKind(StrEnum):
     SWITCH_PORT_INVENTORY = "SWITCH_PORT_INVENTORY"
@@ -31,6 +33,8 @@ class TracksideOpticalParentState(StrEnum):
 
 
 _SETTLED_CHILD_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
+_SETTLED_PARENT_STATES = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+_JOURNAL_WRITE_ATTEMPTS = 3
 
 
 def _canonical_id(value: object, field_name: str) -> str:
@@ -295,10 +299,7 @@ class TracksideOpticalParentService:
         for child in children:
             current = self._repository.read_parent_journal(site, parent.parent_task_id)
             if current.cancel_intent and child.state == "PENDING":
-                current = self._repository.finish_pending_child(
-                    site, current.parent_task_id, child.child_ref,
-                    expected_revision=current.revision, outcome="CANCELLED",
-                )
+                current = self._settle_pending_child(site, current, child.child_ref)
                 continue
             if child.state != "PENDING":
                 continue
@@ -310,10 +311,7 @@ class TracksideOpticalParentService:
                 # evidence from the exact successful AC child attempt.  The
                 # durable child remains an explicit failed dependency outcome.
                 current = self._repository.read_parent_journal(site, parent.parent_task_id)
-                current = self._repository.finish_pending_child(
-                    site, parent.parent_task_id, child.child_ref,
-                    expected_revision=current.revision, outcome="CANCELLED" if current.cancel_intent else "FAILED",
-                )
+                current = self._settle_pending_child(site, current, child.child_ref)
                 continue
             adapter = self._adapters[kind]
             admitted: list[ParentChildAdmission] = []
@@ -348,10 +346,7 @@ class TracksideOpticalParentService:
                     preparation_error = exc
                 else:
                     fresh = self._repository.read_parent_journal(site, parent.parent_task_id)
-                    current = self._repository.finish_pending_child(
-                        site, parent.parent_task_id, child.child_ref,
-                        expected_revision=fresh.revision, outcome="CANCELLED" if fresh.cancel_intent else "FAILED",
-                    )
+                    current = self._settle_pending_child(site, fresh, child.child_ref)
                     continue
             if len(admitted) != 1:
                 raise ValueError("owner preparation did not perform exactly one atomic admission")
@@ -406,11 +401,8 @@ class TracksideOpticalParentService:
 
     def cancel(self, site, parent_task_id: int, *, request_cancel: bool = True):
         """Stop exact active owners and terminalize only children with no owner."""
-        current = self._repository.read_parent_journal(site, parent_task_id)
-        if request_cancel and not current.cancel_intent:
-            current = self._repository.request_parent_cancel(
-                site, parent_task_id, expected_revision=current.revision,
-            )
+        if request_cancel:
+            self._ensure_cancel_intent(site, parent_task_id)
         children = self._repository.read_parent_children(site, parent_task_id)
         failures: list[tuple[str, Exception]] = []
         for child in children:
@@ -427,15 +419,43 @@ class TracksideOpticalParentService:
             ) from error
         return self._repository.read_parent_journal(site, parent_task_id)
 
+    def _ensure_cancel_intent(self, site, parent_task_id):
+        for attempt in range(_JOURNAL_WRITE_ATTEMPTS):
+            current = self._repository.read_parent_journal(site, parent_task_id)
+            if current.cancel_intent or current.aggregate_state in _SETTLED_PARENT_STATES:
+                return
+            try:
+                self._repository.request_parent_cancel(site, parent_task_id, expected_revision=current.revision)
+                return
+            except ParentJournalConflict:
+                if attempt + 1 == _JOURNAL_WRITE_ATTEMPTS:
+                    raise
+
+    def _settle_pending_child(self, site, current, child_ref, *, cancel_only=False):
+        parent_task_id = current.parent_task_id
+        for attempt in range(_JOURNAL_WRITE_ATTEMPTS):
+            outcome = "CANCELLED" if current.cancel_intent or cancel_only else "FAILED"
+            try:
+                return self._repository.finish_pending_child(
+                    site, parent_task_id, child_ref, expected_revision=current.revision, outcome=outcome,
+                )
+            except ParentJournalConflict:
+                current = self._repository.read_parent_journal(site, parent_task_id)
+                child = next((item for item in self._repository.read_parent_children(site, parent_task_id)
+                              if item.child_ref == child_ref), None)
+                if child is None or child.latest_attempt is not None:
+                    raise
+                if child.state in {"FAILED", "CANCELLED"}:
+                    return current
+                if child.state != "PENDING" or attempt + 1 == _JOURNAL_WRITE_ATTEMPTS:
+                    raise
+
     def _cancel_child(self, site, parent_task_id: int, child) -> None:
         """Cancel one exact owner and persist only its verified terminal evidence."""
         current = self._repository.read_parent_journal(site, parent_task_id)
         if child.latest_attempt is None:
             if child.state == "PENDING":
-                self._repository.finish_pending_child(
-                    site, parent_task_id, child.child_ref,
-                    expected_revision=current.revision, outcome="CANCELLED",
-                )
+                self._settle_pending_child(site, current, child.child_ref, cancel_only=True)
             return
         if child.state in _SETTLED_CHILD_OUTCOMES:
             return
