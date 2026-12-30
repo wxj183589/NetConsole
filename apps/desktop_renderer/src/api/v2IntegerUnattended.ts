@@ -764,6 +764,8 @@ function validResidentPlanManagement(value: ResidentPlanManagement, hasPlan: boo
 export interface IntegerSavedUnattendedPlanResponse {
   model:'netconsole-v2-integer';schema_version:1;site_id:IntegerWireId;launch_id:string
   management?: ResidentPlanManagement
+  /** Present on a resume response; omitted by the saved-plan read endpoint. */
+  start_results?: IntegerUnattendedStartResult['start_results']
   schema_ready:boolean
   revision:string|null
   plan:null|{
@@ -779,6 +781,21 @@ export interface IntegerSavedUnattendedPlanResponse {
   }
 }
 const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
+const RESIDENT_START_RESULT_OWNERS = new Set([
+  'quick_ping', 'heartbeat', 'syslog', 'mr_mesh_link', 'ac_fit_ap_resources',
+  'switch_collection', 'fit_ap_optical', 'ac_mesh_link', 'resident_plan',
+])
+const RESIDENT_START_RESULT_STATUSES = new Set([
+  'ACCEPTED', 'PARTIAL', 'CANCELLED', 'NOT_STARTED', 'UNCONFIRMED', 'QUEUED',
+  'RETAINED', 'RETAINED_PARTIAL',
+])
+function validResidentStartResults(value: unknown): value is IntegerUnattendedStartResult['start_results'] {
+  return Array.isArray(value) && value.length <= RESIDENT_START_RESULT_OWNERS.size
+    && value.every(item => !!item && typeof item === 'object'
+      && RESIDENT_START_RESULT_OWNERS.has((item as { owner?: unknown }).owner as string)
+      && RESIDENT_START_RESULT_STATUSES.has((item as { status?: unknown }).status as string))
+    && new Set(value.map(item => item.owner)).size === value.length
+}
 function validSavedOptions(plan: IntegerSavedUnattendedPlan | NonNullable<IntegerSavedUnattendedPlanResponse['plan']>): boolean {
   const mesh = plan.mr_mesh_targets?.length ?? 0
   const ac = plan.ac_resource_targets?.length ?? 0
@@ -796,7 +813,8 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
   if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
     ||integerQuickPingIdText(value.site_id)!==String(scope.siteId)||value.launch_id!==scope.launchId
     ||typeof value.schema_ready!=='boolean'||(!value.schema_ready&&value.plan!==null)
-    ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision)))throw new Error('已保存采集方案范围未确认')
+    ||(value.plan===null?value.revision!==null:!validPlanRevision(value.revision))
+    ||(value.start_results!==undefined && !validResidentStartResults(value.start_results)))throw new Error('已保存采集方案范围未确认')
   if (value.management !== undefined && !validResidentPlanManagement(value.management, value.plan !== null))
     throw new Error('常驻计划管理身份未确认')
   if(value.plan===null)return value

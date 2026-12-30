@@ -5,7 +5,7 @@ import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import {
   changeIntegerResidentPlan, getIntegerResidentPlanExecutions, getIntegerSavedUnattendedPlan,
-  type IntegerSavedUnattendedPlanResponse, type IntegerUnattendedScope, type ResidentPlanAction,
+  type IntegerSavedUnattendedPlanResponse, type IntegerUnattendedScope, type IntegerUnattendedStartResult, type ResidentPlanAction,
   type ResidentPlanExecutionTask, type ResidentPlanManagement,
 } from '../../api/v2IntegerUnattended'
 import { readPersistedCollectionTaskStatus, readPersistedParentTaskProgress, type PersistedParentTaskProgress, type V2CollectionTaskStatus } from '../../api/v2CollectionHistory'
@@ -22,6 +22,7 @@ const planError = ref('')
 const planNotice = ref('')
 const planLoading = ref(false)
 const action = ref<ResidentPlanAction>()
+const resumeResults = ref<IntegerUnattendedStartResult['start_results']>([])
 const management = computed(() => snapshot.value?.management)
 const execution = computed(() => management.value?.execution)
 const planGeneration = computed(() => management.value?.plan_generation ?? null)
@@ -32,12 +33,14 @@ const stateLabels: Record<ResidentPlanManagement['state'], string> = {
 const sourceLabels: Record<string, string> = {
   SWITCH: '交换机采集', FIT_AP_OPTICAL: 'FIT-AP 光衰', MR_MESH_LINK: 'MR Mesh', SYSLOG: 'Syslog',
   AC_FIT_AP_RESOURCES: 'AC / FIT-AP', AC_MESH_LINK: 'AC Mesh-Link', HEARTBEAT: 'Heartbeat', QUICK_PING: 'Quick Ping',
+  RESIDENT_PLAN: '常驻计划',
 }
 const ownerLabel = (owner: string) => sourceLabel(owner === 'switch_collection' ? 'SWITCH' : owner.toUpperCase())
 const outcomeLabels: Record<string, string> = {
   COMPLETED: '成功', OBSERVED: '成功', SUCCESS: '成功', PARTIAL: '部分成功', PARTIAL_SUCCESS: '部分成功',
   FAILED: '失败', CANCELLED: '取消',
   RUNNING: '运行中', UNCONFIRMED: '未确认', DRAIN_UNCONFIRMED: '排空未确认', RAW_ONLY: '仅原始数据', QUEUED: '排队中',
+  ACCEPTED: '已受理', RETAINED: '已保留', RETAINED_PARTIAL: '部分保留', NOT_STARTED: '未启动',
 }
 const sourceLabel = (source: string) => Object.hasOwn(sourceLabels, source) ? sourceLabels[source] : source
 const operationLabel = (operation: string) => Object.hasOwn(taskHistoryOperations, operation)
@@ -175,11 +178,18 @@ async function change(requested: ResidentPlanAction) {
     snapshot.value = result
     if (requested === 'delete') {
       currentOnly.value = false
+      resumeResults.value = []
       planNotice.value = '计划已删除。'
     } else if (requested === 'pause') {
+      resumeResults.value = []
       planNotice.value = result.management?.state === 'PAUSED' ? '计划已暂停。' : '暂停已请求，等待排空确认。'
     } else {
-      planNotice.value = '恢复请求已处理，请查看计划状态。'
+      resumeResults.value = result.start_results ?? []
+      const uncertain = resumeResults.value.some(item => !['ACCEPTED', 'QUEUED', 'RETAINED'].includes(item.status))
+      const queued = resumeResults.value.some(item => item.status === 'QUEUED')
+      planNotice.value = uncertain
+        ? '恢复请求已返回部分成功或未确认结果，请以执行历史为准。'
+        : queued ? '恢复请求已排队，执行历史将在后续轮次更新。' : '恢复请求已受理，请查看执行历史。'
     }
     emit('changed')
     resetHistory()
@@ -211,6 +221,10 @@ async function readTask(task: ResidentPlanExecutionTask) {
     if (result.site_id !== scope.siteId || result.launch_id !== scope.launchId || result.task_id !== task.task_id
       || result.session_id !== task.session_id || result.operation !== task.operation) {
       throw new Error('原任务身份不匹配')
+    }
+    if (task.history?.fact_count !== null && task.history?.fact_count !== undefined
+      && result.fact_count !== task.history.fact_count) {
+      throw new Error('任务 History Facts 与 Current 状态不一致')
     }
     detail.value = result
   } catch (cause) {
@@ -278,6 +292,7 @@ watch(() => [props.scope.siteId, props.scope.launchId], () => {
   abortRequests()
   snapshot.value = undefined
   planNotice.value = ''
+  resumeResults.value = []
   currentOnly.value = false
   refresh()
 }, { immediate: true })
@@ -312,6 +327,11 @@ onBeforeUnmount(() => { viewActive = false; abortRequests() })
     <p v-if="planError" role="alert">{{ planError }}</p>
     <p v-else-if="!management && !planLoading">当前运行未提供常驻计划管理。</p>
     <p v-if="planNotice" role="status">{{ planNotice }}</p>
+    <ul v-if="resumeResults.length" class="resident-plan-start-results" data-testid="resident-plan-start-results">
+      <li v-for="result in resumeResults" :key="result.owner">
+        {{ ownerLabel(result.owner) }} · {{ outcomeLabel(result.status) }}
+      </li>
+    </ul>
     <template v-if="management">
       <dl class="resident-plan-facts">
         <div><dt>状态</dt><dd data-testid="resident-plan-state">{{ stateLabels[management.state] }}</dd></div>

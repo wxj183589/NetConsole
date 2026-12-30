@@ -143,7 +143,9 @@ describe('Product Resident Plan management', () => {
 
   it('resumes the exact paused plan with the reviewed Syslog configuration', async () => {
     saved.management = { ...saved.management!, state: 'PAUSED', can_pause: false, can_resume: true, can_delete: true }
-    planChanges.mockResolvedValue({ ...saved, management: { ...saved.management, state: 'ACTIVE', can_pause: true, can_resume: false, can_delete: false } })
+    planChanges.mockResolvedValue({ ...saved,
+      start_results: [{ owner: 'quick_ping', status: 'ACCEPTED' }, { owner: 'heartbeat', status: 'QUEUED' }],
+      management: { ...saved.management, state: 'ACTIVE', can_pause: true, can_resume: false, can_delete: false } })
     const wrapper = view()
     try {
       await flushPromises()
@@ -153,6 +155,9 @@ describe('Product Resident Plan management', () => {
         method: 'POST', body: JSON.stringify({ expected_revision: revision, action_token: 'active-exact', syslog_revision: syslogRevision }),
       }))
       expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('运行中')
+      expect(wrapper.get('[data-testid="resident-plan-start-results"]').text()).toContain('Quick Ping · 已受理')
+      expect(wrapper.get('[data-testid="resident-plan-start-results"]').text()).toContain('Heartbeat · 排队中')
+      expect(wrapper.get('[role="status"]').text()).toContain('已排队')
     } finally { wrapper.unmount() }
   })
 
@@ -215,6 +220,20 @@ describe('Product Resident Plan management', () => {
       await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('原任务身份不匹配')
+      expect(wrapper.text()).not.toContain('已完成 · 完成时间')
+    } finally { wrapper.unmount() }
+  })
+
+  it('rejects a task detail whose Current Facts count differs from the History index', async () => {
+    taskRead.mockImplementation(() => ({
+      site_id: siteId, launch_id: launchId, task: { ...execution.tasks[0], fact_count: 3 },
+    }))
+    const wrapper = view()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('任务 History Facts 与 Current 状态不一致')
       expect(wrapper.text()).not.toContain('已完成 · 完成时间')
     } finally { wrapper.unmount() }
   })

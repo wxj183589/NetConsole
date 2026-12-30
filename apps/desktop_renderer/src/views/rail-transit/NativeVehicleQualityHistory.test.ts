@@ -320,7 +320,9 @@ it('keeps verified report-time AP location distinct from receipt time across CW 
       site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81',
       received_from: range[0], received_before: range[1], sources: ['SYSLOG'],
       source_status: { SYSLOG: { state: 'AVAILABLE', count: 3 } }, stats_complete: !next,
-      stats: next ? null : { SYSLOG: { count: 3, position_evidence: { matched: 1, ambiguous: 1, unknown: 1 } } },
+      stats: next ? null : { SYSLOG: { count: 3, valid_observations: 3, replies: 0, no_replies: 0,
+        unknown: 0, error: 0, coverage_minutes: 1, window_minutes: 60,
+        position_evidence: { matched: 1, ambiguous: 1, unknown: 1 } } },
       events: next ? [{ ...event, event_id: 'syslog:3', details: { position_evidence: position } }] : [
         { ...event, event_id: 'syslog:1', details: {} },
         { ...event, event_id: 'syslog:2', details: { position_evidence: { ...position, status: 'AMBIGUOUS', reason: 'FIT_AP_RADIO_AMBIGUOUS' } } },
@@ -346,6 +348,41 @@ it('keeps verified report-time AP location distinct from receipt time across CW 
     expect(cells('事件时间 UTC')).toEqual(Array(3).fill('2026-12-24T00:00:00.987654321Z'))
     expect(cells('MAC 有效期 ID')).toEqual(['—', '—', '9007199254740995'])
     expect(wrapper.get('[data-label="位置证据（已核证/冲突/未知）"]').text()).toBe('1 / 1 / 1')
+  } finally { wrapper.unmount() }
+})
+
+it('rejects a duplicate event returned after a cross-source cursor', async () => {
+  const range: [string, string] = ['2026-12-24T00:00:00.000Z', '2026-12-24T01:00:00.000Z']
+  const event = {
+    source: 'SYSLOG', timestamp_ns: '1798070400987654321', timestamp: '2026-12-24T00:00:00.987654321Z',
+    time_semantic: 'receive_time', event_type: 'ACTIVE_LINK_SWITCH', state: 'PARSED', outcome: null, rtt_ms: null,
+    details: {}, observations: [], raw_reference: { task_id: '31' },
+  }
+  api.request.mockImplementation(async (path: string) => {
+    const url = new URL(path, 'http://localhost')
+    const next = url.searchParams.has('after')
+    return {
+      model: 'netconsole-v2-cross-source-vehicle-quality', schema_version: 1,
+      site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81',
+      received_from: range[0], received_before: range[1], sources: ['SYSLOG'],
+      source_status: { SYSLOG: { state: 'AVAILABLE', count: 1 } }, stats_complete: !next,
+      stats: next ? null : { SYSLOG: { count: 1, valid_observations: 0, replies: 0, no_replies: 0,
+        unknown: 0, error: 0, coverage_minutes: 1, window_minutes: 60,
+        position_evidence: { matched: 0, ambiguous: 0, unknown: 1 } } },
+      events: [{ ...event, event_id: 'syslog:1' }], has_more: !next, next_cursor: next ? null : 'cursor-1',
+    }
+  })
+  const wrapper = mountPage({ range })
+  try {
+    await flushPromises()
+    await wrapper.get('[aria-label="探测类型"]').setValue('CROSS_SOURCE')
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('nav[aria-label="跨来源车辆通信质量分页"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('重复事件')
+    expect(wrapper.get('[data-testid="vehicle-cross-source-quality-events"]').findAll('tr')).toHaveLength(1)
   } finally { wrapper.unmount() }
 })
 

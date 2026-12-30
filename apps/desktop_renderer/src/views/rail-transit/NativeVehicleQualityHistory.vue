@@ -25,6 +25,8 @@ const assignmentId = ref('')
 const catalog = shallowRef<RailBaseData | null>(null)
 const page = shallowRef<NativeVehicleHistoryPage | null>(null)
 const compositePage = shallowRef<CrossSourceVehicleQualityPage | null>(null)
+type CompositeEventKey = { timestampNs: bigint; sourceOrder: number; eventId: string }
+const compositeLastEventKey = ref<CompositeEventKey | null>(null)
 const pageNumber = ref(0)
 const report = shallowRef<ReturnType<ReturnType<typeof qualityWindow>['finish']>>()
 const scanned = ref(0)
@@ -76,6 +78,25 @@ const compositeEventRows = computed(() => compositePage.value
       positionReason: position?.reason ?? '缺少事件时刻 Radio/BSSID 与 AP 身份有效期证据',
     }
   }) : [])
+const compositeSourceOrder: Record<string, number> = {
+  MR: 10, MESH: 20, ONLINE_MR: 30, QUICK_PING: 40, HEARTBEAT: 50, AC_FIT_AP: 60, SYSLOG: 70,
+}
+function compositeEventKey(event: CrossSourceVehicleQualityPage['events'][number]): CompositeEventKey {
+  return { timestampNs: BigInt(event.timestamp_ns), sourceOrder: compositeSourceOrder[event.source], eventId: event.event_id }
+}
+function compareCompositeEventKey(left: CompositeEventKey, right: CompositeEventKey): number {
+  return left.timestampNs < right.timestampNs ? -1 : left.timestampNs > right.timestampNs ? 1
+    : left.sourceOrder - right.sourceOrder || (left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0)
+}
+function checkCompositePage(events: CrossSourceVehicleQualityPage['events'], previous: CompositeEventKey | null): CompositeEventKey | null {
+  let last = previous
+  for (const event of events) {
+    const key = compositeEventKey(event)
+    if (last && compareCompositeEventKey(last, key) >= 0) throw new Error('跨来源车辆通信质量游标未保持连续')
+    last = key
+  }
+  return last
+}
 const ambiguous = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'AMBIGUOUS').length ?? 0)
 const unassigned = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'UNASSIGNED').length ?? 0)
 const sources = [
@@ -172,6 +193,7 @@ function resetPage(): void {
   pageRequest = undefined
   page.value = null
   compositePage.value = null
+  compositeLastEventKey.value = null
   report.value = undefined
   scanned.value = 0
   pageNumber.value = 0
@@ -251,7 +273,10 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor, first = false): Pro
         assignmentId: String(target.assignment_id), receivedFrom: from.toISOString(),
         receivedBefore: before.toISOString(), limit: 32, includeStats: true,
       }, request.signal)
-      if (!request.signal.aborted) compositePage.value = result
+      if (!request.signal.aborted) {
+        compositeLastEventKey.value = checkCompositePage(result.events, null)
+        compositePage.value = result
+      }
     } catch (cause) {
       if (!request.signal.aborted) error.value = cause instanceof Error ? cause.message : '跨来源车辆通信质量读取失败。'
     } finally {
@@ -319,6 +344,12 @@ async function loadCompositePage(after?: string): Promise<void> {
       receivedBefore: selection.before.toISOString(), limit: 32, cursor: after, includeStats: false,
     }, request.signal)
     if (!request.signal.aborted) {
+      const previous = compositePage.value
+      const existingIds = previous ? new Set(previous.events.map(event => event.event_id)) : new Set<string>()
+      if (result.events.some(event => existingIds.has(event.event_id))) {
+        throw new Error('跨来源车辆通信质量游标返回重复事件')
+      }
+      const nextLast = checkCompositePage(result.events, compositeLastEventKey.value)
       compositePage.value = after && compositePage.value
         ? {
           ...result,
@@ -327,6 +358,7 @@ async function loadCompositePage(after?: string): Promise<void> {
           events: [...compositePage.value.events, ...result.events],
         }
         : result
+      compositeLastEventKey.value = nextLast
     }
   } catch (cause) {
     if (!request.signal.aborted) error.value = cause instanceof Error ? cause.message : '跨来源车辆通信质量翻页失败。'

@@ -522,6 +522,23 @@ it('loads an old site as empty without issuing any write or capture',async()=>{
   expect(calls[0]![1]?.method).toBeUndefined()
 })
 
+it('keeps resident resume acceptance results and rejects forged result states', async () => {
+  const stored = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId,
+    schema_ready: true, revision: 'b'.repeat(64),
+    plan: { quick_ping_targets: [], heartbeat_targets: [], syslog: true, period_seconds: null },
+    start_results: [{ owner: 'quick_ping', status: 'ACCEPTED' }, { owner: 'heartbeat', status: 'QUEUED' }] }
+  const fetchMock = vi.fn(async () => json(stored))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerSavedUnattendedPlan(scope)).resolves.toMatchObject({ start_results: stored.start_results })
+  for (const invalid of [
+    [{ owner: 'quick_ping', status: 'UNKNOWN' }],
+    [{ owner: 'quick_ping', status: 'ACCEPTED' }, { owner: 'quick_ping', status: 'QUEUED' }],
+  ]) {
+    fetchMock.mockResolvedValueOnce(json({ ...stored, start_results: invalid }))
+    await expect(getIntegerSavedUnattendedPlan(scope)).rejects.toThrow('已保存采集方案范围未确认')
+  }
+})
+
 it('saves only exact plan and CAS witness, and refuses mismatched fresh return evidence',async()=>{
   const chosen={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,period_seconds:12}
   const response={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:true,revision:'b'.repeat(64),
