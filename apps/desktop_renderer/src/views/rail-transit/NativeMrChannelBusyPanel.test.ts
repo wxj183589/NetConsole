@@ -3,8 +3,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ canRequestV2NativeCollection: vi.fn(), requestV2NativeCollection: vi.fn() }))
-vi.mock('../../platform/v2NativeCollection', () => mocks)
+const mocks = vi.hoisted(() => ({ canRequestV2NativeCollection: vi.fn(), requestV2NativeCollection: vi.fn(), recover: vi.fn() }))
+vi.mock('../../platform/v2NativeCollection', () => ({
+  canRequestV2NativeCollection: mocks.canRequestV2NativeCollection,
+  requestV2NativeCollection: mocks.requestV2NativeCollection,
+}))
+vi.mock('../../platform/runtime', () => ({ getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recover }) }))
 vi.mock('../devices/V2CollectionHistoryPanel.vue', () => ({ default: { template: '<div data-testid="channel-busy-history" />' } }))
 
 import Panel from './NativeMrChannelBusyPanel.vue'
@@ -61,4 +65,39 @@ it('requires an explicit Radio selection for native MR statistics and clears it 
   expect(wrapper.get(collect).attributes('disabled')).toBeDefined()
   expect(wrapper.find('[role="status"]').exists()).toBe(false)
   wrapper.unmount()
+})
+
+it('recovers the original Radio when an unconfirmed collection finishes after the detail closes', async () => {
+  mocks.canRequestV2NativeCollection.mockReturnValue(true)
+  let finish!: (result: { status: 'unconfirmed' }) => void
+  mocks.requestV2NativeCollection.mockReturnValue(new Promise(resolve => { finish = resolve }))
+  mocks.recover.mockResolvedValueOnce({ status: 'unconfirmed' }).mockResolvedValueOnce({ status: 'drained' })
+  const props = {
+    siteId: '8', launchId: 'b'.repeat(32), deviceId: '10', addressId: '11',
+    addressRole: 'BACKUP' as const, operation: 'MR_RADIO_STATISTICS' as const,
+  }
+  const collect = '[data-testid="collect-mr-radio-statistics"]'
+  const recover = '[data-testid="recover-mr-radio-statistics"]'
+  const original = mount(Panel, { props })
+  await original.get('select').setValue('3')
+  await original.get(collect).trigger('click')
+  original.unmount()
+  const reopened = mount(Panel, { props })
+  expect(reopened.get(collect).attributes('disabled')).toBeDefined()
+  finish({ status: 'unconfirmed' })
+  await flushPromises()
+  expect(reopened.get(recover).text()).toContain('Radio 3')
+  await reopened.setProps({ addressId: '12', addressRole: 'PRIMARY' })
+  expect(reopened.find(recover).exists()).toBe(false)
+  await reopened.setProps({ addressId: '11', addressRole: 'BACKUP' })
+  await reopened.get(recover).trigger('click')
+  await flushPromises()
+  expect(reopened.get('[role="status"]').text()).toContain('仍未确认排空')
+  await reopened.get(recover).trigger('click')
+  await flushPromises()
+  expect(reopened.find(recover).exists()).toBe(false)
+  const scope = { operation: 'mr-radio-statistics', deviceId: '10', addressId: '11', radio: 3 }
+  expect(mocks.recover.mock.calls).toEqual([[scope], [scope]])
+  expect(mocks.requestV2NativeCollection).toHaveBeenCalledTimes(1)
+  reopened.unmount()
 })
