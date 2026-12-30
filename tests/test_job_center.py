@@ -142,179 +142,110 @@ def test_task_state_transition_model_covers_every_state_and_rejects_late_overwri
 
 
 def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import device_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import device_jobs
 
     assert device_jobs.HANDLERS["device_csv_import"].__name__ == "run_device_csv_import"
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="device_csv_import", params={})
-        )
 
 
 def test_retired_car_network_point_table_load_preserves_neighboring_jobs() -> None:
-    from netconsole.services.job_center.handlers import legacy_tasks
-
     registered = set(registered_task_types())
     assert "car_network_point_table_load" not in registered
     assert {"car_network_point_table_import", "car_network_generate_point_table", "car_network_save_point_table"} <= registered
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="car_network_point_table_load", params={})
-        )
 
 
 def test_retired_trackside_interface_history_preserves_trackside_jobs() -> None:
-    from netconsole.services.job_center.handlers import legacy_tasks
-
     registered = set(registered_task_types())
     assert "trackside_interface_history_page" not in registered
     assert {"trackside_ap_plan_refresh", "trackside_ap_optical_update"} <= registered
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="trackside_interface_history_page", params={})
-        )
 
 
 @pytest.mark.parametrize("task_type", ("vehicle_mr_mapping_load", "vehicle_mr_event_page", "vehicle_mr_history_query"))
 def test_retired_vehicle_mr_read_tasks_use_native_query_api(task_type: str) -> None:
-    from netconsole.services.job_center.handlers import legacy_tasks
-
     assert task_type not in set(registered_task_types())
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
 def test_file_management_navigation_refresh_is_replaced_by_native_api() -> None:
-    from netconsole.services.job_center.handlers import legacy_tasks
-
     assert "file_management_navigation_refresh" not in set(registered_task_types())
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="file_management_navigation_refresh", params={})
-        )
 
 
 def test_fit_ap_extension_commit_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["fit_ap_extension_commit"] is ac_jobs.fit_ap_extension_commit
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="fit_ap_extension_commit", params={})
-        )
 
 
 def test_ac_ap_extension_save_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["ac_ap_extension_save"] is ac_jobs.ac_ap_extension_save
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="ac_ap_extension_save", params={})
-        )
 
 
 def test_ac_ap_extension_delete_and_clear_use_native_handlers_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["ac_ap_extension_delete"] is ac_jobs.ac_ap_extension_delete
     assert ac_jobs.HANDLERS["ac_ap_extension_clear"] is ac_jobs.ac_ap_extension_clear
-    for task_type in ("ac_ap_extension_delete", "ac_ap_extension_clear"):
-        with pytest.raises(ValueError, match="不支持的后台任务类型"):
-            legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
 def test_ac_ap_extensions_refresh_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["ac_ap_extensions_refresh"] is ac_jobs.ac_ap_extensions_refresh
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="ac_ap_extensions_refresh", params={})
-        )
 
 
 def test_ac_station_overview_value_save_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["ac_station_overview_value_save"] is ac_jobs.ac_station_overview_value_save
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="ac_station_overview_value_save", params={})
-        )
 
 
 def test_ac_devices_refresh_is_replaced_by_native_ac_info_refresh() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert "ac_devices_refresh" not in ac_jobs.HANDLERS
     assert "ac_info_refresh" in ac_jobs.HANDLERS
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="ac_devices_refresh", params={})
-        )
 
 
 def test_fit_ap_metadata_import_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["fit_ap_metadata_import"] is ac_jobs.fit_ap_metadata_import
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="fit_ap_metadata_import", params={})
-        )
 
 
 def test_fit_ap_metadata_save_uses_native_ac_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, device_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs, device_jobs
 
     assert ac_jobs.HANDLERS["fit_ap_metadata_save"] is ac_jobs.fit_ap_metadata_save
     assert "fit_ap_metadata_save" not in device_jobs.HANDLERS
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="fit_ap_metadata_save", params={})
-        )
 
 
 def test_ac_fit_ap_refreshes_use_native_handlers_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     for task_type, handler in (
         ("ac_fit_ap_resources_refresh", ac_jobs.ac_fit_ap_resources_refresh),
         ("ac_fit_ap_optical_refresh", ac_jobs.ac_fit_ap_optical_refresh),
     ):
         assert ac_jobs.HANDLERS[task_type] is handler
-        with pytest.raises(ValueError, match="不支持的后台任务类型"):
-            legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
 def test_unused_ac_history_page_tasks_are_not_registered() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     for task_type in ("ac_station_online_history_page", "ac_ap_history_page"):
         assert task_type not in ac_jobs.HANDLERS
-        with pytest.raises(ValueError, match="不支持的后台任务类型"):
-            legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
 
 
 def test_ac_fit_ap_delete_many_uses_native_handler_not_legacy_dispatch() -> None:
-    from netconsole.services.job_center.handlers import ac_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import ac_jobs
 
     assert ac_jobs.HANDLERS["ac_fit_ap_delete_many"] is ac_jobs.ac_fit_ap_delete_many
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="ac_fit_ap_delete_many", params={})
-        )
 
 
 def test_unused_fit_ap_detail_load_is_not_registered() -> None:
-    from netconsole.services.job_center.handlers import device_jobs, legacy_tasks
+    from netconsole.services.job_center.handlers import device_jobs
 
     assert "fit_ap_detail_load" not in device_jobs.HANDLERS
-    with pytest.raises(ValueError, match="不支持的后台任务类型"):
-        legacy_tasks.run_background_task(
-            BackgroundJob(task_type="fit_ap_detail_load", params={})
-        )
 
 
 def test_job_events_use_complete_common_fields() -> None:

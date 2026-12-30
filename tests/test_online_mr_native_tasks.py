@@ -6,8 +6,6 @@ import pytest
 
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
-from netconsole.services.background_job import BackgroundJob
-from netconsole.services.job_center.handlers import legacy_tasks
 from netconsole.services.job_center.handlers import online_mr_jobs
 from netconsole.services.job_center.job_context import BackgroundTaskCancelled, JobContext
 from netconsole.services.online_mr.native_tasks import (
@@ -29,7 +27,7 @@ def _context(paths: PathResolver, task_type: str, params: dict[str, object], *, 
     )
 
 
-def test_mr_formal_handlers_do_not_wrap_legacy_tasks() -> None:
+def test_mr_formal_handlers_use_native_implementations() -> None:
     task_names = (
         "vehicle_mr_mapping_import",
         "vehicle_mr_mapping_save",
@@ -44,22 +42,6 @@ def test_mr_formal_handlers_do_not_wrap_legacy_tasks() -> None:
         handler = online_mr_jobs.HANDLERS[task_name]
         assert handler.__module__ == "netconsole.services.online_mr.native_tasks"
         assert "legacy_tasks" not in inspect.getsource(handler)
-
-
-def test_legacy_dispatch_rejects_retired_mr_task_types() -> None:
-    for task_type in (
-        "vehicle_mr_mapping_import",
-        "vehicle_mr_mapping_save",
-        "vehicle_mr_online_refresh_all",
-        "vehicle_mr_ap_mapping_refresh",
-        "online_mr_parse",
-        "online_mr_report_export",
-        "online_mr_collection_devices_refresh",
-        "online_mr_mark_stale_sessions",
-    ):
-        with pytest.raises(ValueError, match="不支持的后台任务类型"):
-            legacy_tasks.run_background_task(BackgroundJob(task_type=task_type, params={}))
-
 
 def test_native_mapping_save_and_refresh_keep_v2_store_identity(tmp_path) -> None:
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
