@@ -123,7 +123,7 @@ def create_ground_switch_cycle_origin(site, *, launch_id, cycle_id, source_id, g
 
 
 def _write_cycle_progress(site, origin, updated, members=None, *, ac_round=None):
-    with _tasks_transaction(site) as db:
+    with _tasks_transaction(site, wait_for_readers=members is not None) as db:
         key = origin.launch_id, origin.cycle_id
         if _read_cycle_origin(db, site.site_id, *key) != origin or origin.closed_at_ns is not None:
             raise PermissionError("Ground switch cycle origin changed or closed")
