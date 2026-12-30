@@ -94,6 +94,32 @@ def read_unwitnessed_fit_ap_assignment(db, ap_id, *, history_present):
     return FitApUnwitnessedAssignment(*row) if row is not None else None
 
 
+def read_fit_ap_controller_bounds(db, ap_id: int, ac_id: int, period: int) -> tuple[int | None, int | None] | None:
+    """Read exact controller period bounds, retaining an unknown start when necessary."""
+    from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
+
+    current = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap_id,)).fetchone()
+    is_current = current == (ac_id,) and read_fit_ap_assignment_periods(db, (ap_id,)).get(ap_id, 0) == period
+    if fit_ap_controller_history_schema_present(db):
+        bounds = db.execute(
+            """SELECT t.effective_from_ns, following.effective_from_ns
+               FROM fit_ap_controller_transitions t LEFT JOIN fit_ap_controller_transitions following
+                 ON following.fit_ap_id=t.fit_ap_id AND following.assignment_period=t.assignment_period+1
+               WHERE t.fit_ap_id=? AND t.assignment_period=? AND t.ac_id=?""",
+            (ap_id, period, ac_id),
+        ).fetchone()
+        if bounds is not None:
+            return bounds if bounds[1] is not None or is_current else None
+        bounds = db.execute(
+            """SELECT NULL, effective_from_ns FROM fit_ap_controller_transitions
+               WHERE fit_ap_id=? AND assignment_period-1=? AND previous_ac_id=?""",
+            (ap_id, period, ac_id),
+        ).fetchone()
+        if bounds is not None:
+            return bounds
+    return (None, None) if is_current else None
+
+
 def read_fit_ap_controller_history(site, ap_id, *, before_period=None):
     """Read witnessed changes or the unchanged Static assignment on its own."""
     require_id(ap_id)
