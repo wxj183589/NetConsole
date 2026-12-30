@@ -208,6 +208,10 @@ def test_cold_start_confirms_original_resident_round_after_terminal_commit(
     ("committed_pair_missing_facts", "COMPLETED", False),
     ("retired_device_committed_pair", "COMPLETED", True),
     ("retired_device_committed_pair_missing_facts", "COMPLETED", False),
+    ("abrupt_exact", "DISPATCH_CLAIMED", True),
+    ("abrupt_exact_pair", "RUNNING", True),
+    ("abrupt_other_launch_pair", "RUNNING", False),
+    ("abrupt_damaged_payload_pair", "RUNNING", False),
 ])
 def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     monkeypatch, tmp_path, enrolled, proof, task_state, settles,  # noqa: F811
@@ -258,7 +262,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
             slot = replace(slot, task_id=ordinary.task_id)
         captured_at = 1 if proof == "pair_before_start" else time_ns()
         (folder / "1.receipt").write_bytes(canonical_mr_mesh_receipt(slot, _RESPONSE, captured_at))
-        (folder / "1.raw").write_bytes(_RESPONSE + (b"changed" if proof == "damaged_payload_pair" else b""))
+        (folder / "1.raw").write_bytes(_RESPONSE + (b"changed" if proof.endswith("damaged_payload_pair") else b""))
         if task_state == "COMPLETED":
             with prior.hold_site() as (site, _, __):
                 receipt_hash = sha256((folder / "1.receipt").read_bytes()).hexdigest()
@@ -299,15 +303,17 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     before_raw = {path.name: path.read_bytes() for path in folder.iterdir()}
     before_current = (leaf / "dynamic.sqlite3").read_bytes()
     before_history_file = (leaf / "history.sqlite3").read_bytes()
-    verified_launch = "8" * 32 if proof in {"other_launch", "other_launch_pair"} else prior.launch_id
-    closed = _write_closed_launch_fixture(prior, verified_launch)
-    with local_source._protected_profile(prior._selection.location.directory) as control, ExitStack() as held:
-        require_retired_launch_closed(prior._selection, prior._receipt, control, held,
-                                      launch_id=verified_launch, static_file_id=prior.pins.static_file_id)
-    if proof == "damaged_close":
-        closed.write_bytes(b"damaged closure")
+    verified_launch = "8" * 32 if "other_launch" in proof else prior.launch_id
+    if not proof.startswith("abrupt_"):
+        closed = _write_closed_launch_fixture(prior, verified_launch)
+        with local_source._protected_profile(prior._selection.location.directory) as control, ExitStack() as held:
+            require_retired_launch_closed(prior._selection, prior._receipt, control, held,
+                                          launch_id=verified_launch, static_file_id=prior.pins.static_file_id)
+        if proof == "damaged_close":
+            closed.write_bytes(b"damaged closure")
 
     launch = prior.launch_id if proof == "same_launch" else "b" * 32
+    recovered_writer = verified_launch if proof.startswith("abrupt_") else None
     if proof in {"rollback_retry", "rollback_retry_pair"}:
         commit_finish = online._commit_collection_finish
 
@@ -327,7 +333,8 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     completed_at = None
     terminal = "COMPLETED" if task_state == "COMPLETED" else "RAW_ONLY" if has_pair else "FAILED"
     for _ in range(2):
-        current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch)
+        current = runtime.ProductRuntimeAdmission(prior._selection, prior._receipt, launch,
+                                                  recovered_writer_launch_id=recovered_writer)
         with current.hold_site() as (site, _, __):
             status = tasks.read_collection_task(site, admitted.task_id)
             history = tasks.read_collection_history_task(site, admitted.task_id)
