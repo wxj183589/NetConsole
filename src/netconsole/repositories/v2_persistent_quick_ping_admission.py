@@ -24,6 +24,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _with_mr_radio_statistics,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
@@ -129,19 +130,24 @@ def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 def _admit_under_held_pins(
     site: _ReadOnlySite, request: QuickPingAdmission, *, approved_address: str | None = None,
-    runtime_launch_id: str | None = None,
+    runtime_launch_id: str | None = None, resident_execution=None,
 ) -> AdmittedQuickPing:
-    return _admit_many_under_held_pins(site, ((request, approved_address),), runtime_launch_id=runtime_launch_id)[0]
+    return _admit_many_under_held_pins(
+        site, ((request, approved_address),), runtime_launch_id=runtime_launch_id,
+        resident_execution=resident_execution,
+    )[0]
 
 
 def _admit_many_under_held_pins(
     site: _ReadOnlySite, requests: tuple[tuple[QuickPingAdmission, str | None], ...], *,
-    runtime_launch_id: str | None = None,
+    runtime_launch_id: str | None = None, resident_execution=None,
 ) -> tuple[AdmittedQuickPing, ...]:
     if not site.active() or not requests:
         raise ValueError("Quick Ping batch admission requires an active site and at least one target")
     if runtime_launch_id is not None and (not _hex(runtime_launch_id, 32) or runtime_launch_id == "0" * 32):
         raise ValueError("Quick Ping admission requires a valid runtime launch identity")
+    if resident_execution is not None and runtime_launch_id != resident_execution.intent.launch_id:
+        raise PermissionError("Quick Ping execution differs from its runtime launch")
     admission_ids = tuple(request.admission_id for request, _ in requests)
     if len(set(admission_ids)) != len(admission_ids):
         raise ValueError("Quick Ping batch admission IDs must be unique")
@@ -197,11 +203,21 @@ def _admit_many_under_held_pins(
                     (task_id,session_id,request.source_id,request.generation_id,request.device_id,
                      request.address_id,request.role,require_id(time_ns())),
                 )
+            elif resident_execution is not None:
+                raise ValueError("Resident Quick Ping requires a shared collection admission")
             if runtime_launch_id is not None:
                 db.execute(
                     "INSERT INTO quick_ping_runtime_origins(task_id,session_id,launch_id) VALUES (?,?,?)",
                     (task_id, session_id, runtime_launch_id),
                 )
+            if resident_execution is not None:
+                from netconsole.repositories.v2_resident_probe_execution import record_resident_probe_admission
+
+                collection = CollectionAdmission(
+                    site.site_id, task_id, session_id, "QUICK_PING", request.source_id, request.generation_id,
+                    request.device_id, request.address_id, request.role,
+                )
+                record_resident_probe_admission(db, resident_execution, collection)
             admitted.append(AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id))
     return tuple(admitted)
 

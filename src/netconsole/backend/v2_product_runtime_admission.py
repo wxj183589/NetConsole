@@ -503,16 +503,20 @@ class ProductRuntimeAdmission:
             return resolve_runtime_target(site, device_id, address_id,
                                           source_id=identity.source_id, generation_id=identity.generation_id)
 
-    def prepare_quick_ping(self, device_id, address_id):
+    def prepare_quick_ping(self, device_id, address_id, *, resident_execution=None):
         from netconsole.backend.v2_product_runtime_quick_ping_recovery import retain_runtime_quick_ping_origin
 
         p = self.pins
         self.allocate_target(device_id, address_id)
-        with self.hold_site() as (site, _, __), self.hold_local_source(site) as identity:
+        with self.hold_site() as (site, _, __), site.transaction_guard(), self.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id,
                                             source_id=identity.source_id, generation_id=identity.generation_id)
             _require_history_schema(site)
-            request, admitted = admit_runtime_quick_ping(site, target, runtime_launch_id=self.launch_id)
+            if resident_execution is not None:
+                resident_execution.require_current(self)
+            request, admitted = admit_runtime_quick_ping(
+                site, target, runtime_launch_id=self.launch_id, resident_execution=resident_execution,
+            )
         scope = TrustedQuickPingApproval(p.reservation, p.tasks_file_id, request)
         preparation = TrustedQuickPingPreparationApproval(scope, p.static_file_id, p.history_file_id, target.address)
         dispatch = TrustedQuickPingDispatchApproval(scope, admitted, target.address)
