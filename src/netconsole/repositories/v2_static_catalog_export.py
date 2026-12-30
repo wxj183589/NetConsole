@@ -20,8 +20,11 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
 )
 from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
-    MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+    DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
+)
+from netconsole.repositories.v2_persistent_device_organization_periods import (
+    DEVICE_ORGANIZATION_PERIOD_PROJECTIONS, device_organization_period_schema_present,
 )
 from netconsole.repositories.v2_persistent_management_address import (
     MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
@@ -135,6 +138,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             include_address_periods = management_address_period_schema_present(connection)
             point_schema = fit_ap_point_metadata_schema(connection)
             include_vehicle_scope = vehicle_operating_scope_schema_present(connection)
+            include_device_org_periods = device_organization_period_schema_present(connection)
             include_engineering_reasons = (
                 include_replacements or include_unattended_ac or include_fit_ap_assignment or include_unattended_switch
                 or include_fit_ap_segment_periods or include_address_periods or point_schema
@@ -162,6 +166,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS if include_address_periods else ())
                 + fit_ap_point_metadata_projections(point_schema)
                 + (VEHICLE_OPERATING_SCOPE_PROJECTIONS if include_vehicle_scope else ())
+                + (DEVICE_ORGANIZATION_PERIOD_PROJECTIONS if include_device_org_periods else ())
             )
             schema = (point_schema if point_schema else
                       MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA if include_address_periods else
@@ -172,9 +177,10 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                       12 if include_replacements else 10 if include_unattended_mesh else 9 if include_vehicle_assignments else
                       8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else
                       5 if include_device_metadata else 4 if include_collection_config else 3)
-            if include_vehicle_scope:
+            if include_vehicle_scope or include_device_org_periods:
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+                schema = (DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA if include_device_org_periods
+                          else VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA)
             else:
                 append(b'{')
             append(b'"kind":"netconsole-v2-static-snapshot","records":{')

@@ -2,9 +2,10 @@
 from contextlib import closing
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
 
 
-def move_organization(site, org_id, expected, target_id, expected_target):
+def move_organization(site, org_id, expected, target_id, expected_target, *, allow_organization_period_schema=None):
     org_id, target_id = require_id(org_id), require_id(target_id)
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -41,9 +42,8 @@ def move_organization(site, org_id, expected, target_id, expected_target):
             raise ValueError("cross-line organization moves are not allowed")
         if db.execute("SELECT 1 FROM organizations WHERE org_id<>? AND name=? AND kind=? AND parent_org_id=?", (org_id, source[0], source[1], target_id)).fetchone():
             raise ValueError("duplicate organization under target parent")
-        # References are integer IDs, not paths. No device, segment, vehicle,
-        # history or descendant row is rewritten by this parent-only edit.
         db.execute("UPDATE organizations SET parent_org_id=? WHERE org_id=?", (target_id, org_id))
+        record_device_organization_periods(site, db, subtree_id=org_id, allow_schema=allow_organization_period_schema)
         site._export_complete_static_snapshot(connection=db)
         return org_id
 

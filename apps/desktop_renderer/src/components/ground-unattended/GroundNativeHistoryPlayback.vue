@@ -8,7 +8,7 @@ import { t } from '../../i18n/runtime'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
-  integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
+  integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
@@ -28,15 +28,20 @@ import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, ne
 import type { VerifiedPageProbe } from './nativeHistoryPageProbeEvidence'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
-import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses,historyLocationKey,type HistoryLocation,type HistoryLocationAddress,type HistoryLocationAddressRole} from '../../api/v2HistoryLocationScope'
+import { readHistoryLocations, readHistoryLocationDevices, readHistoryLocationAddresses, historyLocationKey, historyPlacementContains,
+  type HistoryLocation, type HistoryLocationDevice, type HistoryLocationAddress, type HistoryLocationAddressRole,
+  type HistoryPlacementPeriod } from '../../api/v2HistoryLocationScope'
 
 const props = defineProps<{ syslogOnly?: boolean }>()
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
-const devices = ref<IntegerCatalogDevice[]>([])
+const devices = ref<HistoryLocationDevice[]>([])
 const locationChoices=ref<HistoryLocation[]>()
 const locationKey=ref('')
+const locationTime = ref<Date | null>(null)
+const locationAt = computed(() => locationTime.value instanceof Date && Number.isFinite(locationTime.value.getTime())
+  ? locationTime.value.toISOString() : undefined)
 const locationLoading=ref(false)
 const locationError=ref('')
 let locationRequest:AbortController|undefined
@@ -93,7 +98,7 @@ const exportNotice = ref('')
 const exporting = ref(false)
 const syslogSiteExportConfirmed = ref(false)
 let exportGeneration = 0
-type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string;addressClosed?:boolean}
+type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string;addressClosed?:boolean;placement?:HistoryPlacementPeriod}
 const multiTargets = ref<MultiTarget[]>([])
 const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.value && kind.value !== 'SYSLOG')
 const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
@@ -101,7 +106,8 @@ const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value &
 function addMultiTarget(){
   const d=selectedDevice.value,a=selectedAddress.value
   if(!canAddMulti.value||!d||!a||(a.role!=='PRIMARY'&&a.role!=='BACKUP'))return
-  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind}]
+  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind,
+    ...(locationAt.value && {placement:d})}]
 }
 function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
 const locationAddressOpen=ref(false),locationAddresses=ref<HistoryLocationAddress[]>([])
@@ -116,13 +122,14 @@ function clearLocationAddresses(close=true){
 }
 async function loadLocationAddresses(after?:IntegerWireId,index=0){
   const binding=scope.value,expected=location.value,role=locationAddressRole.value||undefined,search=activeDeviceSearch.value||undefined
+  const at = locationAt.value
   if(!binding||!expected||!multiEnabled.value)return
   locationAddressRequest?.abort();const controller=locationAddressRequest=new AbortController()
   locationAddressOpen.value=true;locationAddressLoading.value=true;locationAddresses.value=[];locationAddressError.value='';locationAddressNext.value=null
   try{
-    const result=await readHistoryLocationAddresses(binding,expected,{afterId:after,name:search,role,signal:controller.signal})
+    const result=await readHistoryLocationAddresses(binding,expected,{afterId:after,name:search,role,signal:controller.signal,...(at&&{at})})
     if(locationAddressRequest!==controller||!current(binding,controller)||location.value!==expected||
-      (locationAddressRole.value||undefined)!==role||(activeDeviceSearch.value||undefined)!==search)return
+      (locationAddressRole.value||undefined)!==role||(activeDeviceSearch.value||undefined)!==search||locationAt.value!==at)return
     locationAddresses.value=result.items;locationAddressNext.value=result.next_cursor;locationAddressPage.value=index
     locationAddressCursors.value[index]=after;locationAddressCursors.value.splice(index+1)
   }catch{if(locationAddressRequest===controller&&current(binding,controller))locationAddressError.value='工程地址页暂不可读，未扩大或追加任何选择。'}
@@ -136,7 +143,8 @@ function toggleLocationAddress(row:HistoryLocationAddress){
   const index=multiTargets.value.findIndex(t=>t.addressId===String(row.address_id)&&t.deviceId===String(row.device_id))
   if(index>=0){removeMultiTarget(index);return}
   if(multiTargets.value.length>=16)return
-  multiTargets.value=[...multiTargets.value,{deviceId:String(row.device_id),addressId:String(row.address_id),name:row.name,address:row.address,role:row.role,deviceKind:row.kind,addressClosed:row.address_closed}]
+  multiTargets.value=[...multiTargets.value,{deviceId:String(row.device_id),addressId:String(row.address_id),name:row.name,address:row.address,role:row.role,deviceKind:row.kind,addressClosed:row.address_closed,
+    ...(locationAt.value && {placement:row})}]
 }
 
 const multiExportSelection = computed(() => {
@@ -144,6 +152,7 @@ const multiExportSelection = computed(() => {
   if(!binding||!multiEnabled.value||collectionId.value||!multiTargets.value.length||!(start instanceof Date)||!(end instanceof Date)
     ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
     ||kind.value==='SYSLOG')return undefined
+  if (locationAt.value && multiTargets.value.some(target => !historyPlacementContains(target.placement, start, end))) return undefined
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
     targets:multiTargets.value.map(({deviceId,addressId,role})=>({deviceId,addressId,role}))}
 })
@@ -160,7 +169,7 @@ const multiQueryTargets=computed(() => {
   type BaseTarget=Omit<MultiTarget,'deviceKind'> & Scope & {from:string;before:string}
   type AxisTarget=(BaseTarget & {kind:'QUICK_PING'|'HEARTBEAT'})|(BaseTarget & {kind:'SYSLOG'})|(BaseTarget & {kind:'MR_MESH_LINK'|'AC_MESH_LINK';peer:boolean})
   if(meshBudgetExceeded.value)return []
-  return multiTargets.value.flatMap(({deviceKind,...t})=>{
+  return multiTargets.value.flatMap(({deviceKind,placement: _placement,...t})=>{
     const common={...t,siteId:requested.siteId,launchId:requested.launchId,from:requested.from,before:requested.before}
     const probes:AxisTarget[]=kinds.map(kind=>({...common,kind} as AxisTarget))
     if(deviceKind==='mr'||deviceKind==='ac'){
@@ -279,6 +288,7 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
   if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
     || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
     || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
+  if (locationAt.value && (!location.value || !historyPlacementContains(selectedDevice.value, start, end))) return undefined
   const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
   if (kind.value === 'SYSLOG') {
     if (syslogIdentityFilterInvalid.value) return undefined
@@ -311,6 +321,7 @@ function openSingleReplay(){clearHistory();if(singleReplayTargets.value.length)s
 const exportSelection = computed(() => {
   const requested = selection.value
   if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value || syslogFilterActive.value || syslogIdentityFilterActive.value) return undefined
+  if (requested.kind === 'SYSLOG' && locationAt.value) return undefined
   return requested.kind === 'SYSLOG'
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
     : { ...requested, role: enrolledHistory.value || stoppedCopy.value ? requested.role : undefined, operation: requested.kind }
@@ -368,7 +379,7 @@ function clearHistory() {
 }
 function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
-  locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
+  locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value='';locationTime.value=null
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; syslogProtocol.value='';syslogKeyword.value='';syslogRunId.value='';syslogSessionId.value=''; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
@@ -379,10 +390,12 @@ async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
   catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
   catalogLoading.value = true; error.value = ''; devices.value = []; deviceNext.value = null
   try {
-    const selected=location.value
-    const result = selected ? await readHistoryLocationDevices(expected,selected,{afterId:after,name:activeDeviceSearch.value||undefined,signal:controller.signal})
+    const selected = location.value
+    const at = locationAt.value
+    if (at && !selected) return
+    const result = selected ? await readHistoryLocationDevices(expected,selected,{afterId:after,name:activeDeviceSearch.value||undefined,signal:controller.signal,...(at&&{at})})
       : await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal, ...(activeDeviceSearch.value ? { search: { field: 'name', value: activeDeviceSearch.value } as const } : {}) })
-    if(selected!==location.value)return
+    if(selected!==location.value||at!==locationAt.value)return
     if (catalogRequest !== controller || !current(expected, controller)) return
     if (!scopeMatches(result, expected) || !Array.isArray(result.items) || result.items.length > 100
       || typeof result.has_more !== 'boolean' || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
@@ -491,14 +504,24 @@ async function loadLocationChoices(){
   locationRequest?.abort();const controller=locationRequest=new AbortController()
   locationLoading.value=true;locationError.value=''
   try{
-    const result=await readHistoryLocations(expected,controller.signal)
-    if(locationRequest!==controller||!current(expected,controller))return
+    const at = locationAt.value
+    const result = await readHistoryLocations(expected, controller.signal, at)
+    if(locationRequest!==controller||!current(expected,controller)||at!==locationAt.value)return
     locationChoices.value=result
     if(locationKey.value&&!result.some(item=>historyLocationKey(item)===locationKey.value)){
       locationError.value='原选工程登记已变化，请重新选择。';clearLocationAddresses();multiTargets.value=[];locationKey.value='';deviceId.value='';devices.value=[];clearHistory()
     }
   }catch{if(locationRequest===controller&&current(expected,controller))locationError.value='工程登记暂不可读，未自动扩大到其他位置。'}
   finally{if(locationRequest===controller)locationLoading.value=false}
+}
+async function changeLocationTime() {
+  locationRequest?.abort()
+  locationRequest = undefined
+  locationLoading.value = false
+  locationChoices.value = undefined
+  locationKey.value = ''
+  await selectLocation()
+  await loadLocationChoices()
 }
 async function selectLocation(){
   clearLocationAddresses();multiTargets.value=[]
@@ -1004,8 +1027,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="pagedSyslog && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
       <template v-if="!unassociatedMode">
       <el-button v-if="enrolledHistory" :loading="locationLoading" :disabled="locationLoading" @click="loadLocationChoices">工程位置筛选</el-button>
+
       <el-select v-if="locationChoices && enrolledHistory" v-model="locationKey" aria-label="登记车站或区间" filterable @change="selectLocation">
-        <el-option label="不限当前工程位置" value="" />
+        <el-option :label="locationAt ? '选择历史归属站点' : '不限当前工程位置'" value="" />
         <el-option v-for="item in locationChoices" :key="historyLocationKey(item)" :label="item.label" :value="historyLocationKey(item)" />
       </el-select>
       <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
@@ -1022,6 +1046,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
         <el-input v-model="syslogSessionId" maxlength="19" clearable :placeholder="t('ground.history.syslog_session', 'Syslog 原始会话 ID')" :aria-label="t('ground.history.syslog_session', 'Syslog 原始会话 ID')" />
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
+      <el-date-picker v-if="enrolledHistory && !unassociatedMode && (locationChoices || locationAt)"
+        v-model="locationTime" type="datetime" placeholder="归属时点（可选）" aria-label="工程归属时点" @change="changeLocationTime" />
       <template v-if="syslogFilterAvailable">
         <el-select v-model="syslogProtocol" aria-label="Syslog 接收协议"><el-option label="全部协议" value="" /><el-option label="TCP" value="TCP" /><el-option label="UDP" value="UDP" /></el-select>
         <el-input v-model="syslogKeyword" clearable maxlength="128" placeholder="日志关键词（区分大小写）" aria-label="Syslog 日志关键词" />
@@ -1043,7 +1069,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
       <el-button v-if="location" :disabled="locationAddressLoading" @click="loadLocationAddresses()">按工程范围选择管理地址</el-button>
       <section v-if="locationAddressOpen && location" aria-label="工程范围管理地址">
-        <p>{{location.label}} · 按当前工程归属列出设备地址，最多勾选 16 个。</p>
+        <p>{{location.label}} · 最多勾选 16 个管理地址。</p>
         <label>地址角色
           <select v-model="locationAddressRole" @change="loadLocationAddresses()" :disabled="locationAddressLoading">
             <option value="">主备均列出</option><option value="PRIMARY">仅主管理地址</option><option value="BACKUP">仅备用管理地址</option>
@@ -1098,7 +1124,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。整站 Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
     <p v-else-if="stoppedCopy && exportSelection?.operation === 'SYSLOG'" class="playback-boundary">按实际接收时间导出副本内已提交且原始证据完整的 Syslog。时间边界须包含完整原始封段，超出文件或记录上限时请缩小时间范围。</p>
     <p v-if="locationError" role="alert">{{locationError}}</p>
-    <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定实际设备、管理地址及接收时间窗；可逐个加入明确多地址导出范围，不等同整站/区间所有设备的历史汇总。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
+    <p v-if="locationAt && !unassociatedMode" class="playback-boundary" role="status">
+      按所选时点已记录的设备工程归属筛选。回放时间窗须落在已确认的归属时段内。
+      <template v-if="locationChoices?.length === 0">此时点没有已确认的站点归属。</template>
+      <template v-else-if="location && (selectedDevice || multiTargets.length) && !selection && !multiExportSelection">请核对所选地址和回放时间窗。</template>
+    </p>
+    <p v-else-if="locationChoices && !unassociatedMode" class="playback-boundary">工程位置筛选依据当前登记关系。车站筛选组织树内设备，区间筛选明确登记的 FIT-AP。{{ location ? '当前选择：' + location.label + '。' : '' }}选择归属时点可按已记录的设备历史归属筛选。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />

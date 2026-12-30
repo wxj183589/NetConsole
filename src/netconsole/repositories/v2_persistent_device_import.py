@@ -536,13 +536,17 @@ def _write_device(db, row):
     return device_id
 
 
-def create_device_import(site, text, destination, digest, match_strategy="SITE_PRIMARY_IP", write_mode="CREATE_ONLY"):
+def create_device_import(site, text, destination, digest, match_strategy="SITE_PRIMARY_IP", write_mode="CREATE_ONLY",
+                         *, allow_organization_period_schema=None):
+    from netconsole.repositories.v2_persistent_device_organization_periods import record_device_organization_periods
     with closing(site._open("static", writable=True)) as db, ExitStack() as evidence, db:
         db.execute("BEGIN IMMEDIATE")
         rows, errors, actual, changes_addresses = _preview(site, db, evidence, text, destination, match_strategy, write_mode)
         if errors or digest != actual:
             raise DeviceImportRejected(errors or [{"line": 0, "message": "预览范围变化，请重新预览"}])
         results = [{**row, "device_id": _write_device(db, row)} for row in rows]
+        created = tuple(result["device_id"] for row, result in zip(rows, results, strict=True) if row["device_id"] is None)
+        record_device_organization_periods(site, db, device_ids=created, allow_schema=allow_organization_period_schema)
         if changes_addresses:
             try:
                 _require_empty_address_evidence_layers(site.directory)

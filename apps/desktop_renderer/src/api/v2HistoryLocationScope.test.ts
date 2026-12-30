@@ -1,5 +1,5 @@
 import {afterEach,expect,it,vi} from 'vitest'
-import {readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses} from './v2HistoryLocationScope'
+import {historyPlacementContains,readHistoryLocations,readHistoryLocationDevices,readHistoryLocationAddresses} from './v2HistoryLocationScope'
 const scope={siteId:'8',launchId:'a'.repeat(32)}
 const binding={site_id:8,launch_id:scope.launchId,evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY'}
 const location={kind:'SEGMENT' as const,id:'5',label:'A → B'}
@@ -7,6 +7,26 @@ const locations={...binding,stations:[{org_id:1,name:'A'},{org_id:2,name:'B'}],s
 const devices={...binding,kind:'SEGMENT',location_id:5,items:[{device_id:12,name:'AP-A',kind:'fit_ap',org_id:1,retired:false}],has_more:false,next_cursor:null}
 const response=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}})
 afterEach(()=>vi.unstubAllGlobals())
+
+it('verifies the requested temporal station scope and the placement evidence cutoff', async () => {
+  const station = { kind:'STATION' as const, id:'1', label:'A' }
+  const moment = new Date('2026-12-21T12:00:00Z')
+  const opened = new Date('2026-12-21T00:00:00Z')
+  const verified = new Date('2026-12-22T00:00:00Z')
+  const ns = (date:Date) => String(BigInt(date.getTime()) * 1_000_000n)
+  const item = { ...devices.items[0], kind:'switch', placement_from_ns:ns(opened), placement_until_ns:null,
+    placement_verified_through_ns:ns(verified) }
+  const page = { ...devices, evidence:'RECORDED_STATION_ASSIGNMENT_AT_TIME', at:moment.toISOString(),
+    kind:'STATION', location_id:1, items:[item] }
+  const request = { at:moment.toISOString(), signal:new AbortController().signal }
+  const fetchMock = vi.fn().mockResolvedValueOnce(response(page)).mockResolvedValueOnce(response({ ...page, at: opened.toISOString() }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect((await readHistoryLocationDevices(scope,station,request)).items).toEqual([item])
+  expect(new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost').searchParams.get('at')).toBe(request.at)
+  await expect(readHistoryLocationDevices(scope,station,request)).rejects.toThrow('范围')
+  expect(historyPlacementContains(item,opened,verified)).toBe(true)
+  expect(historyPlacementContains(item,opened,new Date(verified.getTime()+1))).toBe(false)
+})
 it('uses registered station names and actual explicit segment direction; filters device page exactly',async()=>{
  const fetchMock=vi.fn().mockResolvedValueOnce(response(locations)).mockResolvedValueOnce(response(devices));vi.stubGlobal('fetch',fetchMock)
  const controller=new AbortController()

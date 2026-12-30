@@ -1376,9 +1376,10 @@ def open_v2_persistent_catalog(
 
         from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False, vehicle_operating_scope=False):
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
-                    or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope) and write_session is not runtime_metadata:
+                    or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope
+                    or device_organization_periods) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1391,6 +1392,7 @@ def open_v2_persistent_catalog(
                                               **({"management_address_periods": True} if management_address_periods else {}),
                                               **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),
                                               **({"vehicle_operating_scope": True} if vehicle_operating_scope else {}),
+                                              **({"device_organization_periods": True} if device_organization_periods else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -2628,8 +2630,9 @@ def open_v2_persistent_catalog(
                 raise HTTPException(422, "device payload must contain the native V2 fields", headers=_NO_STORE)
             try:
                 values = _device_write_values(payload)
-                device_id = mutate(writer, lambda site: site.create_managed_device(**values)
-                                   if writer is runtime_metadata else site.save_device(**values))
+                device_id = mutate(writer, lambda site, **options: site.create_managed_device(**values, **options)
+                                   if writer is runtime_metadata else site.save_device(**values),
+                                   device_organization_periods=writer is runtime_metadata)
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -2660,10 +2663,10 @@ def open_v2_persistent_catalog(
                     primary_id = None if primary is None else decode_id(primary)
                     backup_id = None if backup is None else decode_id(backup)
                     values = _device_write_values(payload)
-                    replacement_id = mutate(writer, lambda site: register_device_replacement(
+                    replacement_id = mutate(writer, lambda site, **options: register_device_replacement(
                         site, original_id, expected_primary_address_id=primary_id,
-                        expected_backup_address_id=backup_id, **values,
-                    ), device_replacement=True)
+                        expected_backup_address_id=backup_id, **values, **options,
+                    ), device_replacement=True, device_organization_periods=True)
                 except DeviceEditConflict as exc:
                     raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
                 except ValueError as exc:
@@ -2772,7 +2775,8 @@ def open_v2_persistent_catalog(
                     with runtime_metadata.hold_site() as (current,_,__):receipt=readback_retired_devices(current,targets)
                 else:
                     targets,destination=parse_device_move(payload)
-                    changed=mutate(writer,lambda current:move_device_organizations(current,targets,destination))
+                    changed = mutate(writer, lambda current, **options: move_device_organizations(
+                        current, targets, destination, **options), device_organization_periods=True)
                     with runtime_metadata.hold_site() as (current,_,__):receipt=readback_device_organizations(current,targets,destination,changed)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
@@ -2841,7 +2845,9 @@ def open_v2_persistent_catalog(
                 if preview:
                     with runtime_metadata.hold_site() as (current,_,__):result=preview_device_import(current,text,destination,match_strategy,write_mode)
                 else:
-                    rows=mutate(writer,lambda current:create_device_import(current,text,destination,digest,match_strategy,write_mode))
+                    rows = mutate(writer, lambda current, **options: create_device_import(
+                        current, text, destination, digest, match_strategy, write_mode, **options),
+                        device_organization_periods=True)
                     with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_device_import(current,destination,rows)}
             except DeviceImportRejected as exc:
                 raise HTTPException(409,detail={"code":"DEVICE_IMPORT_REJECTED","message":"设备导入未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None
@@ -2986,17 +2992,18 @@ def open_v2_persistent_catalog(
                         ):
                             raise ValueError("exact management address snapshot required")
                         expected_addresses = (payload["expected_primary_address"], payload["expected_backup_address"])
-                def edit_device(site):
+                def edit_device(site, **options):
                     if writer is runtime_metadata:
                         if correcting_address:
-                            return site.add_managed_device_address(identity, **values, expected_metadata=expected_metadata)
+                            return site.add_managed_device_address(
+                                identity, **values, expected_metadata=expected_metadata, **options)
                         current = IntegerCatalog(site).get_device(identity, limit=1)
                         if current is None or current.device.kind != values["kind"] or current.device.retired:
                             raise ValueError("ordinary metadata edits cannot change device type or retired identity")
                     return site.save_device(**values, device_id=identity, expected_metadata=expected_metadata,
-                                            expected_addresses=expected_addresses)
+                                            expected_addresses=expected_addresses, **options)
 
-                saved_id = mutate(writer, edit_device)
+                saved_id = mutate(writer, edit_device, device_organization_periods=writer is runtime_metadata)
             except DeviceEditConflict as exc:
                 raise HTTPException(409, str(exc), headers=_NO_STORE) from None
             except (OSError, sqlite3.DatabaseError) as exc:
@@ -3215,7 +3222,9 @@ def open_v2_persistent_catalog(
                         raise ValueError("exact organization metadata snapshot required")
                     expected_parent = _wire_optional_id(payload["expected_parent_id"], allow_none=True)
                     expected = {"expected_name": payload["expected_name"], "expected_kind": payload["expected_kind"], "expected_parent_id": expected_parent}
-                saved_id = mutate(writer, lambda site: site.update_organization(identity, payload["name"], parent, **expected))
+                saved_id = mutate(writer, lambda site, **options: site.update_organization(
+                    identity, payload["name"], parent, **expected, **options),
+                    device_organization_periods=writer is runtime_metadata)
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -3266,7 +3275,8 @@ def open_v2_persistent_catalog(
                 identity = require_id(_optional_id(org_id))
                 target = decode_id(payload["target_id"])
                 expected, expected_target = expectation(payload["expected"]), expectation(payload["expected_target"])
-                saved = mutate(writer, lambda site: move_organization(site, identity, expected, target, expected_target))
+                saved = mutate(writer, lambda site, **options: move_organization(
+                    site, identity, expected, target, expected_target, **options), device_organization_periods=True)
                 with runtime_metadata.hold_site() as (current,_,__):
                     verify_organization_move(current, saved, target)
             except (ValueError, TypeError) as exc:

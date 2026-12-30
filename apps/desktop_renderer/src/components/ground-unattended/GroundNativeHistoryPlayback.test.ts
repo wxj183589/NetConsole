@@ -46,7 +46,7 @@ const row = { session_id: 8, run_id: null, sequence: 0, task_id: 6, capture_laun
   device_id: 17, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
 const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits: ['update:modelValue','change'], setup(_, { slots }) { return () => h('div', slots.default?.()) } })
 const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
-const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
+const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue', 'change'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.()) } })
 const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { return () => h('div', {role:'alert'}, props.title) } })
 function open(syslogOnly = false) {
@@ -1712,7 +1712,7 @@ it('uses actual registered segment device candidates then the exact native addre
  location.vm.$emit('update:modelValue','SEGMENT/8');location.vm.$emit('change','SEGMENT/8');await flushPromises()
  expect(mocks.locationDevices).toHaveBeenCalledWith(binding,{kind:'SEGMENT',id:'8',label:'区间 · A → B · 上行'},expect.objectContaining({signal:expect.anything()}))
  expect(wrapper.text()).toContain('当前选择：区间 · A → B · 上行')
- expect(wrapper.text()).toContain('当前工程归属不是历史时刻位置')
+ expect(wrapper.text()).toContain('选择归属时点可按已记录的设备历史归属筛选')
  const selectors=wrapper.findAllComponents({name:'ElSelect'})
  selectors.find(select=>select.attributes('aria-label')==='设备')!.vm.$emit('update:modelValue','17');await flushPromises()
  selectors.find(select=>select.attributes('aria-label')==='管理地址')!.vm.$emit('update:modelValue','13')
@@ -1724,6 +1724,51 @@ it('uses actual registered segment device candidates then the exact native addre
  expect(wrapper.find('[aria-label="历史时间轴"]').exists()).toBe(false)
  expect(mocks.index.mock.calls.length).toBe(oldIndexCalls)
  wrapper.unmount()
+})
+
+it('uses witnessed station candidates and blocks replay across a device move', async () => {
+  const station = { kind: 'STATION', id: '5', label: '车站 · 原站' }
+  const started = new Date('2026-12-21T00:00:00Z')
+  const cutoff = new Date('2026-12-22T00:00:00Z')
+  const timepoint = new Date('2026-12-21T12:00:00Z')
+  const ns = (time: Date) => String(BigInt(time.getTime()) * 1_000_000n)
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.locations.mockResolvedValue([station])
+  mocks.locationDevices.mockResolvedValue({...wire, kind:'STATION', location_id:5, evidence:'RECORDED_STATION_ASSIGNMENT_AT_TIME',
+    at:timepoint.toISOString(), items:[{ ...device, org_id:5, placement_from_ns:ns(started), placement_until_ns:ns(cutoff),
+      placement_verified_through_ns:ns(new Date('2026-12-23T00:00:00Z')) }], has_more:false, next_cursor:null })
+  mocks.index.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  const wrapper = open()
+  await flushPromises()
+  const button = (label: string) => wrapper.findAll('button').find(entry => entry.text() === label)!
+  await button('工程位置筛选').trigger('click')
+  await flushPromises()
+  const asOf = wrapper.findAllComponents({ name:'ElDatePicker' }).find(entry => entry.attributes('aria-label') === '工程归属时点')!
+  asOf.vm.$emit('update:modelValue', timepoint)
+  asOf.vm.$emit('change', timepoint)
+  await flushPromises()
+  expect(mocks.locations).toHaveBeenLastCalledWith(binding, expect.anything(), timepoint.toISOString())
+  const selectByLabel = (label: string) => wrapper.findAllComponents({ name:'ElSelect' }).find(entry => entry.attributes('aria-label') === label)!
+  const location = selectByLabel('登记车站或区间')
+  location.vm.$emit('update:modelValue', 'STATION/5')
+  location.vm.$emit('change', 'STATION/5')
+  await flushPromises()
+  expect(mocks.locationDevices).toHaveBeenCalledWith(binding, station, expect.objectContaining({ at:timepoint.toISOString() }))
+  selectByLabel('设备').vm.$emit('update:modelValue', '17')
+  await flushPromises()
+  selectByLabel('管理地址').vm.$emit('update:modelValue', '13')
+  const rangePicker = wrapper.findComponent({ name:'ElDatePicker' })
+  rangePicker.vm.$emit('update:modelValue', [started, new Date('2026-12-22T00:00:01Z')])
+  await flushPromises()
+  expect(button('查询回放').attributes('disabled')).toBeDefined()
+  expect(mocks.index).not.toHaveBeenCalled()
+  rangePicker.vm.$emit('update:modelValue', [started, cutoff])
+  await flushPromises()
+  await button('查询回放').trigger('click')
+  await flushPromises()
+  expect(mocks.index).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',kind:'QUICK_PING',role:'BACKUP',
+    from:started.toISOString(),before:cutoff.toISOString()},expect.objectContaining({signal:expect.anything()}))
+  wrapper.unmount()
 })
 
 it.each(['QUICK_PING', 'HEARTBEAT'] as const)('blocks multi-address actions while an exact %s collection is selected', async (kind) => {
