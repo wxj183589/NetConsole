@@ -1,5 +1,5 @@
 import type { BackendDownloadRequest } from '../shared/bridge'
-import { validateBackendDownloadRequest, v2LocalMeshRawDownloadPath, v2LocalMeshReportDownloadPath, v2MrAcRawDownloadPath, v2VehicleQualityExportPath } from '../shared/validation'
+import { validateBackendDownloadRequest, v2LocalMeshRawDownloadPath, v2LocalMeshReportDownloadPath, v2MrAcRawDownloadPath, v2SwitchHistoryReportDownloadPath, v2VehicleQualityExportPath } from '../shared/validation'
 const paths=new Set([
   '/api/v2/integer/catalog/devices/batch-create/template',
   '/api/v2/integer/catalog/device-archive/export',
@@ -38,6 +38,7 @@ export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:st
     &&!localMeshReport
     &&!localMeshRaw
     &&!vehicleQualityExport
+    &&!v2SwitchHistoryReportDownloadPath.test(request.apiPath)
     &&!v2MrAcRawDownloadPath.test(request.apiPath))
     throw new TypeError('Unapproved native V2 export route')
   const heartbeatRaw = request.apiPath === '/api/v2/integer/heartbeat/history'

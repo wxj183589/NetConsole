@@ -135,7 +135,7 @@ it('queries the formal History index and replays the linked Raw evidence', async
 })
 
 it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
-  'continues persisted %s history after an empty exact-address scan and binds Facts and Raw to the captured identity', async operation => {
+  'continues persisted %s history and binds Facts, JSON and Raw to the captured identity', async operation => {
   const lldp = operation === 'SWITCH_LLDP'
   const target = {
     ...props, operation, persistedSwitchPorts: !lldp, persistedSwitchLldp: lldp,
@@ -172,6 +172,7 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
     await wrapper.get(lldp ? '[data-testid="collection-history-next"]' : '[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
     expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '50', target: { addressId: target.addressId, role: 'BACKUP' } })
     expect(wrapper.text()).toContain(target.addressId + ' · 备用')
+    expect(wrapper.find('[data-testid="save-switch-history-json"]').exists()).toBe(false)
     const selectedRow = wrapper.findAll('tbody tr')[0]!
     await selectedRow.get(lldp ? '[data-testid="collection-history-switch-lldp"]' : '[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()
     expect(exactSwitchHistoryMock.mock.calls[0]?.[1]).toMatchObject({
@@ -182,6 +183,21 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
       : '[data-testid="collection-history-switch-port-facts-panel"]')
     expect(facts.text()).toContain('192.0.2.82')
     if (lldp) expect(facts.text()).toContain('NEIGHBOR')
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    const save = wrapper.get('[data-testid="save-switch-history-json"]')
+    const endpoint = lldp ? 'switch-lldp-neighbors' : 'switch-port-facts'
+    mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+    await save.trigger('click'); await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/41/' + endpoint,
+      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: '42', receipt_sha256: 'a'.repeat(64) },
+      suggestedName: 'NetConsole-V2-' + endpoint + '-41.json',
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    })
+    expect(wrapper.text()).not.toContain('交换机历史 JSON 已保存')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await save.trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('交换机历史 JSON 已保存')
     await selectedRow.find('button').trigger('click'); await flushPromises()
     expect(mocks.getV2PersistedTaskRawEvidence).toHaveBeenCalledWith(
       { siteId: target.siteId, launchId: target.launchId }, '41', '42', 'a'.repeat(64), expect.any(AbortSignal),
@@ -195,7 +211,14 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
     }))
     expect(mocks.getV2CollectionHistory).not.toHaveBeenCalled()
     expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+    let finishSave!: (result: { status: string; error: string }) => void
+    mocks.downloadBackendResource.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+    await save.trigger('click')
     await wrapper.setProps({ addressRole: 'PRIMARY', addressId: props.addressId })
+    finishSave({ status: 'failed', error: '旧范围的历史保存失败' })
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="save-switch-history-json"]').exists()).toBe(false)
     expect(wrapper.find('tbody tr').exists()).toBe(false)
     expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
     expect(wrapper.find('tbody tr').exists()).toBe(false)

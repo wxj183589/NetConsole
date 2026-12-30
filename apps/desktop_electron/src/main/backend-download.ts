@@ -18,6 +18,7 @@ import {
   v2LocalMeshRawDownloadPath,
   v2LocalMeshReportDownloadPath,
   v2MrAcRawDownloadPath,
+  v2SwitchHistoryReportDownloadPath,
   v2VehicleQualityExportPath,
 } from '../shared/validation'
 import type { BackendRuntimeInfo } from './backend-manager'
@@ -205,7 +206,8 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_local_mesh_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_syslog_fact_raw'||route==='v2_switch_optical_history_export')
+      const switchHistoryReport = route === 'v2_switch_history_report'
+      const exclusive=this.options.exclusivePublication||switchHistoryReport||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_local_mesh_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_syslog_fact_raw'||route==='v2_switch_optical_history_export')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -314,6 +316,16 @@ export class BackendDownloadManager {
             ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json')
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','交换机光功率历史导出长度、摘要或格式未核实。')
         }
+        if (switchHistoryReport) {
+          nativePayloadSha = response.headers.get('x-content-sha256') ?? undefined
+          if (response.headers.get('cache-control') !== 'no-store' || !response.headers.has('content-length')
+            || exactSize === undefined || exactSize < 1 || exactSize > 16 * 1024 * 1024
+            || !nativePayloadSha || !/^[a-f0-9]{64}$/.test(nativePayloadSha)
+            || response.headers.get('x-netconsole-raw-receipt-sha256') !== request.query?.receipt_sha256
+            || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '交换机历史 JSON 的回执、长度、摘要或格式未核实。')
+          }
+        }
         if(route==='v2_wireless_observations'){
           nativePayloadSha=response.headers.get('x-netconsole-wireless-sha256')??undefined
           if(!response.headers.has('content-length')||exactSize===undefined||exactSize>2*1024*1024
@@ -342,7 +354,13 @@ export class BackendDownloadManager {
       this.logger('ARTIFACT_DOWNLOAD_STARTED', `route=${route} file=${basename(finalPath)}`)
       const downloaded = await streamResponseToFile(response.body, tempPath, exactSize, () => { tempCreated = true })
       validateDownloadedFile(downloaded, request)
-      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":route==='v2_switch_optical_history_export'?"交换机光功率历史摘要不符。":"Raw 原始数据摘要不符。")
+      if (nativePayloadSha && downloaded.sha256 !== nativePayloadSha) {
+        const message = switchHistoryReport ? '交换机历史 JSON 内容摘要不符。'
+          : route === 'v2_wireless_observations' ? '无线观测文件摘要不符。'
+          : route === 'v2_switch_optical_history_export' ? '交换机光功率历史摘要不符。'
+          : 'Raw 原始数据摘要不符。'
+        throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', message)
+      }
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
       // A completed stream is no longer listening to the fetch abort signal.
@@ -626,6 +644,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (v2LocalMeshReportDownloadPath.test(apiPath)) return 'v2_local_mesh_report'
   if (v2LocalMeshRawDownloadPath.test(apiPath)) return 'v2_local_mesh_raw'
   if (v2VehicleQualityExportPath.test(apiPath)) return 'v2_vehicle_quality_export'
+  if (v2SwitchHistoryReportDownloadPath.test(apiPath)) return 'v2_switch_history_report'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'

@@ -40,6 +40,8 @@ const rawPreview = ref<{ taskId: string; sessionId?: string; bytes: number; text
 const switchHistory = ref<ExactPortHistory>()
 const switchHistoryLoading = ref<string>()
 const switchHistoryError = ref('')
+const switchHistorySaving = ref(false)
+const switchHistorySaveNotice = ref('')
 const rawSaving = ref<string>()
 const rawSaveNotice = ref('')
 const imported = ref(false)
@@ -116,6 +118,7 @@ function clearSwitchHistory() {
   switchHistory.value = undefined
   switchHistoryLoading.value = undefined
   switchHistoryError.value = ''
+  switchHistorySaveNotice.value = ''
 }
 function reset(keepSources=false) {
   channelBusyRequest?.abort();channelBusyRequest=undefined;channelBusyFacts.value=undefined;channelBusyLoading.value=undefined;channelBusyError.value=''
@@ -719,6 +722,36 @@ async function openSwitchHistory(item: HistoryItem) {
     }
   }
 }
+
+async function saveSwitchHistory() {
+  const history = switchHistory.value
+  if (!history || state.value === 'loading' || switchHistorySaving.value) return
+  const current = epoch
+  const stillCurrent = () => current === epoch && switchHistory.value === history
+  const endpoint = history.evidence === 'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS' ? 'switch-lldp-neighbors' : 'switch-port-facts'
+  switchHistorySaving.value = true
+  switchHistorySaveNotice.value = ''
+  switchHistoryError.value = ''
+  try {
+    const result = await downloadBackendResource({
+      apiPath: '/api/v2/integer/tasks/history/' + history.task_id + '/' + endpoint,
+      query: {
+        site_id: history.site_id, requested_launch_id: history.launch_id,
+        session_id: String(history.session_id), receipt_sha256: history.receipt_sha256,
+      },
+      suggestedName: 'NetConsole-V2-' + endpoint + '-' + history.task_id + '.json',
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    })
+    if (!stillCurrent()) return
+    if (result.status === 'saved') switchHistorySaveNotice.value = '交换机历史 JSON 已保存。'
+    else if (result.status === 'started') switchHistorySaveNotice.value = '已请求下载交换机历史 JSON。'
+    else if (result.status === 'failed') switchHistoryError.value = result.error || '交换机历史 JSON 保存失败。'
+  } catch {
+    if (stillCurrent()) switchHistoryError.value = '交换机历史 JSON 保存失败。'
+  } finally {
+    switchHistorySaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -791,6 +824,11 @@ async function openSwitchHistory(item: HistoryItem) {
       </tbody>
     </table>
     <p v-if="switchHistoryError" role="alert">{{ switchHistoryError }}</p>
+    <template v-if="switchHistory">
+      <button type="button" data-testid="save-switch-history-json" :disabled="switchHistorySaving || state === 'loading'"
+        @click="saveSwitchHistory">{{ switchHistorySaving ? '保存中…' : '保存所选任务 JSON' }}</button>
+      <p v-if="switchHistorySaveNotice" role="status">{{ switchHistorySaveNotice }}</p>
+    </template>
     <p v-if="channelBusyError" role="alert">{{ channelBusyError }}</p>
     <section v-if="channelBusyFacts" aria-label="MR Channel Busy 历史事实" data-testid="native-mr-channel-busy-facts">
       <h5>MR Channel Busy Facts · Task {{channelBusyFacts.taskId}}</h5>

@@ -1,5 +1,6 @@
 """Ordinary selected switch+address, actual SQLite/Raw, private Host request."""
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from io import StringIO
 import json
 import sqlite3
@@ -708,6 +709,11 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
         backup_path=f"{history_list}/{backup_task}"
         backup_facts=client.get(backup_path+"/switch-port-facts",params=backup_query,headers=headers)
         assert backup_facts.status_code==200,backup_facts.text
+        assert backup_facts.headers["cache-control"] == "no-store"
+        assert backup_facts.headers["content-type"] == "application/json"
+        assert int(backup_facts.headers["content-length"]) == len(backup_facts.content)
+        assert backup_facts.headers["x-content-sha256"] == sha256(backup_facts.content).hexdigest()
+        assert backup_facts.headers["x-netconsole-raw-receipt-sha256"] == backup_proof[0].raw_receipt_sha256
         backup_report=backup_facts.json()
         assert backup_report["captured_address"]=="192.0.2.82" and backup_report["role"]=="BACKUP"
         assert int(backup_report["address_id"])==backup and int(backup_report["device_id"])==device

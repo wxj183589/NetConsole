@@ -127,6 +127,62 @@ describe('backend download manager', () => {
     expect(await readdir(directory)).toEqual(['history.raw'])
     await manager.shutdown()
   })
+  it.each(['switch-lldp-neighbors', 'switch-port-facts'])('saves exact %s JSON after checking the receipt and response bytes', async (endpoint) => {
+    const scope = { siteId: '8', launchId: 'a'.repeat(32) }
+    const request = {
+      apiPath: '/api/v2/integer/tasks/history/9007199254740993/' + endpoint,
+      query: { site_id: '8', requested_launch_id: scope.launchId, session_id: '9007199254740994', receipt_sha256: 'b'.repeat(64) },
+      suggestedName: 'history.json',
+    }
+    const artifact = validatePersistentArtifactRequest(request, scope)
+    for (const query of [
+      { ...request.query, requested_launch_id: 'c'.repeat(32) },
+      { ...request.query, receipt_sha256: '' },
+      { ...request.query, session_id: '9223372036854775808' },
+      { ...request.query, address_id: '20' },
+    ]) expect(() => validatePersistentArtifactRequest({ ...request, query }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, destinationPath: 'C:/bypass.json' }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, suggestedName: 'history.raw' }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, apiPath: request.apiPath.replace('9007199254740993', '9223372036854775808') }, scope)).toThrow()
+
+    const directory = await tempDirectory()
+    let target = resolve(directory, request.suggestedName)
+    let accept = false
+    let responseError: 'receipt' | 'digest' | 'format' | undefined
+    let requests = 0
+    const payload = Buffer.from(JSON.stringify({ task_id: '9007199254740993', session_id: request.query.session_id,
+      receipt_sha256: request.query.receipt_sha256, captured_address: '192.0.2.82', role: 'BACKUP', items: [] }))
+    const digest = createHash('sha256').update(payload).digest('hex')
+    const server = await loopbackServer((req, res) => {
+      requests++
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      const url = new URL(req.url ?? '', server.origin)
+      expect(url.pathname).toBe(request.apiPath)
+      expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': payload.length,
+        'Content-Type': responseError === 'format' ? 'text/plain' : 'application/json',
+        'X-Content-SHA256': responseError === 'digest' ? 'f'.repeat(64) : digest,
+        'X-NetConsole-Raw-Receipt-SHA256': responseError === 'receipt' ? 'e'.repeat(64) : request.query.receipt_sha256 })
+      res.end(payload)
+    })
+    const manager = new BackendDownloadManager({
+      backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: 'f'.repeat(48) }) },
+      dialog: { showSaveDialog: async () => accept ? { canceled: false, filePath: target } : { canceled: true } },
+      window: {}, pathRegistry: new GrantedPathRegistry(),
+    })
+    expect(await manager.download(artifact)).toEqual({ status: 'cancelled' })
+    expect(requests).toBe(0)
+    accept = true
+    expect(await manager.download(artifact)).toMatchObject({ status: 'saved' })
+    expect(await readFile(target)).toEqual(payload)
+    expect(await manager.download(artifact)).toMatchObject({ status: 'failed', errorCode: 'SAVE_TARGET_CHANGED' })
+    target = resolve(directory, 'invalid.json')
+    for (responseError of ['receipt', 'digest', 'format'] as const) {
+      expect(await manager.download(artifact)).toMatchObject({ status: 'failed', errorCode: 'FILE_INTEGRITY_MISMATCH' })
+    }
+    expect(await readdir(directory)).toEqual([request.suggestedName])
+    await manager.shutdown()
+  })
   it('validates and exclusively saves one approved Quick Ping probe Raw through Main Save As',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/quick-ping/history/71/raw',query:{site_id:'8',launch_id:scope.launchId,

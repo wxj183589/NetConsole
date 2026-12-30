@@ -6,6 +6,7 @@ import re
 from sqlite3 import DatabaseError
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -162,9 +163,8 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
 
     @app.get("/api/v2/integer/tasks/history/{task_id}/switch-lldp-neighbors")
     @app.get("/api/v2/integer/tasks/history/{task_id}/switch-port-facts")
-    def switch_task_history(request: Request, response: Response, task_id: str, site_id: str,
+    def switch_task_history(request: Request, task_id: str, site_id: str,
                                requested_launch_id: str, session_id: str, receipt_sha256: str):
-        response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(site.site_id),launch_id) or not site.active():
@@ -187,7 +187,10 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             raise HTTPException(409,"persisted switch observation cannot be verified",headers=_NO_STORE) from None
         if not site.active():
             raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
-        return {"site_id":site_id,"launch_id":launch_id,**result}
+        report = JSONResponse({"site_id": site_id, "launch_id": launch_id, **result}, headers=_NO_STORE)
+        report.headers["X-Content-SHA256"] = sha256(report.body).hexdigest()
+        report.headers["X-NetConsole-Raw-Receipt-SHA256"] = result["receipt_sha256"]
+        return report
 
     _install_task_raw(app, site, launch_id, runtime)
 
