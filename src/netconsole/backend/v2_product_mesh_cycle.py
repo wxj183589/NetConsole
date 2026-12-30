@@ -20,7 +20,9 @@ from netconsole.backend.v2_product_runtime_mesh import MrCycleRoundPreparationFa
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
-from netconsole.repositories.v2_mr_runtime_dispatch_origins import require_mr_radio_cycle_terminal
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+    bind_resident_mr_radio_cycle, require_mr_radio_cycle_terminal,
+)
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
     list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
@@ -157,7 +159,7 @@ class ProductMeshCycle:
             self._finalize("failed","WORKER_START_FAILED")
 
     def start(self,cycle_id,target,period,*,reserved=None,gate=None,
-              online_session=None,group_stop=None,on_failure=None,resident_ac=False):
+              online_session=None,group_stop=None,on_failure=None,resident_ac=False,resident_radio_plan_sha256=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
@@ -175,7 +177,8 @@ class ProductMeshCycle:
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
             self._begin(cycle_id,target,period,token,online_session,group_stop)
         try:
-            Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure,cycle_id if resident_ac else None),
+            Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure,cycle_id if resident_ac else None,
+                                          resident_radio_plan_sha256),
                    name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
@@ -296,7 +299,8 @@ class ProductMeshCycle:
                 if attempt==4:raise
                 sleep(0.05)
 
-    def _run(self,target,period,store,key,token,gate=None,on_failure=None,resident_ac_cycle_id=None):
+    def _run(self,target,period,store,key,token,gate=None,on_failure=None,resident_ac_cycle_id=None,
+             resident_radio_plan_sha256=None):
         final="stopped"
         failure=None
         device,address=int(target.device_id),int(target.address_id)
@@ -318,6 +322,7 @@ class ProductMeshCycle:
                         if self.coordinator.operation == MR_RADIO_STATISTICS:
                             options["radio_cycle_round"] = (
                                 self._cycle_id, self._started + 1, target.role, target.address, period,
+                                resident_radio_plan_sha256,
                             )
                         scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio,**options)
                         self._current=(dispatch,owner,target)
@@ -510,18 +515,21 @@ class ProductMeshCycleGroup:
     def shutdown_drained(self):
         with self._lock:return all(member.shutdown_drained for member in self._members)
 
-    def start_resident(self, cycle_id, targets, period, *, before_dispatch=None):
-        """Publish native plan activation before either Mesh-Link owner can dispatch."""
+    def start_resident(self, cycle_id, targets, period, *, before_dispatch=None, radio_plan_sha256=None):
+        """Publish native plan activation before the collection owner can dispatch."""
         if before_dispatch is not None and not callable(before_dispatch):
             raise ValueError("resident Mesh-Link activation callback must be callable")
-        if self.coordinator.operation not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
-            raise ValueError("resident Mesh-Link cycle requires its native AC or MR owner")
+        if self.coordinator.operation == MR_RADIO_STATISTICS:
+            if type(radio_plan_sha256) is not str or not re.fullmatch("[a-f0-9]{64}", radio_plan_sha256) or before_dispatch is None:
+                raise ValueError("resident MR radio cycle requires its exact plan and activation callback")
+        elif self.coordinator.operation not in {"MR_MESH_LINK", "AC_MESH_LINK"} or radio_plan_sha256 is not None:
+            raise ValueError("resident cycle requires its native owner")
         self.start(cycle_id, targets, period, persist_online_mr=self.coordinator.operation == "MR_MESH_LINK",
                    stop_group_on_failure=True,
-                   _resident=True, _before_dispatch=before_dispatch)
+                   _resident=True, _before_dispatch=before_dispatch, _resident_radio_plan_sha256=radio_plan_sha256)
 
     def start(self,cycle_id,target,period,*,persist_online_mr=False,stop_group_on_failure=False,_resident=False,
-              _before_dispatch=None):
+              _before_dispatch=None,_resident_radio_plan_sha256=None):
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
@@ -567,8 +575,22 @@ class ProductMeshCycleGroup:
                     member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,
                                  online_session=online_session,
                                  group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None,
-                                 resident_ac=_resident and self.coordinator.operation == "AC_MESH_LINK")
+                                 resident_ac=_resident and self.coordinator.operation == "AC_MESH_LINK",
+                                 resident_radio_plan_sha256=_resident_radio_plan_sha256)
                     started.append(member)
+                if _resident_radio_plan_sha256 is not None:
+                    selected, = targets
+                    runtime = self._slots[0].runtime
+                    with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as identity, site.transaction_guard():
+                        endpoint = preview_runtime_target(site, int(selected.device_id), int(selected.address_id))
+                        if (endpoint.kind, endpoint.role, endpoint.address) != ("mr", selected.role, selected.address):
+                            raise PermissionError("resident MR radio endpoint changed before activation")
+                        bind_resident_mr_radio_cycle(
+                            site, launch_id=runtime.launch_id, cycle_id=cycle_id, source_id=identity.source_id,
+                            generation_id=identity.generation_id, device_id=endpoint.device_id, address_id=endpoint.address_id,
+                            role=endpoint.role, address=endpoint.address, radio=selected.radio, period_seconds=period,
+                            plan_sha256=_resident_radio_plan_sha256,
+                        )
                 if _before_dispatch is not None:
                     _before_dispatch()
             except BaseException:
@@ -616,7 +638,7 @@ class ProductMeshCycleGroup:
                 require_resident_ac_mesh_round_raw(runtime, site, root, row)
             return tuple(row[1] for row in evidence)
 
-    def read_radio_cycle_terminal(self, *, origin_launch_id, cycle_id, target, period_seconds):
+    def read_radio_cycle_terminal(self, *, origin_launch_id, cycle_id, target, period_seconds, resident_plan_sha256=None):
         """Reconcile a radio cycle's original Tasks, Sessions and immutable Raw."""
         if self.coordinator.operation != MR_RADIO_STATISTICS or type(target) is not MeshCycleTarget:
             raise ValueError("MR radio cycle terminal requires its exact native owner and endpoint")
@@ -628,6 +650,7 @@ class ProductMeshCycleGroup:
                 site, launch_id=origin_launch_id, cycle_id=cycle_id, source_id=identity.source_id,
                 generation_id=identity.generation_id, device_id=int(target.device_id), address_id=int(target.address_id),
                 role=target.role, address=target.address, radio=target.radio, period_seconds=period_seconds,
+                resident_plan_sha256=resident_plan_sha256,
             )
             for item, origin in evidence:
                 require_mr_radio_cycle_raw(runtime, site, root, item, origin)

@@ -25,6 +25,14 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _CHANNEL_BUSY = "MR_CHANNEL_BUSY"
 _RADIO_STATISTICS = "MR_RADIO_STATISTICS"
+_RADIO_RESIDENT_CYCLES = "mr_radio_statistics_resident_cycles"
+_RADIO_RESIDENT_CYCLES_DDL = """CREATE TABLE mr_radio_statistics_resident_cycles (
+    launch_id TEXT NOT NULL CHECK(length(launch_id)=32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    cycle_id TEXT NOT NULL CHECK(length(cycle_id)=32 AND cycle_id NOT GLOB '*[^0-9a-f]*'),
+    scope_sha256 TEXT NOT NULL CHECK(length(scope_sha256)=64 AND scope_sha256 NOT GLOB '*[^0-9a-f]*'),
+    round_count INTEGER NOT NULL CHECK(round_count >= 0),
+    PRIMARY KEY(launch_id,cycle_id)
+) STRICT, WITHOUT ROWID"""
 _RADIO_CYCLE_ROUNDS = "mr_radio_statistics_cycle_rounds"
 _RADIO_CYCLE_ROUNDS_DDL = """CREATE TABLE mr_radio_statistics_cycle_rounds (
     task_id INTEGER PRIMARY KEY REFERENCES collection_admissions(task_id),
@@ -86,15 +94,65 @@ def _radio_cycle_digest(admission, launch_id, cycle_id, round_number, address, r
     return sha256(json.dumps(scope, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_number, address, radio, period_seconds):
+def _resident_cycle_digest(values, launch_id, cycle_id, address, radio, period_seconds, plan_sha256):
+    if not _hex(plan_sha256, 64):
+        raise ValueError("invalid resident MR radio plan revision")
+    scope = (values[0], *values[2:], _RADIO_STATISTICS, launch_id, cycle_id, address, radio, period_seconds, plan_sha256)
+    return sha256(json.dumps(scope, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _resident_cycle_schema(db, *, create=False):
+    return _finite_batch_origin_schema_ready(
+        db, _RADIO_RESIDENT_CYCLES, _RADIO_RESIDENT_CYCLES_DDL, "resident MR radio cycles", create=create,
+    )
+
+
+def _read_resident_cycle(db, launch_id, cycle_id, expected_digest):
+    row = db.execute(
+        "SELECT scope_sha256,round_count FROM mr_radio_statistics_resident_cycles WHERE launch_id=? AND cycle_id=?",
+        (launch_id, cycle_id),
+    ).fetchone() if _resident_cycle_schema(db) else None
+    if (row[0] if row is not None else None) != expected_digest:
+        raise PermissionError("resident MR radio cycle differs from its original plan binding")
+    return row[1] if row is not None else None
+
+
+def bind_resident_mr_radio_cycle(site, *, launch_id, cycle_id, source_id, generation_id, device_id, address_id,
+                                 role, address, radio, period_seconds, plan_sha256):
+    """Record the exact plan and a zero-round boundary before opening its dispatch gate."""
+    _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds)
+    values = _validate_scope(site, _RADIO_STATISTICS, None, source_id, generation_id, device_id, address_id, role)
+    digest = _resident_cycle_digest(values, launch_id, cycle_id, address, radio, period_seconds, plan_sha256)
+    with _tasks_transaction(site) as db:
+        _resident_cycle_schema(db, create=True)
+        _radio_cycle_schema(db, create=True)
+        if db.execute(
+            "SELECT 1 FROM mr_radio_statistics_cycle_rounds WHERE launch_id=? AND cycle_id=? LIMIT 1",
+            (launch_id, cycle_id),
+        ).fetchone() or db.execute(
+            "SELECT 1 FROM mr_radio_statistics_resident_cycles WHERE launch_id=? AND cycle_id=?",
+            (launch_id, cycle_id),
+        ).fetchone():
+            raise PermissionError("resident MR radio cycle identity was already used")
+        db.execute("INSERT INTO mr_radio_statistics_resident_cycles VALUES (?,?,?,0)", (launch_id, cycle_id, digest))
+
+
+def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_number, address, radio, period_seconds,
+                                resident_plan_sha256=None):
     """Bind the original Task and Session before provisioning Raw or dispatching."""
     _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds)
     if target.site_id != site.site_id or type(round_number) is not int or round_number < 1:
         raise ValueError("invalid MR radio cycle round")
     values = _validate_scope(site, _RADIO_STATISTICS, None, target.source.source_id, target.source.generation_id,
                              target.device_id, target.address_id, target.role)
+    resident_digest = None if resident_plan_sha256 is None else _resident_cycle_digest(
+        values, launch_id, cycle_id, address, radio, period_seconds, resident_plan_sha256,
+    )
     with _tasks_transaction(site) as db:
         _radio_cycle_schema(db, create=True)
+        resident_count = _read_resident_cycle(db, launch_id, cycle_id, resident_digest)
+        if resident_count is not None and resident_count != round_number - 1:
+            raise PermissionError("resident MR radio cycle round is out of sequence")
         if round_number == 1 and db.execute(
             """SELECT 1 FROM mr_radio_statistics_cycle_rounds r
                JOIN collection_admissions a USING(task_id) JOIN tasks t USING(task_id)
@@ -130,6 +188,11 @@ def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_numbe
             _radio_cycle_digest(admitted, launch_id, cycle_id, round_number, address, radio, period_seconds),
             1 if round_number == 1 else None,
         ))
+        if resident_count is not None:
+            db.execute(
+                "UPDATE mr_radio_statistics_resident_cycles SET round_count=? WHERE launch_id=? AND cycle_id=?",
+                (round_number, launch_id, cycle_id),
+            )
     return admitted
 
 
@@ -165,10 +228,14 @@ def finish_mr_radio_cycle_pre_dispatch_failure(site, admission, *, launch_id, cy
 
 
 def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, generation_id,
-                                    device_id, address_id, role, address, radio, period_seconds):
+                                    device_id, address_id, role, address, radio, period_seconds,
+                                    resident_plan_sha256=None):
     """Prove only original cycle rounds, with exact terminal Tasks and History."""
     _validate_radio_cycle(launch_id, cycle_id, address, radio, period_seconds)
-    _validate_scope(site, _RADIO_STATISTICS, None, source_id, generation_id, device_id, address_id, role)
+    values = _validate_scope(site, _RADIO_STATISTICS, None, source_id, generation_id, device_id, address_id, role)
+    resident_digest = None if resident_plan_sha256 is None else _resident_cycle_digest(
+        values, launch_id, cycle_id, address, radio, period_seconds, resident_plan_sha256,
+    )
     _require_collection_domains(site, "tasks", "history")
     with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
         tasks.execute("BEGIN")
@@ -178,6 +245,7 @@ def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, gen
         _qualify(history, site.site_id, operation=_RADIO_STATISTICS)
         if not _radio_cycle_schema(tasks):
             raise PermissionError("MR radio cycle has no durable original rounds")
+        resident_count = _read_resident_cycle(tasks, launch_id, cycle_id, resident_digest)
         has_origins = _mr_runtime_dispatch_origin_schema_ready(tasks)
         has_radios = _mr_radio_statistics_dispatch_radio_schema_ready(tasks)
         rounds = tasks.execute(
@@ -225,7 +293,9 @@ def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, gen
             if item[12] is not None and (origin is None or (origin.raw_file_id, origin.receipt_file_id) != item[13:15]):
                 raise PermissionError("MR radio cycle terminal Raw differs from its dispatch")
             verified.append((CollectionHistoryItem(*item), origin))
-        if not verified or len(verified) != count:
+        if resident_count == 0 and not verified:
+            return ()
+        if not verified or len(verified) != count or (resident_count is not None and resident_count != count):
             raise PermissionError("MR radio cycle lacks its complete original rounds")
         return tuple(verified)
 

@@ -195,6 +195,76 @@ def test_mr_radio_cycle_admission_rolls_back_tasks_and_original_round_on_lock(na
     assert (second.task_id, second.session_id) == (first.task_id + 1, first.session_id + 1)
 
 
+@pytest.mark.parametrize("native_mr", ["MR_RADIO_STATISTICS"], indirect=True)
+def test_resident_mr_radio_cycle_proves_zero_and_every_admitted_round(native_mr):
+    from sqlite3 import OperationalError
+
+    from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+        admit_mr_radio_cycle_round, bind_resident_mr_radio_cycle, require_mr_radio_cycle_terminal,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task
+
+    site, slot, *_ = native_mr
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    cycle = dict(launch_id="a" * 32, cycle_id="b" * 32, address=slot.address, radio=slot.radio, period_seconds=5)
+    target = slot.target
+    endpoint = dict(source_id=target.source.source_id, generation_id=target.source.generation_id,
+                    device_id=target.device_id, address_id=target.address_id, role=target.role)
+    revision = "c" * 64
+
+    def terminal(**overrides):
+        return require_mr_radio_cycle_terminal(view, **(cycle | endpoint | {"resident_plan_sha256": revision} | overrides))
+
+    def admit(position, *, plan=revision):
+        return admit_mr_radio_cycle_round(view, target=target, round_number=position, resident_plan_sha256=plan, **cycle)
+
+    with pytest.raises(PermissionError, match="durable original rounds"):
+        terminal()
+    bind_resident_mr_radio_cycle(view, **cycle, **endpoint, plan_sha256=revision)
+    assert terminal() == ()
+    with pytest.raises(PermissionError, match="already used"):
+        bind_resident_mr_radio_cycle(view, **cycle, **endpoint, plan_sha256=revision)
+    for wrong_scope in ({"resident_plan_sha256": "d" * 64}, {"resident_plan_sha256": None},
+                        {"cycle_id": "e" * 32}, {"launch_id": "f" * 32}, {"radio": 1},
+                        {"generation_id": target.source.generation_id + 1}):
+        with pytest.raises(PermissionError, match="original plan binding"):
+            terminal(**wrong_scope)
+    with pytest.raises(PermissionError, match="original plan binding"):
+        admit(1, plan=None)
+    with pytest.raises(PermissionError, match="out of sequence"):
+        admit(2)
+    with closing(connect(site.directory / "tasks.sqlite3", isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT round_count FROM mr_radio_statistics_resident_cycles").fetchall() == [(0,)]
+        with pytest.raises(OperationalError, match="locked"):
+            admit(1)
+    assert terminal() == ()
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
+
+    first = admit(1)
+    with pytest.raises(PermissionError, match="terminal Task"):
+        terminal()
+    finish_collection_task(view, first, outcome="CANCELLED", error_code="FIXTURE_STOP")
+    second = admit(2)
+    finish_collection_task(view, second, outcome="FAILED", error_code="FIXTURE_FAILURE")
+    assert [(item.task_id, item.session_id, item.outcome, origin) for item, origin in terminal()] == [
+        (first.task_id, first.session_id, "CANCELLED", None),
+        (second.task_id, second.session_id, "FAILED", None),
+    ]
+
+    with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("DELETE FROM mr_radio_statistics_cycle_rounds WHERE task_id=?", (second.task_id,))
+        db.execute("UPDATE mr_radio_statistics_cycle_rounds SET round_count=1 WHERE task_id=?", (first.task_id,))
+    with pytest.raises(PermissionError, match="complete original rounds"):
+        terminal()
+    with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("DELETE FROM mr_radio_statistics_cycle_rounds WHERE task_id=?", (first.task_id,))
+    with pytest.raises(PermissionError, match="complete original rounds"):
+        terminal()
+
+
 @pytest.mark.parametrize("native_mr", ["MR_MESH_SWITCH_HISTORY"], indirect=True)
 def test_native_switch_history_exact_raw_to_cold_facts(native_mr, monkeypatch):
     from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
@@ -2279,6 +2349,53 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                     with closing(site._open("history")) as db:
                         assert db.execute("SELECT * FROM mr_radio_statistics_facts ORDER BY session_id, ordinal").fetchall() == facts_before
                     assert host.calls == 4
+
+                    plan_revision = "a" * 64
+                    rejected_id = "81" * 16
+                    resident_id = "82" * 16
+                    resident_proof = original | {"cycle_id": resident_id, "resident_plan_sha256": plan_revision}
+
+                    def confirm_gate(proof):
+                        assert read_terminal(**proof) == ()
+                        assert owner.cycle.snapshot()["rounds_started"] == 0
+                        assert host.calls == 4
+
+                    def reject_activation():
+                        confirm_gate(resident_proof | {"cycle_id": rejected_id})
+                        raise PermissionError("fixture resident activation rejected")
+
+                    with pytest.raises(PermissionError, match="fixture resident activation rejected"):
+                        owner.cycle.start_resident(
+                            rejected_id, selected_target, 5, radio_plan_sha256=plan_revision, before_dispatch=reject_activation,
+                        )
+                    assert wait_cycle(lambda state: not state["active"])["rounds_started"] == 0
+                    assert owner.cycle.shutdown_drained and not owner._cycle_reservations
+
+                    cycle_close_pending = False
+                    monkeypatch.setattr(host, "send_command_timing", original_command)
+                    owner.cycle.start_resident(
+                        resident_id, selected_target, 5, radio_plan_sha256=plan_revision,
+                        before_dispatch=lambda: confirm_gate(resident_proof),
+                    )
+                    resident_round = wait_cycle(lambda state: state["rounds_completed"] == 1 and state["state"] == "waiting")
+                    assert stop_cycle(resident_id).status_code in (200, 202)
+                    assert wait_cycle(lambda state: not state["active"])["state"] == "stopped"
+                    assert owner.cycle.shutdown_drained and host.calls == 5
+                    resident_row, = read_terminal(**resident_proof)
+                    last = resident_round["last"]
+                    assert (str(resident_row.task_id), str(resident_row.session_id), resident_row.raw_receipt_sha256) == (
+                        last["task_id"], last["session_id"], last["raw_receipt_sha256"],
+                    )
+                    with pytest.raises(PermissionError, match="original plan binding"):
+                        read_terminal(**(resident_proof | {"resident_plan_sha256": None}))
+                    resident_raw = site.directory / "raw" / resident_row.raw_locator
+                    resident_raw.write_bytes(payload + b" ")
+                    try:
+                        with pytest.raises(PermissionError, match="Raw differs"):
+                            read_terminal(**resident_proof)
+                    finally:
+                        resident_raw.write_bytes(payload)
+                    assert read_terminal(**resident_proof) == (resident_row,)
             return
 
         if switch:
