@@ -53,6 +53,42 @@ def test_native_probe_pins_run_and_returns_stable_ids(capture):
     assert (renamed / scope / "1.raw").is_file()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows file handles")
+def test_finite_collection_pins_rollback_headers_on_real_windows_handles(capture):
+    from contextlib import ExitStack, closing
+    from threading import Event
+    from types import SimpleNamespace
+    import sqlite3
+
+    from netconsole.backend.v2_product_finite_collection_readback import pin_collection_indexes
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    directory, _, _ = capture
+    for domain in ("tasks", "history"):
+        path = directory / f"{domain}.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE site_meta(site_id, domain, version)")
+            db.execute("INSERT INTO site_meta VALUES (1, ?, ?)", (domain, _SCHEMA_VERSION))
+            db.execute("CREATE TABLE payload(data BLOB)")
+            db.execute("INSERT INTO payload VALUES (zeroblob(131072))")
+        assert path.stat().st_size > 64 * 1024
+
+    api = probe._Win32()
+    site = _ReadOnlySite(directory, 1, Event())
+    with ExitStack() as held:
+        _, root_id = api.open_checked(directory, held, directory=True)
+        root = SimpleNamespace(api=api, acl=SimpleNamespace(check=lambda *_a, **_kw: None),
+                               file_id=bytes(root_id.file_id).hex(), volume_id=f"{int(root_id.volume):016x}")
+        forbidden = {root.file_id}
+        expected = pin_collection_indexes(root, site, held, forbidden_ids=forbidden)
+        assert len(set(expected) | forbidden) == 3
+        assert pin_collection_indexes(root, site, held, forbidden_ids=forbidden, expected=expected) == expected
+        handle, _ = api.open_checked(directory / "tasks.sqlite3", held, directory=False, pinned_index=True)
+        with pytest.raises(ValueError, match="exceeds its read limit"):
+            api.read_snapshot(handle, 100)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows NTFS")
 def test_native_probe_rejects_shared_or_invalid_paths(capture):
     root, scope, stream = capture

@@ -37,7 +37,11 @@ def pin_collection_indexes(root, site, held: ExitStack, *, forbidden_ids, expect
         with site.transaction_guard():
             _no_live_journals(path)
             size = root.api.snapshot_length(handle, 1 << 50)
-            _rollback_header(root.api.read_snapshot(handle, min(size, 100)))
+            # Read the first bounded chunk from the pinned file. Full snapshots
+            # require the requested length to match the entire file.
+            _rollback_header(next(root.api.snapshot_chunks(handle, size), b""))
+            if root.api.snapshot_length(handle, size) != size:
+                raise PermissionError("finite collection index changed size during header verification")
             with closing(site._open(domain)):
                 pass
         identities.append(file_id)
