@@ -513,9 +513,13 @@ def read_ac_connection_observation(
     if apid is None or sum(_apid(entry.get("apid")) == apid for entry in inventory) != 1:
         return unavailable("AP_IDENTITY_UNPROVEN")
 
-    facts = [entry for entry in snapshot["resources"] if entry.get("ap_name") == name
-             and normalize_mac_key(entry.get("ap_mac")) == mac and _apid(entry.get("apid")) == apid]
+    facts = [entry for entry in snapshot["resources"]
+             if normalize_mac_key(entry.get("ap_mac")) == mac and _apid(entry.get("apid")) == apid]
     if len(facts) != 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+    fact = facts[0]
+    fact_name = fact.get("ap_name")
+    if fact_name != name and normalize_mac_key(fact_name) != mac:
         return unavailable("AP_IDENTITY_UNPROVEN")
     # The verified AC capture can still be saved when it contains no usable record for this AP.
     verified_capture = {**result, "record": None, "raw_receipt_sha256": item.raw_receipt_sha256,
@@ -527,7 +531,7 @@ def read_ac_connection_observation(
             address=capture.approved_address, source_id=encode_id(capture.source_id),
             generation_id=encode_id(capture.generation_id), raw_sha256=snapshot["evidence"],
         )
-    record_status = facts[0].get("connection_record_status")
+    record_status = fact.get("connection_record_status")
     if record_status != "observed":
         reason = ("CONNECTION_RECORD_NOT_CAPTURED" if CONNECTION_RECORD_COMMAND not in outputs
                   else "CONNECTION_RECORD_UNAVAILABLE")
@@ -535,15 +539,26 @@ def read_ac_connection_observation(
 
     observed_at = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
     records = parse_wlan_ap_connection_record_rows(outputs[CONNECTION_RECORD_COMMAND], collected_at=observed_at)
-    same_name = [entry for entry in records if entry.get("ap_name") == name]
-    if not same_name:
+    candidates = [entry for entry in records if entry.get("ap_name") == name or entry.get("ap_mac") == mac]
+    if not candidates:
         return {**verified_capture, "reason": "CONNECTION_RECORD_ABSENT"}
-    if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
+    record = candidates[0]
+    if len(candidates) != 1 or record.get("ap_mac") not in (None, mac):
         if assignment is not None:
             return {**verified_capture, "reason": "CONNECTION_RECORD_IDENTITY_UNPROVEN"}
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
-    record = same_name[0]
     original_assignment = assignments.get(apid)
+    selector = record["ap_name"]
+    if selector != name:
+        # Older Facts can carry the command's MAC selector as their AP name.
+        # Confirm it against this capture's assignment and exact report row.
+        if (original_assignment is None or fact_name not in (name, selector)
+                or fact.get("raw_line") != record["raw_line"]
+                or any(entry["ap_name"] != name and normalize_mac_key(entry["ap_name"]) == mac
+                       for entry in (*inventory, *addresses))):
+            return unavailable("AP_IDENTITY_UNPROVEN")
+    elif fact_name != name:
+        return unavailable("AP_IDENTITY_UNPROVEN")
     if assignment is None and original_assignment is not None:
         fit_ap_id, period = original_assignment
         verified_capture["fit_ap_id"] = encode_id(fit_ap_id)

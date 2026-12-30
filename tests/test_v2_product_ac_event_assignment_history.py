@@ -48,6 +48,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
     online = prior_online
     record_time = "10:00:00"
     record_timeout = False
+    connection_record_override = None
     endpoint = "192.0.2.45"
     serial = "SN-01"
 
@@ -58,6 +59,8 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         def send_command_timing(self, command, **_kwargs):
             if record_timeout and command == capture.CONNECTION_RECORD_COMMAND:
                 raise ReadTimeout("synthetic connection-record timeout")
+            if connection_record_override is not None and command == capture.CONNECTION_RECORD_COMMAND:
+                return connection_record_override
             result = (_OUTPUTS[command].replace("AP-01", "same name AP").replace("10:00:00", record_time)
                       .replace("SN-01", serial))
             return result if online else result.replace(" R/M ", " Idle ").replace(" Run ", " Offline ")
@@ -408,3 +411,69 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
                 "receipt_sha256": archived_event[prefix + "raw_receipt_sha256"],
             }, headers=headers)
             assert download.status_code == 200 and download.content == proof.payload, download.text
+
+        record_header = "AP name IP address State Time\n"
+        # The command's event IP differs from the inventory IP and the AC endpoint.
+        alias = "00:11:22:33:44:55 192.0.2.99 Run 12-24 10:00:05\n"
+        named = "same name AP 192.0.2.41 Run 12-24 10:00:06\n"
+        captured = []
+        for dispatch, selector, identity, expected in (
+            ("a", alias, "SN-02", None),
+            ("b", "0011-2233-4466 192.0.2.41 Run 12-24 10:00:05\n", "SN-02", "CONNECTION_RECORD_ABSENT"),
+            ("c", alias + alias.replace("00:11:22:33:44:55", "0011-2233-4455"), "SN-02", "CONNECTION_RECORD_IDENTITY_UNPROVEN"),
+            ("d", named + alias, "SN-02", "CONNECTION_RECORD_IDENTITY_UNPROVEN"),
+            ("e", alias, "UNCONFIRMED", "AP_IDENTITY_UNPROVEN"),
+        ):
+            connection_record_override = record_header + selector
+            serial = identity
+            proof = owner.read_collection_evidence(collect(owner, client, other_scope, dispatch * 32))
+            assert json.loads(proof.payload)[capture.CONNECTION_RECORD_COMMAND] == connection_record_override
+            assert proof.task.state == "COMPLETED" and proof.item.fact_count == 1
+            captured.append((proof, expected))
+        connection_record_override = record_header + alias
+        serial = "SN-02"
+        inventory = "display wlan ap all"
+        with monkeypatch.context() as collision:
+            collision.setitem(_OUTPUTS, inventory,
+                _OUTPUTS[inventory] + "0011-2233-4455 2 R/M WA6624X SN-08 default 1:00:00\n")
+            proof = owner.read_collection_evidence(collect(owner, client, other_scope, "f" * 32))
+        assert proof.task.state == "COMPLETED" and proof.item.fact_count == 2
+        captured.append((proof, "AP_IDENTITY_UNPROVEN"))
+
+    mac_replay = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "c" * 32)
+    with open_client(mac_replay) as (_, client, params):
+        before_read = [file.read_bytes() for file in database_paths]
+        binding = {key: params[key] for key in ("site_id", "requested_launch_id")}
+        scope = binding | {"ac_id": str(other_ac)}
+        for proof, reason in captured:
+            start = proof.item.observed_at_ns
+            window = {"from_ns": str(start), "before_ns": str(start + 1)}
+            response = client.get(path + "/connection-history", params=scope | window | {
+                "address_id": str(other_address), "role": "PRIMARY", "address": "192.0.2.46", "ap_mac": "001122334455",
+            }, headers=headers)
+            assert response.status_code == 200, response.text
+            observation, = response.json()["observations"]
+            assert observation["reason"] == reason, observation
+            assignment = client.get(assignment_path, params=scope | window | {
+                "fit_ap_id": str(other_ap), "assignment_period": "0",
+            }, headers=headers)
+            assert assignment.status_code == 200, assignment.text
+            rows = assignment.json()["observations"]
+            if reason is not None:
+                assert observation["record"] is None
+                assert all(row["record"] is None for row in rows)
+                continue
+            expected_record = {"ap_name": "same name AP", "apid": "1", "state": "Run",
+                               "ip": "192.0.2.99", "device_time": "12-24 10:00:05"}
+            for row in (observation, *rows):
+                assert row["record"] == expected_record
+                assert (row["fit_ap_id"], row["fit_ap_assignment_period"]) == (other_ap, "0")
+                assert (row["task_id"], row["session_id"], row["raw_receipt_sha256"]) == (
+                    str(proof.task.task_id), str(proof.task.session_id), proof.item.raw_receipt_sha256,
+                )
+            assert len(rows) == 1 and rows[0]["raw_sha256"] == sha256(proof.payload).hexdigest()
+            download = client.get(f"/api/v2/integer/tasks/history/{proof.task.task_id}/raw", params=binding | {
+                "session_id": observation["session_id"], "receipt_sha256": observation["raw_receipt_sha256"],
+            }, headers=headers)
+            assert download.status_code == 200 and download.content == proof.payload, download.text
+        assert [file.read_bytes() for file in database_paths] == before_read
