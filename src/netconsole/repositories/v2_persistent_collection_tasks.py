@@ -1864,7 +1864,8 @@ def read_closed_collection_raw(
 
 
 def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,
-                             time_kind=None, from_at=None, before_at=None, device_id=None, address_id=None, target_role=None):
+                             time_kind=None, from_at=None, before_at=None, device_id=None, address_id=None,
+                             target_role=None, verify_interrupted_syslog=None):
     """Read a bounded page from the existing Tasks owner, not live run state."""
     from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
     from netconsole.core.v2_history_index_scope import history_epoch_millis
@@ -1904,6 +1905,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     items = []
     qp_targets = []
     raw_candidates = {}
+    interrupted_syslog_candidates = set()
     from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
     from netconsole.repositories.v2_persistent_quick_ping_facts import read_task_page_quick_ping_facts
 
@@ -1974,10 +1976,18 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             unconfirmed_heartbeat = (op, persisted, outcome, facts) == (
                 "HEARTBEAT", "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None,
             )
-            if (ct is not None and (unconfirmed_save or unconfirmed_heartbeat or (persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
+            interrupted_syslog = verify_interrupted_syslog is not None and (op, persisted, outcome, error_code) == (
+                "SYSLOG", "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", "SYSLOG_WRITER_INTERRUPTED",
+            )
+            has_raw_candidate = (unconfirmed_save or unconfirmed_heartbeat or interrupted_syslog or failed_raw
+                                 or (persisted, outcome) in {("COMPLETED", "OBSERVED"), ("RAW_ONLY", "RAW_ONLY")}
+                                 or op != "SYSLOG" and facts is None and (persisted, outcome) == ("CANCELLED", "CANCELLED"))
+            if (ct is not None and has_raw_candidate
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
+                if interrupted_syslog:
+                    interrupted_syslog_candidates.add(tid)
             if qi is not None and persisted == "COMPLETED":
                 qp_targets.append((AdmittedQuickPing(site.site_id, qi, tid, sid),
                                    QuickPingAdmission(site.site_id, qi, source, generation, device, address, role)))
@@ -2013,6 +2023,8 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         for item in items:
             key=item["task_id"]
             if key in raw_candidates and matches.get(key)==raw_candidates[key]:
+                if key in interrupted_syslog_candidates and not verify_interrupted_syslog(CollectionHistoryItem(key, *raw_candidates[key])):
+                    continue
                 item["raw_receipt_sha256"]=raw_candidates[key][11]
     qp_evidence = read_task_page_quick_ping_facts(site, qp_targets)
     matched, unknown_time_count = [], 0
@@ -2045,6 +2057,24 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     if not site.active():
         raise ValueError("persistent Tasks lease ended during query")
     return matched, rows[limit-1][0] if len(rows) > limit else None, unknown_time_count
+
+
+def has_unfinished_syslog_admission(site, *, admitted_from_ns):
+    """Detect a possible unbound segment during the original resident ownership interval."""
+    _require_collection_read_domains(site, "tasks")
+    stamp = _positive(admitted_from_ns, "resident Syslog admission time")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_collection_schema(db, "tasks")
+        pending = db.execute(
+            """SELECT 1 FROM collection_admissions c JOIN tasks t USING(task_id)
+               WHERE c.operation='SYSLOG' AND c.admitted_at_ns>=?
+                 AND (c.outcome IS NULL OR t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING'))
+               LIMIT 1""", (stamp,),
+        ).fetchone()
+    if not site.active():
+        raise PermissionError("Syslog unfinished admission lease ended")
+    return pending is not None
 
 
 def read_native_syslog_abandoned_prefix(site,run_id):

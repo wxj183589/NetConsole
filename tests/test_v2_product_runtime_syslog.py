@@ -1200,15 +1200,18 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
     pytest.param("after_publication", "mr", id="mr-only-readback-failure"),
     pytest.param("before_publication", "probe_mr", id="mr-probe-before-publication"),
     pytest.param("after_publication", "probe_mr", id="mr-probe-readback-failure"),
+    pytest.param("retired_writer", "probe_syslog", id="retired-writer-renewal"),
+    pytest.param("retired_writer_stop", "probe_syslog", id="retired-writer-stop-request"),
 ])
 def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_close(
     monkeypatch, tmp_path, enrolled, claim_failure, sources,
 ):
     import sqlite3
     from collections import Counter
-    from contextlib import closing, contextmanager
+    from contextlib import closing, contextmanager, nullcontext
 
     from netconsole.application.rail_transit import (
+        v2_integer_syslog_desktop as syslog_desktop,
         v2_persistent_heartbeat_desktop as heartbeat,
         v2_persistent_mr_mesh_link as mesh,
         v2_persistent_quick_ping_facts as qp_facts,
@@ -1234,6 +1237,10 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     from test_v2_product_heartbeat_approval import _Child
     from test_v2_product_native_launch import launch_record, stage
 
+    abrupt = claim_failure in {"retired_writer", "retired_writer_stop"}
+    stopping_before_exit = claim_failure == "retired_writer_stop"
+    if abrupt:
+        claim_failure = None
     with_mr = sources != "probe_syslog"
     with_probes = sources in {"probe_syslog", "probe_mr_syslog", "probe_mr"}
     with_syslog = sources in {"probe_syslog", "probe_mr_syslog", "mr_syslog"}
@@ -1342,7 +1349,7 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             def http(method, path, expected=200, *, raw_params=None, **kwargs):
                 response = client.request(method, path, params=scope if raw_params is None else raw_params,
                                           headers=headers, **kwargs)
-                assert response.status_code == expected, response.text
+                assert response.status_code in (expected if isinstance(expected, tuple) else (expected,)), response.text
                 return response.json() if raw_params is None else response.content
 
             try:
@@ -1374,7 +1381,17 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
     if claim_failure:
         initial_receipt = owned.static_receipt
         original_ticket = consume(owned, initial_receipt)
-    with open_product(owned) as (first_app, http):
+    def lose_syslog_writer(self, *, clean):
+        if self.writer is not None:
+            self.writer = None
+            self.resources.close()
+            self.stop_failed = True
+            raise OSError("fixture process loss before Syslog archive")
+
+    failure = pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed") if abrupt else nullcontext()
+    with monkeypatch.context() as crash, failure, open_product(owned) as (first_app, http):
+        if abrupt:
+            crash.setattr(syslog_desktop._NativeRunHandoff, "finish", lose_syslog_writer)
         http("POST", base + "runtime/local-source", json=start_target)
         revision = None
         if with_syslog:
@@ -1397,6 +1414,12 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
         _wait(first_rounds_finished)
         if with_syslog:
             receive(http, first)
+        if abrupt:
+            original_intent = owned.read_resident_plan_intent()
+            assert original_intent.action == "ACTIVE" and original_intent.switch_syslog_run_id is not None
+            if stopping_before_exit:
+                http("POST", ground + "stop", 202)
+                assert owned.read_resident_plan_intent().action == "STOP_REQUESTED"
         if claim_failure:
             if with_syslog:
                 first_run = next(row for row in http("GET", ground + "tasks")["other_runs"] if row["owner"] == "syslog")
@@ -1404,6 +1427,36 @@ def test_ground_mixed_recovery_reclaims_interrupted_launch_only_after_proven_clo
             _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
             successor = first_app.state.capture_catalog_successor()
     original = owned.read_resident_plan_intent()
+    if abrupt:
+        assert original.action == ("STOP_REQUESTED" if stopping_before_exit else "ACTIVE")
+        original_task, = (row for row in persisted_tasks()[0] if row[1] == "RUNNING")
+        raw_dir = leaf / "raw" / "syslog" / f"run-{original_intent.switch_syslog_run_id}-session-{original_intent.switch_syslog_run_id}-stream-{original_intent.switch_syslog_run_id}"
+        original_bytes = (raw_dir / "1.raw").read_bytes()
+        monkeypatch.setattr(runtime.ProductRuntimeAdmission, "recovered_writer_launch_id", property(
+            lambda self: owned.launch_id if self.launch_id == "b" * 32 else None,
+        ), raising=False)
+        restarted = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
+        with open_product(restarted) as (_app, http):
+            item, raw_bytes = syslog_runtime_history.read_enrolled_syslog_task_raw(restarted, original_task[0])
+            assert item.outcome == "DRAIN_UNCONFIRMED" and raw_bytes == original_bytes
+            if stopping_before_exit:
+                assert http("GET", ground + "status")["owners"]["syslog"]["state"] == "NOT_STARTED"
+                assert restarted.read_resident_plan_intent() == original
+            else:
+                new_intent = restarted.read_resident_plan_intent()
+                assert (new_intent.action, new_intent.launch_id) == ("ACTIVE", restarted.launch_id)
+                assert new_intent.switch_syslog_run_id > original_intent.switch_syslog_run_id
+                receive(http, second)
+            _wait(lambda: http("POST", ground + "stop", (200, 202))["state"] == "DRAINED")
+            assert restarted.read_resident_plan_intent() is None
+        later = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "c" * 32)
+        with open_product(later) as (_app, http):
+            assert http("GET", ground + "status")["owners"]["syslog"]["state"] == "NOT_STARTED"
+            assert syslog_runtime_history.read_enrolled_syslog_task_raw(later, original_task[0]) == (item, original_bytes)
+            http("POST", base + "syslog/reopen")
+            receive(http, b"<34>Dec 22 12:00:01 host after recovered stop")
+            http("POST", base + "syslog/stop")
+        return
     assert original.action == "ACTIVE"
     for source in ("quick_ping", "heartbeat"):
         if with_probes:
@@ -4719,12 +4772,27 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         if retired_writer:
             item, payload = replay.read_enrolled_syslog_task_raw(restarted, task)
             path = f"/api/v2/integer/tasks/history/{task}/raw"
-            select = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
-                      "session_id": str(session), "receipt_sha256": item.raw_receipt_sha256}
+            task_scope = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"]}
+            def summary():
+                response = client.get("/api/v2/integer/tasks/history", params=task_scope | {"operation": "SYSLOG"}, headers=headers)
+                assert response.status_code == 200
+                entry, = response.json()["items"]
+                assert (int(entry["task_id"]), int(entry["session_id"]), entry["outcome"]) == (task, session, "DRAIN_UNCONFIRMED")
+                return entry
+            assert summary()["raw_receipt_sha256"] == item.raw_receipt_sha256
+            select = task_scope | {"session_id": str(session), "receipt_sha256": item.raw_receipt_sha256}
             response = client.get(path, params=select, headers=headers)
             assert response.status_code == 200 and response.content == payload == original["1.raw"]
             assert client.get(path, params=select | {"session_id": str(session + 999)}, headers=headers).status_code == 409
             assert client.get(path, params=select | {"receipt_sha256": "f" * 64}, headers=headers).status_code == 409
+            interrupted_proof = control / f"{close_prefix}-{owned.launch_id}-interrupted.proof"
+            original_interrupted = interrupted_proof.read_bytes()
+            interrupted_proof.write_bytes(original_interrupted + b"fixture damage")
+            try:
+                assert summary()["raw_receipt_sha256"] is None
+                assert client.get(path, params=select, headers=headers).status_code == 409
+            finally:
+                interrupted_proof.write_bytes(original_interrupted)
         if partial_close:
             with restarted.hold_site() as (site, _, __):
                 assert read_native_syslog_abandoned_prefix(site, run_id) == 1

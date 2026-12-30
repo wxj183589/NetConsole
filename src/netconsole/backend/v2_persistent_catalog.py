@@ -4493,7 +4493,7 @@ def open_v2_persistent_catalog(
                     nonlocal ground_syslog_scope,cycle_syslog_scope,ground_syslog_archive_confirmed,ground_syslog_stop_requested
                     nonlocal resident_syslog_only_scope
                     from netconsole.backend.v2_product_runtime_resident_plan import (
-                        bind_resident_pending_syslog, is_resident_syslog_only_plan,
+                        _uses_bound_syslog_listener, bind_resident_pending_syslog,
                     )
 
                     with syslog_application_for(response, site_id, requested_launch) as application:
@@ -4504,9 +4504,7 @@ def open_v2_persistent_catalog(
                             raise ValueError("another Syslog run was admitted before Ground")
                         previous=application.current_scope
                         try:
-                            if resident_intent is not None and (
-                                    is_resident_syslog_only_plan(resident_intent.plan)
-                                    or is_unattended_switch_syslog_plan(resident_intent.plan)):
+                            if resident_intent is not None and _uses_bound_syslog_listener(resident_intent.plan):
                                 def bind_listener(run_id):
                                     bind_resident_pending_syslog(runtime_admission, resident_intent, run_id)
 
@@ -4545,15 +4543,19 @@ def open_v2_persistent_catalog(
                     if not successful or uncertain:
                         return False
                     try:
-                        if is_unattended_switch_syslog_plan(resident_intent.plan) and not cycle_syslog_external:
+                        from netconsole.backend.v2_product_runtime_resident_plan import _is_mixed_syslog_probe_plan
+
+                        owns_listener = (is_unattended_switch_syslog_plan(resident_intent.plan) and not cycle_syslog_external
+                                         or _is_mixed_syslog_probe_plan(resident_intent.plan) and retained_scope is None)
+                        if owns_listener:
                             with syslog_lock:
-                                if cycle_syslog_scope is None or cycle_syslog_scope != ground_syslog_scope:
-                                    raise PermissionError("resident Switch and Syslog lacks its exact owned listener")
-                                application, scope = cycle_syslog_scope
+                                if ground_syslog_scope is None:
+                                    raise PermissionError("resident plan lacks its exact owned Syslog listener")
+                                application, scope = ground_syslog_scope
                                 if (application is not syslog_application or application.current_scope != scope
                                         or syslog_stopping.is_set() or verified_live_syslog(application) is None
                                         or (scope.session_id, scope.raw_stream_id) != (scope.run_id, scope.run_id)):
-                                    raise PermissionError("resident Switch and Syslog listener changed before activation")
+                                    raise PermissionError("resident Syslog listener changed before activation")
                                 resident_active = append_resident_active(switch_syslog_run_id=scope.run_id)
                         else:
                             resident_active = append_resident_active()

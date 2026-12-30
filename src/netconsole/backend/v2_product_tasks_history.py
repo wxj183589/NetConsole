@@ -85,10 +85,18 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
             target_device,target_address=exact_id(device_id),exact_id(address_id)
             scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
             with scope as (owned, _, __):
+                verify_interrupted_syslog = None
+                if runtime is not None:
+                    from netconsole.backend.v2_product_runtime_syslog_history import has_interrupted_syslog_task_index
+
+                    def verify_interrupted_syslog(item):
+                        return has_interrupted_syslog_task_index(runtime, owned, item)
+
                 rows, next_cursor, unknown_time_count = read_persisted_task_page(
                     owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
                     time_kind=time_kind, from_at=from_at, before_at=before_at,
                     device_id=target_device,address_id=target_address,target_role=role,
+                    verify_interrupted_syslog=verify_interrupted_syslog,
                 )
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
