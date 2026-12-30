@@ -5842,11 +5842,14 @@ def open_v2_persistent_catalog(
             nonlocal resident_dedicated_owners
             if runtime_admission is None:
                 return
-            from netconsole.backend.v2_product_runtime_resident_plan import is_resident_syslog_only_plan
+            from netconsole.backend.v2_product_runtime_resident_plan import (
+                is_resident_syslog_only_plan, recover_staged_switch_syslog_revocation,
+            )
             from netconsole.core.v2_unattended_plan_contract import SWITCH_PLAN_FIELD
 
             intent = None
             try:
+                recover_staged_switch_syslog_revocation(runtime_admission)
                 intent = runtime_admission.read_resident_plan_intent()
                 if intent is None:
                     return
