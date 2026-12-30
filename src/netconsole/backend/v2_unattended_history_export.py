@@ -489,6 +489,54 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     "receipt_base64": base64.b64encode(receipt).decode("ascii")},
         }, bound.fact_count)
 
+    def validate_probe_times(site, static, registration, selection, operation, task_id, session_id, stamps, *, native):
+        current_role, revision, period = registration
+        opened, closed = period or (None, None)
+
+        def crosses_transition(start_ns, before_ns):
+            if any(boundary is not None and start_ns < boundary < before_ns for boundary in (opened, closed)):
+                return True
+            return revision is not None and start_ns < revision and static.execute(
+                """SELECT 1 FROM management_address_role_swaps
+                   WHERE device_id=? AND changed_at_ns>? AND changed_at_ns<?
+                     AND (primary_address_id=? OR backup_address_id=?) LIMIT 1""",
+                (selection.device_id, start_ns, before_ns, selection.address_id, selection.address_id),
+            ).fetchone() is not None
+
+        bounds = None
+        for stamp in stamps:
+            start_ns = history_epoch_millis(stamp) * 1_000_000
+            before_ns = start_ns + 1_000_000
+            if crosses_transition(start_ns, before_ns):
+                # Native admission precedes capture and terminal completion follows it.
+                # A machine-return task is a mapped import, not the original admission.
+                if bounds is None and native:
+                    with closing(site._open("tasks")) as tasks:
+                        bounds = tasks.execute(
+                            """SELECT a.admitted_at_ns,a.completed_at_ns FROM collection_admissions a
+                               JOIN tasks t USING(task_id) JOIN sessions s USING(session_id)
+                               WHERE a.task_id=? AND a.session_id=? AND a.operation=? AND a.source_id=?
+                                 AND a.generation_id=? AND a.device_id=? AND a.address_id=? AND a.role=?
+                                 AND s.task_id=a.task_id AND s.source_id=a.source_id AND s.generation_id=a.generation_id
+                                 AND t.state='COMPLETED' AND a.outcome='OBSERVED'""",
+                            (task_id, session_id, operation, selection.source_id, selection.generation_id,
+                             selection.device_id, selection.address_id, selection.role),
+                        ).fetchone()
+                if bounds is None or not all(type(stamp_ns) is int and stamp_ns > 0 for stamp_ns in bounds):
+                    raise PermissionError("缺少原始任务时间证据，无法确定历史地址在变更毫秒内的状态")
+                admitted, completed = bounds
+                start_ns, before_ns = max(start_ns, admitted), min(before_ns, completed + 1)
+                if start_ns >= before_ns or crosses_transition(start_ns, before_ns):
+                    raise PermissionError("原始任务时间无法确定历史地址在变更毫秒内的状态")
+            if (opened is not None and start_ns < opened) or (closed is not None and start_ns >= closed):
+                raise PermissionError("历史事实的接收时间不在管理地址有效期内")
+            historical_role = (
+                management_address_role_at(static, selection.address_id, current_role, start_ns)
+                if revision is not None and start_ns < revision else current_role
+            )
+            if historical_role != selection.role:
+                raise PermissionError("历史地址角色与事实接收时的登记不一致")
+
     try:
         with runtime.hold_site(exclusive=True) as (site, root, _held), ExitStack() as indexes:
             header = {
@@ -607,18 +655,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 for kind,row in merge(*(pages(scope) for scope in selections),
                         key=lambda entry:(entry[1].received_utc,entry[0],entry[1].collection_id,entry[1].sequence,entry[1].device_id,entry[1].address_id)):
                     device_id,address_id,role=row.device_id,row.address_id,row.role
-                    current_role, revision, period = address_history[device_id, address_id]
-                    received_ns = history_epoch_millis(row.received_utc) * 1_000_000
-                    if period is not None:
-                        opened, closed = period
-                        if (opened is not None and received_ns < opened) or (closed is not None and received_ns >= closed):
-                            raise PermissionError("历史事实的接收时间不在管理地址有效期内")
-                    historical_role = (
-                        management_address_role_at(static, address_id, current_role, received_ns)
-                        if revision is not None and received_ns < revision else current_role
-                    )
-                    if historical_role != role:
-                        raise PermissionError("历史地址角色与事实接收时的登记不一致")
+                    registration = address_history[device_id, address_id]
                     if kind == "QUICK_PING":
                         key = (row.task_id,row.collection_id,row.capture_launch_id)
                         observation = (*key,row.sequence,row.source_id,row.generation_id,row.device_id,row.address_id,row.role,row.received_at)
@@ -637,6 +674,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                                     raise ValueError("所选时间范围截断 Quick Ping 原始完整运行，请扩大时间范围")
                                 if any(not start_text <= history_utc_millis(fact[9]) < end_text for fact in rows):
                                     raise ValueError("所选时间范围截断 Quick Ping 完整三探针")
+                                validate_probe_times(
+                                    site, static, registration, row, kind, row.task_id, row.collection_id,
+                                    (fact[9] for fact in rows), native=origin == "NATIVE_CAPTURE",
+                                )
                                 emit_item({
                                     "task":{"task_id":row.task_id,"session_id":row.collection_id,
                                             "state":"COMPLETED","operation":"QUICK_PING",
@@ -668,6 +709,10 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         )
                         if fact[9] != row.received_at:
                             raise ValueError("Heartbeat 原始接收时间与选定索引不一致")
+                        validate_probe_times(
+                            site, static, registration, row, kind, bound.task_id, bound.session_id,
+                            (row.received_utc,), native=not bound.raw_locator.startswith("machine-transfer/"),
+                        )
                         emit(site,bound,(fact,),payload,receipt,_HEARTBEAT_FIELDS)
                         target_counts[(kind,device_id,address_id)]+=1
                 if pending:
