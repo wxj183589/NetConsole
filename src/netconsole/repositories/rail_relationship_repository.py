@@ -254,7 +254,7 @@ class RailRelationshipRepository:
                     for r in conn.execute(
                         "SELECT "
                         + ",".join(selected)
-                        + " FROM ac_fit_ap_resources WHERE ac_device_uuid=? LIMIT 200",
+                        + " FROM ac_fit_ap_resources WHERE ac_device_uuid=? ORDER BY id",
                         (ac_uuid,),
                     )
                 ]
