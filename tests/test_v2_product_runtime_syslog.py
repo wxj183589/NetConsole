@@ -3647,7 +3647,24 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
             assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 200
 
 
-def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch,tmp_path,enrolled):
+def _insert_syslog_history_scope(leaf, *, run_id, session_id, stream_id):
+    from contextlib import closing
+    import sqlite3
+
+    from netconsole.repositories.v2_persistent_syslog_facts import _INSERT
+
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        db.execute(_INSERT, (
+            session_id, stream_id, 1, run_id, 1, "UDP", "127.0.0.1", 5514,
+            1, 1, "a" * 64, "b" * 64, "synthetic", "UNINTERPRETED", None,
+            None, None, None, None, None, None, "UNMAPPED",
+        ))
+
+
+@pytest.mark.parametrize("highest_column", [None, "run_id", "session_id", "stream_id"])
+def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch,tmp_path,enrolled,highest_column):
+    import os
+
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
@@ -3664,6 +3681,20 @@ def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch
     incomplete=parent/"run-6000-session-9500-stream-8000"
     incomplete.mkdir()
     (parent/"run-99999-session-1-stream-1-unrelated").mkdir()
+    if highest_column is not None:
+        original_scan = os.scandir
+        committed = False
+
+        def scan(path):
+            nonlocal committed
+            if path == parent and not committed:
+                scope_ids = dict(run_id=9501, session_id=9501, stream_id=9501)
+                scope_ids[highest_column] = 9700
+                _insert_syslog_history_scope(leaf, **scope_ids)
+                committed = True
+            return original_scan(path)
+
+        monkeypatch.setattr(os, "scandir", scan)
     token="a"*32;headers={"x-netconsole-session":token}
     endpoint="/api/v2/integer/syslog";scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     config=SyslogListenerConfig("127.0.0.1",_port(),False,True)
@@ -3674,9 +3705,86 @@ def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch
         assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":rev}).status_code==200
         started=client.post(endpoint+"/reopen",params=scope,headers=headers)
         assert started.status_code==200,started.text
-        assert (parent/"run-9501-session-9501-stream-9501").is_dir()
+        expected_id = 9501 if highest_column is None else 9701
+        assert (parent / f"run-{expected_id}-session-{expected_id}-stream-{expected_id}").is_dir()
+        assert (control / f"syslog-runtime-site-{scope['site_id']}-run-{expected_id}-allocated.proof").is_file()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert marker.read_bytes()==b"interrupted fixture allocation" and incomplete.is_dir()
+
+
+@pytest.mark.parametrize("collision_stage", ["after-allocation-proof", "after-raw-writer-open"])
+def test_runtime_syslog_rechecks_history_after_choosing_new_scope(monkeypatch, tmp_path, enrolled, collision_stage):
+    from contextlib import contextmanager
+
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.backend import v2_product_runtime_syslog as syslog_runtime
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(evidence, "_protected_profile", protected)
+
+    insertions = []
+
+    def insert(scope_id):
+        _insert_syslog_history_scope(leaf, run_id=7, session_id=8, stream_id=scope_id)
+        insertions.append(scope_id)
+
+    def unexpected_bind(*args, **kwargs):
+        pytest.fail("Syslog attempted to bind with an occupied History scope")
+
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    endpoint = "/api/v2/integer/syslog"
+    config = SyslogListenerConfig("127.0.0.1", _port(), False, True)
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        local = client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                            json={"device_id": "11", "address_id": "22"})
+        assert local.status_code == 200, local.text
+        saved = client.get(endpoint + "/config", params=scope, headers=headers)
+        assert saved.status_code == 200, saved.text
+        saved = client.put(endpoint + "/config", params=scope, headers=headers, json={
+            **config.as_settings(), "expected_revision": saved.json()["saved_listener"]["revision"],
+        })
+        assert saved.status_code == 200, saved.text
+        with monkeypatch.context() as fault:
+            fault.setattr(ingress, "bind_syslog_listeners", unexpected_bind)
+            write_proof = syslog_runtime._write_proof
+            open_writer = desktop.open_persistent_syslog_raw_run
+
+            def write_and_insert(root, path, record, forbidden):
+                write_proof(root, path, record, forbidden)
+                assert record["kind"] == "netconsole-v2-runtime-syslog-allocation"
+                insert(int(record["run_id"]))
+
+            @contextmanager
+            def open_and_insert(approval):
+                with open_writer(approval) as writer:
+                    insert(approval.scope.run_id)
+                    yield writer
+
+            if collision_stage == "after-allocation-proof":
+                fault.setattr(syslog_runtime, "_write_proof", write_and_insert)
+            else:
+                fault.setattr(desktop, "open_persistent_syslog_raw_run", open_and_insert)
+            rejected = client.post(endpoint + "/reopen", params=scope, headers=headers)
+            assert rejected.status_code == 503, rejected.text
+        assert insertions == [1]
+        allocated = control / f"syslog-runtime-site-{scope['site_id']}-run-1-allocated.proof"
+        assert json.loads(allocated.read_bytes())["run_id"] == "1"
+        reopened = client.post(endpoint + "/reopen", params=scope, headers=headers)
+        assert reopened.status_code == 200, reopened.text
+        assert (leaf / "raw" / "syslog" / "run-9-session-9-stream-9").is_dir()
+        stopped = client.post(endpoint + "/stop", params=scope, headers=headers)
+        assert stopped.status_code == 200 and stopped.json()["confirmed_facts"] == 0, stopped.text
 
 
 def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monkeypatch,tmp_path,enrolled):
