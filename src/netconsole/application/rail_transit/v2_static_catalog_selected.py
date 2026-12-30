@@ -168,11 +168,13 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
         from netconsole.core.v2_static_snapshot_validation import (
             AC_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,
+            MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA,
         )
-        from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE
+        from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE
         previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,
             allow_existing=json.loads(raw)["schema"] in (2,9,12,AC_UNATTENDED_SNAPSHOT_SCHEMA,
-                                                        SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA))
+                                                        SWITCH_UNATTENDED_SNAPSHOT_SCHEMA,DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA,
+                                                        MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA))
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
@@ -213,6 +215,8 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                 summary += f"；{source} {len(dedicated_targets)} 个"
                 for row in dedicated_targets[:2]:
                     summary += f"；{devices[row['device_id']]['name'][:24]} {row['role']} {row['address']}"
+            for row in snapshot.records.get(MR_RADIO_PLAN_TABLE, ()):
+                summary += f"；MR 射频 {row['radio']} {devices[row['device_id']]['name'][:24]} {row['role']} {row['address']}"
             return summary if len(summary)<=255 else summary[:254]+"…"
         for key in ("device_replacements","unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
@@ -255,7 +259,7 @@ def preview_selected_upgrade(path,*,operator,runtime,capture):
 
 def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=None):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade
-    from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE
+    from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE
     if type(preview) is not SelectedStaticUpgrade:
         raise PermissionError("exact confirmed Static upgrade preview required")
     with _read_selected_upgrade(preview.path,operator=operator,runtime=runtime,capture=capture) as (confirmed,raw):
@@ -270,6 +274,7 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
                 **({"unattended_ac_plan": True} if plan_changed and "unattended_plan_ac_targets" in records else {}),
                 **({"unattended_switch_plan": True} if plan_changed and "unattended_plan_switch_targets" in records else {}),
                 **({"unattended_dedicated_plan": True} if plan_changed and DEDICATED_PLAN_TABLE in records else {}),
+                **({"unattended_radio_plan": True} if plan_changed and MR_RADIO_PLAN_TABLE in records else {}),
                 device_replacement=any(key == "device_replacements" for key, _ in preview.counts))
 
 

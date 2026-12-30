@@ -1499,7 +1499,7 @@ def open_v2_persistent_catalog(
 
         def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False,
                    unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False,
-                   unattended_dedicated_plan=False, unattended_plan_generation=False,
+                   unattended_dedicated_plan=False, unattended_plan_generation=False, unattended_radio_plan=False,
                    device_engineering=False, device_replacement=False,
                    fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False,
                    vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False,
@@ -1528,6 +1528,7 @@ def open_v2_persistent_catalog(
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}),
                                               **({"unattended_plan_generation": True} if unattended_plan_generation else {}),
+                                              **({"unattended_radio_plan": True} if unattended_radio_plan else {}),
                                               **({"unattended_dedicated_plan": True} if unattended_dedicated_plan else {}))
                 return write_session.mutate(operation)
             except StaticSnapshotCapacityError as exc:
@@ -5971,6 +5972,7 @@ def open_v2_persistent_catalog(
                     return save_unattended_plan(current,plan.repository_payload(current.site_id),expected)
                 saved = mutate(writer, write, unattended_plan=True, unattended_ac_plan=bool(plan.ac_resource_targets),
                                unattended_switch_plan=bool(plan.switch_targets),
+                               unattended_radio_plan=bool(plan.mr_radio_targets),
                                unattended_dedicated_plan=bool(plan.fit_ap_optical_targets or plan.ac_mesh_targets))
                 if saved!=plan.repository_payload(site.site_id):
                     raise ValueError("saved plan commit differs")

@@ -18,7 +18,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
 )
-from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE
+from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE, MR_RADIO_PLAN_TABLE
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
 # Keep the native basename envelope narrow: ASCII alphanumeric, underscore,
@@ -74,6 +74,7 @@ class StaticCatalogImportPreview:
     fit_ap_controller_transitions: int | None = None
     fit_ap_mac_periods: int | None = None
     unattended_plan_dedicated_targets: int | None = None
+    unattended_plan_radio_targets: int | None = None
 
 
 def _read_approved_snapshot(
@@ -170,6 +171,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         fit_ap_controller_transitions=len(records["fit_ap_controller_transitions"]) if "fit_ap_controller_transitions" in records else None,
         fit_ap_mac_periods=len(records["fit_ap_mac_periods"]) if "fit_ap_mac_periods" in records else None,
         unattended_plan_dedicated_targets=len(records[DEDICATED_PLAN_TABLE]) if DEDICATED_PLAN_TABLE in records else None,
+        unattended_plan_radio_targets=len(records[MR_RADIO_PLAN_TABLE]) if MR_RADIO_PLAN_TABLE in records else None,
     )
 
 

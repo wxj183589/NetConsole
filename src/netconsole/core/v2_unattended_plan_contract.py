@@ -14,6 +14,8 @@ AC_MESH_PLAN_FIELD = "ac_mesh_link"
 AC_MESH_WIRE_FIELD = "ac_mesh_targets"
 MR_RADIO_PLAN_FIELD = "mr_radio_statistics"
 MR_RADIO_WIRE_FIELD = "mr_radio_targets"
+MR_RADIO_PLAN_TABLE = "unattended_plan_radio_targets"
+MR_RADIO_TARGET_FIELDS = ("device_id", "address_id", "role", "address", "radio")
 DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
 PLAN_GENERATION_TABLE = "unattended_plan_generation"
 OPTICAL_TARGET_LIMIT = 32
@@ -136,7 +138,7 @@ def validate_unattended_mr_radio_targets(targets):
     if not targets:
         return []
     target, = targets
-    if type(target) is not dict or target.keys() != {"device_id", "address_id", "role", "address", "radio"}:
+    if type(target) is not dict or target.keys() != set(MR_RADIO_TARGET_FIELDS):
         raise ValueError("an exact MR management endpoint and radio are required")
     endpoint = validate_unattended_ac_target({key: target[key] for key in ("device_id", "address_id", "role", "address")})
     ip = ip_address(endpoint["address"])

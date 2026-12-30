@@ -16,7 +16,7 @@ from netconsole.repositories.v2_persistent_device_replacement import (
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION,
     DEDICATED_PLAN_TABLE, _STATIC_UNATTENDED_DEDICATED_PROJECTION, _STATIC_UNATTENDED_SWITCH_PROJECTION,
-    _STATIC_UNATTENDED_GENERATION_PROJECTION,
+    _STATIC_UNATTENDED_GENERATION_PROJECTION, _STATIC_UNATTENDED_RADIO_PROJECTION, _radio_plan_schema_present,
     _ac_plan_schema_present, _dedicated_plan_schema_present, _plan_generation_schema_present, _switch_plan_schema_present,
     _unattended_schema_present, _read_plan,
 )
@@ -24,7 +24,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
-    MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA,
+    MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA, MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA,
     PLAN_GENERATION_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS,
     VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
 )
@@ -131,6 +131,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             include_unattended_switch = _switch_plan_schema_present(connection)
             include_unattended_dedicated = _dedicated_plan_schema_present(connection)
             include_plan_generation = _plan_generation_schema_present(connection)
+            include_radio_plan = _radio_plan_schema_present(connection)
             if include_unattended_plan:
                 if not include_collection_config:
                     raise ValueError("unattended plan requires initialized V2 collection configuration")
@@ -176,6 +177,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_UNATTENDED_SWITCH_PROJECTION if include_unattended_switch else ())
                 + (_STATIC_UNATTENDED_DEDICATED_PROJECTION if include_unattended_dedicated else ())
                 + (_STATIC_UNATTENDED_GENERATION_PROJECTION if include_plan_generation else ())
+                + (_STATIC_UNATTENDED_RADIO_PROJECTION if include_radio_plan else ())
                 + (_STATIC_ENGINEERING_PROJECTIONS if include_device_engineering else ())
                 + (_STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS if include_vehicle_assignments else ())
                 + (_STATIC_ENGINEERING_REASON_PROJECTIONS if include_engineering_reasons else ())
@@ -200,9 +202,11 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                       8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else
                       5 if include_device_metadata else 4 if include_collection_config else 3)
             if (include_vehicle_scope or include_device_org_periods or include_controller_history
-                    or include_unattended_dedicated or include_mac_periods or include_plan_generation or include_address_role_swaps):
+                    or include_unattended_dedicated or include_mac_periods or include_plan_generation
+                    or include_address_role_swaps or include_radio_plan):
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if include_address_role_swaps
+                schema = (MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA if include_radio_plan
+                          else MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if include_address_role_swaps
                           else PLAN_GENERATION_SNAPSHOT_SCHEMA if include_plan_generation
                           else FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if include_mac_periods
                           else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_dedicated

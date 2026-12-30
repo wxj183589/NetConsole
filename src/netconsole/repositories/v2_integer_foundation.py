@@ -21,12 +21,13 @@ from netconsole.core.v2_static_snapshot_validation import (
     DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA,
+    MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS, PLAN_GENERATION_SNAPSHOT_SCHEMA,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
-from netconsole.core.v2_unattended_plan_contract import PLAN_GENERATION_TABLE
+from netconsole.core.v2_unattended_plan_contract import MR_RADIO_PLAN_TABLE, PLAN_GENERATION_TABLE
 from netconsole.repositories.v2_persistent_device_organization_periods import (
     DEVICE_ORGANIZATION_PERIOD_PROJECTIONS, create_device_organization_period_schema,
     device_organization_period_schema_present, record_device_organization_periods,
@@ -51,6 +52,7 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
     DEDICATED_PLAN_TABLE, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_DEDICATED_PROJECTION,
     _STATIC_UNATTENDED_GENERATION_PROJECTION, _plan_generation_schema_present,
+    _STATIC_UNATTENDED_RADIO_PROJECTION, _radio_plan_schema_present,
     _STATIC_UNATTENDED_SWITCH_PROJECTION, _ac_plan_schema_present, _dedicated_plan_schema_present, _switch_plan_schema_present,
 )
 
@@ -1585,6 +1587,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_channel_busy_dispatch_radios": "SELECT 1 FROM mr_channel_busy_dispatch_radios LIMIT 1",
         "mr_radio_statistics_dispatch_radios": "SELECT 1 FROM mr_radio_statistics_dispatch_radios LIMIT 1",
         "mr_radio_statistics_cycle_rounds": "SELECT 1 FROM mr_radio_statistics_cycle_rounds LIMIT 1",
+        "mr_radio_statistics_resident_cycles": "SELECT 1 FROM mr_radio_statistics_resident_cycles LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "ground_switch_round_members": "SELECT 1 FROM ground_switch_round_members LIMIT 1",
@@ -1654,6 +1657,7 @@ def _require_unused_address_correction(
         ("unattended_plan_switch_targets", "address_id", address_ids),
         (DEDICATED_PLAN_TABLE, "address_id", address_ids),
         (DEDICATED_PLAN_TABLE, "ac_address_id", address_ids),
+        (MR_RADIO_PLAN_TABLE, "address_id", address_ids),
         ("vehicle_device_address_assignments", "address_id", address_ids),
     ):
         if table != "source_device_bindings" and static.execute(
@@ -1701,6 +1705,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         if store == "tasks":
             from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
+            from netconsole.repositories.v2_mr_runtime_dispatch_origins import _radio_cycle_schema, _resident_cycle_schema
             from netconsole.repositories.v2_switch_runtime_origins import switch_runtime_origin_schema_ready
 
             try:
@@ -1709,6 +1714,8 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _mr_runtime_dispatch_origin_schema_ready(db)
                 _mr_channel_busy_dispatch_radio_schema_ready(db)
                 _mr_radio_statistics_dispatch_radio_schema_ready(db)
+                _radio_cycle_schema(db)
+                _resident_cycle_schema(db)
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
                 _ground_switch_round_members_schema_ready(db)
@@ -2151,13 +2158,17 @@ class IntegerSite:
             has_plan_generation = _plan_generation_schema_present(db)
             if has_plan_generation:
                 projections += _STATIC_UNATTENDED_GENERATION_PROJECTION
+            has_radio_plan = _radio_plan_schema_present(db)
+            if has_radio_plan:
+                projections += _STATIC_UNATTENDED_RADIO_PROJECTION
             has_address_role_swaps = management_address_role_swap_schema_present(db)
             if has_address_role_swaps:
                 projections += MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS
             if (has_vehicle_scope or has_device_org_periods or has_controller_history or has_dedicated_plan
-                    or has_mac_periods or has_plan_generation or has_address_role_swaps):
+                    or has_mac_periods or has_plan_generation or has_address_role_swaps or has_radio_plan):
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if has_address_role_swaps
+                schema = (MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA if has_radio_plan
+                          else MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if has_address_role_swaps
                           else PLAN_GENERATION_SNAPSHOT_SCHEMA if has_plan_generation
                           else FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if has_mac_periods
                           else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if has_dedicated_plan
@@ -3169,7 +3180,8 @@ def _build_integer_site(
                                                    include_ac="unattended_plan_ac_targets" in snapshot.records,
                                                    include_switch="unattended_plan_switch_targets" in snapshot.records,
                                                    include_dedicated=DEDICATED_PLAN_TABLE in snapshot.records,
-                                                   include_generation=PLAN_GENERATION_TABLE in snapshot.records)
+                                                   include_generation=PLAN_GENERATION_TABLE in snapshot.records,
+                                                   include_radio=MR_RADIO_PLAN_TABLE in snapshot.records)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
@@ -3179,6 +3191,7 @@ def _build_integer_site(
                     + _STATIC_UNATTENDED_SWITCH_PROJECTION
                     + _STATIC_UNATTENDED_DEDICATED_PROJECTION
                     + _STATIC_UNATTENDED_GENERATION_PROJECTION
+                    + _STATIC_UNATTENDED_RADIO_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
