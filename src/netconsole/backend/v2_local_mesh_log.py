@@ -59,11 +59,13 @@ class _ReportDownload(StreamingResponse):
 
 
 def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, runtime_admission=None) -> None:
+    history = LocalMeshLogHistory(runtime_admission) if runtime_admission is not None else None
+    if history is not None:
+        history.settle_interrupted()
     active = Lock()
     report_lock = Lock()
     stopping = Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-local-mesh")
-    history = LocalMeshLogHistory(runtime_admission) if runtime_admission is not None else None
 
     def require_open() -> None:
         if stopping.is_set() or not site.active():

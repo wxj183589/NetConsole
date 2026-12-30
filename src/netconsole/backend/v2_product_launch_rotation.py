@@ -348,7 +348,7 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                     selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
                 )
                 _verify_pending_config_proofs(control, receipt, held)
-                verify_interrupted_tasks(site)
+                verify_interrupted_tasks(site, prior_launch_id=old, receipt=receipt)
             if advanced or interrupted:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
                 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite

@@ -116,12 +116,15 @@ def verify_abrupt_writer(control, receipt, site, held, *, launch_id, consumed, c
     forbidden.add(writer_id)
 
 
-def verify_interrupted_tasks(site):
+def verify_interrupted_tasks(site, *, prior_launch_id, receipt):
     """An unfinished Task needs a native owner binding before the site can open."""
+    from netconsole.backend.v2_local_mesh_log_history import verify_interrupted_local_mesh_task
+
     for domain in ("static", "dynamic", "history"):
         with closing(site._open(domain)):
             pass
     with closing(site._open("tasks")) as db:
+        local_mesh_task_id = verify_interrupted_local_mesh_task(site, db, prior_launch_id=prior_launch_id, receipt=receipt)
         has_exports = db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='product_export_tasks'",
         ).fetchone() is not None
@@ -135,6 +138,7 @@ def verify_interrupted_tasks(site):
         blocked = db.execute(f"""
             SELECT 1 FROM tasks t CROSS JOIN site_meta p
             WHERE t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED','UNCONFIRMED','PREPARATION_ABANDONED')
+              AND t.task_id IS NOT ?
               AND NOT EXISTS (
                 SELECT 1 FROM collection_admissions a JOIN sessions s USING (session_id, task_id)
                 WHERE a.task_id = t.task_id AND t.parent_task_id IS NULL
@@ -174,6 +178,6 @@ def verify_interrupted_tasks(site):
               )
               {exports}
             LIMIT 1
-        """).fetchone()
+        """, (local_mesh_task_id,)).fetchone()
     if blocked is not None:
         raise PermissionError("interrupted writer Task states or owner bindings conflict")
