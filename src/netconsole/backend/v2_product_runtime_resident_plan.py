@@ -887,6 +887,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if (action == "ACTIVE" and latest is not None and is_resident_syslog_only_plan(plan)
                 and _read_claim_syslog_run(runtime, control, held, latest) is None):
             raise PermissionError("resident Syslog activation lacks an exact listener binding")
+        retired_switch_syslog = None
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
@@ -897,6 +898,10 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             elif (has_switches and _is_switch_probe_plan_without_syslog(plan) and owner["action"] in {"ACTIVE", "RECOVERY_CLAIM"}
                   and runtime.is_recovered_writer(owner["launch_id"])):
                 _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 2)
+            elif (is_unattended_switch_syslog_plan(plan) and not dedicated
+                  and not (plan.get(AC_PLAN_FIELD) or plan["mr_mesh_link"]) and owner["action"] == "ACTIVE"
+                  and runtime.is_recovered_writer(owner["launch_id"])):
+                retired_switch_syslog = owner
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
                 pending = records[-3] if owner["action"] == "ACTIVE" else None
                 _require_resident_terminal(runtime, site, root, control, held, owner, pending=pending)
@@ -964,6 +969,17 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             event[_SWITCH_SYSLOG_RUN_ID] = switch_syslog_run_id
             require_resident_syslog_allocation(runtime, site, control, held, event)
         _verify_transitions([*records, event])
+        if retired_switch_syslog is not None:
+            from netconsole.backend.v2_product_runtime_resident_switch import seal_retired_resident_switch_cycle
+            from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+            run_id = retired_switch_syslog.get(_SWITCH_SYSLOG_RUN_ID)
+            if run_id is None or _read_claim_syslog_run(runtime, control, held, records[-3]) != run_id:
+                raise PermissionError("retired Switch and Syslog plan lacks its exact original listener")
+            require_resident_syslog_closed(runtime, site, root, data_held, control, held, retired_switch_syslog,
+                                           verify_terminal_segment=True)
+            seal_retired_resident_switch_cycle(runtime, site, root, data_held, retired_switch_syslog,
+                                               require_terminal_members=True)
         if has_switches and (starting or action == "ACTIVE"):
             from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_unstarted
 

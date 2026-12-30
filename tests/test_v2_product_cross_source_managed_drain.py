@@ -1,0 +1,336 @@
+"""Exercise exact Syslog stop alongside independent probes in a Windows writer."""
+
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import socket
+import sqlite3
+import subprocess
+import sys
+from threading import Thread
+
+import pytest
+
+from netconsole.backend.v2_product_runtime_syslog import syslog_listener_revision
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
+from test_v2_native_launch_lifecycle_child import _HEADERS
+from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+from test_v2_product_fit_ap_optical_managed_restart import _park_until_exit, _request, _serve_fixed_trackside
+from test_v2_product_periodic_probe_managed_restart import _await
+from test_v2_product_quick_ping_native_control import _acl, control_temp, windows_control  # noqa: F401
+from test_v2_product_runtime_syslog import _port
+from test_v2_product_trackside_optical_parent_route import _SWITCH_ID, route_runtime  # noqa: F401
+
+
+_API = "/api/v2/integer"
+_GROUND = _API + "/unattended"
+_HTTP_HEADERS = _HEADERS | {"Content-Type": "application/json", "Idempotency-Key": "5" * 32}
+_LLDP = "SWITCH_LLDP"
+_PORTS = "SWITCH_PORT_INVENTORY"
+_PAYLOAD = b"<34>Dec 25 12:00:00 loopback switch-drain cross-source fixture"
+
+
+def _serve(operator, renderer, resources, boundary):
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as heartbeat,
+        v2_persistent_quick_ping_native as quick_ping,
+    )
+    from netconsole.backend.v2_product_switch_cycle import SwitchCollectionCycle
+    from test_v2_product_runtime_heartbeat import _Child, _STAMP
+
+    gate = operator.parent
+
+    class Probe:
+        def __init__(self, host):
+            self.host = host
+
+        def records(self):
+            for sequence in range(3):
+                body = {"resp": {"host": self.host, "seq": sequence, "size": 72, "rtt": 0.1}}
+                yield json.dumps(body).encode() + b"\n", f"2026-12-21T00:01:00.{100 + 200 * sequence}+08:00", 100
+            body = {"summary": {"host": self.host, "xmt": 3, "rcv": 3, "loss": 0}}
+            yield json.dumps(body).encode() + b"\n", "2026-12-21T00:01:01.123+08:00", 100
+
+        def request_stop(self):
+            pass
+
+        def finish(self):
+            return 0
+
+    def fping(**options):
+        options["process_observer"](_Child())
+        body = {"resp": {"host": options["target"], "seq": 1, "rtt": 4.25}}
+        options["persist_timed_output"](json.dumps(body).encode(), _STAMP, options["timeout_ms"])
+        (gate / "heartbeat-running").touch()
+        assert options["stop_event"].wait(30)
+        return iter(())
+
+    def wait_for_stop(dispatch):
+        if dispatch.position == 2:
+            (gate / "switch-boundary").touch(exist_ok=False)
+            _await((gate / "release-switch").is_file, timeout=25)
+
+    prepare = SwitchCollectionCycle._prepare
+    dispatch = SwitchCollectionCycle._dispatch
+
+    def pause_before_admission(cycle, operation, device_id, address_id, expected_target, origin):
+        wait_for_stop(origin)
+        return prepare(cycle, operation, device_id, address_id, expected_target, origin)
+
+    def pause_after_admission(cycle, attempt):
+        wait_for_stop(attempt.dispatch)
+        if boundary == "unfinished" and attempt.dispatch.position == 2:
+            _park_until_exit(gate / "switch-dispatched")
+        result = dispatch(cycle, attempt)
+        if boundary == "during-drain" and attempt.dispatch.position == 2:
+            _park_until_exit(gate / "switch-dispatched")
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(quick_ping, "_spawn_desktop", lambda host, *_: Probe(host))
+        patch.setattr(heartbeat, "run_fping_v5_json", fping)
+        if boundary == "before-admission":
+            patch.setattr(SwitchCollectionCycle, "_prepare", pause_before_admission)
+        elif boundary:
+            patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
+        return _serve_fixed_trackside(operator, renderer, resources, first=bool(boundary), switch_kind=_LLDP)
+
+
+@contextmanager
+def _running(operator, renderer, env, resources, boundary):
+    entry = (
+        "from pathlib import Path; import sys; "
+        "from test_v2_product_cross_source_managed_drain import _serve; "
+        f"raise SystemExit(_serve(Path(sys.argv[1]), Path(sys.argv[2]), {resources!r}, {boundary!r}))"
+    )
+    events = Queue()
+    stderr = operator.parent / (f"{boundary or 'cold'}.log")
+    with stderr.open("w", encoding="utf-8") as log, subprocess.Popen(
+        [sys.executable, "-B", "-c", entry, str(operator), str(renderer)], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
+    ) as child:
+        def pump():
+            for line in child.stdout:
+                events.put(json.loads(line))
+            events.put(None)
+
+        reader = Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
+                    "session_token": _HEADERS["x-netconsole-session"], "launch_id": "b" * 32}
+            child.stdin.write(json.dumps(wire) + "\n")
+            child.stdin.flush()
+            event = events.get(timeout=25)
+            assert event and event["event"] == "listening", event
+            yield child, events, event
+        except Exception as exc:
+            exc.add_note(stderr.read_text(encoding="utf-8"))
+            raise
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            reader.join(timeout=2)
+
+
+def _seed(control, source):
+    _acl(control)
+    operator, business, renderer = (control / name for name in ("NetConsole-V2-Operator", "business", "renderer"))
+    business.mkdir()
+    (renderer / "assets").mkdir(parents=True)
+    (renderer / "index.html").write_text("<!doctype html><title>Synthetic</title>", encoding="utf-8")
+    package = control / "source" / "snapshot.json"
+    package.parent.mkdir()
+    package.write_bytes(source._export_complete_static_snapshot())
+    repo = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env.update(PYTHONPATH=os.pathsep.join(str(repo / part) for part in ("src", "tests")),
+               NETCONSOLE_RUNTIME_MODE="desktop-development", NETCONSOLE_ALLOW_PRODUCTION_WRITE="0")
+    for key in ("NETCONSOLE_DATA_ROOT", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_STORAGE_MODE", "NETCONSOLE_COLLECTION_MODE"):
+        env.pop(key, None)
+    first_run = (
+        "from pathlib import Path; import sys; "
+        "from netconsole.backend import v2_product_quick_ping_prepare as profile, v2_product_first_run as first; "
+        "profile._windows_operator_directory = lambda: Path(sys.argv[1]); "
+        "first.token_hex = lambda n: 'a' * 32; raise SystemExit(first.main())"
+    )
+    steps = [{"command": "preview-first-import", "package": str(package), "data_parent": str(business)},
+             {"command": "confirm-first-import", "preview_id": "a" * 32}]
+    child = subprocess.run([sys.executable, "-B", "-c", first_run, str(operator)],
+                           input="".join(json.dumps(step) + "\n" for step in steps),
+                           env=env, capture_output=True, encoding="utf-8", timeout=20)
+    assert child.returncode == 0, child.stdout + child.stderr
+    return operator, renderer, env, business / "NetConsoleData-v2" / str(source.site_id)
+
+
+@windows_control
+@pytest.mark.parametrize(("boundary", "missing_evidence"), [
+    pytest.param("before-admission", None, id="before-admission"),
+    pytest.param("after-admission", None, id="after-admission"),
+    pytest.param("during-drain", None, id="during-drain"),
+    pytest.param("during-drain", "syslog-marker", id="missing-syslog-marker"),
+    pytest.param("during-drain", "syslog-facts", id="missing-syslog-facts"),
+    pytest.param("during-drain", "switch-raw", id="damaged-switch-raw"),
+    pytest.param("unfinished", None, id="unfinished"),
+])
+def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
+    control_temp, route_runtime, boundary, missing_evidence,  # noqa: F811
+):
+    source, _ = route_runtime
+    site_id = str(source.site_id)
+    with closing(source._open("static")) as db:
+        switch_address, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (_SWITCH_ID,),
+        ).fetchone()
+    heartbeat_device = source.register_device("Loopback Heartbeat", kind="mr")
+    heartbeat_address = source.register_management_address(heartbeat_device, "PRIMARY", "127.0.0.1")
+    ping_device = source.register_device("Independent Quick Ping", kind="mr")
+    ping_address = source.register_management_address(ping_device, "PRIMARY", "192.0.2.12")
+    config = SyslogListenerConfig("127.0.0.1", _port(), False, True)
+    source.set_syslog_settings(bind_address=config.address, port=config.port, tcp_enabled=False, udp_enabled=True)
+    operator, renderer, env, site = _seed(control_temp, source)
+    control = read_fixed_catalog_selection(operator).location.directory
+    switch = {"device_id": str(_SWITCH_ID), "address_id": str(switch_address)}
+    heartbeat = {"device_id": str(heartbeat_device), "address_id": str(heartbeat_address)}
+    quick_ping = {"device_id": str(ping_device), "address_id": str(ping_address)}
+    resources = ((_SWITCH_ID, switch_address),)
+    targets = [switch | {"operation": operation, "role": "PRIMARY", "address": "192.0.2.33"}
+               for operation in (_LLDP, _PORTS)]
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": True,
+            "period_seconds": 3600, "switch_targets": targets}
+    revision = syslog_listener_revision(source.site_id, config)
+
+    def query(event, method, path, body=None, *, params=None):
+        return _request(event, method, path, {"site_id": site_id, "launch_id": event["launch_id"]} | (params or {}),
+                        body, _HTTP_HEADERS)
+
+    def rows(domain, sql, *args):
+        with closing(sqlite3.connect((site / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(sql, args).fetchall()
+
+    def tasks(operation):
+        return rows("tasks", """SELECT task_id,session_id,state FROM tasks JOIN collection_admissions USING(task_id)
+                             WHERE operation=? ORDER BY task_id""", operation)
+
+    def raw_files():
+        return {path.relative_to(site): path.read_bytes() for path in (site / "raw").rglob("*") if path.is_file()}
+
+    def persisted_evidence():
+        return (
+            raw_files(),
+            rows("tasks", "SELECT * FROM tasks ORDER BY task_id"),
+            rows("tasks", "SELECT * FROM sessions ORDER BY session_id"),
+            rows("history", "SELECT * FROM collection_history_index ORDER BY task_id"),
+            rows("history", "SELECT * FROM syslog_facts ORDER BY session_id, raw_stream_id, sequence"),
+            rows("dynamic", "SELECT * FROM switch_lldp_current ORDER BY device_id"),
+            rows("dynamic", "SELECT * FROM switch_port_current ORDER BY device_id"),
+        )
+
+    def cycle_progress(launch_id, cycle_id):
+        return rows("tasks", """SELECT rounds_started, rounds_completed, closed_at_ns FROM ground_switch_cycle_origins
+                             WHERE launch_id=? AND cycle_id=?""", launch_id, cycle_id)
+
+    def journal():
+        return [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+
+    def close(child, events):
+        child.stdin.close()
+        assert child.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
+
+    abrupt = boundary in {"during-drain", "unfinished"}
+    with _running(operator, renderer, env, resources, boundary) as (child, events, first):
+        code, saved = query(first, "PUT", _GROUND + "/plan", {"plan": plan, "expected_revision": None,
+                                                            "syslog_revision": revision})
+        assert code == 200, saved
+        code, started = query(first, "POST", _GROUND + "/start", plan | {"syslog_revision": revision})
+        assert code == 202, started
+        _await((control_temp / "switch-boundary").is_file)
+        first_switch, = tasks(_LLDP)
+        assert first_switch[2] == "COMPLETED"
+        admitted = tasks(_PORTS)
+        assert [task[2] for task in admitted] == ([] if boundary == "before-admission" else ["ADMITTED"])
+        assert query(first, "POST", _API + "/heartbeat/start", heartbeat)[0] == 202
+        _await((control_temp / "heartbeat-running").is_file)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(_PAYLOAD, (config.address, config.port))
+        _await(lambda: query(first, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+        active = journal()[-1]
+        cycle_id = active["switch_cycle_id"]
+        run = str(active["switch_syslog_run_id"])
+        code, stop = query(first, "POST", f"{_GROUND}/syslog-runs/{run}/stop", params={"session_id": run})
+        assert code == 200 and stop["archive_confirmed"], stop
+        assert tasks(_PORTS) == admitted
+        assert query(first, "GET", _API + "/heartbeat/status")[1]["state"] == "RUNNING"
+        code, ping = query(first, "POST", _API + "/quick-ping/start", quick_ping)
+        assert code == 200 and ping["facts"] == 3, ping
+        assert query(first, "GET", _API + "/heartbeat/status")[1]["state"] == "RUNNING"
+        assert query(first, "POST", _API + "/heartbeat/stop")[0] == 200
+        (control_temp / "release-switch").touch()
+        if abrupt:
+            _await((control_temp / "switch-dispatched").is_file)
+            assert query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"]
+        else:
+            _await(lambda: not query(first, "GET", _GROUND + "/status")[1]["cycle"]["active"])
+        final_ports = admitted if boundary == "unfinished" else [(*row[:2], "COMPLETED") for row in admitted]
+        assert tasks(_PORTS) == final_ports
+        if abrupt:
+            child.kill()
+            assert child.wait(timeout=10) != 0
+        else:
+            _await(lambda: query(first, "POST", _GROUND + "/cycle/stop",
+                                 {"generation": started["cycle"]["generation"]})[0] == 200)
+            close(child, events)
+
+    assert_synthetic_syslog_raw_hashes(site, (_PAYLOAD,))
+    if missing_evidence == "syslog-marker":
+        (site / "raw" / "syslog" / f"run-{run}-session-{run}-stream-{run}" / "run.closed").unlink()
+    elif missing_evidence == "syslog-facts":
+        with closing(sqlite3.connect(site / "history.sqlite3")) as db, db:
+            assert db.execute("DELETE FROM syslog_facts WHERE run_id=?", (int(run),)).rowcount == 1
+    elif missing_evidence == "switch-raw":
+        raw_path = site / "raw" / "switch_port_inventory" / f"session-{final_ports[0][1]}" / "1.raw"
+        raw_path.write_bytes(b"damaged synthetic switch evidence")
+    original_evidence = persisted_evidence()
+    if abrupt:
+        assert cycle_progress(first["launch_id"], cycle_id) == [(1, 0, None)]
+        assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind((config.address, config.port))
+
+    with _running(operator, renderer, env, resources, None) as (child, events, cold):
+        assert cold["launch_id"] != first["launch_id"]
+        code, ready = query(cold, "GET", _API + "/ready")
+        assert code == 200 and ready["metadata_edit_enabled"] and not ready.get("launch_fallback_reason"), ready
+        assert ready["collection_finite_budget"]["dispatched_slots"] == 0
+        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
+        assert persisted_evidence() == original_evidence
+        if abrupt:
+            assert (control / f"product-native-launch-{first['launch_id']}-retired.json").is_file()
+            assert not (control / f"product-native-launch-{first['launch_id']}-closed.proof").exists()
+            stop_code, stop = query(cold, "POST", _GROUND + "/stop")
+            if missing_evidence or boundary == "unfinished":
+                assert (stop_code, stop["state"]) == (202, "DRAIN_PENDING"), stop
+                assert cycle_progress(first["launch_id"], cycle_id) == [(1, 0, None)]
+                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED"]
+            else:
+                assert (stop_code, stop["state"]) == (200, "DRAINED"), stop
+                (started, completed, closed_at), = cycle_progress(first["launch_id"], cycle_id)
+                assert (started, completed) == (1, 0) and closed_at is not None
+                assert [event["action"] for event in journal()] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
+        assert persisted_evidence() == original_evidence
+        close(child, events)
+    first_recovery_journal, first_recovery_cycle = journal(), cycle_progress(first["launch_id"], cycle_id)
+
+    with _running(operator, renderer, env, resources, None) as (child, events, cold):
+        assert tasks(_LLDP) == [first_switch] and tasks(_PORTS) == final_ports
+        assert persisted_evidence() == original_evidence
+        assert journal() == first_recovery_journal
+        assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
+        close(child, events)
