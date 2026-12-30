@@ -1,6 +1,9 @@
 """Saved configuration is canonical, bounded, site-specific and never authority."""
 import pytest
-from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan, parse_saved_unattended_write
+from netconsole.backend.v2_persistent_unattended import parse_unattended_selection
+from netconsole.backend.v2_unattended_plan import (
+    parse_saved_unattended_plan, parse_saved_unattended_write, require_distinct_mixed_plan_resources,
+)
 
 
 def sample():
@@ -49,6 +52,24 @@ def test_mr_mesh_saved_selection_has_bounded_distinct_mr_devices_and_five_second
 def test_rejects_invalid_save_witness(expected,syslog):
     with pytest.raises(ValueError):
         parse_saved_unattended_write({"plan":sample(),"expected_revision":expected,"syslog_revision":syslog})
+
+
+def test_combined_dedicated_plan_keeps_exact_targets_and_rejects_ac_dependency_conflict():
+    optical = {"device_id": "40", "address_id": "50", "ac_id": "41", "ac_address_id": "51",
+               "role": "PRIMARY", "address": "192.0.2.40", "ac_address": "192.0.2.41"}
+    ac_mesh = {"device_id": "42", "address_id": "52", "role": "BACKUP", "address": "192.0.2.42"}
+    payload = sample() | {"fit_ap_optical_targets": [optical], "ac_mesh_targets": [ac_mesh]}
+    plan = parse_saved_unattended_plan(payload)
+    assert plan.payload() == payload
+    require_distinct_mixed_plan_resources(plan.repository_payload(8))
+    selection = parse_unattended_selection(payload | {"syslog_revision": "b" * 64})
+    assert selection[-2:] == (plan.fit_ap_optical_targets, plan.ac_mesh_targets)
+
+    overlapping = payload | {"ac_mesh_targets": [ac_mesh | {"device_id": optical["ac_id"]}]}
+    with pytest.raises(ValueError, match="competing collection owners"):
+        require_distinct_mixed_plan_resources(parse_saved_unattended_plan(overlapping).repository_payload(8))
+    with pytest.raises(ValueError, match="at least five seconds"):
+        parse_saved_unattended_plan(payload | {"period_seconds": 4})
 
 
 @pytest.mark.parametrize("damage",["single","wrong_ddl","unknown","orphan_target"])
