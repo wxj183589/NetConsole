@@ -2440,8 +2440,11 @@ class IntegerSite:
                 if _ordinary_create:
                     _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address)
                 new_id = _insert_device_with_addresses(connection, name, kind, org_id, primary_address, backup_address)
-                record_device_organization_periods(self, connection, device_ids=(new_id,),
-                                                   allow_schema=allow_organization_period_schema)
+                checked_snapshot = record_device_organization_periods(
+                    self, connection, device_ids=(new_id,), allow_schema=allow_organization_period_schema,
+                )
+                if _ordinary_create and isinstance(self, PersistentIntegerSite) and not checked_snapshot:
+                    self._export_complete_static_snapshot(connection=connection)
                 return new_id
             else:
                 row = connection.execute(
@@ -2528,9 +2531,12 @@ class IntegerSite:
                     "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
                     (name, kind, org_id, device_id),
                 )
-                if (kind, org_id) != (row[1], row[3]):
-                    record_device_organization_periods(self, connection, device_ids=(device_id,),
-                                                       allow_schema=allow_organization_period_schema)
+                checked_snapshot = (kind, org_id) != (row[1], row[3]) and record_device_organization_periods(
+                    self, connection, device_ids=(device_id,), allow_schema=allow_organization_period_schema,
+                )
+                if (allow_organization_period_schema is not None and isinstance(self, PersistentIntegerSite)
+                        and not checked_snapshot):
+                    self._export_complete_static_snapshot(connection=connection)
                 return device_id
 
     def register_port(self, device_id: int, name: str) -> int:
@@ -2685,9 +2691,12 @@ class IntegerSite:
                     (device_id,role,address),
                 )
             connection.execute("UPDATE devices SET name=?,org_id=? WHERE device_id=?", (name,org_id,device_id))
-            if org_id != current_metadata[2]:
-                record_device_organization_periods(self, connection, device_ids=(device_id,),
-                                                   allow_schema=allow_organization_period_schema)
+            checked_snapshot = org_id != current_metadata[2] and record_device_organization_periods(
+                self, connection, device_ids=(device_id,), allow_schema=allow_organization_period_schema,
+            )
+            if (allow_organization_period_schema is not None and isinstance(self, PersistentIntegerSite)
+                    and not checked_snapshot):
+                self._export_complete_static_snapshot(connection=connection)
             return device_id
 
     def retire_managed_device(self, device_id: int) -> bool:
