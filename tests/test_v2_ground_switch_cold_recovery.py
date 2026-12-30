@@ -10,6 +10,7 @@ from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_
 from netconsole.repositories import v2_ground_switch_dispatch_origins as origins
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
 from netconsole.repositories.v2_ground_switch_dispatch_origins import GroundSwitchDispatch, admit_ground_switch_dispatch
+from netconsole.repositories.v2_persistent_catalog import StaticPublicationUnconfirmed
 from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
@@ -153,6 +154,9 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
     if proof == "missing_raw_slot":
         (folder / "1.receipt").unlink()
     if proof in {"replaced", "replaced_changed_endpoint"}:
+        line_id = f.site.register_organization("Ground switch test line", "line")
+        f.site.register_site_profile("Ground switch test site", line_id)
+        f.site.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
         primary = f.site.register_management_address(interrupted.device_id, "PRIMARY", "192.0.2.68")
         assert f.site.retire_managed_device(interrupted.device_id)
         replacement = register_device_replacement(
@@ -171,15 +175,24 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
         current_before = db.execute(f"SELECT * FROM {current_table}").fetchall()
         assert current_before
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()}
-    if proof != "missing":
-        closed = _write_closed_launch_fixture(f.runtime, "8" * 32 if proof == "wrong_launch" else f.launch)
-        if proof == "invalid_close":
-            closed.write_bytes(b"invalid close proof")
     monkeypatch.setattr(controls, "_protected_profile", local_source._protected_profile)
 
     historical_scope = {"launch_id": f.launch, "cycle_id": cycle_id, "round_number": round_number}
     before_round = read_ground_switch_round_evidence(f.runtime, **historical_scope)
     launch = f.launch if proof == "same_launch" else "c" * 32
+    receipt = f.runtime.static_receipt
+    successor = None
+    if proof in {"replaced", "replaced_changed_endpoint"}:
+        with pytest.raises(StaticPublicationUnconfirmed, match="not the approved published generation"):
+            ProductRuntimeAdmission(f.runtime._selection, receipt, launch)
+        successor = f.publish_static_fixture()
+        receipt = successor
+    if proof != "missing":
+        closed = _write_closed_launch_fixture(
+            f.runtime, "8" * 32 if proof == "wrong_launch" else f.launch, successor=successor,
+        )
+        if proof == "invalid_close":
+            closed.write_bytes(b"invalid close proof")
     if proof == "rollback_retry":
         def fail_commit(*args, **kwargs):
             commit_finish(*args, **kwargs)
@@ -188,7 +201,7 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
         commit_finish = origins._commit_collection_finish
         with monkeypatch.context() as patch:
             patch.setattr(origins, "_commit_collection_finish", fail_commit)
-            failed = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, launch)
+            failed = ProductRuntimeAdmission(f.runtime._selection, receipt, launch)
         assert read_ground_switch_round_evidence(failed, **historical_scope) == before_round
         with failed.hold_site() as (site, _, __):
             assert tasks.read_collection_task(site, interrupted.task_id).state == state
@@ -196,7 +209,7 @@ def test_ground_switch_cold_start_settles_only_proven_original_dispatch(
 
     completed_at = None
     for _ in range(2):
-        cold = ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, launch)
+        cold = ProductRuntimeAdmission(f.runtime._selection, receipt, launch)
         round_evidence = read_ground_switch_round_evidence(cold, **historical_scope)
         assert round_evidence[0] == before_round[0]
         assert tuple(origin for origin, _ in round_evidence) == tuple(origin for origin, _ in before_round)
