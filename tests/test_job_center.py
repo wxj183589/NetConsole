@@ -121,23 +121,6 @@ def test_task_state_transition_model_covers_every_state_and_rejects_late_overwri
         assert TaskApplicationService._allowed_from(snapshot(terminal), "finished", {}) == set()
 
 
-def test_legacy_run_background_task_dispatches_registry(tmp_path: Path) -> None:
-    paths = PathResolver(tmp_path)
-
-    result = run_background_task(
-        BackgroundJob(
-            task_type="online_mr_mark_stale_sessions",
-            params={
-                "site_name": "demo",
-                "app_root": str(paths.app_root),
-                "data_root": str(paths.data_root),
-            },
-        )
-    )
-
-    assert result == {"changed_count": 0}
-
-
 def test_device_csv_import_uses_native_handler_not_legacy_dispatch() -> None:
     from netconsole.services.job_center.handlers import device_jobs, legacy_tasks
 

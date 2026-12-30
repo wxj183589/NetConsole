@@ -33,14 +33,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _trackside_ap_plan_refresh(params, progress_callback, should_cancel)
     if job.task_type == "trackside_ap_plan_save":
         return _trackside_ap_plan_save(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_mapping_import":
-        return _vehicle_mr_mapping_import(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_mapping_save":
-        return _vehicle_mr_mapping_save(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_online_refresh_all":
-        return _vehicle_mr_online_refresh_all(params, progress_callback, should_cancel)
-    if job.task_type == "vehicle_mr_ap_mapping_refresh":
-        return _vehicle_mr_ap_mapping_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
         return _ac_overview_refresh(params, progress_callback, should_cancel)
     if job.task_type == "omnipeek_name_table_preview":
@@ -49,18 +41,10 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _ac_overview_history_snapshot(params, progress_callback, should_cancel)
     if job.task_type == "ac_trackside_business_refresh":
         return _ac_trackside_business_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "online_mr_parse":
-        return _online_mr_parse(params, progress_callback, should_cancel)
     if job.task_type == "mesh_log_import":
         return _mesh_log_import(params, progress_callback, should_cancel)
     if job.task_type == "mesh_derived_rebuild":
         return _mesh_derived_rebuild(params, progress_callback, should_cancel)
-    if job.task_type == "online_mr_report_export":
-        return _online_mr_report_export(params, progress_callback, should_cancel)
-    if job.task_type == "online_mr_collection_devices_refresh":
-        return _online_mr_collection_devices_refresh(params, progress_callback, should_cancel)
-    if job.task_type == "online_mr_mark_stale_sessions":
-        return _online_mr_mark_stale_sessions(params, progress_callback, should_cancel)
     if job.task_type == "mesh_mr_profiles_refresh":
         return _mesh_mr_profiles_refresh(params, progress_callback, should_cancel)
     if job.task_type == "device_mutation":
@@ -76,15 +60,6 @@ def _path_resolver_from_params(params: dict[str, Any]):
     app_root = str(params.get("app_root") or "").strip() or None
     data_root = str(params.get("data_root") or "").strip() or None
     return PathResolver(app_root=Path(app_root) if app_root else None, data_root=Path(data_root) if data_root else None)
-
-
-def _online_mr_mark_stale_sessions(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.online_mr_session_store import OnlineMrSessionStore
-
-    _check_cancel(should_cancel)
-    site_name = str(params.get("site_name") or "")
-    changed = OnlineMrSessionStore(_path_resolver_from_params(params)).mark_stale_sessions_aborted(site_name)
-    return {"changed_count": len(changed)}
 
 
 def _car_network_point_table_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
@@ -385,134 +360,6 @@ def _trackside_plan_station_rows(
     ]
 
 
-def _vehicle_mr_mapping_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore
-
-    _emit(progress, "vehicle_mr_mapping_import", 0, 1, "正在导入车载 MR 映射表")
-    _check_cancel(should_cancel)
-    site_name = str(params.get("site_name") or "")
-    rows = _read_named_table_file(
-        Path(str(params.get("path") or "")),
-        expected_module="rail.vehicle_mr_mapping",
-        required_headers=("车次", "TC1", "TC2"),
-    )
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), site_name)
-    count = store.import_mapping_rows(rows)
-    mappings = store.list_mappings()
-    _emit(progress, "vehicle_mr_mapping_import", 1, 1, "车载 MR 映射表导入完成")
-    return {"count": count, "mappings": [asdict(mapping) for mapping in mappings]}
-
-
-def _vehicle_mr_mapping_save(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore, VehicleMrTrainMapping
-
-    rows = [VehicleMrTrainMapping(**dict(row)) for row in params.get("mappings") or [] if isinstance(row, dict)]
-    _emit(progress, "vehicle_mr_mapping_save", 0, max(len(rows), 1), "正在保存车载 MR 映射表")
-    _check_cancel(should_cancel)
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), str(params.get("site_name") or ""))
-    store.save_mappings(rows)
-    mappings = store.list_mappings()
-    _emit(progress, "vehicle_mr_mapping_save", max(len(rows), 1), max(len(rows), 1), "车载 MR 映射表保存完成")
-    return {"mappings": [asdict(mapping) for mapping in mappings], "count": len(mappings)}
-
-
-def _vehicle_mr_online_refresh_all(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.models.device import Device
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.device_scope import filter_current_debug_devices
-    from netconsole.services.vehicle_mr_online import (
-        build_mapping_lookup,
-        build_mapping_trains,
-        build_registered_trains,
-        load_group_names,
-        load_trackside_ap_lookup,
-        VehicleMrOnlineStore,
-    )
-
-    _emit(progress, "vehicle_mr_online_refresh_all", 0, 5, "正在读取设备和映射")
-    _check_cancel(should_cancel)
-    site_name = str(params.get("site_name") or "")
-    repository = DeviceRepository(Database(Path(str(params.get("db_path") or ""))))
-    paths = _path_resolver_from_params(params)
-    store = VehicleMrOnlineStore(paths, site_name)
-    devices = filter_current_debug_devices(repository.list())
-    group_names = load_group_names(repository, site_name)
-    device_trains = build_registered_trains(devices, group_names)
-    mappings = store.list_mappings()
-    mapping_trains = build_mapping_trains(mappings)
-    mapping_lookup = build_mapping_lookup(mappings)
-    registered_trains = {**device_trains, **mapping_trains}
-    _emit(progress, "vehicle_mr_online_refresh_all", 2, 5, "正在整理当前列车状态")
-    _check_cancel(should_cancel)
-    store.cleanup_history(30)
-    store.merge_duplicate_current_states_by_train_no(registered_trains)
-    store.cleanup_history(30)
-    persisted = store.load_current_states()
-    merged = {**registered_trains, **persisted}
-    for train_id, train in registered_trains.items():
-        if train_id in persisted:
-            persisted[train_id].is_registered = True
-            persisted[train_id].online_policy = train.online_policy
-            persisted[train_id].expected_end = train.expected_end
-            persisted[train_id].direction = train.direction
-            merged[train_id] = persisted[train_id]
-    _emit(progress, "vehicle_mr_online_refresh_all", 4, 5, "正在读取轨旁 AP 映射")
-    _check_cancel(should_cancel)
-    ap_lookup = _jsonable_vehicle_ap_lookup(load_trackside_ap_lookup(repository))
-    _emit(progress, "vehicle_mr_online_refresh_all", 5, 5, "车载 MR 在线状态刷新完成")
-    return {
-        "devices": [device.to_record() if isinstance(device, Device) else dict(device) for device in devices],
-        "group_names": {str(key): value for key, value in group_names.items()},
-        "registered_trains": {key: asdict(value) for key, value in registered_trains.items()},
-        "current_trains": {key: asdict(value) for key, value in merged.items()},
-        "ap_lookup": ap_lookup,
-        "mapping_lookup": {key: asdict(value) for key, value in mapping_lookup.items()},
-    }
-
-
-def _vehicle_mr_ap_mapping_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.vehicle_mr_online import VehicleMrOnlineStore, load_trackside_ap_lookup
-
-    _emit(progress, "vehicle_mr_ap_mapping_refresh", 0, 2, "正在读取轨旁 AP 映射")
-    _check_cancel(should_cancel)
-    repository = DeviceRepository(Database(Path(str(params.get("db_path") or ""))))
-    site_name = str(params.get("site_name") or "")
-    store = VehicleMrOnlineStore(_path_resolver_from_params(params), site_name)
-    ap_lookup = load_trackside_ap_lookup(repository)
-    _emit(progress, "vehicle_mr_ap_mapping_refresh", 1, 2, "正在回填历史车站")
-    _check_cancel(should_cancel)
-    backfilled = store.backfill_event_stations(ap_lookup)
-    train_id = str(params.get("train_id") or "")
-    events = store.list_events(train_id, int(params.get("limit") or 200)) if train_id else []
-    _emit(progress, "vehicle_mr_ap_mapping_refresh", 2, 2, "AP 映射刷新完成")
-    return {
-        "ap_lookup": _jsonable_vehicle_ap_lookup(ap_lookup),
-        "backfilled": backfilled,
-        "train_id": train_id,
-        "events": events,
-    }
-
-
-def _jsonable_vehicle_ap_lookup(ap_lookup: object) -> dict[str, object]:
-    list_entities = getattr(ap_lookup, "list_entities", None)
-    if callable(list_entities):
-        return {"identity_entities": [dict(row) for row in list_entities()]}
-    if not isinstance(ap_lookup, dict):
-        return {}
-    result: dict[str, object] = {}
-    for key, value in ap_lookup.items():
-        if isinstance(value, list):
-            result[key] = [asdict(item) if hasattr(item, "__dataclass_fields__") else item for item in value]
-        elif hasattr(value, "__dataclass_fields__"):
-            result[key] = asdict(value)
-        else:
-            result[key] = value
-    return result
-
-
 def _ac_overview_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.core.database import Database
     from netconsole.repositories.ac_repository import AcRepository
@@ -792,35 +639,6 @@ def _ac_trackside_business_refresh(params: dict[str, Any], progress: ProgressCal
     return {"rows": rows, "identity_shadow": identity_shadow}
 
 
-def _online_mr_parse(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.online_mr.parsed_database_upgrade import OnlineMrParsedDatabaseUpgradeService
-    from netconsole.services.rail_transit.online_mr_diagnosis_parser import OnlineMrDiagnosisParser
-
-    session_dir = Path(str(params.get("session_dir") or ""))
-    upgrade = OnlineMrParsedDatabaseUpgradeService(session_dir)
-    result = upgrade.rebuild(
-        force=bool(params.get("force_reparse", True)),
-        progress=progress,
-        should_cancel=should_cancel,
-    )
-    parser = OnlineMrDiagnosisParser(session_dir)
-    try:
-        from netconsole.services.mr_mesh_identity_shadow import MrMeshIdentityShadowService
-
-        service = MrMeshIdentityShadowService()
-        site_name = str(getattr(parser.meta, "site", "") or "")
-        candidates = _mr_mesh_shadow_candidates(params, site_name, service)
-        rows = _online_mr_shadow_rows(parser.db_path)
-        if int(result.get("mesh_samples") or 0) > 0 and not rows:
-            raise RuntimeError("Online MR 已有主链路采样，但没有可用于 shadow 的只读 observation")
-        result["identity_shadow"] = service.shadow_online_mr_parse_result(result, candidates, rows).to_payload()
-    except Exception as exc:
-        from netconsole.services.mr_mesh_identity_shadow import unavailable_mr_mesh_identity_shadow
-
-        result["identity_shadow"] = unavailable_mr_mesh_identity_shadow(int(result.get("mesh_samples") or 0), exc)
-    return result
-
-
 def _mesh_log_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.models.mesh_log_models import MeshMrProfile
     from netconsole.services.mesh_import_service import MeshImportService
@@ -914,26 +732,6 @@ def _offline_mesh_shadow_rows(site_name: str, paths, profile) -> list[dict[str, 
     return rows
 
 
-def _online_mr_shadow_rows(db_path: Path) -> list[dict[str, object]]:
-    from netconsole.repositories.online_mr_diagnosis_repository import (
-        OnlineMrDiagnosisRepository,
-    )
-
-    path = Path(db_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Online MR parsed DB 不存在：{path}")
-    rows = OnlineMrDiagnosisRepository(path).load_identity_shadow_rows()
-    result: list[dict[str, object]] = []
-    for index, row in enumerate(rows, start=1):
-        payload = dict(row)
-        payload["interface_name"] = payload.get("mesh_interface") or ""
-        payload["station"] = payload.get("belong_station") or ""
-        payload["section"] = payload.get("belong_section") or ""
-        payload["source_ref"] = f"online-mr:{payload.get('session_id') or '-'}:{index}"
-        result.append(payload)
-    return result
-
-
 def _mesh_derived_rebuild(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
     from netconsole.repositories.mesh_mr_repository import MeshMrRepository
 
@@ -951,18 +749,6 @@ def _mesh_derived_rebuild(params: dict[str, Any], progress: ProgressCallback | N
     return {"processed": processed}
 
 
-def _online_mr_report_export(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.services.vehicle_mr_offline_excel_report import VehicleMrOfflineExcelReportExporter
-
-    session_dir = Path(str(params.get("session_dir") or ""))
-    output_path = Path(str(params.get("output_path") or ""))
-    _emit(progress, "online_mr_report_prepare", 1, 3, "正在读取 parsed 数据")
-    _check_cancel(should_cancel)
-    result = VehicleMrOfflineExcelReportExporter().export(session_dir, output_path)
-    _emit(progress, "online_mr_report_done", 3, 3, "离线分析报告导出完成")
-    return {"path": str(result), "row_count": 1 if result.exists() else 0}
-
-
 def _ac_repository(params: dict[str, Any]):
     from netconsole.core.database import Database
     from netconsole.repositories.ac_repository import AcRepository
@@ -976,21 +762,6 @@ def _rebuild_ap_identity_index(params: dict[str, Any], reason: str) -> None:
 
     database = Database(Path(str(params.get("db_path") or "")))
     ApIdentityQueryService(database).rebuild_index(reason)
-
-
-def _online_mr_collection_devices_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.device_group_repository import DeviceGroupRepository
-    from netconsole.repositories.device_repository import DeviceRepository
-    from netconsole.services.device_scope import filter_current_debug_devices
-
-    database = Database(Path(str(params.get("db_path") or "")))
-    devices = filter_current_debug_devices(DeviceRepository(database).list())
-    groups = DeviceGroupRepository(database, str(params.get("site_name") or "")).list()
-    return {
-        "devices": [device.to_record() for device in devices],
-        "groups": [{"id": group.id, "name": group.name} for group in groups],
-    }
 
 
 def _mesh_mr_profiles_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:

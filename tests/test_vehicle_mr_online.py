@@ -51,8 +51,8 @@ from netconsole.services.vehicle_mr_online import (
     resolve_vehicle_mr_identity_snapshot,
     resolve_ap_station,
 )
-from netconsole.services.job_center.handlers.legacy_tasks import (
-    _jsonable_vehicle_ap_lookup,
+from netconsole.services.online_mr.native_tasks import (
+    _jsonable_ap_lookup as _jsonable_vehicle_ap_lookup,
 )
 
 
