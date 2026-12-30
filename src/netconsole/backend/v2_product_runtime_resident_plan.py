@@ -1,7 +1,7 @@
 """Durable admission history for explicitly started resident V2 plans."""
 import json
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
@@ -65,7 +65,8 @@ class ResidentPlanIntent:
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
         requires_pending_listener = (self.action in _PENDING_ACTIONS and _uses_bound_syslog_listener(self.plan)
-                                     and not (self.action == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(self.plan)))
+                                     and not (self.action == "RECOVERY_CLAIM" and _is_mixed_syslog_probe_plan(self.plan)
+                                              and not self.plan.get(SWITCH_PLAN_FIELD)))
         return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
                 and (not requires_pending_listener or self.switch_syslog_run_id is not None)
                 and _recoverable_prior(self.action, self.plan, self.mr_cycle,
@@ -74,6 +75,8 @@ class ResidentPlanIntent:
 
 def _recoverable_prior(action: str, plan: dict, mr_cycle=None, *, switch_syslog_run_id=None) -> bool:
     if plan.get(SWITCH_PLAN_FIELD):
+        if _is_mixed_syslog_probe_plan(plan):
+            return action in _PENDING_ACTIONS or action == "ACTIVE" and switch_syslog_run_id is not None
         if action not in {"ACTIVE", "RECOVERY_CLAIM"}:
             return False
         if plan.get("syslog_enabled") and (
@@ -391,6 +394,51 @@ def _owned_syslog_run(runtime, control, held, owner, pending):
     return run_id
 
 
+def _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, index):
+    from netconsole.backend.v2_product_runtime_resident_switch import seal_retired_resident_switch_cycle
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_archive
+
+    owner = records[index]
+    pending = records[index - 1] if owner["action"] == "ACTIVE" else owner
+    run_id = _owned_syslog_run(runtime, control, held, owner, pending)
+    if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
+        raise PermissionError("retired mixed Switch plan lacks its exact original listener")
+    if not require_resident_syslog_archive(runtime, site, root, data_held, control, held,
+                                           {**owner, _SWITCH_SYSLOG_RUN_ID: run_id},
+                                           admitted_from_ns=pending["created_at_ns"]):
+        _require_retired_close(runtime, control, held, owner["launch_id"])
+    _require_mixed_switch_probes_drained(site, owner, admitted_from_ns=pending["created_at_ns"])
+    seal_retired_resident_switch_cycle(runtime, site, root, data_held, owner)
+
+
+def _require_mixed_switch_probes_drained(site, owner, *, admitted_from_ns):
+    from netconsole.repositories.v2_integer_foundation import _verify_collection_schema, _verify_formal_quick_ping_schema
+
+    targets = {field: {(row["device_id"], row["address_id"]) for row in owner["plan"][field]}
+               for field in ("heartbeat", "quick_ping")}
+    with closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        if targets["heartbeat"] and any(pair in targets["heartbeat"] for pair in db.execute(
+            """SELECT c.device_id,c.address_id FROM collection_admissions c JOIN tasks t USING(task_id)
+               WHERE c.operation='HEARTBEAT' AND c.source_id=? AND c.generation_id=? AND c.admitted_at_ns>=?
+                 AND (c.outcome IS NULL OR c.outcome='DRAIN_UNCONFIRMED'
+                      OR t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED'))""",
+            (owner["source_id"], owner["generation_id"], admitted_from_ns),
+        )):
+            raise PermissionError("retired mixed Switch plan has an unfinished Heartbeat admission")
+        if targets["quick_ping"]:
+            _verify_formal_quick_ping_schema(db, "tasks")
+            if any(pair in targets["quick_ping"] for pair in db.execute(
+                """SELECT q.device_id,q.address_id FROM quick_ping_admissions q
+                   JOIN sessions s USING(session_id) JOIN tasks t USING(task_id)
+                   WHERE s.source_id=? AND s.generation_id=?
+                     AND t.state NOT IN ('COMPLETED','CANCELLED','PREPARATION_ABANDONED')""",
+                (owner["source_id"], owner["generation_id"]),
+            )):
+                raise PermissionError("retired mixed Switch plan has an unfinished Quick Ping admission")
+
+
 def _require_resident_switch_recovery(runtime, site, root, data_held, control, held, records):
     from netconsole.backend.v2_product_runtime_resident_switch import (
         require_resident_switch_claim_empty, require_resident_switch_completed,
@@ -405,11 +453,17 @@ def _require_resident_switch_recovery(runtime, site, root, data_held, control, h
     # Every interrupted launch needs its own close and a zero-dispatch switch
     # cycle. An already listening Syslog run must also prove its archive.
     launches = {runtime.launch_id}
-    for owner in reversed(records):
+    for index in range(len(records) - 1, -1, -1):
+        owner = records[index]
         launch_id = owner["launch_id"]
         if launch_id in launches:
             raise PermissionError("resident switch recovery requires distinct retired launches")
         launches.add(launch_id)
+        if _is_mixed_syslog_probe_plan(latest["plan"]):
+            _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, index)
+            if owner["action"] != "RECOVERY_CLAIM":
+                return
+            continue
         _require_retired_close(runtime, control, held, launch_id)
         if owner["action"] == "ACTIVE":
             break
@@ -599,7 +653,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
-            if owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches:
+            if has_switches and _is_mixed_syslog_probe_plan(plan) and owner["launch_id"] != runtime.launch_id:
+                _require_mixed_switch_owner_drained(runtime, site, root, data_held, control, held, records, len(records) - 2)
+            elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches:
                 _require_resident_terminal(runtime, site, control, held, owner)
                 if has_switches:
                     from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_terminal
@@ -608,7 +664,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                         raise PermissionError("resident switch stop differs from its active launch")
                     require_resident_switch_terminal(runtime, site, root, data_held, owner)
                     run_id = owner.get(_SWITCH_SYSLOG_RUN_ID)
-                    if owner["action"] in _PENDING_ACTIONS and is_unattended_switch_syslog_plan(owner["plan"]):
+                    if owner["action"] in _PENDING_ACTIONS and _uses_bound_syslog_listener(owner["plan"]):
                         run_id = _read_claim_syslog_run(runtime, control, held, owner)
                     if run_id is not None:
                         from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed

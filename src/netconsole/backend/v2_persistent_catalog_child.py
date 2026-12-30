@@ -1454,18 +1454,30 @@ def serve_from_parent(
                     launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
                     if launch is None:
                         try:
-                            fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
-                        except FileNotFoundError:
-                            fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
-                        launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
-                        if launch != fresh:
-                            raise PermissionError("additive native launch publication differs")
+                            try:
+                                fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
+                            except FileNotFoundError:
+                                fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
+                            launch = consume_product_native_launch(additive_runtime_selection, receipt, native_writer)
+                            if launch != fresh:
+                                raise PermissionError("additive native launch publication differs")
+                        except PriorLaunchCloseProofMissing:
+                            prior_launch_close_proof_missing = True
+                            if private_credential is not None:
+                                raise
+                            launch, recovered_writer_launch_id = rotate_interrupted_product_native_launch(
+                                additive_runtime_selection, receipt, native_writer, **anchor_options,
+                            )
                     if launch is None:
                         raise PermissionError("additive native launch unavailable")
                     additive_runtime_launch = launch
                     request["launch_id"] = launch
-                    runtime_admission = ProductRuntimeAdmission(additive_runtime_selection, receipt, launch, **anchor_options)
+                    runtime_admission = ProductRuntimeAdmission(
+                        additive_runtime_selection, receipt, launch,
+                        recovered_writer_launch_id=recovered_writer_launch_id, **anchor_options,
+                    )
                     live_catalog = runtime_admission.live_static_enrollment
+                    prior_launch_close_proof_missing = False
                 except PriorLaunchCloseProofMissing:
                     prior_launch_close_proof_missing = True
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):

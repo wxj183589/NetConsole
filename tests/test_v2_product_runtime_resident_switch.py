@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
 import socket
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -29,16 +30,18 @@ from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitc
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
-from netconsole.backend.v2_product_runtime_resident_plan import ResidentPlanIntent
+from netconsole.backend.v2_product_runtime_resident_plan import ResidentPlanIntent, _require_mixed_switch_probes_drained
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
 from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, syslog_listener_revision
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
-from netconsole.repositories.v2_integer_foundation import _FORMAL_SYSLOG_SCHEMA
+from netconsole.repositories.v2_integer_foundation import _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_quick_ping_admission import _abandon_preparation_under_held_pins
 from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan, save_unattended_plan
+from netconsole.repositories.v2_product_runtime_targets import admit_runtime_quick_ping
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
@@ -232,6 +235,23 @@ def test_cold_launch_keeps_zero_round_switch_intent_without_creating_a_successor
     assert cold.read_resident_plan_intent() is None
 
 
+def test_mixed_switch_drain_distinguishes_pending_and_abandoned_quick_ping(saved_switch_runtime):
+    f, _, _, _, plan = saved_switch_runtime
+    endpoint, *_ = plan["switch_targets"]
+    target = f.runtime.allocate_target(endpoint["device_id"], endpoint["address_id"])
+    selected = {"device_id": target.device_id, "address_id": target.address_id}
+    owner = {"source_id": target.source_id, "generation_id": target.generation_id,
+             "plan": plan | {"quick_ping": [selected]}}
+    with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(_FORMAL_QUICK_PING_SCHEMA["tasks"][1])
+    with f.runtime.hold_site() as (site, _, __):
+        request, admitted = admit_runtime_quick_ping(site, target)
+        with pytest.raises(PermissionError, match="unfinished Quick Ping admission"):
+            _require_mixed_switch_probes_drained(site, owner, admitted_from_ns=1)
+        assert _abandon_preparation_under_held_pins(site, request, admitted)
+        _require_mixed_switch_probes_drained(site, owner, admitted_from_ns=1)
+
+
 def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
     f, _, _, _, plan = saved_switch_runtime
     active = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, 1, 1, f.launch, "a" * 64,
@@ -255,7 +275,11 @@ def test_switch_claim_shape_requires_supported_siblings(saved_switch_runtime):
         assert not replace(with_listener, action="RECOVERY_CLAIM", switch_syslog_run_id=None).can_recover_in(other_launch)
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
             assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
-            assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
+            mixed_plan = syslog_plan | {field: [target]}
+            supported = field != "mr_mesh_link" and switch_plan is plan
+            assert replace(with_listener, plan=mixed_plan).can_recover_in(other_launch) == supported
+            assert replace(with_listener, plan=mixed_plan, action="START_PENDING").can_recover_in(other_launch) == supported
+            assert not replace(with_listener, plan=mixed_plan, switch_syslog_run_id=None).can_recover_in(other_launch)
     mr_cycle = {"cycle_id": "d" * 32, "targets": [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
     for operations in ((_LLDP_OPERATION,), (_PORT_OPERATION,), (_LLDP_OPERATION, _PORT_OPERATION)):
         selected_switches = [row for row in plan["switch_targets"] if row["operation"] in operations]

@@ -280,11 +280,13 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
     return fresh
 
 
-def rotate_interrupted_product_native_launch(selection, receipt, writer_lifetime: ExitStack):
-    """Recover only in fixed primary Product startup after normal rotation refused."""
+def rotate_interrupted_product_native_launch(selection, receipt, writer_lifetime: ExitStack, *, verified_primary_anchor=None):
+    """Recover the selected fixed Product writer after normal rotation refused."""
     if not isinstance(writer_lifetime, ExitStack):
         raise TypeError("interrupted launch requires managed writer lifetime")
-    return _rotate_product_native_launch(selection, receipt, writer_lifetime=writer_lifetime)
+    return _rotate_product_native_launch(
+        selection, receipt, verified_primary_anchor=verified_primary_anchor, writer_lifetime=writer_lifetime,
+    )
 
 
 def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor=None, writer_lifetime=None):
@@ -294,14 +296,20 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
         or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
         or receipt.root.is_relative_to(selection.location.directory)
         or selection.location.directory.is_relative_to(receipt.root)
-        or interrupted and selection.additive
     ):
-        raise PermissionError("rotation requires selected primary product scope")
+        raise PermissionError("rotation requires selected Product scope")
     profile = selection.location.directory
     ticket = profile / native._FILENAME
     with _protected_profile(profile) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
             raise PermissionError("rotation CONTROL identity changed")
+        verify_anchor = None
+        if interrupted and selection.additive:
+            from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
+            from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
+
+            enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
+            verify_anchor = held.enter_context(hold_additive_writer_anchor(selection, receipt, enrollment))
         stopped = held.enter_context(ExitStack())
         with _rename_ticket(control, ticket) as (handle, old_id):
             raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
@@ -336,7 +344,7 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                     verify_abrupt_writer, verify_interrupted_tasks,
                 )
                 from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
-                from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
+                from netconsole.backend.v2_product_primary_anchor import verify_site_static_ancestor
 
                 verify_abrupt_writer(control, previous, site, held, launch_id=old, consumed=consumed,
                                      consumed_id=consumed_id, forbidden=forbidden)
@@ -344,7 +352,7 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                 if forbidden & current_ids:
                     raise PermissionError("interrupted launch receipt aliases prior launch")
                 forbidden.update(current_ids)
-                verify_primary_static_ancestor(
+                verify_site_static_ancestor(
                     selection, receipt, previous.ready_marker_sha256, previous.static_snapshot_sha256,
                 )
                 _verify_pending_config_proofs(control, receipt, held)
@@ -366,6 +374,8 @@ def _rotate_product_native_launch(selection, receipt, *, verified_primary_anchor
                 raise PermissionError("fresh launch identity unconfirmed")
             for suffix in ("consumed.proof", "closed.proof", "retired.json", "writer.proof"):
                 _absent(control, profile / f"product-native-launch-{fresh}-{suffix}")
+            if verify_anchor is not None:
+                verify_anchor()
             _move_ticket(handle, archive)
         moved, ident = _read(control, archive, held)
         if moved != raw or ident != old_id:
