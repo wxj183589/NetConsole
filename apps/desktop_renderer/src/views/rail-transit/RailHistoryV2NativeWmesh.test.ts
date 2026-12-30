@@ -870,6 +870,10 @@ it('opens independent V2 MR archive, reuses the mature verified Raw workspace, a
   setActiveSiteContext({site_id:'41',revision:binding.launchId,display_name:'isolated'})
   const device={device_id:21,name:'MR-A',kind:'mr',org_id:null,retired:false},address={address_id:23,role:'BACKUP',address:'192.0.2.2'}
   const token={site_id:41,launch_id:binding.launchId}
+  const radioOrigin={site_id:41,device_id:21,address_id:23,role:'BACKUP',operation:'MR_RADIO_STATISTICS',task_id:31,session_id:32,source_id:1,generation_id:2}
+  const radioReceipt='e'.repeat(64)
+  const radioQuery={site_id:'41',requested_launch_id:binding.launchId,device_id:'21',address_id:'23',role:'BACKUP',session_id:'32',receipt_sha256:radioReceipt}
+  let from:string,before:string
   let requested:URLSearchParams|undefined
   api.mockImplementation(async path=>{
     if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
@@ -881,22 +885,52 @@ it('opens independent V2 MR archive, reuses the mature verified Raw workspace, a
         raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-12/1.raw'
       }]}
     }
+    if(path.startsWith('/api/v2/integer/history-index/mr-radio-statistics/archive?')){
+      const query=new URL(path,'http://localhost').searchParams
+      expect(Object.fromEntries(query)).toMatchObject({site_id:'41',requested_launch_id:binding.launchId,device_id:'21',address_id:'23',role:'BACKUP',from_ns:from,before_ns:before})
+      const received=String(BigInt(from)+1n)
+      return {...token,operation:'MR_RADIO_STATISTICS',device_id:21,address_id:23,role:'BACKUP',from_ns:from,before_ns:before,
+        evidence:'NATIVE_LOCAL_SOURCE_TASKS_INDEXED',next_cursor:null,items:[{...radioOrigin,observed_at_ns:received,
+          outcome:'OBSERVED',fact_count:1,raw_locator:'mr_radio_statistics/session-32/1.raw',raw_receipt_sha256:radioReceipt}]}
+    }
+    if(path.startsWith('/api/v2/integer/history-index/mr-radio-statistics/31/result?')){
+      expect(Object.fromEntries(new URL(path,'http://localhost').searchParams)).toEqual(radioQuery)
+      const received=String(BigInt(from)+1n)
+      return {...token,device_id:21,address_id:23,role:'BACKUP',operation:'MR_RADIO_STATISTICS',outcome:'OBSERVED',fact_count:1,
+        evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command:{...radioOrigin,historical_role:'BACKUP',received_ns:received,
+          terminal_at_ns:received,origin:'NATIVE_CAPTURE',observation_semantics:'OBSERVATION_ONLY',raw_sha256:'b'.repeat(64),
+          raw_receipt_sha256:radioReceipt,original_receipt_sha256:radioReceipt,radio:2,
+          observations:[{ordinal:1,radio:2,raw_line_number:3,counter:'TxFrameAllCnt',component:null,value:'9007199254740993',unit:'frames'}]}}
+    }
     throw Error('unexpected '+path)
   })
-  const wrapper=shallowMount(OnlineMrAnalysisEntry,{global:{stubs:{NativeMrArchiveWorkspace:false,GroundArchiveWmeshSwitches:false,GroundNativeMrHistory:true,ElDatePicker:true}}})
+  const wrapper=shallowMount(OnlineMrAnalysisEntry,{global:{stubs:{NativeMrArchiveWorkspace:false,GroundArchiveWmeshSwitches:false,V2CollectionHistoryPanel:false,GroundNativeMrHistory:true,ElDatePicker:true}}})
   try{
     await vi.waitFor(()=>expect(wrapper.findComponent(GroundArchiveWmeshSwitches).exists()).toBe(true))
     await flushPromises()
     const pane=wrapper.findComponent(GroundArchiveWmeshSwitches)
     expect(wrapper.text()).toContain('车载 MR 归档回放')
     expect(pane.props('historyOnly')).toBe(true)
-    const from=String(BigInt(Date.parse(pane.props('startTime')))*1000000n),before=String(BigInt(Date.parse(pane.props('endTime')))*1000000n)
+    from=String(BigInt(Date.parse(pane.props('startTime')))*1000000n)
+    before=String(BigInt(Date.parse(pane.props('endTime')))*1000000n)
     const vm=pane.vm as unknown as {nativeDevice:string;nativeAddress:string;collectNativeMrMesh:()=>Promise<void>}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
     expect(pane.find('[data-testid="native-mr-mesh-collect"]').exists()).toBe(false)
     expect(pane.findComponent(NativeApConnectionEvidence).props('target')).toEqual({...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:pane.props('startTime'),before:pane.props('endTime')})
     expect(pane.findComponent(MrReportedSwitchHistory).props()).toMatchObject({historyOnly:true,target:{deviceId:'21',addressId:'23',role:'BACKUP',name:'MR-A',address:'192.0.2.2'},fixedWindow:{from:pane.props('startTime'),before:pane.props('endTime')}})
 
+    const radioHistory=pane.findAllComponents(V2CollectionHistoryPanel).find(panel=>panel.props('operation')==='MR_RADIO_STATISTICS')
+    expect(radioHistory?.props()).toMatchObject({siteId:'41',launchId:binding.launchId,deviceId:'21',addressId:'23',addressRole:'BACKUP',
+      fixedWindow:{from:pane.props('startTime'),before:pane.props('endTime')}})
+    if(!radioHistory)throw Error('MR Radio History is unavailable in the formal MR archive')
+    expect(radioHistory.find('[data-testid="imported-resource-history"]').exists()).toBe(false)
+    await radioHistory.get('[data-testid="native-mr-archive-history"]').trigger('click');await flushPromises()
+    expect(radioHistory.get('tbody tr').findAll('td').slice(1,3).map(cell=>cell.text())).toEqual(['31','32'])
+    await radioHistory.get('[data-testid="native-mr-radio-statistics-facts-31"]').trigger('click');await flushPromises()
+    expect(radioHistory.get('[data-testid="native-mr-radio-statistics-facts"]').text()).toContain('9007199254740993')
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await radioHistory.findAll('button').find(button=>button.text()==='保存 Raw')!.trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/mr-radio-statistics/31/result/raw',query:radioQuery}))
     await vm.collectNativeMrMesh()
     expect(runtime.collect).not.toHaveBeenCalled()
     await pane.get('[data-testid="native-mr-mesh-history"]').trigger('click');await flushPromises()
