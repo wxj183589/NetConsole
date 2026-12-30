@@ -28,7 +28,8 @@ def _build(root):
     directory = root / "12"
     directory.mkdir()
     _build_integer_site(directory, 12, include_formal_quick_ping=True,
-                        include_formal_syslog=True, include_formal_heartbeat=True, include_formal_ac_mesh=True)
+                        include_formal_syslog=True, include_formal_heartbeat=True, include_formal_ac_mesh=True,
+                        include_formal_mr_mesh=True)
     with sqlite3.connect(directory / "static.sqlite3") as db:
         db.execute("INSERT INTO devices VALUES (11,'switch','switch',NULL,0)")
         db.execute("INSERT INTO management_addresses VALUES (13,11,'PRIMARY','192.0.2.1')")

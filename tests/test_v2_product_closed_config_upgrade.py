@@ -14,6 +14,7 @@ from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite,TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_config_snapshot_schema import (
     AC_MESH_LINK_HISTORY_SCHEMA, ac_mesh_link_history_schema_upgrade_needed, require_config_snapshot_schema,
+    require_mr_mesh_current_schema,
 )
 from netconsole.repositories.v2_product_export_tasks import vehicle_quality_export_schema_ready
 from netconsole.storage import v2_catalog_operator_receipt as controls
@@ -27,15 +28,17 @@ from test_v2_integer_site_copy_read import copy_destination,stopped_source,copie
 def prior_closed(monkeypatch,request):
     env=request.getfixturevalue("approved_closed_copy_fixture")
     source=env.source
-    for domain,table,ddl in (("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL),
-                             ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL)):
-        with sqlite3.connect(source.directory/(domain+".sqlite3")) as db:
-            db.execute(f"DROP TABLE {table}")
-            db.execute(ddl)
-            if domain=="history":
-                db.execute("DROP TABLE config_snapshot_facts")
-                db.execute(f._COLLECTION_HISTORY_LOOKUP_DDL)
-                db.execute(f._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+    mr_mesh = request.param in {"mr-mesh-primary", "mr-mesh-additive"}
+    if not mr_mesh:
+        for domain,table,ddl in (("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL),
+                                 ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL)):
+            with sqlite3.connect(source.directory/(domain+".sqlite3")) as db:
+                db.execute(f"DROP TABLE {table}")
+                db.execute(ddl)
+                if domain=="history":
+                    db.execute("DROP TABLE config_snapshot_facts")
+                    db.execute(f._COLLECTION_HISTORY_LOOKUP_DDL)
+                    db.execute(f._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
     root_fields={"schema":1,"profile":"integer-v2","state":"READY","site_schema":3,
                  "root_volume_id":env.receipt.root_volume_id,"root_file_id":env.receipt.root_file_id,
                  "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
@@ -51,6 +54,16 @@ def prior_closed(monkeypatch,request):
                 db.execute("INSERT INTO ac_mesh_link_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
                     11, 12, 1, 13, 14, 15, 16, 100, None, "local", "peer", "00:11:22:33:44:55",
                     "00:11:22:33:44:56", "UP", -61, 2, 3, "a" * 64,
+                ))
+    if mr_mesh:
+        with sqlite3.connect(source.directory / "dynamic.sqlite3") as db:
+            db.execute("INSERT INTO mr_mesh_link_current VALUES (1,2,'PRIMARY',3,4,5,6,7,?, '[]')", ("a" * 64,))
+        if request.param == "mr-mesh-additive":
+            with sqlite3.connect(source.directory / "history.sqlite3") as db:
+                db.execute(f._MR_MESH_LINK_DDL)
+                db.execute("INSERT INTO mr_mesh_link_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    11, 12, 1, 13, 14, 15, 16, 100, "peer", "00:11:22:33:44:55", "00:11:22:33:44:56",
+                    "WLAN-BSS1", "UP", -61, "ACTIVE", "00:02", "a" * 64,
                 ))
     if vehicle_quality:
         with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
@@ -69,7 +82,7 @@ def prior_closed(monkeypatch,request):
             db.execute("DROP TABLE mr_online_session_rounds")
             db.execute("DROP TABLE mr_online_sessions")
     if request.param is True or request.param in {
-        "online-mr-additive", "reporter-role-additive", "vehicle-quality-additive", "ac-mesh-additive",
+        "online-mr-additive", "reporter-role-additive", "vehicle-quality-additive", "ac-mesh-additive", "mr-mesh-additive",
     }:
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
@@ -126,6 +139,7 @@ def prior_closed(monkeypatch,request):
                 "SYSLOG_REPORTER_ROLE_SCHEMA_V1" if reporter_role else
                 "VEHICLE_QUALITY_EXPORT_SCHEMA_V1" if vehicle_quality else
                 AC_MESH_LINK_HISTORY_SCHEMA if ac_mesh else
+                "MR_MESH_LINK_CURRENT_SCHEMA_V1" if mr_mesh else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
@@ -179,6 +193,54 @@ def test_ac_mesh_history_upgrade_only_changes_verified_stopped_history(prior_clo
             assert db.execute("SELECT * FROM ac_mesh_link_observations").fetchall() == prior_rows
         db.close()
     upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
+
+
+@pytest.mark.parametrize(("prior_closed", "expire"), [
+    ("mr-mesh-primary", False), ("mr-mesh-additive", False), ("mr-mesh-primary", True),
+], indirect=["prior_closed"])
+def test_mr_mesh_history_upgrade_preserves_current_and_existing_facts(prior_closed, expire, monkeypatch):
+    env, receipt, action = prior_closed
+    source = env.source.directory
+    site = _ReadOnlySite(source, receipt.site_id, Event())
+    target = action.destination.parent / action.destination.name
+    capability = "MR_MESH_LINK_CURRENT_SCHEMA_V1"
+    assert action.capability == capability
+    runtime = SimpleNamespace(hold_site=lambda: _test_site(site))
+    assert upgrade.config_upgrade_needed(runtime, capability)
+    assert launch.consume_product_native_launch(env.selection, receipt) == _LAUNCH
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection, receipt, _LAUNCH)
+    if expire:
+        original = upgrade.upgrade_stopped_config_schema
+
+        def expire_before_commit(site, *, backup_root, recheck_stopped, capability):
+            checks = iter((True, False))
+            return original(site, backup_root=backup_root, recheck_stopped=lambda: next(checks), capability=capability)
+
+        monkeypatch.setattr(upgrade, "upgrade_stopped_config_schema", expire_before_commit)
+    original_bytes = {path.name: path.read_bytes() for path in source.glob("*.sqlite3")}
+    assert upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action) == (
+        "rolled_back" if expire else "upgraded"
+    )
+    for name, content in original_bytes.items():
+        assert (target / name).read_bytes() == content
+        assert ((source / name).read_bytes() != content) is (name == "history.sqlite3" and not expire)
+    assert (target / "raw/capture.sealed").read_bytes() == (source / "raw/capture.sealed").read_bytes()
+    assert upgrade.config_upgrade_needed(runtime, capability) is expire
+    if not expire:
+        require_mr_mesh_current_schema(site)
+        with sqlite3.connect(source / "history.sqlite3") as db:
+            observations = db.execute("SELECT session_id, receipt_sha256 FROM mr_mesh_link_observations").fetchall()
+            assert observations == ([(11, "a" * 64)] if env.selection.additive else [])
+        db.close()
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
+
+
+@contextmanager
+def _test_site(site):
+    yield site, None, None
 
 
 @pytest.mark.parametrize("prior_closed", ["vehicle-quality-primary", "vehicle-quality-additive"], indirect=True)
