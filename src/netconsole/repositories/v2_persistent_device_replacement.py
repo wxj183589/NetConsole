@@ -45,6 +45,7 @@ def register_device_replacement(
     site: "IntegerSite", old_device_id: int, *, expected_primary_address_id: int | None,
     name: str, kind: str, org_id: int | None, primary_address: str | None, backup_address: str | None,
     expected_backup_address_id: int | None = None, allow_organization_period_schema: bool | None = None,
+    before_commit=None,
 ) -> int:
     from netconsole.repositories.v2_integer_foundation import (
         DeviceEditConflict, _insert_device_with_addresses, _validate_managed_device_addresses,
@@ -69,6 +70,8 @@ def register_device_replacement(
     expected_addresses = {role: address for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address))
                           if address is not None}
     with closing(site._open("static", writable=True)) as db, db:
+        if before_commit is not None:
+            db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute(
             "SELECT name, kind, org_id, retired FROM devices WHERE device_id=?", (old_device_id,),
@@ -105,6 +108,8 @@ def register_device_replacement(
         periods_changed = record_device_organization_periods(
             site, db, device_ids=(new_id,), allow_schema=allow_organization_period_schema,
         )
-        if not periods_changed:
-            site._export_complete_static_snapshot(connection=db)
+        if not periods_changed or before_commit is not None:
+            snapshot = site._export_complete_static_snapshot(connection=db)
+            if before_commit is not None:
+                before_commit(snapshot)
         return new_id
