@@ -606,15 +606,9 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
         assert heartbeat_launches == ([runtime.launch_id, second.launch_id] if with_heartbeat else [])
 
 
-def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tmp_path, enrolled):
-    from test_v2_product_runtime_heartbeat import runtime_site_fixture
-
+def _preserve_fixture_journal_file_identity(monkeypatch):
     from netconsole.backend import v2_product_runtime_resident_plan as resident
-    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
-    owner, _, _, _, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
-    plan = _PLAN | {"site_id": owner.enrollment.site_id}
-    monkeypatch.setattr(resident, "_protected_profile", protected)
     monkeypatch.setattr(resident, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     original_pin = resident._pin_raw_object
 
@@ -631,6 +625,18 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
 
     monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
     monkeypatch.setattr(resident, "_create_file", create_event)
+
+
+def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tmp_path, enrolled):
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    owner, _, _, _, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    plan = _PLAN | {"site_id": owner.enrollment.site_id}
+    monkeypatch.setattr(resident, "_protected_profile", protected)
+    _preserve_fixture_journal_file_identity(monkeypatch)
     owner.register_local_source(11, 22)
     with owner.hold_site() as (site, _, __), owner.hold_local_source(site) as source:
         identity = (source.source_id, source.generation_id)
@@ -666,6 +672,74 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
             "REVOKED", plan=plan, syslog_revision=None,
             source_id=identity[0], generation_id=identity[1], prior=claim,
         )
+
+
+def test_resident_mr_radio_journal_verifies_zero_round_receipt_across_reopen(monkeypatch, tmp_path, enrolled):
+    from contextlib import closing
+    from functools import partial
+    import sqlite3
+
+    import test_v2_product_runtime_heartbeat as fixture
+
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_persistent_unattended_plan as saved
+
+    monkeypatch.setattr(fixture, "_build_integer_site", partial(fixture._build_integer_site, include_formal_mr_radio_statistics=True))
+    owner, leaf, _, _, _ = fixture.runtime_site_fixture(monkeypatch, tmp_path, enrolled, channel_busy=True)
+    plan = _PLAN | {
+        "site_id": owner.enrollment.site_id, "quick_ping": [], "mr_radio_statistics": [{
+            "device_id": 55, "address_id": 25, "role": "BACKUP", "address": "192.0.2.55", "radio": 2,
+        }],
+    }
+    # Static Radio plan persistence is a separate contract. The journal and
+    # its Tasks receipt still use the isolated on-disk files in this fixture.
+    monkeypatch.setattr(saved, "read_unattended_plan", lambda _site: plan)
+    _preserve_fixture_journal_file_identity(monkeypatch)
+    owner.register_local_source(11, 22)
+    with owner.hold_site() as (site, _, __), owner.hold_local_source(site) as source:
+        intent = dict(plan=plan, syslog_revision=None, source_id=source.source_id, generation_id=source.generation_id)
+
+    pending = owner.append_resident_plan_event("START_PENDING", **intent)
+    active = owner.append_resident_plan_event("ACTIVE", prior=pending, **intent)
+    assert active.mr_radio_cycle_id == pending.mr_radio_cycle_id
+    reopened = ProductRuntimeAdmission(owner._selection, owner.static_receipt, "e" * 32,
+                                       recovered_writer_launch_id=owner.launch_id)
+    assert reopened.read_resident_plan_intent() == active
+
+    def receipts():
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+            return db.execute(
+                "SELECT launch_id,cycle_id,scope_sha256,round_count FROM mr_radio_statistics_resident_cycles ORDER BY launch_id",
+            ).fetchall()
+
+    original, = receipts()
+    assert original[:2] == (owner.launch_id, pending.mr_radio_cycle_id) and original[3] == 0
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+        db.execute("DELETE FROM mr_radio_statistics_resident_cycles")
+    with pytest.raises(PermissionError, match="original plan binding"):
+        reopened.append_resident_plan_event("RECOVERY_CLAIM", prior=active, **intent)
+    assert reopened.read_resident_plan_intent() == active and not receipts()
+
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+        db.execute("INSERT INTO mr_radio_statistics_resident_cycles VALUES (?,?,?,?)", original)
+    with closing(sqlite3.connect(leaf / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.56' WHERE address_id=25")
+    with pytest.raises(PermissionError, match="endpoint changed before its claim"):
+        reopened.append_resident_plan_event("RECOVERY_CLAIM", prior=active, **intent)
+    assert reopened.read_resident_plan_intent() == active and receipts() == [original]
+    with closing(sqlite3.connect(leaf / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.55' WHERE address_id=25")
+
+    claim = reopened.append_resident_plan_event("RECOVERY_CLAIM", prior=active, **intent)
+    assert claim.mr_radio_cycle_id != active.mr_radio_cycle_id
+    assert {row[:2] for row in receipts()} == {original[:2], (reopened.launch_id, claim.mr_radio_cycle_id)}
+    stop = reopened.append_resident_plan_event("STOP_REQUESTED", prior=claim, stop_reason="PAUSE", **intent)
+    revoked = reopened.append_resident_plan_event("REVOKED", prior=stop, **intent)
+    assert revoked.mr_radio_cycle_id == claim.mr_radio_cycle_id and revoked.stop_reason == "PAUSE"
+    assert reopened.read_resident_plan_intent() is None
+    assert reopened.read_resident_plan_intent(include_revoked=True) == revoked
+    assert len(receipts()) == 2
 
 
 @contextmanager
