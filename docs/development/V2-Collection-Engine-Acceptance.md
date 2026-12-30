@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `99039568125bc77f0ab41b76eb468095bcfa0252`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。本轮主线停采复验基线为 `nc-v2@1271ecc38ad66c99a253086eed87898345b2702b`。历史源码证据按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 
@@ -61,6 +61,9 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | A 单设备握手超时，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。隔离 Catalog 在真实 TCP 回环故意不发送 SSH banner，端口采集由实际 Netmiko 握手进入生产连接超时处理（测试缩短超时至 3 秒）。端口原 Task/Session 持久为失败，未执行命令，因此无 Raw 回执或 Facts。独立 LLDP 等到连接容量后以原任务完成，回放 214 字节合成 Raw。两个套接字关闭，等待票、活跃槽和 Raw 预留归零，SSH 容量立即可重取。证据 `A-GateA-faults/f083156bc-mixed-ssh-setup-timeout-01/results.xml`。 |
 | A 同 Catalog 命令中断，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。真实 TCP 回环 SSH 中，FIT-AP 光衰收到部分回显后断开，原 Task/Session 结算为 `RAW_ONLY / FIT_AP_OPTICAL_SSH_DISCONNECTED`，保留 34 字节 Raw 和收据及原有效 Current。LLDP 在光衰独占期间保留 Scheduler 准入，随后以原 Task/Session 完成 1 条 Fact 和 210 字节 Raw。两条连接均观察到客户端 EOF，等待、派发和 Raw 预留归零。重放光衰令牌返回 403，Task/Session、History 和拨号数未增加。证据 `A-GateA-faults/f083156bc-mixed-real-ssh-disconnect-04/results.xml`。 |
 | H 混合父批精确重试，`5c1262d668dcab218e01a16372739e6a4df8c8de` | **1 PASS**。隔离 Catalog 的原轨旁父批从排空未确认收敛为部分成功。AC 原 Task/Session 保留有效观测，FIT-AP 原 Task/Session 失败并保留 Raw 和收据，重复停止及启动未产生重新派发。冷启可回放原 Archive/Raw。同站真实随包 fping Heartbeat 产出两条回环回应。TCP/UDP Syslog 各归档一条，16 个 SSH 槽均可重取，调度、Raw 及进程预算归零。证据 `H-GateA-parent-retry/5c1262d6-1798661691390/pytest.xml`。 |
+| D191 恢复轮次 Syslog 停止，源提交 `f7c2e3f7b43683d5e5c429e3613f93a0d1ff48b7` | 原失败追踪在首异常前截断。受控锁竞争复现同型异常链，测试把瞬态 `BUSY` 当作稳定状态断言后，直接 Catalog 夹具只探测一次便报退出未确认。相同竞争下受管 Host 经过 `pending → closed` 正常退出。修复仅让测试在原 10 秒期限内等待同轮稳定状态，原断言与业务代码保持。任务分支宽组合 **143 PASS、2 SKIP**，另有受控锁竞争 **2 PASS**、实际回环 Host stop **1 PASS**。恢复轮的三个 Raw 和封账记录齐全。证据 `D190-gateA-wide-audit`、`D191-resumed-syslog-test-snapshot`。[回归](../../tests/test_v2_product_runtime_syslog.py) |
+
+D191 合入 `1271ecc38ad66c99a253086eed87898345b2702b` 后，Windows 主线恢复轮全参数和两项受管 Host 停止与排空验证 **19 PASS**。证据 `ROG-D191-integration`。
 
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
@@ -74,3 +77,5 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 | 跨来源资源释放通过 | PASS（隔离限额场景） | J003 六项受管场景和 H 四轮混采覆盖受控 SSH 的保留、取消、关闭和释放。默认容量、多进程运行、真实设备和现场条件见上列。 |
 
 长期运行结论为 **NOT VERIFIED**。H 已验证隔离混采可持续采样和排空；T18 需要在 2C4G、4C8G 两档分 8、24、72 小时核对 RSS 斜率、观测丢失、切站耗时和退出连接数。A/F 在已批准的独立 Windows 账户和受保护根核验预算隔离。ROG 在真实 Electron 会话复验混采停机、局点切换和旧局点回读，现场负责人补齐真实设备资源释放与证据对账。[T18 验收矩阵](../architecture/netconsole-v2/implementation-roadmap/06-ACCEPTANCE-MATRIX.md)
+
+T18 首个 8 小时段的环境核验为 **BLOCKED**。已核实的 VirtualBox 客体为 4C/6GiB，所需两档独立真机、同源正式制品和数据集尚待落实。现有 TEST 采样覆盖受管资源，正式验收还需记录 Electron 可交互的切站终点，并在停机后逐源核对原 Task/Session、Raw、Facts、History 及 TCP/UDP 连接和租约。[T18 依赖](../architecture/netconsole-v2/implementation-roadmap/04-DEPENDENCY-GRAPH.md)

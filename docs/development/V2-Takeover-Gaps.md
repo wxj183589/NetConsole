@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本报告核对 `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+本报告核对 `nc-v2@1271ecc38ad66c99a253086eed87898345b2702b` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
@@ -45,7 +45,11 @@
 
 ### 本轮交付与待验证事项
 
-- **D190 无人值守实时摘要。** `99039568125bc77f0ab41b76eb468095bcfa0252` 将来源类型传给现有 History 索引校验，继续按原查询范围返回已持久化观测。`18bf7bc35` 的原参数组为 **13 PASS、3 FAIL**，D190 原组为 **16 PASS**，History 索引、升级及导出 **105 PASS**。主线 Ground／交换机组合 **145 PASS**。报告／Syslog 扩展组合 **140 PASS、2 SKIP、1 FAIL**，三个 `KeyError` 均未再出现。剩余失败为解除磁盘压力后停止的组合用例，报轮次工作线程退出未确认，D190 和未修改的父提交各单独复跑 **1 PASS**。该参数在调用实时摘要前返回，间歇失败的触发原因未确认。该证据仍保留为扩展回归失败。证据 `D190-unattended-live-index` 和 `ROG-D190-integration`。[实时摘要读链](../../src/netconsole/repositories/v2_unattended_live_summary.py) · [Syslog 回归](../../tests/test_v2_product_runtime_syslog.py)
+- **基础设备批量导入。** B203 `28dbe2784ea322205f3224056dcf6d898476a1d2` 在正式预览与提交中拒绝仅备用地址的安装身份冲突，覆盖同批、既有及退役设备。拒绝后隔离 SQLite 与回执不变，合法范围可提交及冷读。主线四个设备导入和组织消费者模块 **117 PASS**。证据 `ROG-B203-integration/28dbe2784-mainline`。[导入契约](../../tests/test_v2_device_batch_import.py)
+
+- **FIT-AP 接入历史。** C188 `ca3e91d0714da40d0223eeb97d27e4144e6a2b98` 要求相邻快照具有共同的原始物理 MAC、唯一序列号或已核证的 FIT-AP 归属代次。复用 APID 和名称、重复序列号以及形似 MAC 的名称均无法单独生成上下线事件，原任务和 Raw 仍可追溯。主线后端 **160 PASS、1 个既有子进程辅助 SKIP**，Renderer **49 PASS**。现场采样仍由 C 线验收。证据 `C188-ac-event-exact-identity`、`ROG-C188-integration`。[事件投影](../../src/netconsole/application/rail_transit/v2_fit_ap_snapshot_events.py)
+
+- **D190 无人值守实时摘要。** `99039568125bc77f0ab41b76eb468095bcfa0252` 将来源类型传给现有 History 索引校验，继续按原查询范围返回已持久化观测。`18bf7bc35` 的原参数组为 **13 PASS、3 FAIL**，D190 原组为 **16 PASS**，History 索引、升级及导出 **105 PASS**。主线 Ground／交换机组合 **145 PASS**。首次扩展组合 **140 PASS、2 SKIP、1 FAIL**，恢复轮的退出未确认记录保留；相同提交、顺序和范围复跑 **141 PASS、2 SKIP**。D191 受控复现同型异常链并完成隔离 Host 停止复核。证据 `D190-unattended-live-index`、`ROG-D190-integration` 和 `D190-gateA-wide-audit`。[实时摘要读链](../../src/netconsole/repositories/v2_unattended_live_summary.py) · [受控复现及 D191 验证](V2-Collection-Engine-Acceptance.md)
 
 - **E205 MR 射频跨源车辆质量。** GitHub `nc-v2` 已回读 `7d49e996b662218cdd9552f4c7cc5417b38019ef`。车辆质量通过原观测时点的整数设备、地址和车辆归属查核证任务及 Raw，MR Radio 在 MR 分类下使用独立分页游标。累计计数器保留在观测详情，缺位置证据返回 `UNKNOWN`。主线 Python **50 PASS、1 SKIP**，Windows CONTROL **1 PASS**，Renderer 直接消费者 **28 PASS**。隔离验证覆盖同址换车、坏证拒绝、同纳秒三流分页和正式 XLSX 作业。证据目录 `ROG-E205-integration`。[跨源读取](../../src/netconsole/backend/v2_cross_source_vehicle_quality.py) · [受管回归](../../tests/test_v2_product_mr_radio_vehicle_evidence.py)
 
@@ -370,4 +374,4 @@ G038 在 `b12c8acf10072134ad131e25abfb5c8259df2266` 将 `mr_radio_statistics_res
 
 1. 核心业务接管。E203 完成 MR Radio 正式 Ground 保存、逐轮派发和隔离冷启验证，E205 完成核证射频历史的车辆质量分页和同窗导出。E 线继续核验现场协议与长窗口负载。D189 机器转移及直接消费者 262 项通过，四库公共 Gate 已关闭。
 2. 统一采集引擎。真实 Windows Product Backend 双局点四库隔离、Syslog 封账、端口释放和旧身份拒绝已通过隔离验证。ROG 继续收集真实 GUI、跨账户、真实设备资源释放及正式混合负载长稳证据。
-3. V1 运行隔离。J005 处理正式 prepared-dir 的 Backend 归档检查。ROG 在同源制品补实际运行身份、Windows GUI/DPI、Portable/NSIS 和现场保全回执，H019 的历史制品证据保留原 SHA。
+3. V1 运行隔离。J005 已接入正式 prepared-dir 的 Backend 归档检查。J006 `fdb6e4f83ea372a85a1cc37079e14af7188d233c` 已将 C00 TEST 只读检查迁出旧 Backend 启动入口。后续迁出普通 Backend 夹具和候选维护工具的旧依赖。ROG 在同源制品核对实际运行身份、Windows GUI/DPI、Portable/NSIS 及现场保全回执，H019 的制品证据保留原 SHA。

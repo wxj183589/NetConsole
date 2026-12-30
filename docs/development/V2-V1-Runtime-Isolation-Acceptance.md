@@ -1,6 +1,6 @@
 # Gate C：V2 产品运行隔离与 V1 退役证据
 
-当前主线验收基线为 GitHub `nc-v2@99039568125bc77f0ab41b76eb468095bcfa0252`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
+本轮集成基线为 GitHub `nc-v2@1271ecc38ad66c99a253086eed87898345b2702b`。E201 负责历史源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。E201 自动化结果绑定到相应的实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
 
 **Gate C 为 PARTIAL。** 正式入口、受管调用、旧入口拒绝及构建隔离的定向验证通过。待验范围包括同源正式制品、实际运行中的 Backend 构建身份、Windows GUI、V1 实物保全和现场停用。V1 历史批量导入继续暂缓。[接管缺口](V2-Takeover-Gaps.md) · [数据保全](V1-Data-Preservation-Plan.md) · [V1 退役路线](V1-Retirement-Roadmap.md)
 
@@ -13,7 +13,7 @@
 | 正式 Electron、Renderer | **源码与定向验证 PASS。** Electron `entry.ts` 选 Product 后委托 `v2-product-entry.ts` 和 `persistent-catalog-entry.ts`。Renderer `main.ts` 校验 model、schema、site、launch 和 Catalog readiness 后进入 Product Shell，失败时停止挂载。设备路由经 `DeviceManagementRouteView.vue` 进入 `DeviceManagementInventory.vue`，Tasks 经 `JobCenterView.vue` 读取整数 Task 与 History，Ground 经 `GroundUnattendedEntry.vue` 进入 Product 分派。 | 保留正式入口、路由守卫和整数客户端。共享视图的旧分支、旧 API 及懒加载候选逐项迁出，CW/C 用 Product 路由真加载和受影响消费者回归证明结果。ROG 用同源 Electron 对设备、Tasks、Ground 实操并记录。 |
 | Backend 旧服务、数据库、UUID 和 Tasks | **正式启动定向验证 PASS，源树退役 PARTIAL。** `persistent-catalog-launch.mjs` 固定打包 child 的参数 `--v2-product-child`，开发模式固定模块 `v2_persistent_product_child`。Product child 经 `v2_persistent_catalog_child.py`、`v2_persistent_catalog.py` 暴露 `/api/v2/integer/*`。受管历史 HTTP 子进程验证整数 Task/Session 绑定和关闭。`backend.api.main`、`core.database`、`DeviceRepository`、`TaskRepository` 和旧 `site_storage` 仍有旧入口或隔离候选消费者。 | 保留 V2 原生仓储、Raw/History 与共享运行组件。旧 DB、UUID 和旧 Tasks 的消费方由对应业务线路迁出。逐一确认 `backend/api/router.py`、Job Center 的 `handlers/ac_jobs.py` 和 `handlers/config_jobs.py`、演练与测试已迁移或归档后，再审定删除清单。 |
 | 普通 Backend 与直接启动 | **拒绝边界 PASS。** `backend.api.main:create_app` 及旧 `electron_runtime` 拒绝 V2 保留数据根、模式或启动意图。Windows 上的普通 Backend 测试覆盖直接工厂、受保护 Catalog 路径和无正式上下文时拒绝写入。 | 暂保留给独立 V1 和旧工具消费者。ROG 在旧应用、Web 启动、旧 Backend 配置及开发脚本迁出后复测拒绝边界。V2 正式入口继续固定 Product child。 |
-| TEST、fixtures 与开发工具 | **定向验证 PASS，迁出 PARTIAL。** `create_isolated_v2_app` 由旧 Backend 模块提供给隔离测试与开发脚本，`tests/test_v2_product_repository_api.py` 验证隔离合同。普通 Backend 的大量领域 fixture 仍从 `create_app` 获取旧契约。 | 各业务线路先把有价值的身份、数据和生命周期断言迁至 V2 原生入口。旧演练 fixture 保留于隔离用途。以实际 import、脚本入口和测试归属为迁出依据。 |
+| TEST、fixtures 与开发工具 | **C00 迁出 PASS，整体迁出 PARTIAL。** J006 `fdb6e4f83ea372a85a1cc37079e14af7188d233c` 将 C00 Uvicorn 工厂和基准脚本迁到独立 TEST 只读入口。新进程加载四域查询，旧 Ground 和轨旁路由返回 404，旧 Backend、Runtime 和仓储入口未加载，活动数据根未创建，Shadow 摘要保持一致。Product 冻结构建图排除 C00 和旧入口。 | 保留隔离工具。普通 Backend 的领域 fixture、`electron_runtime` 的独立 TEST replay 和历史候选维护入口仍有旧消费者。各业务线迁出有价值的断言后再核对删除条件。 |
 | 构建、启动与制品 | **源码和构建隔离定向验证 PASS，正式制品 NOT RUN。** `scripts/build/clean_build_spec.py` 的 Product 构建图和归档验证排除旧入口。归档检查同时覆盖 PYZ 和 `_internal/netconsole/*.py` 收录路径。`job_events`、`process_budget`、`web_export_event_safety`、`windows_process_tree` 有 Product 消费者。 | 保留共享模块和构建验证。ROG/Windows 验收须记录实际启动的 BrowserWindow、Backend 进程及同源制品 SHA，在无 V1 数据和运行时的环境中验证首次启动、四库创建、正常关闭和再次启动。 |
 | 迁移、保全和历史导入 | **隔离演练 PASS，真实资产保全 NOT VERIFIED。** Tasks、Ground、Ground Syslog 共用候选连接，E201 修复候选连接被每批事务提前关闭。`validate_migrated_candidate.py` 仍由旧 `create_app` 检查旧候选。`build_v1_v2_history_import_plan.py` 生成关联 V2 整数身份的计划。 | 保留现有隔离快照、校验、幂等和保全工具。RC/现场保全负责人完成真实资产清单、校验和、备份位置、隔离恢复、末次采集及最后写入回执后，ROG 审定旧迁移消费者归档或删除。 |
 
@@ -51,6 +51,10 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 | 受管 Backend 构建身份 | **源码及定向验证 PASS，正式制品 NOT VERIFIED** | G034 已合入 `096b811b05c75705481b960a27aef52527dd7c1b`。固定 Product Backend 从冻结包内读取元数据，Electron 经当前子进程的已认证 ready 后通过 `getAppInfo()` 返回构建身份。仍需在同源正式制品启动后核对该字段与包内 Backend 身份。 |
 
 在 `7d49e996b662218cdd9552f4c7cc5417b38019ef` 的验收准备中，VirtualBox Windows 客体可通过 SSH 访问，Windows 版本为 `10.0.19044.7943`，控制台会话为 Active。检查的候选目录没有 NetConsole 源码工作区，SSH 环境未找到源码启动所需的工具，已核对的候选清单也缺同源正式制品。源码 GUI 与同源安装验收保持 **BLOCKED**。本次仅核验环境，桌面解锁及应用运行均待验证。[源码 Product 项目入口](../../apps/desktop_electron/package.json)
+
+基线 `420a79d6315380caf8c37a1e0fb9ac76d6b92c74` 的复查发现 GitHub Actions 制品为 0，23 份已登记本地构建和制品元数据均未匹配。现成 `win-unpacked` 属于 `77890dd018894c4ef64957aefb6802468f822bf5`，历史 H019/H020 保持原版本结论。ROG 取得同源且清单、摘要可核验的 Product 制品后，在授权的独立 Windows 控制台核对窗口、四库首启、局点切换、正常关闭、冷重开和实际 Backend Build ID。[Windows 工作流](../../.github/workflows/engineering-hardening.yml)
+
+J006 在主线 Windows 复验 **15 PASS、38 项原有 POSIX SKIP**，入口 smoke **12 PASS**。Product 构建图及冷导入同时验证独立 TEST 工厂和旧数据库入口的边界。未执行 POSIX replay 或实装验收。[隔离工厂](../../src/netconsole/backend/api/v2_isolated_repository.py) · [契约回归](../../tests/test_v2_product_repository_api.py)
 
 独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
 
