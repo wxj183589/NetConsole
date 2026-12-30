@@ -141,9 +141,17 @@ def require_resident_syslog_allocation(runtime, site, control, held, owner):
 
 
 def require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, *, verify_archive=False):
+    """Pin the exact run close and optionally verify its complete terminal archive.
+
+    The full scan guards each segment's SQLite reads separately so the caller
+    can keep the native pins without holding the site transaction gate.
+    """
     run_id = owner["switch_syslog_run_id"]
     evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
     _require_resident_syslog_owner(allocation, owner)
+    if verify_archive:
+        prefix = _runtime_syslog_proof_prefix(site.site_id, run_id, owner["launch_id"])
+        _pin_raw_object(control, control.canonical_root / f"{prefix}-closed.proof", held)
     closed = _read_runtime_close(runtime, evidence, allocation)
     pins = runtime.pins
     scope = IntegerSyslogRawAdmission(site.site_id, run_id, run_id, run_id)
@@ -158,6 +166,7 @@ def require_resident_syslog_closed(runtime, site, root, data_held, control, held
             _read_bound_enrolled_syslog_segment(runtime, site, root, closed, retained, admission)
         if (chain, count) != (closed.chain_sha256, closed.records):
             raise PermissionError("resident Syslog original close chain differs")
+    return closed
 
 
 def has_resident_syslog_interruption_hint(control, site_id, launch_id, run_id):
@@ -741,10 +750,11 @@ def _read_bound_enrolled_syslog_segment(runtime, site, root, closed, retained, p
     approval = TrustedPersistentSyslogHistory(
         slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
     )
-    bound = read_completed_syslog_raw_binding(
-        site, run_id=slot.scope.run_id, session_id=slot.scope.session_id, raw_stream_id=slot.scope.raw_stream_id,
-        segment_id=slot.segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
-    )
+    with site.transaction_guard():
+        bound = read_completed_syslog_raw_binding(
+            site, run_id=slot.scope.run_id, session_id=slot.scope.session_id, raw_stream_id=slot.scope.raw_stream_id,
+            segment_id=slot.segment_id, fact_count=retained.seal.count, receipt_sha256=retained.seal.receipt_sha256,
+        )
     if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id) or (
         proof_admission is not None and (proof_admission.task_id,proof_admission.session_id)!=(bound.task_id,bound.session_id)):
         raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")

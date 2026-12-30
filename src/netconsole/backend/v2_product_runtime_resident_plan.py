@@ -554,13 +554,8 @@ def _switch_syslog_retirement_proof(runtime, control, owner, stop):
     }
 
 
-def _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held, pending, owner, stop,
-                                          *, require_existing_close=False):
+def _require_switch_syslog_retirement_proof(runtime, control, held, pending, owner, stop, *, create=False):
     from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
-    from netconsole.backend.v2_product_runtime_resident_switch import (
-        require_resident_switch_terminal, seal_retired_resident_switch_cycle,
-    )
-    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
 
     _require_retired_switch_syslog_listener(runtime, control, held, pending, owner)
     path = _switch_syslog_retirement_path(control, stop)
@@ -568,7 +563,7 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
         raise PermissionError("resident Switch and Syslog retirement publication is incomplete")
     proof = _switch_syslog_retirement_proof(runtime, control, owner, stop)
     forbidden = _claim_syslog_forbidden(runtime, control)
-    if not require_existing_close and runtime.is_recovered_writer(owner["launch_id"]) and not lexists(path):
+    if create and runtime.is_recovered_writer(owner["launch_id"]) and not lexists(path):
         # Preserve the verified retirement across another exit before journal publication.
         stage = path.with_suffix(f".stage-{token_hex(12)}")
         _write_proof(control, stage, proof, forbidden)
@@ -576,7 +571,20 @@ def _require_retired_switch_syslog_drained(runtime, site, root, data_held, contr
     handle, file_id = _pin_raw_object(control, path, held)
     if file_id in forbidden or control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096)) != _canonical(proof):
         raise PermissionError("retired Switch and Syslog writer proof differs from the original stop")
-    require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, verify_archive=True)
+
+
+def _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held, pending, owner, stop,
+                                          *, require_existing_close=False, verified_close=None):
+    from netconsole.backend.v2_product_runtime_resident_switch import (
+        require_resident_switch_terminal, seal_retired_resident_switch_cycle,
+    )
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+    _require_switch_syslog_retirement_proof(runtime, control, held, pending, owner, stop)
+    close = require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner,
+                                          verify_archive=verified_close is None)
+    if verified_close is not None and close != verified_close:
+        raise PermissionError("resident Syslog close changed before revocation")
     if require_existing_close:
         require_resident_switch_terminal(runtime, site, root, data_held, owner, require_original_evidence=True)
     else:
@@ -587,6 +595,48 @@ def _is_switch_syslog_retirement_plan(plan):
     return is_unattended_switch_syslog_plan(plan) and not any(
         plan.get(field) for field in (AC_PLAN_FIELD, "mr_mesh_link", OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
     )
+
+
+def _retired_switch_syslog_stop(runtime, control, records, plan):
+    if len(records) < 3 or not _is_switch_syslog_retirement_plan(plan):
+        return None
+    pending, owner, stop = records[-3:]
+    if (stop["action"] == "STOP_REQUESTED" and stop["plan"] == plan
+            and owner["action"] == "ACTIVE" and owner["launch_id"] != runtime.launch_id
+            and (runtime.is_recovered_writer(owner["launch_id"])
+                 or lexists(_switch_syslog_retirement_path(control, stop)))):
+        return pending, owner, stop
+    return None
+
+
+@contextmanager
+def _hold_revoked_switch_syslog_archive(runtime, site, root, control, prior):
+    if prior is None:
+        yield None
+        return
+
+    from netconsole.backend.v2_product_runtime_syslog_history import require_resident_syslog_closed
+
+    location = runtime._selection.location
+    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+        raise PermissionError("resident plan CONTROL identity changed")
+    with ExitStack() as held, ExitStack() as data_held:
+        with site.transaction_guard(), runtime.hold_local_source(site) as source:
+            records = _read_history(runtime, control, held=held)
+            if not records or sha256(_canonical(records[-1])).hexdigest() != prior.record_sha256:
+                raise PermissionError("resident plan event changed before transition")
+            if (source.source_id, source.generation_id) != (prior.source_id, prior.generation_id):
+                raise PermissionError("resident plan local source generation changed")
+            retired = _retired_switch_syslog_stop(runtime, control, records, prior.plan)
+            if retired is not None:
+                _require_switch_syslog_retirement_proof(runtime, control, held, *retired, create=True)
+        if retired is None:
+            yield None
+            return
+        _, owner, _ = retired
+        # Closed Syslog evidence remains pinned until revocation is published.
+        close = require_resident_syslog_closed(runtime, site, root, data_held, control, held, owner, verify_archive=True)
+        yield retired, close
 
 
 def _recover_staged_switch_syslog_retirement(runtime, site, root, data_held, control, held):
@@ -1055,10 +1105,16 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raise ValueError("resident plan requires an exact native switch cycle binding")
     if (has_switches or dedicated) and action != "START_PENDING" and prior is None:
         raise PermissionError("resident transition requires the exact prior event")
+    archive_prior = prior if (
+        action == "REVOKED" and prior is not None and _is_switch_syslog_retirement_plan(plan)
+        and (plan, syslog_revision, source_id, generation_id)
+        == (prior.plan, prior.syslog_revision, prior.source_id, prior.generation_id)
+    ) else None
     with (_hold_archived_switch_quick_ping_writers(runtime, prior if action == "RECOVERY_CLAIM" else None) as archived_writers,
-          runtime.hold_site() as (site, root, data_held), site.transaction_guard(),
-          runtime.hold_local_source(site) as source,
-          _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
+          runtime.hold_site() as (site, root, data_held),
+          _protected_profile(runtime._selection.location.directory) as control,
+          _hold_revoked_switch_syslog_archive(runtime, site, root, control, archive_prior) as archive,
+          site.transaction_guard(), runtime.hold_local_source(site) as source, ExitStack() as held):
         if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         if (source.source_id, source.generation_id) != (source_id, generation_id):
@@ -1142,12 +1198,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             elif (has_switches and _is_switch_probe_plan_without_syslog(plan) and owner["action"] in {"ACTIVE", "RECOVERY_CLAIM"}
                   and runtime.is_recovered_writer(owner["launch_id"])):
                 _require_retired_switch_probe_plan(runtime, site, root, data_held, control, records, len(records) - 2)
-            elif (is_unattended_switch_syslog_plan(plan) and not dedicated
-                  and not (plan.get(AC_PLAN_FIELD) or plan["mr_mesh_link"]) and owner["action"] == "ACTIVE"
-                  and owner["launch_id"] != runtime.launch_id
-                  and (runtime.is_recovered_writer(owner["launch_id"])
-                       or lexists(_switch_syslog_retirement_path(control, latest)))):
-                retired_switch_syslog = owner
+            elif retired := _retired_switch_syslog_stop(runtime, control, records, plan):
+                retired_switch_syslog = retired
             elif owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link") or has_switches or dedicated:
                 pending = records[-3] if owner["action"] == "ACTIVE" else None
                 _require_resident_terminal(runtime, site, root, control, held, owner, pending=pending)
@@ -1218,8 +1270,10 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             require_resident_syslog_allocation(runtime, site, control, held, event)
         _verify_transitions([*records, event])
         if retired_switch_syslog is not None:
+            if archive is None or archive[0] != retired_switch_syslog:
+                raise PermissionError("retired Switch and Syslog owner changed before revocation")
             _require_retired_switch_syslog_drained(runtime, site, root, data_held, control, held,
-                                                  records[-3], retired_switch_syslog, latest)
+                                                  *retired_switch_syslog, verified_close=archive[1])
         if has_switches and (starting or action == "ACTIVE"):
             from netconsole.backend.v2_product_runtime_resident_switch import require_resident_switch_unstarted
 
