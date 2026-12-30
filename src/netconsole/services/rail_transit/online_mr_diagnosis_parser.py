@@ -141,28 +141,153 @@ def _normalize_ge_interface(value: object) -> str:
 
 
 class OnlineMrRawBlockSplitter:
+    _TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "gbk")
+
     def split(self, raw_path: Path) -> list[RawBlock]:
+        """Return all blocks for callers that need a materialized list.
+
+        New parsing paths should use :meth:`iter_blocks` so a large raw file
+        does not keep the complete block list alive in memory.
+        """
+
+        return list(self.iter_blocks(raw_path))
+
+    def iter_blocks(self, raw_path: Path):
+        """Yield raw blocks without materializing the source file or block list.
+
+        The legacy splitter loaded the complete decoded file and a second list
+        of regular-expression matches before constructing ``RawBlock``
+        instances.  That multiplied peak memory for long MR sessions.  We do
+        a bounded decoding pass to select the same fallback encoding and to
+        identify the wire format, then stream one block at a time.
+        """
+
         if not raw_path.exists():
-            return []
-        text = read_text_with_retry(raw_path, retries=2, interval=0.05)
-        matches = list(RAW_BLOCK_RE.finditer(text))
-        blocks: list[RawBlock] = []
-        if not matches:
-            return self._split_rx_stream(text)
-        for index, match in enumerate(matches):
-            body_start = match.end() + 1
-            body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-            blocks.append(
-                RawBlock(
-                    collected_at=datetime.fromisoformat(match.group("stamp")),
-                    command=match.group("command").strip(),
-                    text=text[body_start:body_end].strip(),
-                    offset_start=match.start(),
-                    offset_end=body_end,
-                    clock_collected_at=None,
-                )
+            return
+        encoding, has_standard_headers = self._select_stream_encoding(raw_path)
+        if has_standard_headers:
+            yield from self._iter_standard_blocks(raw_path, encoding)
+            return
+        yield from self._iter_rx_blocks(raw_path, encoding)
+
+    def _select_stream_encoding(self, raw_path: Path) -> tuple[str, bool]:
+        for encoding in self._TEXT_ENCODINGS:
+            for attempt in range(2):
+                try:
+                    has_standard_headers = False
+                    with raw_path.open("r", encoding=encoding, errors="strict", newline=None) as handle:
+                        for line in handle:
+                            if not has_standard_headers and RAW_BLOCK_RE.match(line):
+                                has_standard_headers = True
+                    return encoding, has_standard_headers
+                except UnicodeDecodeError:
+                    break
+                except PermissionError as exc:
+                    if attempt == 1:
+                        raise exc
+                    time.sleep(0.05)
+        has_standard_headers = False
+        with raw_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+            for line in handle:
+                if not has_standard_headers and RAW_BLOCK_RE.match(line):
+                    has_standard_headers = True
+        return "utf-8", has_standard_headers
+
+    def _iter_standard_blocks(self, raw_path: Path, encoding: str):
+        current_match = None
+        current_offset = 0
+        current_lines: list[str] = []
+        position = 0
+        with raw_path.open("r", encoding=encoding, errors="replace", newline=None) as handle:
+            for raw_line in handle:
+                line_start = position
+                position += len(raw_line)
+                match = RAW_BLOCK_RE.match(raw_line)
+                if match:
+                    if current_match is not None:
+                        yield RawBlock(
+                            collected_at=datetime.fromisoformat(current_match.group("stamp")),
+                            command=current_match.group("command").strip(),
+                            text="".join(current_lines).strip(),
+                            offset_start=current_offset,
+                            offset_end=line_start,
+                            clock_collected_at=None,
+                        )
+                    current_match = match
+                    current_offset = line_start
+                    current_lines = []
+                    continue
+                if current_match is not None:
+                    current_lines.append(raw_line)
+        if current_match is not None:
+            yield RawBlock(
+                collected_at=datetime.fromisoformat(current_match.group("stamp")),
+                command=current_match.group("command").strip(),
+                text="".join(current_lines).strip(),
+                offset_start=current_offset,
+                offset_end=position,
+                clock_collected_at=None,
             )
-        return blocks
+
+    def _iter_rx_blocks(self, raw_path: Path, encoding: str):
+        current_lines: list[str] = []
+        current_stamp: datetime | None = None
+        current_sample_stamp: datetime | None = None
+        current_offset = 0
+        current_commands: list[str] = []
+        current_primary_command = ""
+        position = 0
+
+        def make_current(offset_end: int) -> RawBlock | None:
+            if not current_lines or current_stamp is None:
+                return None
+            command_text = "\n".join(current_commands) if current_commands else "repeat stream"
+            return RawBlock(
+                collected_at=current_sample_stamp or current_stamp,
+                command=command_text,
+                text="\n".join(current_lines).strip(),
+                offset_start=current_offset,
+                offset_end=max(current_offset, offset_end),
+                clock_collected_at=current_stamp,
+            )
+
+        with raw_path.open("r", encoding=encoding, errors="replace", newline=None) as handle:
+            for raw_line in handle:
+                line = raw_line.rstrip("\r\n")
+                line_start = position
+                position += len(raw_line)
+                match = RX_LINE_RE.match(line)
+                if not match:
+                    continue
+                clean = match.group("text")
+                command = self._rx_command(clean)
+                is_clock = command == "display clock"
+                is_primary = self._is_primary_rx_command(command)
+                starts_new_block = bool(current_lines and (is_clock or (is_primary and current_primary_command == command)))
+                if starts_new_block:
+                    block = make_current(line_start)
+                    if block is not None:
+                        yield block
+                    current_lines = []
+                    current_stamp = None
+                    current_sample_stamp = None
+                    current_offset = 0
+                    current_commands = []
+                    current_primary_command = ""
+                if current_stamp is None:
+                    stamp = match.group("stamp").replace("T", " ")
+                    current_stamp = datetime.fromisoformat(stamp)
+                    current_offset = line_start
+                if command:
+                    if command not in current_commands:
+                        current_commands.append(command)
+                    if is_primary and not current_primary_command:
+                        current_primary_command = command
+                        current_sample_stamp = datetime.fromisoformat(match.group("stamp").replace("T", " "))
+                current_lines.append(clean)
+        block = make_current(position)
+        if block is not None:
+            yield block
 
     def _split_rx_stream(self, text: str) -> list[RawBlock]:
         blocks: list[RawBlock] = []
@@ -391,8 +516,7 @@ class OnlineMrDiagnosisParser:
 
     def _parsed_health_issue(self) -> str:
         raw_path = self.raw_dir / "mesh_link_raw.log"
-        raw_blocks = self.splitter.split(raw_path)
-        raw_block_count = len(raw_blocks)
+        raw_block_count = sum(1 for _ in self.splitter.iter_blocks(raw_path))
         raw_text = read_text_with_retry(raw_path, retries=2, interval=0.05) if raw_path.exists() else ""
         health = self.repository.parsed_health_snapshot(self.meta.session_id)
         if not health.get("required_tables_present"):
@@ -450,10 +574,10 @@ class OnlineMrDiagnosisParser:
 
     def _parse_mesh(self) -> int:
         count = 0
-        blocks = self.splitter.split(self.raw_dir / "mesh_link_raw.log")
-        if not blocks and (self.raw_dir / "mesh_link_raw.log").exists():
-            self._issue("mesh_link_raw.log", "mesh-link", "no parseable raw blocks found", "")
+        saw_blocks = False
+        blocks = self.splitter.iter_blocks(self.raw_dir / "mesh_link_raw.log")
         for block in blocks:
+            saw_blocks = True
             records, status, error = parse_mesh_link_text(block.text, block.collected_at)
             device_clock = self._extract_device_clock(block.text)
             if device_clock:
@@ -463,6 +587,8 @@ class OnlineMrDiagnosisParser:
                 count += 1
             elif error:
                 self._issue("mesh_link_raw.log", "mesh-link", error, block.text[:500])
+        if not saw_blocks and (self.raw_dir / "mesh_link_raw.log").exists():
+            self._issue("mesh_link_raw.log", "mesh-link", "no parseable raw blocks found", "")
         return count
 
     def _write_time_sync_sample(self, block: RawBlock, device_clock: str, *, source: str) -> None:
@@ -647,7 +773,7 @@ class OnlineMrDiagnosisParser:
     def _parse_channel_busy(self) -> int:
         seen: set[tuple[object, ...]] = set()
         count = 0
-        for block in self.splitter.split(self.raw_dir / "channel_busy_raw.log"):
+        for block in self.splitter.iter_blocks(self.raw_dir / "channel_busy_raw.log"):
             rows = parse_channel_busy_text(block.text, collected_at=block.collected_at)
             device_clock = self._extract_device_clock(block.text)
             unique = []
@@ -671,7 +797,7 @@ class OnlineMrDiagnosisParser:
 
     def _parse_radio_statistics(self) -> int:
         count = 0
-        for block in self.splitter.split(self.raw_dir / "ap_radio_statistics_raw.log"):
+        for block in self.splitter.iter_blocks(self.raw_dir / "ap_radio_statistics_raw.log"):
             parsed = parse_ap_radio_statistics_text(block.text)
             counters = parsed.get("counters") if isinstance(parsed, dict) else {}
             device_clock = self._extract_device_clock(block.text)
@@ -683,7 +809,7 @@ class OnlineMrDiagnosisParser:
 
     def _parse_interface_rate(self) -> int:
         count = 0
-        for block in self.splitter.split(self.raw_dir / "interface_rate_raw.log"):
+        for block in self.splitter.iter_blocks(self.raw_dir / "interface_rate_raw.log"):
             device_clock = self._extract_device_clock(block.text)
             rows = parse_interface_rate_text(block.text)
             count += self._write_interface_rate_samples(block, rows, device_clock=device_clock)
