@@ -2,7 +2,7 @@
 import re
 from contextlib import closing
 from netconsole.core.v2_integer_identity import require_id,encode_id
-from netconsole.repositories.v2_integer_foundation import _name
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _name
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 from netconsole.utils.interface_normalize import display_interface_name, normalize_interface_name
 
@@ -50,7 +50,13 @@ def add_registered_ports(site,device_id,expected_name,expected_kind,expected_org
         existing={_port_identity(prior) for prior, in rows}
         if any(canonical in existing for _,canonical in names):
             raise BatchScopeChanged("registered port or recognized alias already exists")
-        return [(require_id(db.execute("INSERT INTO ports(device_id,name) VALUES (?,?)",(device_id,name)).lastrowid),name) for name,_ in names]
+        ports = []
+        for name, _ in names:
+            inserted = db.execute("INSERT INTO ports(device_id,name) VALUES (?,?)", (device_id, name))
+            ports.append((require_id(inserted.lastrowid), name))
+        if isinstance(site, PersistentIntegerSite):
+            site._export_complete_static_snapshot(connection=db)
+        return ports
 
 
 def add_registered_port(site,device_id,expected_name,expected_kind,expected_org_id,port_name):
