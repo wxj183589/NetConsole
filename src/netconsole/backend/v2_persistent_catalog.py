@@ -459,8 +459,11 @@ def _install_catalog_device_reads(app, scope, binding):
             raise HTTPException(503, "FIT-AP controller history lease ended", headers=_NO_STORE)
         if result is None:
             raise HTTPException(404, "persistent V2 FIT-AP not found", headers=_NO_STORE)
-        items, cursor = result
+        items, cursor, unwitnessed = result
         return {**binding, "device_id": encode_id(ap_id), "next_cursor": None if cursor is None else str(cursor),
+                "unwitnessed_assignment": None if unwitnessed is None else {
+                    "ac_id": encode_id(unwitnessed.ac_id), "ac_name": unwitnessed.ac_name, "assignment_period": "0",
+                },
                 "items": [{"assignment_period": str(row.assignment_period),
                            "previous_ac_id": None if row.previous_ac_id is None else encode_id(row.previous_ac_id),
                            "previous_ac_name": row.previous_ac_name, "ac_id": encode_id(row.ac_id), "ac_name": row.ac_name,

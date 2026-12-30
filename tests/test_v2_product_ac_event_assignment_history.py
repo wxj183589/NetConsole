@@ -101,6 +101,13 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
 
     fingerprint = capture.fit_ap_serial_fingerprint("SN-01")
     with open_client(ordinary.runtime) as (owner, client, params):
+        serial = "UNCONFIRMED"
+        unconfirmed = owner.read_collection_evidence(collect(owner, client, params, "a" * 32))
+        unconfirmed_outputs = json.loads(unconfirmed.payload)
+        assert not capture.read_observed_fit_ap_assignments(
+            unconfirmed_outputs, parse_wlan_ap_list(unconfirmed_outputs["display wlan ap all"]),
+        )
+        serial = "SN-01"
         prior_task = collect(owner, client, params, "b" * 32)
         prior_proof = owner.read_collection_evidence(prior_task)
         prior_raw = prior_proof.payload
@@ -108,6 +115,40 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         online = not prior_online
         prior_transition_task = collect(owner, client, params, "6" * 32)
         prior_transition = owner.read_collection_evidence(prior_transition_task)
+
+        database_paths = [site.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history")]
+        before_read = [file.read_bytes() for file in database_paths]
+        binding = {key: params[key] for key in ("site_id", "requested_launch_id")}
+        controller_history = client.get(f"/api/v2/integer/catalog/devices/{ap}/fit-ap-controller-history",
+            params=binding, headers=headers)
+        assert controller_history.status_code == 200, controller_history.text
+        assignment_path = path + "/assignment-connection-history"
+        assignment_query = binding | {
+            "ac_id": str(ac), "fit_ap_id": str(ap), "assignment_period": "0",
+            "from_ns": str(unconfirmed.item.observed_at_ns), "before_ns": str(prior_transition.item.observed_at_ns + 1),
+        }
+        replay = client.get(assignment_path, params=assignment_query, headers=headers)
+        assert replay.status_code == 200, replay.text
+        assert controller_history.json()["items"] == []
+        assert controller_history.json()["unwitnessed_assignment"] == {
+            "ac_id": ac, "ac_name": "same name AC", "assignment_period": "0",
+        }
+        assert replay.json()["scanned_snapshots"] == 3
+        rows = replay.json()["observations"]
+        assert [(row["task_id"], row["fit_ap_assignment_period"]) for row in rows] == [
+            (str(prior_task), "0"), (str(prior_transition_task), "0"),
+        ]
+        verified = client.get(f"/api/v2/integer/tasks/history/{prior_task}/raw", params=binding | {
+            "session_id": rows[0]["session_id"], "receipt_sha256": rows[0]["raw_receipt_sha256"],
+        }, headers=headers)
+        assert verified.status_code == 200 and verified.content == prior_raw, verified.text
+        for wrong_scope, expected in (
+            ({"ac_id": str(other_ac)}, 404), ({"fit_ap_id": str(other_ap)}, 404),
+            ({"assignment_period": "1"}, 404), ({"site_id": str(site.site_id + 1)}, 409),
+        ):
+            wrong = client.get(assignment_path, params=assignment_query | wrong_scope, headers=headers)
+            assert wrong.status_code == expected, wrong.text
+        assert [file.read_bytes() for file in database_paths] == before_read
 
     replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
                               "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=0, allow_history_schema=True)
@@ -266,9 +307,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         assert (other_event["apid"], other_event["fit_ap_id"]) == (event["apid"], other_ap)
         assert other_event["previous_observed_at_ns"] == str(other_prior.item.observed_at_ns)
 
-        database_paths = [site.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history")]
         before_read = [file.read_bytes() for file in database_paths]
-        assignment_path = path + "/assignment-connection-history"
         assignment_query = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id")} | {
             "fit_ap_id": str(ap), "assignment_period": "2", "from_ns": str(prior_proof.item.observed_at_ns),
             "before_ns": str(other_current.item.observed_at_ns + 1),
@@ -299,6 +338,13 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         assert old_assignment.status_code == 200, old_assignment.text
         assert [(row["task_id"], row["fit_ap_assignment_period"]) for row in old_assignment.json()["observations"]] == [
             (str(prior_task), "0"), (str(prior_transition_task), "0"),
+        ]
+        other_assignment = client.get(assignment_path, params=assignment_query | {
+            "ac_id": str(other_ac), "fit_ap_id": str(other_ap), "assignment_period": "0",
+        }, headers=headers)
+        assert other_assignment.status_code == 200, other_assignment.text
+        assert [row["task_id"] for row in other_assignment.json()["observations"]] == [
+            str(other_prior.task.task_id), str(other_current.task.task_id),
         ]
         reused_mac = client.get(assignment_path, params=assignment_query | {
             "ac_id": str(other_ac), "assignment_period": "3",

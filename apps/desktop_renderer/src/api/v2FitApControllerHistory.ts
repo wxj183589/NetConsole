@@ -1,12 +1,15 @@
 import { apiRequest } from './client'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
-export interface FitApControllerTransition {
+export interface FitApControllerAssignment {
   assignment_period: string
-  previous_ac_id: IntegerWireId | null
-  previous_ac_name: string | null
   ac_id: IntegerWireId
   ac_name: string
+}
+
+export interface FitApControllerTransition extends FitApControllerAssignment {
+  previous_ac_id: IntegerWireId | null
+  previous_ac_name: string | null
   effective_from_ns: string
   effective_until_ns: string | null
 }
@@ -19,6 +22,7 @@ interface HistoryPage {
   device_id: IntegerWireId
   items: FitApControllerTransition[]
   next_cursor: string | null
+  unwitnessed_assignment: FitApControllerAssignment | null
 }
 
 const pageSize = 20
@@ -56,5 +60,11 @@ export async function readFitApControllerHistory(
   }
   if (page.next_cursor !== null && (page.items.length !== pageSize || !validTimestamp(page.next_cursor)
     || page.next_cursor !== previousPeriod)) throw new Error('AC 归属历史分页无效')
-  return { items: page.items, next: page.next_cursor }
+  const unwitnessed = page.unwitnessed_assignment
+  if (unwitnessed !== null && (!unwitnessed || before !== null || page.items.length || page.next_cursor !== null
+    || unwitnessed.assignment_period !== '0' || !integerQuickPingIdText(unwitnessed.ac_id)
+    || typeof unwitnessed.ac_name !== 'string' || !unwitnessed.ac_name.trim())) {
+    throw new Error('AC 档案归属记录无效')
+  }
+  return { items: page.items, next: page.next_cursor, unwitnessed }
 }

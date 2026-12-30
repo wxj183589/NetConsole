@@ -71,8 +71,31 @@ class FitApControllerTransition:
     effective_until_ns: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class FitApUnwitnessedAssignment:
+    ac_id: int
+    ac_name: str
+
+
+def read_unwitnessed_fit_ap_assignment(db, ap_id, *, history_present):
+    """Read an unchanged V2 assignment whose effective start was never recorded."""
+    from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
+
+    if read_fit_ap_assignment_periods(db, (ap_id,)) or (history_present and db.execute(
+        "SELECT 1 FROM fit_ap_controller_transitions WHERE fit_ap_id=? LIMIT 1", (ap_id,),
+    ).fetchone() is not None):
+        return None
+    row = db.execute(
+        """SELECT ac.device_id, ac.name
+           FROM fit_ap_ac relation JOIN devices ap ON ap.device_id=relation.fit_ap_id
+           JOIN devices ac ON ac.device_id=relation.ac_id
+           WHERE relation.fit_ap_id=? AND ap.kind='fit_ap' AND ac.kind='ac'""", (ap_id,),
+    ).fetchone()
+    return FitApUnwitnessedAssignment(*row) if row is not None else None
+
+
 def read_fit_ap_controller_history(site, ap_id, *, before_period=None):
-    """Read recorded change points and their next witnessed boundary, newest first."""
+    """Read witnessed changes or the unchanged Static assignment on its own."""
     require_id(ap_id)
     args = [ap_id]
     before = ""
@@ -84,16 +107,21 @@ def read_fit_ap_controller_history(site, ap_id, *, before_period=None):
         db.execute("BEGIN")
         if db.execute("SELECT kind FROM devices WHERE device_id=?", (ap_id,)).fetchone() != ("fit_ap",):
             return None
-        if not fit_ap_controller_history_schema_present(db):
-            return [], None
-        rows = db.execute(
-            """SELECT t.assignment_period,t.previous_ac_id,old.name,t.ac_id,new.name,t.effective_from_ns,
-                      following.effective_from_ns
-               FROM fit_ap_controller_transitions t JOIN devices new ON new.device_id=t.ac_id
-               LEFT JOIN devices old ON old.device_id=t.previous_ac_id
-               LEFT JOIN fit_ap_controller_transitions following
-                 ON following.fit_ap_id=t.fit_ap_id AND following.assignment_period=t.assignment_period+1
-               WHERE t.fit_ap_id=?""" + before + " ORDER BY t.assignment_period DESC LIMIT ?", args,
-        ).fetchall()
+        history_present = fit_ap_controller_history_schema_present(db)
+        rows = []
+        if history_present:
+            rows = db.execute(
+                """SELECT t.assignment_period,t.previous_ac_id,old.name,t.ac_id,new.name,t.effective_from_ns,
+                          following.effective_from_ns
+                   FROM fit_ap_controller_transitions t JOIN devices new ON new.device_id=t.ac_id
+                   LEFT JOIN devices old ON old.device_id=t.previous_ac_id
+                   LEFT JOIN fit_ap_controller_transitions following
+                     ON following.fit_ap_id=t.fit_ap_id AND following.assignment_period=t.assignment_period+1
+                   WHERE t.fit_ap_id=?""" + before + " ORDER BY t.assignment_period DESC LIMIT ?", args,
+            ).fetchall()
+        unwitnessed = None
+        if not rows and before_period is None:
+            unwitnessed = read_unwitnessed_fit_ap_assignment(db, ap_id, history_present=history_present)
     items = [FitApControllerTransition(*row) for row in rows[:_PAGE_SIZE]]
-    return items, items[-1].assignment_period if len(rows) > _PAGE_SIZE else None
+    cursor = items[-1].assignment_period if len(rows) > _PAGE_SIZE else None
+    return items, cursor, unwitnessed
