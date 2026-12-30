@@ -202,7 +202,11 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         assert unresolved["reason"] == "FIT_AP_ASSIGNMENT_CHANGED"
 
         record_time = "10:00:03"
+        if prior_online:
+            connection_record_override = ("AP name IP address State Time\n"
+                                          "00:11:22:33:44:55 192.0.2.99 Run 12-24 10:00:03\n")
         same_period_task = collect(owner, client, params, "e" * 32)
+        connection_record_override = None
         same_period_proof = owner.read_collection_evidence(same_period_task)
         online, record_time = False, "10:00:04"
         offline_task = collect(owner, client, params, "f" * 32)
@@ -459,10 +463,23 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
             }, headers=headers)
             assert assignment.status_code == 200, assignment.text
             rows = assignment.json()["observations"]
+            events = client.get(path + "/history-events", params=scope | window | {
+                "address_id": str(other_address),
+            }, headers=headers)
+            assert events.status_code == 200, events.text
+            updates = events.json()["capwap_establishment_updates"]
             if reason is not None:
                 assert observation["record"] is None
                 assert all(row["record"] is None for row in rows)
+                assert updates == []
                 continue
+            change, = updates
+            assert (change["fit_ap_id"], change["fit_ap_assignment_period"]) == (other_ap, "0")
+            assert (change["previous_device_time"], change["device_time"]) == ("12-24 10:00:04", "12-24 10:00:05")
+            assert (change["previous_task_id"], change["task_id"]) == (other_current.task.task_id, proof.task.task_id)
+            assert (change["previous_raw_receipt_sha256"], change["raw_receipt_sha256"]) == (
+                other_current.item.raw_receipt_sha256, proof.item.raw_receipt_sha256,
+            )
             expected_record = {"ap_name": "same name AP", "apid": "1", "state": "Run",
                                "ip": "192.0.2.99", "device_time": "12-24 10:00:05"}
             for row in (observation, *rows):

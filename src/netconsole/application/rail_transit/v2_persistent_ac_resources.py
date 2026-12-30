@@ -462,6 +462,7 @@ def read_ac_connection_observation(
     verify_raw: Callable[[CollectionHistoryItem, bytes], None] | None = None,
 ) -> dict | None:
     """Project one connection-record observation from its exact immutable AC snapshot."""
+    from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import AcConnectionRecords
     from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
     from netconsole.core.ap_identity.normalizers import normalize_mac_key
     from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
@@ -539,26 +540,12 @@ def read_ac_connection_observation(
 
     observed_at = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
     records = parse_wlan_ap_connection_record_rows(outputs[CONNECTION_RECORD_COMMAND], collected_at=observed_at)
-    candidates = [entry for entry in records if entry.get("ap_name") == name or entry.get("ap_mac") == mac]
-    if not candidates:
-        return {**verified_capture, "reason": "CONNECTION_RECORD_ABSENT"}
-    record = candidates[0]
-    if len(candidates) != 1 or record.get("ap_mac") not in (None, mac):
-        if assignment is not None:
-            return {**verified_capture, "reason": "CONNECTION_RECORD_IDENTITY_UNPROVEN"}
-        return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     original_assignment = assignments.get(apid)
-    selector = record["ap_name"]
-    if selector != name:
-        # Older Facts can carry the command's MAC selector as their AP name.
-        # Confirm it against this capture's assignment and exact report row.
-        if (original_assignment is None or fact_name not in (name, selector)
-                or fact.get("raw_line") != record["raw_line"]
-                or any(entry["ap_name"] != name and normalize_mac_key(entry["ap_name"]) == mac
-                       for entry in (*inventory, *addresses))):
-            return unavailable("AP_IDENTITY_UNPROVEN")
-    elif fact_name != name:
-        return unavailable("AP_IDENTITY_UNPROVEN")
+    record, reason = AcConnectionRecords(records, inventory, addresses).select(name, mac, fact, original_assignment)
+    if record is None:
+        if reason == "CONNECTION_RECORD_ABSENT" or (reason == "CONNECTION_RECORD_IDENTITY_UNPROVEN" and assignment is not None):
+            return {**verified_capture, "reason": reason}
+        return unavailable(reason)
     if assignment is None and original_assignment is not None:
         fit_ap_id, period = original_assignment
         verified_capture["fit_ap_id"] = encode_id(fit_ap_id)
