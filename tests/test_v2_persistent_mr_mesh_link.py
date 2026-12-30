@@ -1744,7 +1744,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert credential_provider(slot).slot==slot
         host.stop = stop
         yield host
-        if terminal_fault == "unconfirmed_close_busy" or (channel_busy and cycle_close_pending):
+        if terminal_fault == "unconfirmed_close_busy" or ((channel_busy or radio_statistics) and cycle_close_pending):
             history_lock = connect(site.directory / "history.sqlite3", isolation_level=None, check_same_thread=False)
             history_lock.execute("BEGIN IMMEDIATE")
         if terminal_fault in {"unconfirmed_close", "unconfirmed_close_busy"} or cycle_close_pending:
@@ -1779,7 +1779,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         cycles.install_runtime_mesh_cycles(app, view, launch, scheduler=scheduler, mr=None, ac=None, channel_busy=owner)
     elif radio_statistics:
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_radio_statistics_collect_route
+        from netconsole.backend import v2_product_mesh_cycle as cycles
         install_persistent_mr_radio_statistics_collect_route(app, view, launch, scheduler=scheduler, runtime_owner=owner)
+        cycles.install_runtime_mesh_cycles(app, view, launch, scheduler=scheduler, mr=None, ac=None, radio_statistics=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
         from netconsole.backend import v2_product_mesh_cycle as cycles
@@ -1986,7 +1988,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 )
                 assert exported["observations"] == cmd["observations"]
                 assert host.calls == 1
-            return
+            if radio_mismatch:
+                return
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
         assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]
         with closing(site._open("tasks")) as db:
@@ -2002,17 +2005,21 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert history.status_code==200, history.text
         item, = history.json()["items"]
         assert item["source_id"]==local_source and item["received_ns"]==str(observed)
-        assert item["observation_semantics"]==("DEVICE_REPORTED_SWITCH_HISTORY" if switch else "OBSERVATION_ONLY") and item["origin"]=="NATIVE_CAPTURE"
+        semantics = {
+            "MR_MESH_SWITCH_HISTORY": "DEVICE_REPORTED_SWITCH_HISTORY",
+            "MR_RADIO_STATISTICS": "DEVICE_REPORTED_RADIO_COUNTERS",
+        }.get(old_slot.operation, "OBSERVATION_ONLY")
+        assert item["observation_semantics"] == semantics and item["origin"] == "NATIVE_CAPTURE"
         assert item["historical_role"]=="BACKUP" and item["terminal_at_ns"]==str(observed)
         assert (str(item["site_id"]),str(item["device_id"]),str(item["address_id"]))==(params["site_id"],params["device_id"],params["address_id"])
         assert item["raw_sha256"]==sha256(payload).hexdigest()
         assert item["raw_receipt_sha256"]==item["original_receipt_sha256"]
         assert "event_kind" not in item and "event_at_ns" not in item
 
-        if channel_busy:
+        if channel_busy or radio_statistics:
             assert result.json()["radio"] == old_slot.radio
-            assert history.json()["operation"] == "MR_CHANNEL_BUSY"
-            assert [row["radio"] for row in item["observations"]] == [2, 2]
+            assert history.json()["operation"] == old_slot.operation
+            assert [row["radio"] for row in item["observations"]] == [old_slot.radio] * 2
             assert evidence.payload == payload
             unstarted = "7" * 32
             owner.prepare(old_slot.target.device_id, old_slot.target.address_id, unstarted, radio=3)
@@ -2039,14 +2046,14 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 "role": "BACKUP", "address": old_slot.address, "radio": old_slot.radio,
             }
             cycle_params = {"site_id": "8", "requested_launch_id": launch}
-            cycle_path = "/api/v2/integer/catalog/mesh-cycle/mr-channel-busy"
+            cycle_path = f"/api/v2/integer/catalog/mesh-cycle/{route}"
             cycle_id = "2" * 32
 
             def start_cycle(request_id=cycle_id, **changes):
-                message = {"command": "start-mesh-cycle", "operation": "mr-channel-busy", "request_id": request_id,
+                message = {"command": "start-mesh-cycle", "operation": route, "request_id": request_id,
                            "site_id": "8", "launch_id": launch, "period_seconds": 5, "target": cycle_target} | changes
                 output = StringIO()
-                assert cycles.runtime_mesh_cycle_private_command(message, coordinators={"MR_CHANNEL_BUSY": owner}, site_id=8,
+                assert cycles.runtime_mesh_cycle_private_command(message, coordinators={old_slot.operation: owner}, site_id=8,
                     launch_id=launch, running=lambda: True, output=output)
                 assert not message
                 return json.loads(output.getvalue())["status"]
@@ -2076,7 +2083,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                             return state
                         assert state["state"] not in {"failed", "partial"}, state
                         sleep(0.025)
-                    pytest.fail(f"Channel Busy cycle timeout: {state}")
+                    pytest.fail(f"{route} cycle timeout: {state}")
 
                 def stop_cycle(identity):
                     return client.post(cycle_path + "/stop", params=cycle_params | {"cycle_id": identity})
@@ -2095,7 +2102,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 for state in (first, second):
                     last = state["last"]
                     capture = owner.read_collection_evidence(int(last["task_id"]))
-                    assert capture.task.state == "COMPLETED" and capture.item.operation == "MR_CHANNEL_BUSY"
+                    assert capture.task.state == "COMPLETED" and capture.item.operation == old_slot.operation
                     assert capture.payload == payload and capture.item.raw_receipt_sha256 == last["raw_receipt_sha256"]
                     assert capture.item.fact_count == last["fact_count"] == 2
                     found = client.get(history_url, params=history_params | {
@@ -2105,7 +2112,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                     command, = found.json()["items"]
                     assert str(command["task_id"]) == last["task_id"] and str(command["session_id"]) == last["session_id"]
                     assert command["raw_receipt_sha256"] == last["raw_receipt_sha256"]
-                    assert [row["radio"] for row in command["observations"]] == [2, 2]
+                    assert [row["radio"] for row in command["observations"]] == [old_slot.radio] * 2
                 assert stop_cycle(cycle_id).status_code in (200, 202)
                 assert wait_cycle(lambda state: not state["active"])["state"] == "stopped"
                 assert host.calls == 3 and owner.cycle.shutdown_drained

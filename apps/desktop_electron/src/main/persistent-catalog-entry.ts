@@ -55,7 +55,6 @@ import { requestDeviceDiagnosticBatch } from './device-diagnostic-batch'
 import { runMeshBatchAfterConfirmation } from './mesh-batch'
 import { runConfirmedConfigSaveForce } from './config-save-force'
 import { UiPreferenceStore } from './ui-preferences'
-
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
 export type ApprovedCatalogSource = () => Promise<ApprovedCatalogActivation | undefined>
@@ -1397,19 +1396,23 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     const request=value as V2MeshCycleRequest
     const validId=(id:unknown)=>typeof id==='string'&&/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n
     if(!request||typeof request!=='object'||!['operation,periodSeconds,target','operation,periodSeconds,targets'].includes(Object.keys(request).sort().join(','))||
-       !['mr-mesh-link','ac-mesh-link','mr-channel-busy'].includes(request.operation)||!owned.runtimeCollectionOperations?.includes(request.operation)||
+       !['mr-mesh-link','ac-mesh-link','mr-channel-busy','mr-radio-statistics'].includes(request.operation)||!owned.runtimeCollectionOperations?.includes(request.operation)||
        !Number.isInteger(request.periodSeconds)||request.periodSeconds<5||request.periodSeconds>3600)return {status:'failed'}
     const targets=request.targets??(request.target?[request.target]:[])
-    const channelBusy=request.operation==='mr-channel-busy'
-    if((channelBusy&&request.targets!==undefined)||!Array.isArray(targets)||targets.length<1||targets.length>(channelBusy?1:2)||targets.some(target=>!target||typeof target!=='object'||Object.keys(target).sort().join(',')!==(channelBusy?'address,address_id,device_id,radio,role':'address,address_id,device_id,role')||
+    const radioScoped = request.operation === 'mr-channel-busy' || request.operation === 'mr-radio-statistics'
+    if((radioScoped&&request.targets!==undefined)||!Array.isArray(targets)||targets.length<1||targets.length>(radioScoped?1:2)||targets.some(target=>!target||typeof target!=='object'||Object.keys(target).sort().join(',')!==(radioScoped?'address,address_id,device_id,radio,role':'address,address_id,device_id,role')||
        !validId(target.device_id)||!validId(target.address_id)||!['PRIMARY','BACKUP'].includes(target.role)||
-       typeof target.address!=='string'||target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(target.address)||(channelBusy&&![1,2,3].includes(target.radio)))||new Set(targets.map(target=>target.device_id)).size!==targets.length)return {status:'failed'}
+       typeof target.address!=='string'||target.address.length>45||!/^[0-9a-fA-F:.]+$/.test(target.address)||(radioScoped&&(!('radio' in target)||![1,2,3].includes(target.radio as number))))||new Set(targets.map(target=>target.device_id)).size!==targets.length)return {status:'failed'}
     // The explicit user confirmation and private launch request are fenced
     // briefly; the actual cycle executes in the existing shared native owner.
+    const operationLabel = {
+      'mr-mesh-link': '车载 MR Mesh-Link', 'ac-mesh-link': '地面 AC Mesh-Link',
+      'mr-channel-busy': 'MR Channel Busy', 'mr-radio-statistics': 'MR 射频统计',
+    }[request.operation]
     const pending=(async():Promise<V2MeshCycleResult>=>{
-      const choice=await dialog.showMessageBox(window,{type:'question',title:channelBusy?'Channel Busy 周期只读采集':'Mesh-Link 周期只读采集',
-        message:`${request.operation==='mr-mesh-link'?'车载 MR':request.operation==='mr-channel-busy'?'MR Channel Busy':'地面 AC'} · ${targets.length} 个明确设备`,
-        detail:`${targets.map(target=>`${target.address} · ${target.role==='PRIMARY'?'主管理':'备用'}${channelBusy?` · Radio ${target.radio}`:''}`).join('\n')}\n使用各地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；共享调度，不补跑或自动替换目标。`,
+      const choice=await dialog.showMessageBox(window,{type:'question',title:operationLabel+' 周期只读采集',
+        message:`${operationLabel} · ${targets.length} 个明确设备`,
+        detail:`${targets.map(target=>`${target.address} · ${target.role==='PRIMARY'?'主管理':'备用'}${radioScoped&&'radio' in target?` · Radio ${target.radio}`:''}`).join('\n')}\n使用各地址本机已保存的加密 SSH 凭据。每轮实际采集并持久化后等待 ${request.periodSeconds} 秒再执行下一轮；共享调度，不补跑或自动替换目标。`,
         buttons:['确认启动','取消'],defaultId:1,cancelId:1})
       if(!isCurrent())return {status:'unconfirmed'}
       if(choice.response!==0)return {status:'cancelled'}

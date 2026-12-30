@@ -161,7 +161,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     if (value.v2RuntimeTerminal !== undefined && value.v2RuntimeTerminal !== true) throw new Error("Electron 返回无效终端能力")
     const nativeScopes = validateNativeCollectionScopes(value.v2NativeCollectionScopes)
     const runtimeOperations = value.v2RuntimeCollectionOperations
-    if (value.v2MeshCycle !== undefined && (value.v2MeshCycle !== true || !value.v2LocalSshConfiguration || !Array.isArray(runtimeOperations) || !runtimeOperations.some(operation=>['mr-mesh-link','ac-mesh-link'].includes(operation)))) throw new Error('无效的 V2 Mesh-Link 周期采集能力')
+    if (value.v2MeshCycle !== undefined && (value.v2MeshCycle !== true || !value.v2LocalSshConfiguration || !Array.isArray(runtimeOperations) || !runtimeOperations.some(operation=>['mr-mesh-link','ac-mesh-link','mr-channel-busy','mr-radio-statistics'].includes(operation)))) throw new Error('无效的 V2 Mesh-Link 周期采集能力')
     if (value.v2ConfigBatch !== undefined && (value.v2ConfigBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('config-snapshot'))) throw new Error('无效的 V2 配置批量能力')
     if (value.v2ConfigSaveForce !== undefined && (value.v2ConfigSaveForce !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('config-snapshot'))) throw new Error('无效的 V2 配置保存能力')
     if (value.v2OpticalBatch !== undefined && (value.v2OpticalBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('fit-ap'))) throw new Error('无效的 V2 AP 批量能力')

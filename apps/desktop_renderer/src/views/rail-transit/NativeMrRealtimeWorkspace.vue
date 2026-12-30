@@ -5,7 +5,7 @@ import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
-import {listOnlineMrSessionHistory,readMeshCycle,readOnlineMrGroup,readOnlineMrSession,startMeshCycle,stopMeshCycle,
+import {isMrRadioCycle,listOnlineMrSessionHistory,readMeshCycle,readOnlineMrGroup,readOnlineMrSession,startMeshCycle,stopMeshCycle,
   type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure,type OnlineMrSessionHistoryPage,
   type OnlineMrGroup,type OnlineMrGroupRef,type OnlineMrSessionPage,type OnlineMrSessionRound,
   type OnlineMrSessionSummary} from '../../api/v2MeshCycle'
@@ -17,6 +17,8 @@ import GroundNativeMrHistory from '../../components/ground-unattended/GroundNati
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { validWmeshWindow } from './nativeWmeshHistory'
 const operation=ref<MeshCycleOperation>('mr-mesh-link')
+const radioScoped=computed(()=>isMrRadioCycle(operation.value))
+const radioHistoryOperation=computed(()=>operation.value==='mr-radio-statistics'?'MR_RADIO_STATISTICS':'MR_CHANNEL_BUSY')
 const query=ref(''),devices=ref<InventoryDevice[]>([]),cursor=ref<IntegerWireId|null>(null)
 const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=ref(30),radio=ref<1|2|3>()
 const cycle=ref<MeshCycleState>(),histories=ref<ExactMeshResultTarget[]>([]),basket=ref<V2MeshBatchTarget[]>([])
@@ -46,7 +48,7 @@ const available=ref(false),statusVerified=ref(false),locked=computed(()=>busy.va
 const address=computed(()=>detail.value?.addresses.items.find(row=>String(row.address_id)===addressId.value))
 const selected=computed(()=>devices.value.find(row=>String(row.device_id)===deviceId.value))
 const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&
-  (operation.value==='mr-channel-busy'?!!radio.value&&!!address.value&&!!selected.value:basket.value.length>0||!!address.value&&!!selected.value)&&
+  (radioScoped.value?!!radio.value&&!!address.value&&!!selected.value:basket.value.length>0||!!address.value&&!!selected.value)&&
   Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
 const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
 const sessionStates:Record<OnlineMrSessionPage['state'],string>={RUNNING:'采集中',INTERRUPTED:'因运行中断，排空未确认',
@@ -243,7 +245,7 @@ function addTarget(){
   basket.value=[...basket.value,target];error.value=''
 }
 function showLatest(binding:{siteId:string;launchId:string},state:MeshCycleState){
-  if(operation.value==='mr-channel-busy')return
+  if(radioScoped.value)return
   const next=(state.members??[state]).flatMap(row=>{
     const last=row.last,target=row.target
     if(!last||!target||(last.outcome!=='OBSERVED'&&last.outcome!=='RAW_ONLY')||!last.raw_receipt_sha256)return []
@@ -281,10 +283,10 @@ async function start(){
   if(!binding||!canStart.value)return
   const targets:V2MeshBatchTarget[]=basket.value.length?[...basket.value]:target&&device&&(target.role==='PRIMARY'||target.role==='BACKUP')?[{device_id:String(device.device_id),address_id:String(target.address_id),role:target.role,address:target.address}]:[]
   const periodSeconds=period.value,selectedRadio=radio.value
-  if(!targets.length||mode==='mr-channel-busy'&&(targets.length!==1||!selectedRadio))return
+  if(!targets.length||isMrRadioCycle(mode)&&(targets.length!==1||!selectedRadio))return
   busy.value=true;error.value='';histories.value=[];closeHistory();cancelPoll()
   try{
-    const result=mode==='mr-channel-busy'
+    const result=isMrRadioCycle(mode)
       ?await startMeshCycle(binding,{operation:mode,target:{...targets[0],radio:selectedRadio!},periodSeconds})
       :await startMeshCycle(binding,{operation:mode,...(targets.length===1?{target:targets[0]}:{targets}),periodSeconds})
     if(epoch!==generation)return
@@ -318,19 +320,19 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
   <section class="mr-workspace">
     <header><h1>车载 MR / 地面 AC 周期采集</h1></header>
     <div class="toolbar">
-      <el-select v-model="operation" :disabled="busy" aria-label="设备类别"><el-option label="车载 MR" value="mr-mesh-link"/><el-option label="MR Channel Busy" value="mr-channel-busy"/><el-option label="地面 AC" value="ac-mesh-link"/></el-select>
+      <el-select v-model="operation" :disabled="busy" aria-label="设备类别"><el-option label="车载 MR" value="mr-mesh-link"/><el-option label="MR Channel Busy" value="mr-channel-busy"/><el-option label="MR 射频统计" value="mr-radio-statistics"/><el-option label="地面 AC" value="ac-mesh-link"/></el-select>
       <el-input v-model="query" placeholder="搜索登记设备" :disabled="locked" @keyup.enter="load()"/>
       <el-button :disabled="locked||catalogLoading" @click="load()">查询</el-button>
       <el-button :disabled="locked||catalogLoading||cursor===null" @click="load(true)">下一页</el-button>
       <el-select :model-value="deviceId" aria-label="选择登记设备" :disabled="locked" @update:model-value="choose(String($event))"><el-option v-for="row in devices" :key="String(row.device_id)" :label="row.name" :value="String(row.device_id)"/></el-select>
       <el-select v-model="addressId" aria-label="选择管理地址" :disabled="locked"><el-option v-for="row in detail?.addresses.items||[]" :key="String(row.address_id)" :label="`${row.role==='PRIMARY'?'主管理':'备用'} ${row.address}`" :value="String(row.address_id)"/></el-select>
-      <label v-if="operation==='mr-channel-busy'">Radio
-        <select v-model.number="radio" :disabled="locked" aria-label="周期 Channel Busy Radio">
+      <label v-if="radioScoped">Radio
+        <select v-model.number="radio" :disabled="locked" :aria-label="operation==='mr-radio-statistics'?'周期 MR 射频统计 Radio':'周期 Channel Busy Radio'">
           <option :value="undefined" disabled>选择 Radio</option>
           <option v-for="value in [1,2,3]" :key="value" :value="value">Radio {{value}}</option>
         </select>
       </label>
-      <el-button v-if="operation!=='mr-channel-busy'" :disabled="locked||!address||!selected||basket.length>=2" data-testid="mesh-cycle-add-target" @click="addTarget">加入周期目标</el-button>
+      <el-button v-if="!radioScoped" :disabled="locked||!address||!selected||basket.length>=2" data-testid="mesh-cycle-add-target" @click="addTarget">加入周期目标</el-button>
       <label>轮次间隔（秒） <el-input-number v-model="period" :min="5" :max="3600" :step="5" :disabled="locked"/></label>
       <el-button type="primary" :disabled="!canStart" @click="start">启动周期采集</el-button>
       <el-button type="danger" :disabled="busy||!(cycle?.active||cycle?.state==='drain_unconfirmed')" @click="stop">停止并排空</el-button>
@@ -435,7 +437,7 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
       <el-button @click="closeHistory">关闭历史</el-button>
       <p v-if="!validHistoryRange" role="alert">请选择24小时以内的有效接收时间范围。</p>
     </section>
-    <V2CollectionHistoryPanel v-if="appliedHistory&&operation==='mr-channel-busy'" operation="MR_CHANNEL_BUSY"
+    <V2CollectionHistoryPanel v-if="appliedHistory&&radioScoped" :operation="radioHistoryOperation"
       :site-id="appliedHistory.siteId" :launch-id="appliedHistory.launchId" :device-id="appliedHistory.deviceId"
       :address-id="appliedHistory.addressId" :address-role="appliedHistory.role"
       :fixed-window="{from:appliedHistory.from,before:appliedHistory.before}" auto-load/>

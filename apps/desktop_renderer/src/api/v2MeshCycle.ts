@@ -4,6 +4,9 @@ import type { V2MeshCycleRequest, V2MeshBatchTarget } from '../../../desktop_ele
 type MeshCycleTarget = V2MeshBatchTarget & {readonly radio?:1|2|3}
 export type MeshCycleScope={siteId:string;launchId:string}
 export type MeshCycleOperation=V2MeshCycleRequest['operation']
+export function isMrRadioCycle(operation:MeshCycleOperation):operation is 'mr-channel-busy' | 'mr-radio-statistics' {
+  return operation==='mr-channel-busy'||operation==='mr-radio-statistics'
+}
 export interface MeshCycleState {
   site_id:string;launch_id:string;cycle_id:string|null;online_session_id?:string
   state:'idle'|'starting'|'preparing'|'running'|'waiting'|'stopping'|'stopped'|'failed'|'partial'|'drain_unconfirmed'|'round_limit'
@@ -47,7 +50,7 @@ function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleSta
   if(v?.online_session_id!==undefined&&(operation!=='mr-mesh-link'||v.state==='idle'||v.members!==undefined||!validId(v.online_session_id)))
     throw Error('Online MR 会话身份无效')
   if(v?.members!==undefined){
-    if(operation==='mr-channel-busy'||v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
+    if(isMrRadioCycle(operation)||v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
        !Array.isArray(v.members)||v.members.length!==2||v.members.some(m=>!m||typeof m!=='object'||'members' in m))throw Error('Mesh-Link 周期组身份无效')
     const members=v.members.map(member=>verify(scope,operation,{...member,site_id:v.site_id,launch_id:v.launch_id}))
     const sessionIds=members.flatMap(member=>member.online_session_id??[])
@@ -69,7 +72,7 @@ function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleSta
     (v.state==='idle'?v.cycle_id!==null||v.target!==null||v.period_seconds!==null:
       !validCycle(v.cycle_id)||!v.target||!validId(v.target.device_id)||!validId(v.target.address_id)||
       !['PRIMARY','BACKUP'].includes(v.target.role)||typeof v.target.address!=='string'||v.target.address.length>45||
-      (operation==='mr-channel-busy'?(v.target.radio!==1&&v.target.radio!==2&&v.target.radio!==3):v.target.radio!==undefined)||
+      (isMrRadioCycle(operation)?(v.target.radio!==1&&v.target.radio!==2&&v.target.radio!==3):v.target.radio!==undefined)||
       !Number.isInteger(v.period_seconds)||Number(v.period_seconds)<5||Number(v.period_seconds)>3600)||
     (v.last!==null&&(!validId(v.last.task_id)||!validId(v.last.session_id)||!['OBSERVED','RAW_ONLY','FAILED','CANCELLED'].includes(v.last.outcome)||
       (v.last.outcome==='OBSERVED'? !Number.isSafeInteger(v.last.fact_count)||v.last.fact_count!<1:v.last.fact_count!==null)||
