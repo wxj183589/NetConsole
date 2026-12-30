@@ -13,10 +13,14 @@ from netconsole.application.rail_transit.v2_persistent_history_index import (
     TrustedHistoryIndexApproval, read_closed_history_index, read_enrolled_history_index, read_enrolled_heartbeat_fact,
 )
 from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
-from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
+from netconsole.core.v2_history_index_scope import (
+    HistoryIndexCursor, HistoryIndexSelection, history_utc_millis, require_history_index_window,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
-from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable
+from netconsole.repositories.v2_persistent_history_index import (
+    HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_device_addresses,
+)
 from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_device_address_assignments
 
 _PATH = "/api/v2/integer/history-index"
@@ -134,6 +138,72 @@ def install_persistent_history_index_route(
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
         return payload
+
+    @app.get(f"{_PATH}/device-addresses")
+    def history_device_addresses(
+        request: Request, response: Response, site_id: str, requested_launch_id: str, kind: str,
+        device_id: str, received_from: str, received_before: str,
+        after_address_id: str | None = None, after_role: str | None = None,
+        limit: int = Query(default=32, ge=1, le=100),
+    ):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 History address scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {
+            "site_id", "requested_launch_id", "kind", "device_id", "received_from", "received_before",
+            "after_address_id", "after_role", "limit",
+        }
+        if len(keys) != len(set(keys)) or set(keys) - allowed:
+            raise HTTPException(400, "invalid History address identity query", headers=_NO_STORE)
+        if runtime_admission is None:
+            raise HTTPException(403, "enrolled History runtime required", headers=_NO_STORE)
+        try:
+            target = _id(device_id)
+            start, before = map(history_utc_millis, (received_from, received_before))
+            require_history_index_window(start, before)
+            after = None
+            if (after_address_id is None) != (after_role is None):
+                raise ValueError("History address cursor fields must be paired")
+            if after_address_id is not None:
+                if after_role not in {"PRIMARY", "BACKUP"}:
+                    raise ValueError("invalid History address cursor role")
+                after = (_id(after_address_id), after_role)
+            if kind not in {"QUICK_PING", "HEARTBEAT"}:
+                raise ValueError("unsupported History address source")
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid History address scope or cursor", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            with runtime_admission.hold_site() as (site, _root, _held):
+                page, more = read_history_device_addresses(
+                    site, kind=kind, device_id=target, received_from=start,
+                    received_before=before, after=after, limit=limit,
+                )
+        except PermissionError:
+            raise HTTPException(403, "enrolled History address scope unavailable", headers=_NO_STORE) from None
+        except HistoryIndexCursorInvalid:
+            raise HTTPException(400, "invalid History address cursor", headers=_NO_STORE) from None
+        except HistoryIndexUnavailable:
+            raise HTTPException(503, "History address identity index unavailable; existing DATA unchanged", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "History address identity read unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {
+            "site_id": encode_id(enrollment.site_id), "launch_id": launch_id, "kind": kind,
+            "device_id": encode_id(target), "received_from": start, "received_before": before,
+            "evidence": "COMMITTED_FACT_IDENTITIES_ONLY", "coverage": "PERSISTED_FACTS_WITHOUT_RAW_ENUMERATION",
+            "items": [{"address_id": encode_id(item.address_id), "role": item.role,
+                       "address": item.address, "address_closed": item.address_closed} for item in page],
+            "has_more": more,
+            "next_cursor": None if not more else {
+                "address_id": encode_id(page[-1].address_id), "role": page[-1].role,
+            },
+        }
 
     @app.get(_PATH)
     def history_index(

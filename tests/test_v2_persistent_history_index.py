@@ -23,7 +23,9 @@ from netconsole.repositories.v2_persistent_history_index import (
     HistoryIndexCursorInvalid, HistoryIndexUnavailable, MeshHistoryIndexSelection,
     read_history_index, read_mesh_history_index,
 )
+from test_v2_persistent_management_address import _role_swap_request, role_swap_native_writes  # noqa: F401
 from test_v2_product_heartbeat_approval import _product_fixture
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 _START = "2026-12-22T00:00:00.000Z"
 _END = "2026-12-22T01:00:00.000Z"
@@ -37,13 +39,13 @@ def _selection(kind="HEARTBEAT"):
     return HistoryIndexSelection(kind, 1, 2, "PRIMARY", _START, _END)
 
 
-def _hb(run, seq, stamp, *, address=2, role="PRIMARY", site=12):
-    return (run, seq, site, 3, 4, 1, address, role, "192.0.2.9", stamp,
+def _hb(run, seq, stamp, *, address=2, role="PRIMARY", site=12, device=1, target="192.0.2.9"):
+    return (run, seq, site, 3, 4, device, address, role, target, stamp,
             seq - 1, "REPLY", 0.0, 500, sha256(f"synthetic:{run}:{seq}".encode()).hexdigest())
 
 
-def _qp(session, seq, stamp, *, address=2, role="PRIMARY"):
-    return (session, seq, 12, session + 100, 3, 4, 1, address, role, stamp,
+def _qp(session, seq, stamp, *, address=2, role="PRIMARY", site=12, device=1):
+    return (session, seq, site, session + 100, 3, 4, device, address, role, stamp,
             "REPLY", 0.0, "b" * 64, "c" * 64, "d" * 32)
 
 
@@ -410,6 +412,128 @@ def test_enrolled_history_reads_only_exact_registered_device_address_role(monkey
     with pytest.raises(PermissionError, match="pinned"):
         app.read_enrolled_history_index(site, selection)
     assert (f.directory / "history.sqlite3").read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["QUICK_PING", "HEARTBEAT"])
+def test_enrolled_history_address_choices_preserve_role_swap_and_exact_window(
+    admitted, monkeypatch, role_swap_native_writes, kind,  # noqa: F811
+):
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_integer_foundation as foundation
+    from netconsole.repositories import v2_persistent_management_address as addresses
+
+    site_id, device_id = 8, admitted.device
+    primary_ip, backup_ip, active_ip = "192.0.2.1", "192.0.2.2", "192.0.2.9"
+    cutover, swap = "2026-12-22T00:10:00.000Z", "2026-12-22T00:30:00.000Z"
+    owner = admitted.owner
+
+    def prepare(site):
+        primary = site.register_management_address(device_id, "PRIMARY", primary_ip)
+        backup = site.register_management_address(device_id, "BACKUP", backup_ip)
+        other = site.register_device("Other device", kind="switch")
+        other_address = site.register_management_address(other, "PRIMARY", "192.0.2.3")
+        return primary, backup, other, other_address
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        closed_id, backup_id, other_id, other_address = session.mutate(prepare)
+
+    headers = {"x-netconsole-session": "a" * 32}
+    binding = {"site_id": str(site_id), "requested_launch_id": owner.launch_id}
+    device = f"/api/v2/integer/catalog/devices/{device_id}"
+    role_path, swap_path = f"{device}/management-address-roles", f"{device}/swap-management-address-roles"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as server, TestClient(server) as client:
+        monkeypatch.setattr(addresses, "time_ns", lambda: history_epoch_millis(cutover) * 1_000_000)
+        changed = client.post(f"{device}/change-primary-address", params=binding, headers=headers, json={
+            "expected_primary_address_id": str(closed_id), "expected_primary_address": primary_ip,
+            "replacement_primary_address": active_ip,
+        })
+        assert changed.status_code == 200, changed.text
+        active_id = changed.json()["address_id"]
+        original = client.get(role_path, params=binding, headers=headers)
+        assert original.status_code == 200, original.text
+
+        history_path = admitted.site.directory / "history.sqlite3"
+        with closing(sqlite3.connect(history_path)) as db, db:
+            db.execute(foundation._QUICK_PING_FACTS_DDL)
+            db.execute(foundation._QUICK_PING_HISTORY_RANGE_DDL)
+            db.execute(foundation._HEARTBEAT_FACTS_DDL)
+            db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
+
+        def persist(collection, address, role, stamp, *, device=device_id, ip=active_ip):
+            with closing(sqlite3.connect(history_path)) as db, db:
+                if kind == "QUICK_PING":
+                    db.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               _qp(collection, 0, stamp, device=device, address=address, role=role, site=site_id))
+                else:
+                    db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               _hb(collection, 1, stamp, device=device, address=address, role=role, site=site_id, target=ip))
+
+        persist(11, closed_id, "PRIMARY", _START, ip=primary_ip)
+        persist(12, active_id, "PRIMARY", cutover)
+        persist(13, active_id, "PRIMARY", "2026-12-22T00:20:00.000Z")
+        persist(14, other_address, "PRIMARY", _START, device=other_id, ip="192.0.2.3")
+        monkeypatch.setattr(addresses, "time_ns", lambda: history_epoch_millis(swap) * 1_000_000)
+        changed = client.post(swap_path, params=binding, headers=headers, json=_role_swap_request(original.json()))
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["backup_address_id"] == active_id
+
+        persist(15, active_id, "BACKUP", swap)
+        persist(16, backup_id, "PRIMARY", _END, ip=backup_ip)
+
+    # The persisted observation labels survive a fresh launch with a different lease.
+    restarted = ProductRuntimeAdmission(admitted.selection, admitted.admission().static_receipt, "b" * 32)
+    query = {"site_id": str(site_id), "requested_launch_id": restarted.launch_id, "kind": kind,
+             "device_id": str(device_id), "received_from": _START, "received_before": _END}
+    path = f"{_PATH}/device-addresses"
+    before = {db: db.read_bytes() for db in admitted.site.directory.glob("*.sqlite3")}
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as server, TestClient(server) as client:
+        assert client.get(path, params=query).status_code == 401
+
+        def read(**params):
+            return client.get(path, params=query | params, headers=headers)
+
+        assert read(site_id="9").status_code == 409
+        assert read(requested_launch_id=owner.launch_id).status_code == 409
+        assert read(received_before=_START).status_code == 400
+        assert read(kind="SYSLOG").status_code == 400
+        assert read(after_address_id=str(active_id)).status_code == 400
+        assert read(device_id="999").status_code == 403
+
+        result = read(limit=2, received_from="2026-12-22T08:00:00+08:00")
+        assert result.status_code == 200, result.text
+        assert result.headers["cache-control"] == "no-store"
+        first = result.json()
+        assert first["received_from"] == _START and first["received_before"] == _END
+        assert first["launch_id"] == restarted.launch_id
+        assert first["items"] == [
+            {"address_id": closed_id, "role": "PRIMARY", "address": primary_ip, "address_closed": True},
+            {"address_id": active_id, "role": "PRIMARY", "address": active_ip, "address_closed": False},
+        ]
+        assert first["has_more"] is True and first["next_cursor"] == {"address_id": active_id, "role": "PRIMARY"}
+        cursor = {f"after_{key}": str(value) for key, value in first["next_cursor"].items()}
+        second = read(**cursor).json()
+        new_role = {"address_id": active_id, "role": "BACKUP", "address": active_ip, "address_closed": False}
+        assert second["items"] == [new_role] and not second["has_more"] and second["next_cursor"] is None
+        assert read(received_from=swap).json()["items"] == [new_role]
+        assert read(received_before=swap).json()["items"] == first["items"]
+        assert read(received_from=swap, **cursor).status_code == 400
+        assert read(device_id=str(other_id), **cursor).status_code == 400
+        assert read(device_id=str(other_id)).json()["items"][0]["address_id"] == other_address
+        no_facts = read(kind="HEARTBEAT" if kind == "QUICK_PING" else "QUICK_PING").json()
+        assert no_facts["items"] == [] and not no_facts["has_more"] and no_facts["next_cursor"] is None
+
+        for role, expected in (("PRIMARY", [cutover, "2026-12-22T00:20:00.000Z"]), ("BACKUP", [swap])):
+            response = client.get(_PATH, params=query | {"address_id": str(active_id), "role": role}, headers=headers)
+            assert response.status_code == 200, response.text
+            assert [row["received_utc"] for row in response.json()["items"]] == expected
+    assert all(db.read_bytes() == contents for db, contents in before.items())
 
 
 def test_enrolled_history_route_requires_runtime_lease_not_per_query_grant(monkeypatch, tmp_path):
