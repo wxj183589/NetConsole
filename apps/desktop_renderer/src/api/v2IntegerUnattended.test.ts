@@ -56,6 +56,20 @@ it('accepts an exact local-stop offer after its failed round worker exits', asyn
   expect(await getIntegerUnattendedStatus(scope)).toEqual(failed)
 })
 
+it('accepts a read-only pending stop only when prior trackside drainage is unconfirmed', async () => {
+  const prior = { ...pending, availability: 'EMPTY', owners: { ...ready.owners, syslog: absent }, prior_trackside_drain_unconfirmed: true }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json(prior, 202))
+    .mockResolvedValueOnce(json({ ...prior, prior_trackside_drain_unconfirmed: undefined }))
+    .mockResolvedValueOnce(json({ ...prior, state: 'DRAINED' }))
+    .mockResolvedValueOnce(json({ ...pending, prior_trackside_drain_unconfirmed: true }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(stopIntegerUnattended(scope)).resolves.toEqual(prior)
+  for (let index = 0; index < 3; index++) {
+    await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
+  }
+})
+
 it.each([
   { ...ready, site_id: '9007199254740994' },
   { ...ready, launch_id: 'b'.repeat(32) },

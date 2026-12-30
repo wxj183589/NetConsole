@@ -5,7 +5,7 @@ journal writes and native child owners remain injected dependencies."""
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import asyncio
 import logging
@@ -25,6 +25,9 @@ from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
 )
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.repositories.v2_parent_child_journal import (
+    read_parent_children, read_parent_journal, read_unfinished_parent_journals_page,
+)
 from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_selection_fingerprint
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
@@ -35,6 +38,8 @@ _TERMINAL_STATES = {"SUCCEEDED": "completed", "PARTIAL": "partial", "FAILED": "f
 _ARCHIVE_PAGE_SIZE = 20
 _SQLITE_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _LOG = logging.getLogger(__name__)
+_NO_STORE = {"Cache-Control": "no-store"}
+_CHILD_KINDS = ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")
 
 
 class OpticalParentSelector(BaseModel):
@@ -54,11 +59,11 @@ def _id(value: object) -> str:
 
 def _parent_task_id(value: str) -> int:
     if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
-        raise HTTPException(400, detail="invalid parent task identity")
+        raise HTTPException(400, detail="invalid parent task identity", headers=_NO_STORE)
     try:
         return require_id(int(value))
     except ValueError:
-        raise HTTPException(400, detail="invalid parent task identity") from None
+        raise HTTPException(400, detail="invalid parent task identity", headers=_NO_STORE) from None
 
 
 def _descendant_orgs(site, root: str | None, include_descendants: bool, static_revision: str) -> set[int] | None:
@@ -172,13 +177,12 @@ def _ac_addresses(site, role: str, static_revision: str) -> dict[int, tuple[str,
 class _Journal:
     pass
 
-def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> dict[str, object]:
+def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site, *, readonly=False) -> dict[str, object]:
     states = {"OBSERVED": "observed", "RAW_ONLY": "raw_only", "FAILED": "failed",
               "CANCELLED": "cancelled", "DRAIN_UNCONFIRMED": "drain_unconfirmed",
               "PENDING": "queued", "RUNNING": "running", "PREPARING": "preparing"}
-    kinds = {kind: kind for kind in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")}
     by_kind = {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0}
-               for key in kinds.values()}
+               for key in _CHILD_KINDS}
     frozen_scope = parent.restore_scope()
     frozen_targets = {int(target.device_id): target for target in frozen_scope.targets}
     current_addresses: dict[int, str] = {}
@@ -193,10 +197,12 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
     items = []
     for child in children:
         identity = child.identity
-        kind = kinds.get(identity.child_kind)
-        if kind is None:
+        kind = identity.child_kind
+        if kind not in by_kind:
             continue
         state = states.get(child.state, "failed")
+        if readonly and state in {"preparing", "running"}:
+            state = "drain_unconfirmed"
         row = by_kind[kind]
         row["total"] += 1
         if state in {"observed", "raw_only"}:
@@ -230,7 +236,7 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
         })
     aggregate = _TERMINAL_STATES.get(parent.aggregate_state)
     if aggregate is None:
-        if any(item["state"] == "drain_unconfirmed" for item in items):
+        if readonly or any(item["state"] == "drain_unconfirmed" for item in items):
             aggregate = "drain_unconfirmed"
         elif parent.cancel_intent:
             aggregate = "cancel_requested"
@@ -244,15 +250,77 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
         "launch_id": launch_id, "status": aggregate, "summary": summary, "items": items,
     }
 
+
+def read_unfinished_trackside_parents(site, *, after_parent_task_id=0, limit=64):
+    return read_unfinished_parent_journals_page(
+        site, operation=_OPERATION, after_parent_task_id=after_parent_task_id, limit=limit,
+    )
+
+
+def _guard(request, response, site, launch_id, requested_site, requested_launch_id):
+    response.headers.update(_NO_STORE)
+    if not getattr(request.state, "desktop_session_authenticated", False):
+        raise HTTPException(401, detail="desktop session required", headers=_NO_STORE)
+    if (requested_site, requested_launch_id) != (str(site.site_id), launch_id) or not site.active():
+        raise HTTPException(409, detail="persistent V2 scope changed", headers=_NO_STORE)
+
+
+def _install_parent_reads(router, site, launch_id, held_site, *, readonly=False):
+    def wire_parent(parent, native_site):
+        return _wire(parent, read_parent_children(native_site, parent.parent_task_id), launch_id, site, readonly=readonly)
+
+    def require_scope(request, response, requested_site, requested_launch_id, *, exact_task=False):
+        _guard(request, response, site, launch_id, requested_site, requested_launch_id)
+        expected = ["parent_task_id", "requested_launch_id", "site_id"] if exact_task else ["requested_launch_id", "site_id"]
+        if readonly and sorted(key for key, _ in request.query_params.multi_items()) != expected:
+            raise HTTPException(400, detail="select exact persistent V2 parent scope", headers=_NO_STORE)
+
+    @router.get("/current")
+    def current(request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...)):
+        require_scope(request, response, site_id, requested_launch_id)
+        try:
+            with held_site() as native_site:
+                parents = read_unfinished_trackside_parents(native_site)
+                if len(parents) > 1:
+                    raise HTTPException(409, detail={"code": "MULTIPLE_ACTIVE_PARENTS", "parent_task_ids": [str(item.parent_task_id) for item in parents]}, headers=_NO_STORE)
+                if parents:
+                    return wire_parent(parents[0], native_site)
+        except (KeyError, OSError, ValueError, RuntimeError, DatabaseError) as exc:
+            raise HTTPException(409, detail="persisted parent status unavailable", headers=_NO_STORE) from exc
+        empty = {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0}
+        return {"site_id": site_id, "launch_id": launch_id, "parent_task_id": None, "status": "idle",
+                "summary": {**empty, "by_kind": {kind: empty for kind in _CHILD_KINDS}}, "items": []}
+
+    @router.get("/status")
+    def parent_status(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
+        require_scope(request, response, site_id, requested_launch_id, exact_task=True)
+        try:
+            with held_site() as native_site:
+                try:
+                    parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
+                except KeyError as exc:
+                    raise HTTPException(404, detail="parent task not found", headers=_NO_STORE) from exc
+                if parent.operation != _OPERATION:
+                    raise HTTPException(404, detail="parent task not found", headers=_NO_STORE)
+                return wire_parent(parent, native_site)
+        except (KeyError, OSError, ValueError, RuntimeError, DatabaseError) as exc:
+            raise HTTPException(409, detail="persisted parent status unavailable", headers=_NO_STORE) from exc
+
+
+def install_readonly_trackside_optical_parent_reads(app, site, launch_id):
+    router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
+    _install_parent_reads(router, site, launch_id, lambda: nullcontext(site), readonly=True)
+    app.include_router(router)
+
+
 def install_persistent_trackside_optical_parent_route(
     app, site, launch_id: str, *, runtime, launch_stopping: Callable[[], bool],
     adapters: Mapping[TracksideOpticalChildKind, object],
 ) -> Callable[[], bool]:
     from netconsole.repositories.v2_parent_child_journal import (
         create_parent_journal, finish_child_attempt, finish_pending_child,
-        read_parent_children, read_parent_journal,
         request_parent_cancel, resolve_child_drain, admit_parent_child_attempt,
-        read_terminal_parent_journal_summaries, read_unfinished_parent_journals_page,
+        read_terminal_parent_journal_summaries,
     )
     _Journal.create_parent_journal = staticmethod(create_parent_journal)
     _Journal.read_parent_children = staticmethod(read_parent_children)
@@ -295,11 +363,7 @@ def install_persistent_trackside_optical_parent_route(
         return site
 
     def guard(request: Request, response: Response, requested_site: str, requested_launch_id: str) -> None:
-        response.headers["Cache-Control"] = "no-store"
-        if not getattr(request.state, "desktop_session_authenticated", False):
-            raise HTTPException(401, detail="desktop session required")
-        if requested_site != str(runtime.enrollment.site_id) or requested_launch_id != launch_id:
-            raise HTTPException(409, detail="persistent V2 scope changed")
+        _guard(request, response, site, launch_id, requested_site, requested_launch_id)
 
     def dispatch_parent(parent_task_id: int, start_revision: int) -> None:
         """Run dispatch against a fresh runtime lease after the HTTP response."""
@@ -333,12 +397,10 @@ def install_persistent_trackside_optical_parent_route(
     def unfinished_parents(journal_site):
         after_parent_task_id = 0
         while True:
-            parents = read_unfinished_parent_journals_page(
+            parents = read_unfinished_trackside_parents(
                 journal_site, after_parent_task_id=after_parent_task_id, limit=64,
             )
-            for parent in parents:
-                if parent.operation == _OPERATION:
-                    yield parent
+            yield from parents
             if len(parents) < 64:
                 return
             after_parent_task_id = parents[-1].parent_task_id
@@ -459,18 +521,6 @@ def install_persistent_trackside_optical_parent_route(
             with lifetime_lock:
                 starts_in_progress -= 1
 
-    @router.get("/current")
-    def current(request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...)):
-        guard(request, response, site_id, requested_launch_id)
-        with held_site() as native_site:
-            static_site = static_site_in(native_site)
-            parents = read_unfinished_parent_journals_page(native_site, limit=64)
-            if len(parents) > 1:
-                raise HTTPException(409, detail={"code": "MULTIPLE_ACTIVE_PARENTS", "parent_task_ids": [str(item.parent_task_id) for item in parents]})
-            if not parents:
-                return {"site_id": str(native_site.site_id), "launch_id": launch_id, "parent_task_id": None, "status": "idle", "summary": {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0, "by_kind": {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0} for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")}}, "items": []}
-            return _wire(parents[0], read_parent_children(native_site, parents[0].parent_task_id), launch_id, static_site)
-
     @router.get("/archive")
     def archive(
         request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...),
@@ -498,19 +548,6 @@ def install_persistent_trackside_optical_parent_route(
             "next_cursor": str(page[-1][0]) if len(rows) > _ARCHIVE_PAGE_SIZE else None,
         }
 
-    @router.get("/status")
-    def status_route(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
-        guard(request, response, site_id, requested_launch_id)
-        try:
-            with held_site() as native_site:
-                static_site = static_site_in(native_site)
-                parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
-                if parent.site_id != native_site.site_id or parent.operation != _OPERATION:
-                    raise HTTPException(404, detail="parent task not found")
-                return _wire(parent, read_parent_children(native_site, parent.parent_task_id), launch_id, static_site)
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(404, detail="parent task not found") from exc
-
     @router.post("/stop")
     def stop(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
         guard(request, response, site_id, requested_launch_id)
@@ -519,7 +556,7 @@ def install_persistent_trackside_optical_parent_route(
                 static_site = static_site_in(native_site)
                 parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
                 if parent.site_id != native_site.site_id:
-                    raise HTTPException(404, detail="parent task not found")
+                    raise HTTPException(404, detail="parent task not found", headers=_NO_STORE)
                 parent = service.cancel(native_site, parent.parent_task_id)
                 if parent.aggregate_state in _TERMINAL_STATES:
                     with lifetime_lock:
@@ -528,6 +565,13 @@ def install_persistent_trackside_optical_parent_route(
         except (KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
+    @contextmanager
+    def held_read_site():
+        with held_site() as native_site:
+            static_site_in(native_site)
+            yield native_site
+
+    _install_parent_reads(router, site, launch_id, held_read_site)
     app.include_router(router)
     return parent_work_drained
 

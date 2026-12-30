@@ -1,10 +1,11 @@
 """Managed Backend exit with a committed trackside parent cancellation."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -163,13 +164,15 @@ def _with_fixture_flush(publish, write):
     return publish_with_fixture_flush
 
 
-def _request(event, method, path, query=None, body=None, headers=_HEADERS):
+def _request(event, method, path, query=None, body=None, headers=_HEADERS, *, expect_no_store=False):
     connection = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=5)
     try:
         connection.request(method, path + ("?" + urlencode(query) if query else ""),
                            body=json.dumps(body) if body is not None else None, headers=headers)
         reply = connection.getresponse()
         payload = reply.read()
+        if expect_no_store:
+            assert reply.getheader("Cache-Control") == "no-store"
         if (reply.getheader("Content-Type") or "").startswith("application/json"):
             payload = json.loads(payload)
         return reply.status, payload
@@ -239,8 +242,24 @@ def test_managed_exit_retains_trackside_parent_cancel_and_optical_raw(tmp_path):
         code, ready = _request(event, "GET", base + "/ready")
         assert code == 200 and ready["launch_fallback_reason"] == "PRIOR_LAUNCH_CLOSE_PROOF_MISSING", ready
         assert not ready["write_enabled"] and not ready["metadata_edit_enabled"]
-        for method, action in (("GET", "status"), ("POST", "stop")):
-            assert _request(event, method, f"{parent}/{action}", scope | {"parent_task_id": str(parent_id)})[0] == 404
+        parent_scope = scope | {"parent_task_id": str(parent_id)}
+        code, current = _request(event, "GET", parent + "/current", scope)
+        assert code == 200 and current["status"] == "drain_unconfirmed", current
+        assert (str(current["site_id"]), current["launch_id"], int(current["parent_task_id"])) == (
+            scope["site_id"], scope["requested_launch_id"], parent_id,
+        )
+        resumed_child, = (item for item in current["items"] if item["kind"] == "FIT_AP_OPTICAL")
+        assert (int(resumed_child["task_id"]), int(resumed_child["session_id"]),
+                resumed_child["state"], resumed_child["raw_receipt_sha256"]) == (
+            task_id, session_id, "drain_unconfirmed", history.raw_receipt_sha256,
+        )
+        assert _request(event, "GET", parent + "/status", parent_scope) == (200, current)
+        assert _request(event, "GET", parent + "/status", parent_scope | {"site_id": "13"})[0] == 409
+        assert _request(event, "GET", parent + "/status", parent_scope | {"requested_launch_id": _LAUNCH})[0] == 409
+        assert _request(event, "GET", parent + "/status", parent_scope | {"parent_task_id": str(task_id)},
+                        expect_no_store=True)[0] == 404
+        assert _request(event, "GET", parent + "/status", parent_scope, headers={})[0] == 401
+        assert _request(event, "POST", parent + "/stop", parent_scope)[0] == 404
         code, page = _request(event, "GET", base + "/tasks/history", scope | {"operation": "FIT_AP_OPTICAL"})
         assert code == 200, page
         row, = page["items"]
@@ -249,12 +268,13 @@ def test_managed_exit_retains_trackside_parent_cancel_and_optical_raw(tmp_path):
         )
         raw_scope = scope | {"session_id": str(session_id), "receipt_sha256": history.raw_receipt_sha256}
         assert _request(event, "GET", f"{base}/tasks/history/{task_id}/raw", raw_scope)[0] == 409
-        code, unified = _request(event, "POST", base + "/unattended/stop", {
-            "site_id": "12", "launch_id": event["launch_id"],
-        })
-        # The fallback reports only its own empty runtime. The previous
-        # launch's durable cancellation remains unresolved below.
-        assert (code, unified["state"], unified["aggregate_start_available"]) == (200, "EMPTY", False), unified
+        unified_scope = {"site_id": "12", "launch_id": event["launch_id"]}
+        code, unified = _request(event, "GET", base + "/unattended/status", unified_scope)
+        assert (code, unified["state"], unified["availability"], unified["aggregate_start_available"],
+                unified["prior_trackside_drain_unconfirmed"]) == (200, "DRAIN_PENDING", "EMPTY", False, True), unified
+        assert not any(owner["configured"] for owner in unified["owners"].values())
+        assert _request(event, "POST", base + "/unattended/stop", unified_scope) == (202, unified)
+        assert _request(event, "POST", base + "/unattended/stop", unified_scope) == (202, unified)
         assert read_parent_journal(site, parent_id) == journal
         assert read_collection_raw_evidence(site, task_id) == (history, raw, receipt)
         process.stdin.close()
@@ -263,3 +283,28 @@ def test_managed_exit_retains_trackside_parent_cancel_and_optical_raw(tmp_path):
 
     assert not closed.exists()
     assert _retained_files(directory, control) == retained
+
+    # Break only the synthetic attempt identity after proving the normal restart retained every file.
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db, db:
+        changed = db.execute(
+            "UPDATE parent_child_attempts SET generation_id=generation_id+1 "
+            "WHERE parent_task_id=? AND owner_task_id=? AND owner_session_id=?",
+            (parent_id, task_id, session_id),
+        )
+        assert changed.rowcount == 1
+
+    retained_with_mismatch = _retained_files(directory, control)
+    with _process(folder, source, False) as (process, events, event):
+        scope = {"site_id": "12", "requested_launch_id": event["launch_id"]}
+        unavailable = (409, {"detail": "persisted parent status unavailable"})
+        assert _request(event, "GET", parent + "/current", scope, expect_no_store=True) == unavailable
+        assert _request(event, "GET", parent + "/status", scope | {"parent_task_id": str(parent_id)},
+                        expect_no_store=True) == unavailable
+        code, unified = _request(event, "POST", base + "/unattended/stop", {
+            "site_id": "12", "launch_id": event["launch_id"],
+        }, expect_no_store=True)
+        assert (code, unified["state"], unified["prior_trackside_drain_unconfirmed"]) == (202, "DRAIN_PENDING", True)
+        process.stdin.close()
+        assert process.wait(timeout=15) == 0
+        assert json.loads(events.get(timeout=5)) == {"event": "closed"}
+    assert _retained_files(directory, control) == retained_with_mismatch

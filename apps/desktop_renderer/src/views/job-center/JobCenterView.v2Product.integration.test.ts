@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   getIntegerUnattendedTasks: vi.fn(),
   getIntegerUnattendedStatus:vi.fn(),
   getIntegerRuntimeReady: vi.fn(),
+  getOpticalParentCurrent: vi.fn(),
   stopIntegerUnattended: vi.fn(),
   cancelIntegerFiniteTask: vi.fn(),
   stopIntegerHeartbeatWindow: vi.fn(),
@@ -41,6 +42,7 @@ vi.mock('../../api/v2IntegerUnattended', async original => ({
 vi.mock('../../api/v2OpticalBatch', async original => ({
   ...await original<typeof import('../../api/v2OpticalBatch')>(), stopOpticalBatch: mocks.stopOpticalBatch,
 }))
+vi.mock('../../api/v2OpticalParent', () => ({ getOpticalParentCurrent: mocks.getOpticalParentCurrent }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
   apiRequest: (...args: unknown[]) => Promise.resolve(mocks.apiRequest(...args)).then((value: {items?: Record<string, unknown>[]}) => {
@@ -116,6 +118,7 @@ describe('JobCenterView V2 product integration', () => {
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
     mocks.getIntegerUnattendedTasks.mockResolvedValue(snapshot())
     mocks.getIntegerUnattendedStatus.mockResolvedValue(snapshot())
+    mocks.getOpticalParentCurrent.mockResolvedValue(undefined)
     mocks.getIntegerRuntimeReady.mockResolvedValue({
       model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,status:'ready',
       collection_finite_budget:{dispatched_slots:2,pending_tickets:1,max_active_slots:2,max_admitted_tickets:4,
@@ -199,6 +202,7 @@ describe('JobCenterView V2 product integration', () => {
 
   it('explains read-only task summaries when the matching launch has no prior shutdown proof', async () => {
     mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
+    mocks.getOpticalParentCurrent.mockResolvedValue({ status: 'drain_unconfirmed', parent_task_id: '9007199254740995' })
     mocks.getIntegerUnattendedTasks.mockImplementation(() => new Promise(() => {}))
     mocks.getIntegerUnattendedStatus.mockImplementation(() => new Promise(() => {}))
     mocks.apiRequest.mockResolvedValueOnce({
@@ -216,6 +220,8 @@ describe('JobCenterView V2 product integration', () => {
       await flushPromises()
       expect(wrapper.get(priorLaunchNotice).text()).toContain('缺少上一次正式运行的停机证明')
       expect(wrapper.get(priorLaunchNotice).text()).toContain('可查询已保存的任务摘要')
+      expect(wrapper.get(priorLaunchNotice).text()).toContain('轨旁光衰父任务 9007199254740995 等待排空确认')
+      expect(mocks.getOpticalParentCurrent).toHaveBeenCalledWith(scope)
       expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
       expect(mocks.getIntegerUnattendedStatus).not.toHaveBeenCalled()
       expect(wrapper.find('[data-testid="v2-task-stop"]').exists()).toBe(false)

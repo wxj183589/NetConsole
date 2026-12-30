@@ -875,7 +875,8 @@ def resolve_child_drain(
     return _row(row)
 
 
-def read_unfinished_parent_journals_page(site: _ReadOnlySite, *, after_parent_task_id: int = 0, limit: int = 64) -> tuple[ParentJournal, ...]:
+def read_unfinished_parent_journals_page(site: _ReadOnlySite, *, after_parent_task_id: int = 0, limit: int = 64,
+                                         operation: str | None = None) -> tuple[ParentJournal, ...]:
     if type(after_parent_task_id) is not int or not 0 <= after_parent_task_id <= SQLITE_MAX_ID or type(limit) is not int or not 1 <= limit <= 64:
         raise ValueError("invalid parent journal recovery page")
     with _read_transaction(site) as db:
@@ -884,9 +885,10 @@ def read_unfinished_parent_journals_page(site: _ReadOnlySite, *, after_parent_ta
         rows = db.execute(
             "SELECT p.parent_task_id,p.site_id,p.operation,p.idempotency_key,p.request_sha256,p.scope_json,p.scope_snapshot_id,p.static_revision,p.address_role,p.revision,p.cancel_intent,p.aggregate_state,p.created_at_ns "
             "FROM parent_task_journals p JOIN tasks t ON t.task_id=p.parent_task_id "
-            "WHERE p.parent_task_id>? AND p.aggregate_state NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED') "
+            "WHERE p.parent_task_id>? AND p.site_id=? AND (? IS NULL OR p.operation=?) "
+            "AND p.aggregate_state NOT IN ('SUCCEEDED','PARTIAL','FAILED','CANCELLED') "
             "AND t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING') ORDER BY p.parent_task_id LIMIT ?",
-            (after_parent_task_id, limit),
+            (after_parent_task_id, site.site_id, operation, operation, limit),
         ).fetchall()
     return tuple(_row(row) for row in rows)
 
