@@ -2567,12 +2567,16 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"UNCONFIRMED" if syslog_bind_failure else
             "RETAINED" if local_stop_mode=="independent" else "PARTIAL" if partial_resume else "ACCEPTED"}
         if syslog_bind_failure:
+            cycle = None
+
             def read_finished_round():
-                body=client.get(url+"unattended/status",params=scope,headers=headers).json()
-                return body if body["cycle"]["state"] in {"FAILED","WAITING"} else None
+                nonlocal cycle
+                observed = client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]
+                if observed["state"] == "FAILED" and not observed["active"]:
+                    cycle = observed
+                return cycle is not None
 
             _wait(read_finished_round)
-            cycle=read_finished_round()["cycle"]
             assert cycle["state"]=="FAILED" and cycle["fault"]=="SYSLOG_CAPTURE_UNCONFIRMED"
             assert cycle["rounds_started"]==1 and cycle["rounds_completed"]==0
             assert {row["owner"]:row["status"] for row in cycle["last_results"]}=={
