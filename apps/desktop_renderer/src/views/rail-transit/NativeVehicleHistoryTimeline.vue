@@ -7,6 +7,8 @@ import {
 import { getV2PersistedTaskRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { vehicleHeartbeatRawReplay } from './vehicleHeartbeatRawReplay'
 import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
+import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import { getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 import { downloadBackendResource } from '../../platform/runtime'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
@@ -19,15 +21,32 @@ const props = defineProps<{ siteId: string; launchId: string }>()
 type VehicleTimelineEvent = Omit<NativeVehicleHistoryTimelineEvent, 'raw_reference'> & {
   raw_reference?: NativeVehicleHistoryTimelineEvent['raw_reference']
   readHeartbeatRaw?: ReturnType<typeof vehicleHeartbeatRawReplay>
+  readRawEvidence?: (signal: AbortSignal) => Promise<Uint8Array>
+  rawEvidenceLabel?: string
 }
-type VehicleTimelineCursor = NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor
+type AllSourceKind = NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS' | 'AP_CONNECTION_EVENTS' | 'SYSLOG'
+type AllTimelineCursor = { all_sources: true }
+type VehicleTimelineCursor = NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor | ApConnectionCursor | CopySyslogCursor | AllTimelineCursor
+type AllSourceState = 'not_queried' | 'loading' | 'ready' | 'unavailable'
+const allSourceKinds: readonly AllSourceKind[] = [
+  'QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY', 'ONLINE_MR_ROUNDS',
+  'AP_CONNECTION_EVENTS', 'SYSLOG',
+]
+const allSourceLabels: Record<AllSourceKind, string> = {
+  QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', MR_MESH_LINK: 'MR Mesh-Link',
+  MR_MESH_SWITCH_HISTORY: 'MR 主链路切换', MR_CHANNEL_BUSY: 'MR Channel Busy', ONLINE_MR_ROUNDS: 'Online MR 轮次',
+  AP_CONNECTION_EVENTS: 'AC/FIT-AP 接入事件', SYSLOG: 'Syslog',
+}
 const catalog = ref<RailBaseData | null>(null)
 const assignmentId = ref('')
-const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS'>('QUICK_PING')
+const kind = ref<NativeVehicleHistoryKind | 'ONLINE_MR_ROUNDS' | 'ALL_SOURCES'>('QUICK_PING')
 const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
 const eventPages = ref<VehicleTimelineEvent[][]>([])
 const markerPageIndex = ref(0)
 const cursor = ref<VehicleTimelineCursor | null>(null)
+const allSourceCursors = ref<Partial<Record<AllSourceKind, NativeVehicleHistoryCursor | VehicleOnlineMrRoundCursor | ApConnectionCursor | CopySyslogCursor>>>({})
+const allSourceDone = ref<Partial<Record<AllSourceKind, boolean>>>({})
+const allSourceStates = ref<Partial<Record<AllSourceKind, AllSourceState>>>({})
 const selectedEventId = ref('')
 const switchDetailsOpen = ref(false)
 const loading = ref(false)
@@ -48,8 +67,15 @@ let rawRequest: AbortController | null = null
 
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const roundMode = computed(() => kind.value === 'ONLINE_MR_ROUNDS')
+const allMode = computed(() => kind.value === 'ALL_SOURCES')
 const selectedAssignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
-const events = computed(() => eventPages.value.flat())
+function compareTimelineEvents(left: VehicleTimelineEvent, right: VehicleTimelineEvent): number {
+  const leftTime = Date.parse(left.timestamp), rightTime = Date.parse(right.timestamp)
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime
+  if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) return Number.isFinite(leftTime) ? -1 : 1
+  return left.event_id.localeCompare(right.event_id)
+}
+const events = computed(() => [...eventPages.value.flat()].sort(compareTimelineEvents))
 const markerEvents = computed(() => eventPages.value[markerPageIndex.value] ?? [])
 const markerTime = computed(() => markerEvents.value.find(row => row.event_id === selectedEventId.value)?.timestamp)
 const selectedEvent = computed(() => events.value.find(row => row.event_id === selectedEventId.value) ?? null)
@@ -75,6 +101,66 @@ const viewport = computed<HistoryV2Viewport | null>(() => {
   const [start, end] = range.value || []
   return start && end ? { start_time: start.toISOString(), end_time: end.toISOString() } : null
 })
+
+function sourceStateLabel(state: AllSourceState | undefined): string {
+  return state === 'ready' ? '已接入' : state === 'loading' ? '读取中' : state === 'not_queried' ? '未查询' : '不可用'
+}
+
+function nanosecondTimestamp(value: string): string {
+  const ns = BigInt(value)
+  const milliseconds = ns / 1_000_000n
+  const fraction = (ns % 1_000_000_000n).toString().padStart(9, '0')
+  return new Date(Number(milliseconds)).toISOString().replace(/\.\d{3}Z$/, '') + '.' + fraction + 'Z'
+}
+
+function mrHistoryTarget(query: { siteId: string; launchId: string; vehicleId: string; assignmentId: string }, assignment: NonNullable<typeof selectedAssignment.value>, viewport: HistoryV2Viewport) {
+  return {
+    siteId: query.siteId, launchId: query.launchId, deviceId: String(assignment.device_id), addressId: String(assignment.address_id),
+    role: assignment.role, from: viewport.start_time, before: viewport.end_time,
+  } as const
+}
+
+function apConnectionTimelineEvent(row: ApConnectionEvent, target: ReturnType<typeof mrHistoryTarget>, after?: ApConnectionCursor): VehicleTimelineEvent {
+  const eventLabel = row.event_kind || row.reported_event_type
+  const subject = row.ap_name || row.peer_mac || row.interface_name || '未记录端点'
+  return {
+    event_id: ['ap-connection', row.raw_session_id, row.raw_stream_id, row.sequence].join(':'),
+    timestamp: nanosecondTimestamp(row.received_ns), event_type: 'native_ap_connection_' + eventLabel.toLowerCase(),
+    time_semantic: 'receive_time', severity: row.evidence_state === 'PARSED' ? 'info' : 'warning',
+    label: ['AC/FIT-AP', eventLabel, subject, row.evidence_state].join(' · '),
+    source_id: [row.device_id, row.address_id, row.current_catalog_role].join('/'),
+    raw_ref: 'AP connection task ' + row.task_id + ' · ' + row.raw_sha256,
+    details: { device_id: String(row.device_id), address_id: String(row.address_id), role: row.current_catalog_role,
+      task_id: String(row.task_id), collection_id: String(row.task_session_id), event_kind: eventLabel,
+      evidence_state: row.evidence_state, source_ip: row.source_ip, transport: row.transport,
+      reported_time_text: row.reported_time_text, ap_name: row.ap_name, peer_mac: row.peer_mac,
+    },
+    rawEvidenceLabel: 'Raw ' + row.raw_sha256.slice(0, 12),
+    readRawEvidence: signal => readApConnectionRaw(target, row, { after, signal }),
+  }
+}
+
+function syslogTimelineEvent(row: MappedSyslogFact, selection: SyslogReplaySelection, after?: CopySyslogCursor): VehicleTimelineEvent {
+  const radioEvent = row.radio_event?.event_type || row.format || row.parse_state
+  const message = row.message?.replace(/\s+/g, ' ').trim().slice(0, 120)
+  return {
+    event_id: ['syslog', row.session_id, row.raw_stream_id, row.sequence].join(':'),
+    timestamp: nanosecondTimestamp(row.received_ns), event_type: 'native_syslog_' + String(radioEvent).toLowerCase(),
+    time_semantic: 'receive_time', severity: row.radio_event?.state === 'PARSED' ? 'info' : 'warning',
+    label: ['Syslog', radioEvent, message || '无消息摘要'].join(' · '),
+    source_id: [row.device_id, row.address_id, row.transport].join('/'),
+    raw_ref: 'Syslog run ' + row.run_id + ' · segment ' + row.segment_id + ' · sequence ' + row.sequence,
+    details: { device_id: String(row.device_id), address_id: String(row.address_id), role: selection.kind,
+      run_id: String(row.run_id), session_id: String(row.session_id), raw_stream_id: String(row.raw_stream_id),
+      segment_id: String(row.segment_id), sequence: String(row.sequence), parse_state: row.parse_state,
+      event_type: row.radio_event?.event_type || null, mapping_state: row.mapping_state,
+    },
+    ...(row.raw_evidence ? {
+      rawEvidenceLabel: 'Raw ' + row.raw_evidence.sha256.slice(0, 12),
+      readRawEvidence: signal => readEnrolledSyslogRaw(selection, row, { after, signal }),
+    } : {}),
+  }
+}
 
 function assignmentLabel(item: RailBaseData['vehicle_assignments'][number]): string {
   const endpoint = item.role === 'PRIMARY' ? '主用' : '备用'
@@ -134,6 +220,86 @@ function onlineMrRoundEvent(row: VehicleOnlineMrRound, page: VehicleOnlineMrRoun
   }
 }
 
+async function loadAllSources(query: {
+  siteId: string; launchId: string; vehicleId: string; assignmentId: string; limit: number
+}, queryViewport: HistoryV2Viewport, controller: AbortController): Promise<void> {
+  const sourceResults = await Promise.all(allSourceKinds.map(async source => {
+    if (allSourceDone.value[source]) return { source, rows: [] as VehicleTimelineEvent[], next: null, skipped: true }
+    allSourceStates.value = { ...allSourceStates.value, [source]: 'loading' }
+    const sourceAfter = allSourceCursors.value[source]
+    try {
+      if (source === 'ONLINE_MR_ROUNDS') {
+        const assignment = selectedAssignment.value
+        if (!assignment) throw new Error('车辆地址分配不可用')
+        const page = await getVehicleOnlineMrRounds({
+          ...query, deviceId: String(assignment.device_id), addressId: String(assignment.address_id), role: assignment.role,
+          admittedFrom: queryViewport.start_time, admittedBefore: queryViewport.end_time,
+          cursor: sourceAfter as VehicleOnlineMrRoundCursor | undefined,
+        }, controller.signal)
+        return { source, rows: page.items.map(row => onlineMrRoundEvent(row, page)), next: page.next_cursor }
+      }
+      if (source === 'AP_CONNECTION_EVENTS') {
+        const assignment = selectedAssignment.value
+        if (!assignment) throw new Error('车辆地址分配不可用')
+        const target = mrHistoryTarget(query, assignment, queryViewport)
+        const page = await readApConnectionEvents(target, { after: sourceAfter as ApConnectionCursor | undefined, signal: controller.signal })
+        return { source, rows: page.items.map(row => apConnectionTimelineEvent(row, target, sourceAfter as ApConnectionCursor | undefined)), next: page.next_cursor }
+      }
+      if (source === 'SYSLOG') {
+        const assignment = selectedAssignment.value
+        if (!assignment) throw new Error('车辆地址分配不可用')
+        const selection: SyslogReplaySelection = {
+          siteId: query.siteId, launchId: query.launchId, kind: 'SYSLOG', deviceId: String(assignment.device_id),
+          addressId: String(assignment.address_id), from: queryViewport.start_time, before: queryViewport.end_time,
+        }
+        const page = await getEnrolledSyslogHistory(selection, { after: sourceAfter as CopySyslogCursor | undefined, limit: query.limit, signal: controller.signal })
+        return { source, rows: page.items.map(row => syslogTimelineEvent(row, selection, sourceAfter as CopySyslogCursor | undefined)), next: page.next_cursor }
+      }
+      const factsQuery = {
+        ...query, kind: source, receivedFrom: queryViewport.start_time, receivedBefore: queryViewport.end_time,
+        cursor: sourceAfter as NativeVehicleHistoryCursor | undefined,
+      }
+      const page = await getNativeVehicleHistory(factsQuery, controller.signal)
+      const result = nativeVehicleHistoryTimelineResult(page, factsQuery)
+      const rows = result.events.map((event, index) => source === 'HEARTBEAT'
+        ? { ...event, readHeartbeatRaw: vehicleHeartbeatRawReplay(query, page, page.items[index]!) }
+        : event)
+      return { source, rows, next: page.next_cursor }
+    } catch (cause) {
+      if (controller.signal.aborted) throw cause
+      return { source, rows: [] as VehicleTimelineEvent[], next: null,
+        error: cause instanceof Error ? cause.message : String(cause) }
+    }
+  }))
+  if (controller.signal.aborted) return
+  const merged: VehicleTimelineEvent[] = []
+  let hasMore = false
+  for (const result of sourceResults) {
+    if ('skipped' in result) continue
+    if ('error' in result) {
+      // Keep the merged cursor available so a transient source failure can be
+      // retried without discarding already loaded pages from other sources.
+      allSourceStates.value = { ...allSourceStates.value, [result.source]: 'unavailable' }
+      hasMore = true
+      continue
+    }
+    allSourceStates.value = { ...allSourceStates.value, [result.source]: 'ready' }
+    if (result.next) {
+      allSourceCursors.value = { ...allSourceCursors.value, [result.source]: result.next }
+      hasMore = true
+    } else {
+      allSourceDone.value = { ...allSourceDone.value, [result.source]: true }
+    }
+    merged.push(...result.rows)
+  }
+  merged.sort(compareTimelineEvents)
+  if (merged.length) {
+    eventPages.value.push(merged)
+    markerPageIndex.value = eventPages.value.length - 1
+  }
+  cursor.value = hasMore ? { all_sources: true } : null
+}
+
 async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
   const assignment = selectedAssignment.value
   const queryViewport = viewport.value
@@ -156,6 +322,10 @@ async function loadPage(after?: VehicleTimelineCursor): Promise<void> {
   }
   try {
     const selectedKind = kind.value
+    if (selectedKind === 'ALL_SOURCES') {
+      await loadAllSources(query, queryViewport, controller)
+      return
+    }
     let rows: VehicleTimelineEvent[]
     let nextCursor: VehicleTimelineCursor | null
     if (selectedKind === 'ONLINE_MR_ROUNDS') {
@@ -244,6 +414,9 @@ function resetQuery(): void {
   eventPages.value = []
   markerPageIndex.value = 0
   cursor.value = null
+  allSourceCursors.value = {}
+  allSourceDone.value = {}
+  allSourceStates.value = {}
   selectedEventId.value = ''
   switchDetailsOpen.value = false
   closeRaw()
@@ -251,7 +424,7 @@ function resetQuery(): void {
 
 async function readRaw(event: VehicleTimelineEvent): Promise<void> {
   const reference = event.raw_reference
-  if (!reference || !events.value.includes(event) || (reference.kind === 'HEARTBEAT' && !event.readHeartbeatRaw)) return
+  if ((!reference && !event.readRawEvidence) || !events.value.includes(event) || (reference?.kind === 'HEARTBEAT' && !event.readHeartbeatRaw)) return
   if (selectedEventId.value === event.event_id) closeRaw()
   else selectEvent(event.event_id)
   const controller = new AbortController()
@@ -264,7 +437,9 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
     const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
     let mrDownload: Parameters<typeof downloadBackendResource>[0] | undefined
-    if (event.readHeartbeatRaw) {
+    if (event.readRawEvidence) {
+      payload = await event.readRawEvidence(controller.signal)
+    } else if (event.readHeartbeatRaw) {
       payload = await event.readHeartbeatRaw(controller.signal)
     } else if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
       const { task_id, collection_id, receipt_sha256 } = reference
@@ -343,6 +518,7 @@ onBeforeUnmount(() => {
         <el-option label="MR 主链路切换记录" value="MR_MESH_SWITCH_HISTORY" />
         <el-option label="MR Channel Busy" value="MR_CHANNEL_BUSY" />
         <el-option label="Online MR 周期轮次" value="ONLINE_MR_ROUNDS" />
+        <el-option label="全部已核证来源" value="ALL_SOURCES" />
       </el-select>
       <el-date-picker v-model="range" type="datetimerange" range-separator="至"
         :start-placeholder="roundMode ? '轮次准入时间起点' : '接收时间起点'" :end-placeholder="roundMode ? '轮次准入时间终点' : '接收时间终点'" />
@@ -350,6 +526,12 @@ onBeforeUnmount(() => {
     </form>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-else-if="!assignments.length" role="status">当前没有可查询的车辆 MR 地址分配。</p>
+    <section v-if="allMode" class="source-status" data-testid="vehicle-history-all-source-status" aria-label="跨来源读取状态">
+      <span v-for="source in allSourceKinds" :key="source" class="source-status-item">
+        {{ allSourceLabels[source] }}：{{ sourceStateLabel(allSourceStates[source]) }}
+      </span>
+      <span class="muted">每个来源按自身已核证游标读取；AC/FIT-AP 与 Syslog 的 Raw 仅在返回原始证据收据时提供回放。</span>
+    </section>
     <HistoryV2TimeNavigator v-if="!roundMode && eventPages.length" :full-start="viewport?.start_time || ''" :full-end="viewport?.end_time || ''"
       :viewport="viewport" :events="markerEvents" :selected-time="markerTime" markers-only select-marker-by-id @select-event="selectEvent" />
     <div v-if="!roundMode && eventPages.length > 1" class="marker-pages" aria-label="已读取的时间标记页">
@@ -370,10 +552,11 @@ onBeforeUnmount(() => {
             link type="primary" :aria-expanded="switchDetailsOpen && selectedEventId === row.event_id" @click.stop="toggleSwitchDetails(row)">
             {{ switchDetailsOpen && selectedEventId === row.event_id ? '收起切换详情' : '查看切换详情' }}
           </el-button>
-          <template v-if="row.raw_reference">
-            <el-button v-if="row.raw_reference.kind !== 'HEARTBEAT' || row.readHeartbeatRaw"
+          <template v-if="row.raw_reference || row.readRawEvidence">
+            <el-button v-if="row.readRawEvidence || row.raw_reference?.kind !== 'HEARTBEAT' || row.readHeartbeatRaw"
               data-testid="native-vehicle-history-read-raw" link type="primary" @click.stop="readRaw(row)">读取核验 Raw</el-button>
-            <span class="muted">{{ row.raw_reference.task_id }} · {{ row.raw_reference.receipt_sha256.slice(0, 12) }}</span>
+            <span v-if="row.raw_reference" class="muted">{{ row.raw_reference.task_id }} · {{ row.raw_reference.receipt_sha256.slice(0, 12) }}</span>
+            <span v-else class="muted">{{ row.rawEvidenceLabel }}</span>
           </template>
           <span v-else class="muted">Task {{ row.details.task_id }} · Session {{ row.details.collection_id }}</span>
         </template>
@@ -395,6 +578,7 @@ onBeforeUnmount(() => {
     <div v-if="cursor" class="more"><el-button :loading="loadingMore" @click="loadPage(cursor!)">继续读取</el-button></div>
     <el-dialog :model-value="rawOpen" title="已核验 Raw 证据" width="min(900px, 92vw)" :before-close="dismissRaw">
       <p v-if="selectedReference" class="raw-context">{{ selectedReference.kind }} · task {{ selectedReference.task_id }} · {{ selectedReference.receipt_sha256 }}</p>
+      <p v-else-if="selectedEvent?.rawEvidenceLabel" class="raw-context">{{ selectedEvent.rawEvidenceLabel }}</p>
       <p v-if="rawLoading" role="status">正在读取并核验 Raw…</p>
       <el-alert v-else-if="rawError" :title="rawError" type="error" :closable="false" />
       <pre v-else class="raw-payload">{{ rawText }}</pre>
@@ -408,7 +592,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.native-vehicle-history-timeline{display:flex;min-width:0;flex-direction:column;gap:10px}.query{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.query .el-date-editor{min-width:330px}.more{display:flex;justify-content:center}.muted,.raw-context{margin-left:8px;color:var(--el-text-color-secondary);font-size:12px}.raw-payload{max-height:60vh;overflow:auto;margin:0;padding:10px;border:1px solid var(--el-border-color-light);border-radius:4px;background:var(--el-fill-color-lighter);font:12px/1.5 var(--el-font-family);white-space:pre-wrap;overflow-wrap:anywhere}
+.native-vehicle-history-timeline{display:flex;min-width:0;flex-direction:column;gap:10px}.query{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.query .el-date-editor{min-width:330px}.more{display:flex;justify-content:center}.source-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px;border:1px solid var(--el-border-color-lighter);border-radius:4px}.source-status-item{font-size:12px}.muted,.raw-context{margin-left:8px;color:var(--el-text-color-secondary);font-size:12px}.raw-payload{max-height:60vh;overflow:auto;margin:0;padding:10px;border:1px solid var(--el-border-color-light);border-radius:4px;background:var(--el-fill-color-lighter);font:12px/1.5 var(--el-font-family);white-space:pre-wrap;overflow-wrap:anywhere}
 .switch-details{min-width:0;border:1px solid var(--el-border-color-light);border-radius:4px;padding:10px}.switch-context{margin:0 0 8px;color:var(--el-text-color-secondary);font-size:12px;overflow-wrap:anywhere}
 .marker-pages{display:flex;align-items:center;justify-content:center;gap:8px}
 </style>
