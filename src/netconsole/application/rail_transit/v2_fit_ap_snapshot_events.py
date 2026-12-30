@@ -82,8 +82,10 @@ def _physical_ap_mac(value: object) -> str | None:
     return mac
 
 
-def conflicting_fit_ap_address_names(address_output: str) -> set[str]:
-    """Find ambiguous AP names in address rows before the resource ledger merges them."""
+def index_fit_ap_snapshot_identity(
+    inventory: list[dict], address_output: str,
+) -> tuple[dict[int, tuple[str | None, str]], set[str]]:
+    """Index exact AP evidence before the resource ledger merges Raw rows."""
     macs_by_name: dict[str, set[str]] = defaultdict(set)
     names_by_mac: dict[str, set[str]] = defaultdict(set)
     for line in address_output.splitlines():
@@ -97,12 +99,26 @@ def conflicting_fit_ap_address_names(address_output: str) -> set[str]:
     for names in names_by_mac.values():
         if len(names) > 1:
             conflicts.update(names)
-    return conflicts
+    apids = Counter(_apid(row.get("apid")) for row in inventory)
+    inventory_names = Counter(row.get("ap_name") for row in inventory)
+    serials = Counter(fit_ap_serial_identity_key(row.get("serial_number")) for row in inventory)
+    identities = {}
+    for row in inventory:
+        apid, name = _apid(row.get("apid")), row.get("ap_name")
+        if apid is None or apids[apid] != 1:
+            continue
+        mac = None
+        if inventory_names[name] == 1 and name in macs_by_name and name not in conflicts:
+            mac = _physical_ap_mac(next(iter(macs_by_name[name])))
+        serial = fit_ap_serial_identity_key(row.get("serial_number"))
+        identities[apid] = (mac, serial if serials[serial] == 1 else "")
+    return identities, conflicts
 
 
 def project_fit_ap_snapshot_events(
     snapshots: Iterable[dict], *, captures: Mapping[int, IntegerAcResourceCapture],
     address_conflicts: Mapping[int, set[str]],
+    identities: Mapping[int, dict[int, tuple[str | None, str]]],
     assignments: Mapping[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict:
     """Return state changes only across snapshots with the same verified capture scope.
@@ -111,8 +127,9 @@ def project_fit_ap_snapshot_events(
     its matching OBSERVED collection-history entry. Captures are keyed by task
     and verified against their original receipts. A missing capture breaks the
     comparison. Address conflicts are keyed by task and taken from the original
-    address rows. Assignments are keyed by task and APID, from the verified
-    capture inventory. Each transition retains both Raw and receipt digests.
+    address rows. Identities and assignments are keyed by task and APID, from
+    the verified capture inventory and explicit address rows. Each transition
+    retains both Raw and receipt digests.
     """
     ordered = [_snapshot(row) for row in snapshots]
     ordered.sort(key=lambda row: (row["observed_at_ns"], row["task_id"]))
@@ -174,12 +191,14 @@ def project_fit_ap_snapshot_events(
                 before, after = _state(old_item), _state(item)
                 if before == "unknown" or after == "unknown" or before == after:
                     continue
-                name = item.get("ap_name")
-                same_name = isinstance(name, str) and bool(name) and name == old_item.get("ap_name")
-                same_mac = old_mac is not None and old_mac == new_mac
-                same_serial = bool(old_serial) and old_serial == new_serial
-                # An APID can be reused. A name change needs independent evidence of the same AP.
-                if not (same_name or same_mac or same_serial):
+                original_old_mac, original_old_serial = identities.get(old_snapshot["task_id"], {}).get(apid, (None, ""))
+                original_new_mac, original_new_serial = identities.get(current["task_id"], {}).get(apid, (None, ""))
+                confirmed_old_mac = old_mac if old_mac == original_old_mac else None
+                confirmed_new_mac = new_mac if new_mac == original_new_mac else None
+                same_mac = confirmed_old_mac is not None and confirmed_old_mac == confirmed_new_mac
+                same_serial = bool(old_serial) and old_serial == new_serial == original_old_serial == original_new_serial
+                assignment = new_assignment if new_assignment == old_assignment else None
+                if not (same_mac or same_serial or assignment is not None):
                     unresolved.append({"task_id": encode_id(current["task_id"]),
                                        "apid": encode_id(apid), "reason": "AP_IDENTITY_UNPROVEN"})
                     continue
@@ -192,8 +211,8 @@ def project_fit_ap_snapshot_events(
                     "role": capture.role,
                     "address": capture.approved_address,
                     "apid": encode_id(apid),
-                    "ap_mac": new_mac or old_mac,
-                    "ap_name": name,
+                    "ap_mac": confirmed_new_mac or confirmed_old_mac,
+                    "ap_name": item.get("ap_name"),
                     "previous_state": before,
                     "state": after,
                     "previous_observed_at_ns": str(old_snapshot["observed_at_ns"]),
@@ -207,8 +226,8 @@ def project_fit_ap_snapshot_events(
                     "previous_raw_receipt_sha256": old_snapshot["raw_receipt_sha256"],
                     "raw_receipt_sha256": current["raw_receipt_sha256"],
                 }
-                if new_assignment is not None and old_assignment == new_assignment:
-                    fit_ap_id, period = new_assignment
+                if assignment is not None:
+                    fit_ap_id, period = assignment
                     event["fit_ap_id"] = encode_id(fit_ap_id)
                     event["fit_ap_assignment_period"] = encode_id(period) if period else "0"
                 events.append(event)

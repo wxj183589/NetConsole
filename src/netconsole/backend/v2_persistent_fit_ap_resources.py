@@ -416,7 +416,7 @@ def install_persistent_fit_ap_resources_route(
             project_capwap_establishment_updates, read_verified_connection_times,
         )
         from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import (
-            conflicting_fit_ap_address_names, project_fit_ap_snapshot_events,
+            index_fit_ap_snapshot_identity, project_fit_ap_snapshot_events,
         )
         from netconsole.backend.v2_product_tasks_history import _verify_task_raw_file_identity
         from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
@@ -427,6 +427,7 @@ def install_persistent_fit_ap_resources_route(
             after = None if after_ns is None else (_history_timestamp(after_ns), _id(after_task_id))
             captures = {}
             address_conflicts = {}
+            identities = {}
             assignments = {}
             connection_time_updates = []
             previous_times = None
@@ -444,17 +445,17 @@ def install_persistent_fit_ap_resources_route(
                     outputs = json.loads(payload)
                     if capture is not None:
                         captures[item.task_id] = capture
-                        address_conflicts[item.task_id] = conflicting_fit_ap_address_names(
-                            outputs["display wlan ap all address"],
+                        inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
+                        identities[item.task_id], address_conflicts[item.task_id] = index_fit_ap_snapshot_identity(
+                            inventory, outputs["display wlan ap all address"],
                         )
-                        assignments[item.task_id] = read_observed_fit_ap_assignments(
-                            outputs, parse_wlan_ap_list(outputs["display wlan ap all"]),
-                        )
+                        assignments[item.task_id] = read_observed_fit_ap_assignments(outputs, inventory)
                     current_times = read_verified_connection_times(snapshot, outputs, capture)
                     connection_time_updates.extend(project_capwap_establishment_updates(previous_times, current_times))
                     previous_times = current_times
             projected = project_fit_ap_snapshot_events(
-                ordered_snapshots, captures=captures, address_conflicts=address_conflicts, assignments=assignments,
+                ordered_snapshots, captures=captures, address_conflicts=address_conflicts,
+                identities=identities, assignments=assignments,
             )
         except HTTPException:
             raise
