@@ -106,7 +106,7 @@ def optical_parent(request, ordinary, monkeypatch):  # noqa: F811
     ("SWITCH_PORT_INVENTORY", "credential_revoked"),
     ("SWITCH_LLDP", "credential_revoked"),
 ])
-def test_parent_preserves_original_child_under_connection_pressure(ordinary, optical_parent, monkeypatch, operation, action):
+def test_parent_preserves_original_child_under_connection_pressure(ordinary, optical_parent, monkeypatch, operation, action):  # noqa: F811
     from netconsole.application.rail_transit import v2_persistent_switch_ports as port_commands
     from netconsole.backend import v2_persistent_catalog as catalog
     from netconsole.backend import v2_product_switch_lldp_approval as lldp_approval
