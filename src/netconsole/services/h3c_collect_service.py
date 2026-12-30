@@ -53,6 +53,7 @@ from netconsole.services.device_command_profile_service import (
     resolve_step_command_candidates,
 )
 from netconsole.services.h3c_capability_bootstrap import probe_h3c_comware_version
+from netconsole.services.job_center.job_context import BackgroundTaskCancelled
 from netconsole.services.interface_discovery_routing import (
     CAPABILITY_PRIMARY_ROUTE,
     INTERFACE_DISCOVERY_CAPABILITY,
@@ -195,6 +196,7 @@ def collect_h3c_device_details(
                     output_size=len(version_probe_output.encode("utf-8", errors="replace")),
                 )
             )
+            _check_collection_cancelled(cancel_check)
         profile = resolve_device_inventory_profile(
             device,
             platform_facts=live_platform_facts,
@@ -230,6 +232,26 @@ def collect_h3c_device_details(
                     "INTERFACE_DISCOVERY_ROUTE_REJECTED",
                     f"reason={route_reason}, fallback={LEGACY_ROUTE}",
                 )
+    except BackgroundTaskCancelled as exc:
+        message = sanitize_sensitive_text(str(exc), device) or "设备详情采集已取消"
+        _emit_progress(progress_callback, 100, "batch_collect.stage.cancelled", message=message)
+        _write_raw_files(
+            raw_log_file,
+            commands_file,
+            device,
+            "",
+            collect_run_uuid,
+            command_results,
+            target_protocol="",
+            fatal_error=message,
+            disconnected_at=_now(),
+        )
+        _finalize_cancelled(repository, collect_run_uuid, message)
+        app_logger.log_info(
+            "COLLECT_CANCELLED",
+            _detail(device, collect_run_uuid, error=message, raw_log_path=relative_raw_log_path),
+        )
+        raise
     except (DeviceCommandProfileError, command_guard.CommandRejected) as exc:
         message = str(exc)
         _emit_progress(progress_callback, 100, "batch_collect.stage.failed", message=message)
@@ -338,6 +360,7 @@ def collect_h3c_device_details(
         return CollectDeviceResult(False, str(device.device_uuid), collect_run_uuid, result_raw_log_path, False, 0, 0, 0, message, command_results)
 
     try:
+        _check_collection_cancelled(cancel_check)
         _emit_progress(progress_callback, 5, "batch_collect.stage.connecting")
         with netmiko_connection.ssh_connection_context(
             "device_detail",
@@ -407,6 +430,7 @@ def collect_h3c_device_details(
                     cancel_check=cancel_check,
                 )
             command_results.append(result)
+            _check_collection_cancelled(cancel_check)
             if (
                 device.vendor_key == "zte"
                 and not result.success
@@ -518,6 +542,26 @@ def collect_h3c_device_details(
             command_results,
             warnings=warnings,
         )
+    except BackgroundTaskCancelled as exc:
+        message = sanitize_sensitive_text(str(exc), device) or "设备详情采集已取消"
+        _emit_progress(progress_callback, 100, "batch_collect.stage.cancelled", message=message)
+        _write_raw_files(
+            raw_log_file,
+            commands_file,
+            device,
+            target.protocol,
+            collect_run_uuid,
+            command_results,
+            target_protocol=target.protocol,
+            fatal_error=message,
+            disconnected_at=_now(),
+        )
+        _finalize_cancelled(repository, collect_run_uuid, message)
+        app_logger.log_info(
+            "COLLECT_CANCELLED",
+            _detail(device, collect_run_uuid, error=message, raw_log_path=relative_raw_log_path),
+        )
+        raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), device)
         _emit_progress(progress_callback, 100, "batch_collect.stage.failed", message=message)
@@ -653,6 +697,7 @@ def _run_step_candidates(
 ) -> CommandResult:
     last_result: CommandResult | None = None
     for command in resolve_step_command_candidates(device, step):
+        _check_collection_cancelled(cancel_check)
         result = _run_command(
             connection,
             step,
@@ -664,6 +709,7 @@ def _run_step_candidates(
             cancel_check=cancel_check,
         )
         last_result = result
+        _check_collection_cancelled(cancel_check)
         if result.success and result.output.strip():
             return result
     return last_result or CommandResult(
@@ -1510,6 +1556,15 @@ def _write_zte_vlan_artifacts(
 
 def _finalize_failed(repository: DeviceFactRepository, collect_run_uuid: str, message: str) -> None:
     repository.update_collect_run_status(collect_run_uuid, "failed", error_message=message)
+
+
+def _finalize_cancelled(repository: DeviceFactRepository, collect_run_uuid: str, message: str) -> None:
+    repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message=message)
+
+
+def _check_collection_cancelled(cancel_check: CancelCheck | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise BackgroundTaskCancelled("设备详情采集已取消")
 
 
 def _detail(
