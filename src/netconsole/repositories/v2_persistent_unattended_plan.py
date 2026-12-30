@@ -4,7 +4,7 @@ import re
 
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, OPERATIONS,
+    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, DEDICATED_TARGET_LIMIT, OPERATIONS,
     OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
     validate_unattended_plan,
 )
@@ -190,8 +190,10 @@ def _read_plan(db,site_id,*,present):
     ).fetchall() if _switch_plan_schema_present(db) else ()
     dedicated_rows = db.execute(
         f"SELECT operation,position,{','.join(OPTICAL_TARGET_FIELDS)} FROM {DEDICATED_PLAN_TABLE} "
-        "ORDER BY operation,position LIMIT 33",
+        "ORDER BY operation,position LIMIT ?", (DEDICATED_TARGET_LIMIT + 1,),
     ).fetchall() if _dedicated_plan_schema_present(db) else ()
+    if len(dedicated_rows) > DEDICATED_TARGET_LIMIT:
+        raise ValueError("saved unattended dedicated targets exceed the target limit")
     if not options:
         if rows or ac_rows or switch_rows or dedicated_rows:
             raise ValueError("unattended plan targets have no stored options")
@@ -285,6 +287,8 @@ def _replace_plan(db,plan):
 
 def save_unattended_plan(site,plan,expected_digest):
     """Called only under explicit native Static writer intent + first backup."""
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
     plan=validate_unattended_plan(plan)
     if expected_digest is not None and (type(expected_digest) is not str or not re.fullmatch("[0-9a-f]{64}",expected_digest)):
         raise ValueError("invalid unattended plan revision")
@@ -312,4 +316,6 @@ def save_unattended_plan(site,plan,expected_digest):
             _replace_plan(db,plan)
         if _read_plan(db,site.site_id,present=True)!=plan:
             raise ValueError("saved unattended plan readback differs")
+        if isinstance(site, PersistentIntegerSite):
+            site._export_complete_static_snapshot(connection=db)
     return plan

@@ -14,7 +14,8 @@ from netconsole.core.v2_fit_ap_point_metadata import validate_fit_ap_point_field
 from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, OPERATIONS,
+    AC_MESH_PLAN_FIELD, AC_MESH_TARGET_LIMIT, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE,
+    DEDICATED_TARGET_LIMIT, OPERATIONS,
     OPTICAL_PLAN_FIELD, OPTICAL_TARGET_IDS, OPTICAL_TARGET_LIMIT, SWITCH_PLAN_FIELD, dedicated_plan_targets,
     validate_unattended_ac_target, validate_unattended_plan, validate_unattended_switch_targets,
 )
@@ -275,8 +276,11 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
         }])
         return {"position": position, **target}
     if table == DEDICATED_PLAN_TABLE:
-        position = row["position"]
-        if type(position) is not int or not 0 <= position < OPTICAL_TARGET_LIMIT:
+        operation, position = row["operation"], row["position"]
+        if operation not in ("FIT_AP_OPTICAL", "AC_MESH_LINK"):
+            raise ValueError("invalid unattended dedicated target operation")
+        limit = AC_MESH_TARGET_LIMIT if operation == "AC_MESH_LINK" else OPTICAL_TARGET_LIMIT
+        if type(position) is not int or not 0 <= position < limit:
             raise ValueError("invalid unattended dedicated target position")
         return row | {key: _nullable_id(row[key], f"{table}.{key}") for key in OPTICAL_TARGET_IDS}
     if table == "organizations":
@@ -569,7 +573,7 @@ def _parse_records(
             raise ValueError(f"{table} records must be an array")
         if table in VEHICLE_OPERATING_SCOPE_FIELDS and len(rows) > MAX_VEHICLE_OPERATING_REFERENCES:
             raise ValueError("vehicle operating scope exceeds its reference limit")
-        if table == DEDICATED_PLAN_TABLE and len(rows) > OPTICAL_TARGET_LIMIT:
+        if table == DEDICATED_PLAN_TABLE and len(rows) > DEDICATED_TARGET_LIMIT:
             raise ValueError("dedicated unattended plan exceeds its target limit")
         total += len(rows)
         if total > MAX_SNAPSHOT_ROWS:
