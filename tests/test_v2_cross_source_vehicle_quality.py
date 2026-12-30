@@ -1,5 +1,6 @@
 """Bounded contract tests for the V2 cross-source vehicle quality report."""
 
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,55 @@ def test_continuation_can_skip_full_stats_and_use_bounded_reader(monkeypatch):
     )
     assert calls and second["stats_complete"] is False and second["stats"] is None
     assert second["events"][0]["event_id"] == "quick-ping:2"
+
+
+
+@pytest.mark.parametrize("second_fraction", ("123456789", "123456790"))
+def test_mr_continuation_reads_with_the_held_local_source(monkeypatch, second_fraction):
+    start = "2026-01-01T00:00:00.000Z"
+    before = "2026-01-01T01:00:00.000Z"
+    timestamps = ("2026-01-01T00:00:01.123456789Z", f"2026-01-01T00:00:01.{second_fraction}Z")
+    keys = [(composite.history_epoch_nanos(timestamp), task_id)
+            for timestamp, task_id in zip(timestamps, (9, 10), strict=True)]
+    lease = []
+
+    @contextmanager
+    def hold_local_source(site):
+        lease.append(True)
+        try:
+            yield SimpleNamespace(source_id=3, generation_id=4)
+        finally:
+            lease.pop()
+
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=1), launch_id="a" * 32,
+                              hold_site=lambda: nullcontext((None, None, None)),
+                              hold_local_source=hold_local_source)
+    monkeypatch.setattr(composite, "_read_assignment", lambda *args, **kwargs: {
+        "device_id": 11, "address_id": 22, "role": "PRIMARY", "effective_from": start, "effective_until": None,
+    })
+
+    def read_mr_page(*args, source_id, generation_id, cursor, **kwargs):
+        assert lease and (source_id, generation_id) == (3, 4)
+        assert cursor is None or cursor == keys[0]
+        items = [
+            {"received_utc": timestamp, "device_id": "11", "address_id": "22", "role": "PRIMARY",
+             "vehicle_location": {}, "fact": {"outcome": "OBSERVED"},
+             "raw_ref": {"kind": "MR_MESH_LINK", "task_id": str(key[1]), "collection_id": "3"}}
+            for timestamp, key in zip(timestamps, keys, strict=True) if cursor is None or key > cursor
+        ]
+        return {"items": items, "has_more": False}
+
+    monkeypatch.setattr(composite, "_read_vehicle_mr_history_page", read_mr_page)
+    query = dict(vehicle_id=11, assignment_id=22, received_from=start, received_before=before, sources=("MESH",))
+    first = composite.query_cross_source_vehicle_quality(runtime, **query, limit=1)
+    assert first["next_cursor"] and not lease
+    second = composite.query_cross_source_vehicle_quality(
+        runtime, **query, limit=1, after=first["next_cursor"], include_stats=False,
+    )
+    assert not second["next_cursor"] and not lease
+    events = first["events"] + second["events"]
+    assert [event["event_id"] for event in events] == [f"mr_mesh_link:{task_id}:3:{ns}" for ns, task_id in keys]
+    assert [event["timestamp_ns"] for event in events] == [str(ns) for ns, _ in keys]
 
 
 def test_stats_keep_unknown_out_of_probe_denominator():

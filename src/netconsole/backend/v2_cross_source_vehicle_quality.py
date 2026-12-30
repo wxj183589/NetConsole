@@ -187,6 +187,26 @@ def _probe_events(site, root, held, *, site_id: int, launch_id: str, vehicle_id:
         cursor = _cursor_from_probe(page["next_cursor"])
 
 
+def _mr_event(kind: str, item: dict[str, Any]) -> dict[str, Any]:
+    fact = item["fact"]
+    ref = item["raw_ref"]
+    received_ns = history_epoch_nanos(item["received_utc"])
+    if received_ns is None:
+        raise ValueError("verified MR event time is unavailable")
+    # MR/MESH facts expose typed observations. Keep the raw observation
+    # objects in the response, but calculate no cross-source score.
+    return _event(
+        source="MESH" if kind == "MR_MESH_LINK" else "MR",
+        timestamp_ns=received_ns,
+        event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{received_ns}",
+        event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
+        details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
+                 "role": item["role"], "vehicle_location": item["vehicle_location"],
+                 "observation_semantics": fact.get("observation_semantics")},
+        observations=tuple(fact.get("observations", ())), raw_reference=ref,
+    )
+
+
 def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
                assignment_id: int, kind: str, start: str, before: str, identity) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
@@ -198,24 +218,7 @@ def _mr_events(site, root, *, site_id: int, launch_id: str, vehicle_id: int,
             kind=kind, received_from=start, received_before=before, cursor=cursor,
             limit=min(_VEHICLE_HISTORY_PAGE_LIMIT, _MAX_EVENTS_PER_SOURCE - len(events)),
         )
-        for item in page["items"]:
-            fact = item["fact"]
-            ref = item["raw_ref"]
-            received_ns = history_epoch_nanos(item["received_utc"])
-            if received_ns is None:
-                raise ValueError("verified MR event time is unavailable")
-            # MR/MESH facts expose typed observations. Keep the raw observation
-            # objects in the response, but calculate no cross-source score.
-            events.append(_event(
-                source="MESH" if kind == "MR_MESH_LINK" else "MR",
-                timestamp_ns=received_ns,
-                event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{received_ns}",
-                event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
-                details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
-                         "role": item["role"], "vehicle_location": item["vehicle_location"],
-                         "observation_semantics": fact.get("observation_semantics")},
-                observations=tuple(fact.get("observations", ())), raw_reference=ref,
-            ))
+        events.extend(_mr_event(kind, item) for item in page["items"])
         if not page["has_more"]:
             return events
         if not page["next_cursor"] or len(events) >= _MAX_EVENTS_PER_SOURCE:
@@ -303,7 +306,12 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
 
 
 def _sort_key(row: dict[str, Any]) -> tuple[int, int, str]:
-    return int(row["timestamp_ns"]), _SOURCE_ORDER[row["source"]], row["event_id"]
+    stream, position = _event_stream_cursor(row)
+    # At equal times, preserve each native stream's numeric cursor order.
+    ids = (str(position[key] or 0).zfill(19) for key in ("collection_id", "stream_id", "sequence", "task_id")
+           if key in position)
+    native_order = ":".join((stream.lower(), *ids, row["event_id"]))
+    return int(row["timestamp_ns"]), _SOURCE_ORDER[row["source"]], native_order
 
 
 def _stats(events: list[dict[str, Any]], start_ns: int, before_ns: int) -> dict[str, Any]:
@@ -487,21 +495,7 @@ def _mr_events_page(site, root, *, site_id: int, launch_id: str, vehicle_id: int
         site_id=site_id, launch_id=launch_id, vehicle_id=vehicle_id, assignment_id=assignment_id,
         kind=kind, received_from=start, received_before=before, cursor=cursor, limit=limit,
     )
-    events: list[dict[str, Any]] = []
-    for item in page["items"]:
-        fact = item["fact"]
-        ref = item["raw_ref"]
-        events.append(_with_stream_cursor(_event(
-            source="MESH" if kind == "MR_MESH_LINK" else "MR",
-            timestamp_ns=_ns_from_utc(item["received_utc"]),
-            event_id=f"{kind.lower()}:{ref['task_id']}:{ref['collection_id']}:{item['received_utc']}",
-            event_type=kind.lower(), state=fact["outcome"], outcome=fact["outcome"],
-            details={"device_id": str(item["device_id"]), "address_id": str(item["address_id"]),
-                     "role": item["role"], "vehicle_location": item["vehicle_location"],
-                     "observation_semantics": fact.get("observation_semantics")},
-            observations=tuple(fact.get("observations", ())), raw_reference=ref,
-        )))
-    return events, page["has_more"]
+    return [_with_stream_cursor(_mr_event(kind, item)) for item in page["items"]], page["has_more"]
 
 
 def _online_events_page(site, *, launch_id: str, vehicle_id: int, assignment_id: int,
@@ -683,8 +677,8 @@ def _read_bounded_page(runtime, *, vehicle_id: int, assignment_id: int, start: s
 
         identity = None
         try:
-            identity = runtime.hold_local_source(site)
-            identity.__enter__()
+            local_source = runtime.hold_local_source(site)
+            identity = local_source.__enter__()
         except PermissionError:
             identity = None
             for source in ("MR", "MESH", "ONLINE_MR"):
@@ -736,7 +730,7 @@ def _read_bounded_page(runtime, *, vehicle_id: int, assignment_id: int, start: s
             ))
         finally:
             if identity is not None:
-                identity.__exit__(None, None, None)
+                local_source.__exit__(None, None, None)
 
     for source in selected:
         statuses[source] = _source_status(
