@@ -117,22 +117,24 @@ def _await_catalog_dispatch(
     scheduler: CollectionScheduler, job_id: str, future: Future[object], deadline: float,
     *, keep_dispatch_wait: bool, stopped: Callable[[], bool],
 ) -> object:
-    while not future.running() and not future.done():
+    while True:
+        remaining = max(0.0, deadline - monotonic())
+        timeout = remaining
+        if keep_dispatch_wait:
+            timeout = min(remaining, _MANAGED_DISPATCH_WAIT_SECONDS) if remaining else _MANAGED_DISPATCH_WAIT_SECONDS
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            if future.running() or future.done():
+                # Owner timeout may be its own terminal result. Join it unchanged.
+                return future.result()
         if keep_dispatch_wait and stopped() and scheduler.cancel_pending(job_id, future):
             raise CatalogCollectionNotStarted("collection admission stopped before start")
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+        if monotonic() >= deadline:
             if scheduler.cancel_pending(job_id, future, keep_dispatch_wait=keep_dispatch_wait):
                 raise CatalogCollectionNotStarted("collection queue start deadline exceeded")
             if not keep_dispatch_wait:
-                break
-        timeout = min(remaining, _MANAGED_DISPATCH_WAIT_SECONDS) if remaining > 0 else _MANAGED_DISPATCH_WAIT_SECONDS
-        try:
-            return future.result(timeout=timeout if keep_dispatch_wait else remaining)
-        except TimeoutError:
-            continue
-    # Once dispatched, only the owner's result can prove it drained.
-    return future.result()
+                return future.result()
 
 
 def run_catalog_collection(
