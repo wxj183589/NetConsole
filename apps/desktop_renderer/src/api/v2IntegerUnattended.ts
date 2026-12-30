@@ -804,8 +804,10 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
   const validReview=(row:IntegerSavedPlanReviewedTarget, frozenEndpoint=false, validId = compactId)=>!!row&&validId(row.device_id)&&validId(row.address_id)
       &&(row.device_name===null||typeof row.device_name==='string'&&row.device_name.length>0&&row.device_name.length<=255)
       &&(row.state==='READY'?!!row.device_name&&validAcEndpoint(row)&&row.reason===null
-        :row.state==='UNAVAILABLE'&&(frozenEndpoint?validAcEndpoint(row):row.address===null&&row.role===null)
-          &&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128)
+        :row.state==='UNAVAILABLE'&&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128
+          &&(frozenEndpoint ? validAcEndpoint(row) : row.reason === 'ADDRESS_CLOSED'
+            ? validAcEndpoint(row) && usablePlanAddress(row.address)
+            : row.address === null && row.role === null))
   const validReviewRows=(rows:IntegerSavedPlanReviewedTarget[], frozenEndpoint=false)=>Array.isArray(rows)&&rows.length<=64
     &&rows.every(row=>validReview(row,frozenEndpoint))
     &&new Set(rows.map(row=>frozenEndpoint ? String(row.device_id) : String(row.device_id)+'/'+String(row.address_id))).size===rows.length

@@ -522,6 +522,37 @@ it('loads an old site as empty without issuing any write or capture',async()=>{
   expect(calls[0]![1]?.method).toBeUndefined()
 })
 
+it('accepts the exact former endpoint for an ordinary ADDRESS_CLOSED review', async () => {
+  const former = { device_id: 4, address_id: 5, state: 'UNAVAILABLE',
+    device_name: 'retired endpoint', role: 'BACKUP', address: '192.0.2.10', reason: 'ADDRESS_CLOSED' }
+  const response = {
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId,
+    schema_ready: true, revision: 'b'.repeat(64),
+    plan: {
+      quick_ping_targets: [former],
+      heartbeat_targets: [{ ...former, role: 'PRIMARY' }],
+      mr_mesh_targets: [{ ...former, device_id: 6, address_id: 7, address: '2001:db8::7' }],
+      syslog: false, period_seconds: 5,
+    },
+  }
+  const fetchMock = vi.fn(async () => json(response))
+  vi.stubGlobal('fetch', fetchMock)
+
+  await expect(getIntegerSavedUnattendedPlan(scope)).resolves.toEqual(response)
+
+  const readQuickPingReview = (fields: Record<string, unknown>) => {
+    fetchMock.mockResolvedValueOnce(json({
+      ...response, plan: { ...response.plan, quick_ping_targets: [{ ...former, ...fields }] },
+    }))
+    return getIntegerSavedUnattendedPlan(scope)
+  }
+  await expect(readQuickPingReview({ reason: 'ADDRESS_UNUSABLE', address: null, role: null })).resolves.toBeDefined()
+  for (const invalid of [{ address_id: '5' }, { address: '0.0.0.0' }, { address: '192.000.2.10' },
+    { address: null }, { role: null }, { role: 'SECONDARY' }, { reason: 'ADDRESS_UNUSABLE' }]) {
+    await expect(readQuickPingReview(invalid)).rejects.toThrow('内容未确认')
+  }
+})
+
 it('saves only exact plan and CAS witness, and refuses mismatched fresh return evidence',async()=>{
   const chosen={quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:true,period_seconds:12}
   const response={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,schema_ready:true,revision:'b'.repeat(64),
