@@ -12,18 +12,20 @@ import re
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import (
-    AC_UNATTENDED_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, preflight_static_snapshot,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES,
+    SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
-from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
+from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, DEDICATED_PLAN_TABLE, SWITCH_PLAN_FIELD, dedicated_plan_targets
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
 from netconsole.repositories.v2_persistent_unattended_plan import (
-    _AC_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
+    _AC_TARGETS_DDL, _DEDICATED_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_MESH_PROJECTION,
-    _STATIC_UNATTENDED_SWITCH_PROJECTION, _ac_plan_schema_present, _switch_plan_schema_present,
+    _STATIC_UNATTENDED_DEDICATED_PROJECTION, _STATIC_UNATTENDED_SWITCH_PROJECTION,
+    _ac_plan_schema_present, _dedicated_plan_schema_present, _switch_plan_schema_present,
     _create_unattended_plan_schema, _unattended_schema_present, _replace_plan, _read_plan, _validate_target_pairs,
 )
 
@@ -35,7 +37,8 @@ _FIXED={"site_profile","syslog_settings","organization_retirements"}
 _AC_PLAN_TABLE = "unattended_plan_ac_targets"
 _SWITCH_PLAN_TABLE = "unattended_plan_switch_targets"
 _BASE_PLAN_TABLES = {"unattended_plan_options", "unattended_plan_targets"}
-_PLAN_TABLES = _BASE_PLAN_TABLES | {"unattended_plan_mesh_targets", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE}
+_PLAN_TABLES = _BASE_PLAN_TABLES | {"unattended_plan_mesh_targets", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, DEDICATED_PLAN_TABLE}
+_ENDPOINT_SCHEMAS = (AC_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA)
 
 
 def _canonical(value):
@@ -48,7 +51,7 @@ def _projections(snapshot):
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
             +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
             +_STATIC_UNATTENDED_PLAN_PROJECTIONS+_STATIC_UNATTENDED_MESH_PROJECTION+_STATIC_UNATTENDED_AC_PROJECTION
-            +_STATIC_UNATTENDED_SWITCH_PROJECTION+foundation._STATIC_ENGINEERING_PROJECTIONS
+            +_STATIC_UNATTENDED_SWITCH_PROJECTION+_STATIC_UNATTENDED_DEDICATED_PROJECTION+foundation._STATIC_ENGINEERING_PROJECTIONS
             +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS+DEVICE_REPLACEMENT_PROJECTIONS
             +foundation._STATIC_FIT_AP_ASSIGNMENT_PROJECTION
             +foundation._STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
@@ -96,15 +99,19 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
     new_switch_extension = (_SWITCH_PLAN_TABLE not in previous_tables and "unattended_plan_options" in previous_tables
                             and previous_tables <= following_tables and _SWITCH_PLAN_TABLE in added_tables
                             and added_tables <= _PLAN_TABLES - _BASE_PLAN_TABLES)
+    new_dedicated_extension = ("unattended_plan_options" in previous_tables and previous_tables <= following_tables
+                               and DEDICATED_PLAN_TABLE in added_tables and added_tables <= _PLAN_TABLES - _BASE_PLAN_TABLES)
     new_assignment_extension=(assignment_tables.isdisjoint(previous_tables) and following_tables==previous_tables|assignment_tables
                               and "vehicles" in previous_tables)
     new_replacement_extension = ("device_replacements" not in previous_tables
                                  and following_tables == previous_tables | {"device_replacements"})
     if (not previous.records.get("site_profile") or previous_tables!=following_tables
-            and not (allow_existing and (new_plan_extension or new_assignment_extension or new_mesh_extension or new_ac_extension or new_switch_extension or new_replacement_extension))):
+            and not (allow_existing and (new_plan_extension or new_assignment_extension or new_mesh_extension
+                                         or new_ac_extension or new_switch_extension or new_dedicated_extension
+                                         or new_replacement_extension))):
         raise ValueError("Static upgrade requires identical complete schema; explicit extension activation is separate")
     delta={}
-    plan_changed=(new_plan_extension or new_mesh_extension or new_ac_extension or new_switch_extension or any(previous.records.get(table,())!=following.records.get(table,())
+    plan_changed=(new_plan_extension or new_mesh_extension or new_ac_extension or new_switch_extension or new_dedicated_extension or any(previous.records.get(table,())!=following.records.get(table,())
                                           for table in _PLAN_TABLES))
     if plan_changed:
         if not allow_existing or not following.records.get("unattended_plan_options"):
@@ -278,7 +285,7 @@ def create_static_upgrade(base:bytes,target:bytes,*,site_id:int)->bytes:
     # ordinary new table rows. Avoid parsing both snapshots again merely
     # because an existing confirmed resource or retirement changed.
     previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
-    schema=SWITCH_UNATTENDED_SNAPSHOT_SCHEMA if _SWITCH_PLAN_TABLE in following.records else AC_UNATTENDED_SNAPSHOT_SCHEMA if _AC_PLAN_TABLE in following.records else 12 if "device_replacements" in following.records else 10 if "unattended_plan_mesh_targets" in delta else 9 if "vehicle_device_address_assignments" in delta else 2 if any(
+    schema=DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if DEDICATED_PLAN_TABLE in following.records else SWITCH_UNATTENDED_SNAPSHOT_SCHEMA if _SWITCH_PLAN_TABLE in following.records else AC_UNATTENDED_SNAPSHOT_SCHEMA if _AC_PLAN_TABLE in following.records else 12 if "device_replacements" in following.records else 10 if "unattended_plan_mesh_targets" in delta else 9 if "vehicle_device_address_assignments" in delta else 2 if any(
         rows and (key not in previous.records or key in {"organization_retirements", "device_engineering_updates"})
         for key,rows in delta.items()) else 1
     raw=_canonical({"kind":_KIND,"schema":schema,"site_id":encode_id(site_id),
@@ -299,7 +306,7 @@ def read_static_upgrade(raw:bytes,*,site_id:int):
     except (ValueError,TypeError,UnicodeError,RecursionError) as exc:
         raise ValueError("invalid Static version upgrade package") from exc
     if (type(value) is not dict or set(value)!=_FIELDS or value["kind"]!=_KIND
-        or type(value["schema"]) is not int or value["schema"] not in (1,2,9,10,12,AC_UNATTENDED_SNAPSHOT_SCHEMA,SWITCH_UNATTENDED_SNAPSHOT_SCHEMA) or decode_id(value["site_id"])!=site_id
+        or type(value["schema"]) is not int or value["schema"] not in (1,2,9,10,12,*_ENDPOINT_SCHEMAS) or decode_id(value["site_id"])!=site_id
         or any(type(value[key]) is not str or not re.fullmatch(r"[0-9a-f]{64}",value[key])
                for key in ("base_snapshot_sha256","target_snapshot_sha256"))):
         raise ValueError("exact versioned Static upgrade for selected site required")
@@ -308,11 +315,13 @@ def read_static_upgrade(raw:bytes,*,site_id:int):
         raise ValueError("Static upgrade target digest differs")
     snapshot = preflight_static_snapshot(target, expected_site_id=site_id)
     schema = value["schema"]
-    if (schema == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA) != (_SWITCH_PLAN_TABLE in snapshot.records):
+    if (schema == DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA) != (DEDICATED_PLAN_TABLE in snapshot.records):
+        raise ValueError("Static upgrade dedicated plan schema differs from its target")
+    if schema != DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA and (schema == SWITCH_UNATTENDED_SNAPSHOT_SCHEMA) != (_SWITCH_PLAN_TABLE in snapshot.records):
         raise ValueError("Static upgrade switch plan schema differs from its target")
-    if schema != SWITCH_UNATTENDED_SNAPSHOT_SCHEMA and (schema == AC_UNATTENDED_SNAPSHOT_SCHEMA) != (_AC_PLAN_TABLE in snapshot.records):
+    if schema not in (SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA) and (schema == AC_UNATTENDED_SNAPSHOT_SCHEMA) != (_AC_PLAN_TABLE in snapshot.records):
         raise ValueError("Static upgrade AC plan schema differs from its target")
-    if schema not in (AC_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA) and (schema == 12) != ("device_replacements" in snapshot.records):
+    if schema not in _ENDPOINT_SCHEMAS and (schema == 12) != ("device_replacements" in snapshot.records):
         raise ValueError("Static upgrade replacement schema differs from its target")
     return value["base_snapshot_sha256"],value["target_snapshot_sha256"],target
 
@@ -322,7 +331,8 @@ def _verify_rows(db,snapshot):
     for table,columns,_ in _projections(snapshot):
         if table not in records:
             continue
-        order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets", *foundation.VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
+        order=",".join(columns[:2]) if table in {"fit_ap_segments", "unattended_plan_targets", DEDICATED_PLAN_TABLE,
+                                               *foundation.VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
         expected=[tuple(row[col] for col in columns) for row in records[table]]
         if db.execute(f"SELECT {','.join(columns)} FROM {table} ORDER BY {order}").fetchall()!=expected:
             raise ValueError("Static upgrade exact transactional resource readback differs")
@@ -339,7 +349,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
     base=_static_snapshot(site)
     if sha256(base).hexdigest()!=base_digest or base_digest!=expected_base:
         raise ValueError("Static upgrade requires the exact preceding enrolled snapshot")
-    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,9,10,12,AC_UNATTENDED_SNAPSHOT_SCHEMA,SWITCH_UNATTENDED_SNAPSHOT_SCHEMA))
+    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,9,10,12,*_ENDPOINT_SCHEMAS))
     with ExitStack() as held,closing(site._open("static",writable=True)) as db,db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
@@ -392,13 +402,16 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             if not _unattended_schema_present(db):
                 _create_unattended_plan_schema(db, include_mesh="unattended_plan_mesh_targets" in following.records,
                                                include_ac=_AC_PLAN_TABLE in following.records,
-                                               include_switch=_SWITCH_PLAN_TABLE in following.records)
+                                               include_switch=_SWITCH_PLAN_TABLE in following.records,
+                                               include_dedicated=DEDICATED_PLAN_TABLE in following.records)
             elif "unattended_plan_mesh_targets" in following.records and "unattended_plan_mesh_targets" not in previous.records:
                 db.execute(_MESH_TARGETS_DDL)
             if _AC_PLAN_TABLE in following.records and not _ac_plan_schema_present(db):
                 db.execute(_AC_TARGETS_DDL)
             if _SWITCH_PLAN_TABLE in following.records and not _switch_plan_schema_present(db):
                 db.execute(_SWITCH_TARGETS_DDL)
+            if DEDICATED_PLAN_TABLE in following.records and not _dedicated_plan_schema_present(db):
+                db.execute(_DEDICATED_TARGETS_DDL)
             plan={**following.records["unattended_plan_options"][0],"quick_ping":[],"heartbeat":[],"mr_mesh_link":[]}
             for row in following.records["unattended_plan_targets"]:
                 plan[row["operation"].lower()].append({"device_id":row["device_id"],"address_id":row["address_id"]})
@@ -409,6 +422,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
             if following.records.get(_SWITCH_PLAN_TABLE):
                 plan[SWITCH_PLAN_FIELD] = [{key: row[key] for key in ("operation", "device_id", "address_id", "role", "address")}
                                            for row in following.records[_SWITCH_PLAN_TABLE]]
+            plan.update(dedicated_plan_targets(following.records.get(DEDICATED_PLAN_TABLE, ())))
             _validate_target_pairs(db,plan,active=False)
             _replace_plan(db,plan)
             if _read_plan(db,site_id,present=True)!=plan:

@@ -4,8 +4,9 @@ import re
 
 from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, OPERATIONS, OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS,
-    SWITCH_PLAN_FIELD, plan_digest, validate_unattended_plan,
+    AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, DEDICATED_PLAN_FIELDS, DEDICATED_PLAN_TABLE, OPERATIONS,
+    OPTICAL_PLAN_FIELD, OPTICAL_TARGET_FIELDS, SWITCH_PLAN_FIELD, dedicated_plan_targets, plan_digest,
+    validate_unattended_plan,
 )
 
 _OPTIONS_DDL = """CREATE TABLE unattended_plan_options (
@@ -45,7 +46,6 @@ _SWITCH_TARGETS_DDL = """CREATE TABLE unattended_plan_switch_targets (
     address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 45),
     UNIQUE(operation,device_id)
 ) STRICT, WITHOUT ROWID"""
-DEDICATED_PLAN_TABLE = "unattended_plan_dedicated_targets"
 _DEDICATED_TARGETS_DDL = """CREATE TABLE unattended_plan_dedicated_targets (
     operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','AC_MESH_LINK')),
     position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 31),
@@ -71,7 +71,7 @@ _STATIC_UNATTENDED_SWITCH_PROJECTION = ((
     "unattended_plan_switch_targets", ("position", "operation", "device_id", "address_id", "role", "address"), (2, 3),
 ),)
 _STATIC_UNATTENDED_DEDICATED_PROJECTION = ((
-    DEDICATED_PLAN_TABLE, ("operation", "position", *OPTICAL_TARGET_FIELDS), (2, 3),
+    DEDICATED_PLAN_TABLE, DEDICATED_PLAN_FIELDS, (2, 3, 4, 5),
 ),)
 
 
@@ -226,18 +226,7 @@ def _read_plan(db,site_id,*,present):
                 raise ValueError("unattended switch target positions are not continuous")
             selected.append({"operation": operation, "device_id": device_id, "address_id": address_id, "role": role, "address": address})
         result[SWITCH_PLAN_FIELD] = selected
-    for operation, position, *values in dedicated_rows:
-        target = dict(zip(OPTICAL_TARGET_FIELDS, values, strict=True))
-        if operation == "FIT_AP_OPTICAL":
-            selected = result.setdefault(OPTICAL_PLAN_FIELD, [])
-        elif operation == "AC_MESH_LINK":
-            selected = result.setdefault(AC_MESH_PLAN_FIELD, [])
-            target = {key: value for key, value in target.items() if value is not None}
-        else:
-            raise ValueError("unattended dedicated target operation differs")
-        if position != len(selected):
-            raise ValueError("unattended dedicated target positions are not continuous")
-        selected.append(target)
+    result.update(dedicated_plan_targets(dict(zip(DEDICATED_PLAN_FIELDS, row, strict=True)) for row in dedicated_rows))
     result=validate_unattended_plan(result)
     # A later retirement must not erase or reassign the saved target.
     # It is preserved and reported unavailable by the ordinary product.

@@ -16,10 +16,11 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
 )
 from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
-    FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
+    DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
     MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
 )
+from netconsole.core.v2_unattended_plan_contract import DEDICATED_PLAN_TABLE
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
 # Keep the native basename envelope narrow: ASCII alphanumeric, underscore,
@@ -73,6 +74,7 @@ class StaticCatalogImportPreview:
     vehicle_operating_segments: int | None = None
     device_organization_periods: int | None = None
     fit_ap_controller_transitions: int | None = None
+    unattended_plan_dedicated_targets: int | None = None
 
 
 def _read_approved_snapshot(
@@ -164,12 +166,13 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
          if snapshot.base_schema >= FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA else None),
         base_snapshot_schema=snapshot.base_schema if snapshot.schema in (
             VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA, DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA,
-            FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA,
+            FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA,
         ) else None,
         vehicle_operating_stations=len(records["vehicle_operating_stations"]) if "vehicle_operating_stations" in records else None,
         vehicle_operating_segments=len(records["vehicle_operating_segments"]) if "vehicle_operating_segments" in records else None,
         device_organization_periods=len(records["device_organization_periods"]) if "device_organization_periods" in records else None,
         fit_ap_controller_transitions=len(records["fit_ap_controller_transitions"]) if "fit_ap_controller_transitions" in records else None,
+        unattended_plan_dedicated_targets=len(records[DEDICATED_PLAN_TABLE]) if DEDICATED_PLAN_TABLE in records else None,
     )
 
 
