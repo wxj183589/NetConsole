@@ -194,6 +194,17 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('exposes the existing native task and periodic-plan entry from the V2 Job Center', async () => {
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({ ...snapshot(), aggregate_start_available: true })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      await flushPromises()
+      const entry = wrapper.get('[aria-label="V2任务创建与周期计划"]')
+      expect(entry.text()).toContain('统一采集配置')
+      expect(wrapper.text()).not.toContain('定时计划和创建设备任务尚未接通')
+    } finally { wrapper.unmount() }
+  })
+
   it('opens a cold-start offline MESH task and saves its exact persisted report and Raw', async () => {
     const prefix = '/api/v2/integer/local-mesh-log/inspect'
     const item = {
