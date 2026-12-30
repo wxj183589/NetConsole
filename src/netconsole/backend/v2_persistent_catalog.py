@@ -67,7 +67,7 @@ from netconsole.backend.v2_persistent_history_index import (
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, install_runtime_syslog_settings_route
 from netconsole.core.v2_unattended_plan_contract import (
-    AC_MESH_PLAN_FIELD, AC_MESH_WIRE_FIELD, OPTICAL_PLAN_FIELD, is_unattended_switch_ac_plan,
+    AC_MESH_PLAN_FIELD, AC_MESH_WIRE_FIELD, AC_PLAN_FIELD, OPTICAL_PLAN_FIELD, SWITCH_PLAN_FIELD, is_unattended_switch_ac_plan,
     is_unattended_switch_syslog_plan,
 )
 from netconsole.backend.v2_persistent_quick_ping_history import (
@@ -742,6 +742,7 @@ def open_v2_persistent_catalog(
         unattended_cycles = UnattendedCycleOwner(quick_ping_stopping)
         live_targets_lock = Lock()
         live_targets = {}
+        live_plan_device_ids = frozenset()
         quick_ping_done = Event()
         quick_ping_done.set()
         quick_ping_application = None
@@ -1447,7 +1448,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
+        from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, StaticSnapshotCapacityError
 
         def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False,
                    unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False,
@@ -2728,8 +2729,55 @@ def open_v2_persistent_catalog(
             return {**binding, "device_id": encode_id(device_id)}
 
         if runtime_metadata is not None:
-            from netconsole.repositories.v2_integer_foundation import DeviceEditConflict
+            from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
             from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
+
+            def require_resident_devices_unselected(resident, device_ids, message):
+                if resident is not None and any(
+                    target["device_id"] in device_ids or target.get("ac_id") in device_ids
+                    for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
+                                   OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
+                    for target in resident.plan.get(source, ())
+                ):
+                    raise DeviceEditConflict(message)
+
+            @contextmanager
+            def hold_unattended_device_maintenance(device_ids, *, resident_message, cycle_message, retiring=False):
+                if not aggregate_start_lock.acquire(blocking=False):
+                    raise DeviceEditConflict("unattended plan admission is in progress")
+                try:
+                    if runtime_admission is not None and resident_cycle_launch_id is not None:
+                        require_resident_devices_unselected(
+                            runtime_admission.read_resident_plan_intent(), device_ids, resident_message,
+                        )
+                    with live_targets_lock:
+                        if ((unattended_cycles.reserved or aggregate_switch_cycle is not None)
+                                and (not device_ids.isdisjoint(live_plan_device_ids) if retiring
+                                     else any(device in device_ids for _, device, _ in live_targets))):
+                            raise DeviceEditConflict(cycle_message)
+                    yield
+                finally:
+                    aggregate_start_lock.release()
+
+            def retire_runtime_devices(device_ids, operation):
+                message = "stop and drain the unattended plan before retiring its devices"
+
+                def retire(current):
+                    # Check again under the exclusive Static writer guard. A durable
+                    # intent can outlive the in-memory Owner and its target snapshot.
+                    require_resident_devices_unselected(
+                        _read_pinned_resident_plan_intent(runtime_metadata), device_ids, message,
+                    )
+                    return operation(current)
+
+                try:
+                    with hold_unattended_device_maintenance(
+                        device_ids, resident_message=message, cycle_message=message, retiring=True,
+                    ):
+                        return mutate(runtime_metadata, retire)
+                except (OSError, RuntimeError, TypeError, sqlite3.DatabaseError) as exc:
+                    raise HTTPException(409, "unattended device retirement authority could not be verified",
+                                        headers=_NO_STORE) from exc
 
             @app.post("/api/v2/integer/catalog/devices/{device_id}/replace")
             def replace_device(request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -2764,8 +2812,6 @@ def open_v2_persistent_catalog(
             def change_management_address(request: Request, response: Response, site_id: str,
                                           requested_launch_id: str, device_id: str, payload: object, *, role: str) -> dict:
                 from netconsole.backend.v2_product_local_source import hold_profile
-                from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
-                from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD
                 from netconsole.repositories.v2_persistent_management_address import (
                     change_management_address as write_management_address, read_current_management_address_successor,
                 )
@@ -2791,19 +2837,15 @@ def open_v2_persistent_catalog(
                     "replacement_address": payload[new_address_field],
                 }
 
-                def require_resident_address_unselected(resident):
-                    if resident is not None and any(
-                        selected_device in (target["device_id"], target.get("ac_id"))
-                        for source in ("quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD,
-                                       OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD)
-                        for target in resident.plan.get(source, ())
-                    ):
-                        raise DeviceEditConflict("stop and drain the resident plan for this device before changing its address")
+                device_ids = {selected_device}
+                resident_message = "stop and drain the resident plan for this device before changing its address"
 
                 def change(current, **options):
                     if runtime_terminal is not None and runtime_terminal.has_live_device(selected_device):
                         raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
-                    require_resident_address_unselected(_read_pinned_resident_plan_intent(runtime_metadata))
+                    require_resident_devices_unselected(
+                        _read_pinned_resident_plan_intent(runtime_metadata), device_ids, resident_message,
+                    )
                     with hold_profile(runtime_metadata) as (_, __, local, file_id):
                         if file_id != runtime_metadata._local_profile_id:
                             raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
@@ -2816,22 +2858,15 @@ def open_v2_persistent_catalog(
                     with runtime_metadata.hold_site() as (current, _, __):
                         successor = read_current_management_address_successor(current, selected_device, **addresses)
                     if successor is None:
-                        if not aggregate_start_lock.acquire(blocking=False):
-                            raise DeviceEditConflict("unattended plan admission is in progress")
-                        try:
-                            if runtime_admission is not None and resident_cycle_launch_id is not None:
-                                require_resident_address_unselected(runtime_admission.read_resident_plan_intent())
-                            with live_targets_lock:
-                                if ((unattended_cycles.reserved or aggregate_switch_cycle is not None)
-                                        and any(device == selected_device for _, device, _ in live_targets)):
-                                    raise DeviceEditConflict("drain the unattended plan for this device before changing its address")
+                        with hold_unattended_device_maintenance(
+                            device_ids, resident_message=resident_message,
+                            cycle_message="drain the unattended plan for this device before changing its address",
+                        ):
                             successor = mutate(writer, change, management_address_periods=True)
                             with runtime_metadata.hold_site() as (current, _, __):
                                 readback = read_current_management_address_successor(current, selected_device, **addresses)
                             if readback != successor:
                                 raise DeviceEditConflict("management address successor readback differs; refresh before retrying")
-                        finally:
-                            aggregate_start_lock.release()
                 except DeviceEditConflict as exc:
                     raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
                 except (OSError, sqlite3.DatabaseError) as exc:
@@ -2864,14 +2899,14 @@ def open_v2_persistent_catalog(
             try:
                 if request.url.path.endswith("/batch-retire"):
                     targets=parse_device_retirement(payload)
-                    mutate(writer,lambda current:retire_device_selection(current,targets))
+                    retire_runtime_devices({target[0] for target in targets}, lambda current: retire_device_selection(current, targets))
                     with runtime_metadata.hold_site() as (current,_,__):receipt=readback_retired_devices(current,targets)
                 else:
                     targets,destination=parse_device_move(payload)
                     changed = mutate(writer, lambda current, **options: move_device_organizations(
                         current, targets, destination, **options), device_organization_periods=True)
                     with runtime_metadata.hold_site() as (current,_,__):receipt=readback_device_organizations(current,targets,destination,changed)
-            except BatchScopeChanged as exc:
+            except (BatchScopeChanged, DeviceEditConflict) as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
@@ -3190,11 +3225,18 @@ def open_v2_persistent_catalog(
             writer = write_scope(site_id, response, metadata=True)
             try:
                 identity = _optional_id(device_id)
-                if identity is None or not mutate(writer, lambda site: site.retire_managed_device(identity)
-                                                  if writer is runtime_metadata else site.retire_device(identity)):
+                retired = False
+                if identity is not None:
+                    if writer is runtime_metadata:
+                        retired = retire_runtime_devices({identity}, lambda current: current.retire_managed_device(identity))
+                    else:
+                        retired = mutate(writer, lambda current: current.retire_device(identity))
+                if not retired:
                     raise HTTPException(404, "persistent V2 device not found or already retired", headers=_NO_STORE)
             except HTTPException:
                 raise
+            except DeviceEditConflict as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -4347,6 +4389,7 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
             nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_cycle_id, aggregate_switch_cycle
+            nonlocal live_plan_device_ids
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal resident_cycle_launch_id, resident_recovery_fault, resident_uncertain_prior
@@ -4599,6 +4642,13 @@ def open_v2_persistent_catalog(
                         raise HTTPException(409, "unattended launch stopped during preflight", headers=_NO_STORE)
                     live_targets.clear()
                     live_targets.update(selected_live_targets)
+                    live_plan_device_ids = frozenset(
+                        {device for _, device, _ in selected_live_targets}
+                        | {device for _, device, _ in switch_targets}
+                        | {int(target.ac_id) for target in ac_targets}
+                        | {row["device_id"] for row in (*optical_targets, *ac_mesh_targets)}
+                        | {row["ac_id"] for row in optical_targets}
+                    )
 
                 if selected_resident is not None:
                     # A preflight refusal must leave the prior ACTIVE intent

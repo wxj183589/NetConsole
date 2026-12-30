@@ -13,6 +13,8 @@ import { inventoryBackupAddressChangeReady, inventoryDeviceReplacementReady, inv
 type Permission = 'create' | 'update' | 'retire'
 const disabled = () => ({ create: false, update: false, retire: false })
 type Capability = Record<Permission, boolean>
+const selectedByUnattendedPlan = 'stop and drain the unattended plan before retiring its devices'
+const unattendedRetirementMessage = () => t('devices.batch.retire_active_plan', '设备仍在无人值守采集计划中。请停止计划并确认采集任务已排空，再退役所选设备。')
 
 function comparableAddress(value: string | null): string | null {
   if (value?.includes(':')) {
@@ -432,6 +434,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     } catch (cause) {
       if (!active(site, launch, stamp)) return
       const detail = apiErrorDetail(cause)
+      if (dispatched && !wrote && detail.status === 409 && detail.originalMessage === selectedByUnattendedPlan) {
+        ElMessage.warning(unattendedRetirementMessage())
+        return
+      }
       if (exactRetirement && dispatched && !wrote && detail.status === 409) {
         if (detail.originalMessage === 'selected device metadata changed or retired') {
           ElMessage.warning('所选设备资料已变化，未退役。请刷新后核对。')
@@ -760,6 +766,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
     }catch(cause){
       if(active(site,launch,stamp)){
         const detail=apiErrorDetail(cause)
+        if (retiring && dispatched && detail.status === 409 && detail.originalMessage === selectedByUnattendedPlan) {
+          summary.value = unattendedRetirementMessage()
+          ElMessage.warning(summary.value)
+          return false
+        }
         if (!retiring && detail.status === 409 && detail.originalMessage === 'batch destination device identity conflict') {
           summary.value = t('devices.batch.organization_conflict', '调整会使目标组织内出现相同名称、类型和主地址的设备档案（含退役档案），整批未写入。')
         } else if (!retiring && detail.status === 409 && ['destination organization changed', 'destination organization retired', 'destination organization path changed'].includes(detail.originalMessage)) {
