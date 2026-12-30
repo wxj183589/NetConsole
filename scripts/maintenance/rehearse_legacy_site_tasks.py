@@ -18,7 +18,11 @@ from netconsole.core.runtime_environment import (
     runtime_mode,
     test_data_root_base,
 )
-from netconsole.core.sqlite_utils import connect_sqlite
+from netconsole.core.sqlite_utils import (
+    DEFAULT_SQLITE_TIMEOUT_SECONDS,
+    configure_sqlite_connection,
+    connect_sqlite,
+)
 from netconsole.core.test_storage import safe_path
 from netconsole.models.task_state import TaskState
 from netconsole.repositories.history_store import verify_task_result_row
@@ -522,7 +526,9 @@ def _open_owned_candidate(
     target: Path, source: Path, digest: str, initialize: Callable[[Path], object]
 ):
     _open_candidate(target, source, digest, initialize)
-    with closing(connect_sqlite(target, row_factory=False, foreign_keys=True)) as new:
+    # Each batch controls its transaction. Close the candidate only after the rehearsal.
+    with closing(sqlite3.connect(target, timeout=DEFAULT_SQLITE_TIMEOUT_SECONDS)) as new:
+        configure_sqlite_connection(new, foreign_keys=True)
         owned = new.execute(
             "SELECT 1 FROM sqlite_schema WHERE name = 'isolated_migration_source' AND type = 'table'"
         ).fetchone()
