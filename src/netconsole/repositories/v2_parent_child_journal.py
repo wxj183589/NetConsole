@@ -48,6 +48,10 @@ _JOURNAL_TABLES = (
 )
 
 
+class ParentJournalConflict(RuntimeError):
+    """The persisted parent or ownerless child changed before the write."""
+
+
 @dataclass(frozen=True, slots=True)
 class ParentChildIdentity:
     child_kind: str
@@ -356,7 +360,7 @@ def request_parent_cancel(site: _ReadOnlySite, parent_task_id: int, *, expected_
                 raise KeyError(parent_task_id)
             current = _row(row)
             if current.revision != expected_revision:
-                raise RuntimeError("parent journal revision conflict")
+                raise ParentJournalConflict("parent journal revision conflict")
             if current.cancel_intent:
                 return current
             raise RuntimeError("parent journal is terminal and cannot be cancelled")
@@ -413,9 +417,9 @@ def finish_pending_child(
         if parent is None:
             raise KeyError(parent_task_id)
         if parent[0] != expected_revision:
-            raise RuntimeError("parent journal revision conflict")
+            raise ParentJournalConflict("parent journal revision conflict")
         if parent[1] in _PARENT_TERMINAL:
-            raise RuntimeError("terminal parent cannot accept an ownerless child result")
+            raise ParentJournalConflict("terminal parent cannot accept an ownerless child result")
         if parent[3] not in {"ADMITTED", "RUNNING"}:
             raise RuntimeError("parent Tasks row is not active")
         if outcome == "CANCELLED" and not parent[2]:
@@ -428,7 +432,7 @@ def finish_pending_child(
         if child is None:
             raise KeyError(child_ref)
         if child != ("PENDING", 0, None, None, None, None):
-            raise RuntimeError("only an unattempted pending child can be terminalized without an owner")
+            raise ParentJournalConflict("only an unattempted pending child can be terminalized without an owner")
         if db.execute(
             "SELECT 1 FROM parent_child_attempts WHERE parent_task_id=? AND child_ref=? LIMIT 1",
             (parent_task_id, child_ref),

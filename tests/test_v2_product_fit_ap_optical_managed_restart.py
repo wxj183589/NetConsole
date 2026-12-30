@@ -520,11 +520,12 @@ def test_fixed_product_recovers_retired_trackside_owner_and_can_restart(control_
         parent_id = int(started["parent_task_id"])
         detail_scope = scope | {"parent_task_id": str(parent_id)}
         await_state(event, detail_scope, "drain_unconfirmed", child_kind=interrupted_kind)
-        if switch_kind == "SWITCH_PORT_INVENTORY":
-            # The unresolved port Owner still owns the same device's transport.
-            await_state(event, detail_scope, "failed", child_kind="SWITCH_LLDP")
         stop_code, draining = _request(event, "POST", parent + "/stop", detail_scope)
         assert (stop_code, draining.get("status")) == (200, "drain_unconfirmed"), draining
+        if switch_kind == "SWITCH_PORT_INVENTORY":
+            sibling, = [item for item in draining["items"] if item["kind"] == "SWITCH_LLDP"]
+            assert sibling["task_id"] is None and sibling["session_id"] is None
+            assert sibling["state"] in {"failed", "cancelled"}
         attempts = {item.identity.child_kind: item.latest_attempt for item in read_parent_children(site, parent_id)}
         interrupted = attempts[interrupted_kind]
         before, raw, receipt = read_collection_raw_evidence(site, interrupted.owner_task_id)
