@@ -1495,7 +1495,8 @@ def open_v2_persistent_catalog(
 
         def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False,
                    unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False,
-                   unattended_dedicated_plan=False, device_engineering=False, device_replacement=False,
+                   unattended_dedicated_plan=False, unattended_plan_generation=False,
+                   device_engineering=False, device_replacement=False,
                    fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False,
                    vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False,
                    fit_ap_mac_periods=False):
@@ -1520,6 +1521,7 @@ def open_v2_persistent_catalog(
                                               **({"fit_ap_mac_periods": True} if fit_ap_mac_periods else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}),
+                                              **({"unattended_plan_generation": True} if unattended_plan_generation else {}),
                                               **({"unattended_dedicated_plan": True} if unattended_dedicated_plan else {}))
                 return write_session.mutate(operation)
             except StaticSnapshotCapacityError as exc:
@@ -4165,8 +4167,6 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/unattended/syslog-runs/{run_id}/stop")
         def stop_unattended_syslog_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str,session_id: str):
-            nonlocal ground_syslog_archive_confirmed,ground_syslog_stop_requested
-            nonlocal syslog_terminal_recovery
             response.headers.update(_NO_STORE)
             if getattr(request.state,"desktop_session_authenticated",False) is not True:
                 raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -4183,6 +4183,11 @@ def open_v2_persistent_catalog(
                 selected,session=require_id(int(run_id)),require_id(int(session_id))
             except ValueError:
                 raise HTTPException(400,"invalid Syslog run identity",headers=_NO_STORE) from None
+            return stop_exact_syslog_run(response, selected, session, launch_id)
+
+        def stop_exact_syslog_run(response, selected, session, launch_id, *, pause_intent=None):
+            nonlocal ground_syslog_archive_confirmed, ground_syslog_stop_requested
+            nonlocal syslog_terminal_recovery
             # Serialize exact retry with terminal drain's proof of all other owners.
             with shutdown_lock, syslog_lock:
                 application=syslog_application
@@ -4193,6 +4198,14 @@ def open_v2_persistent_catalog(
                 owned_cycle_run = cycle_syslog_scope == (application, raw_scope)
                 start_pending = aggregate_start_lock.locked()
                 switch_cycle = aggregate_switch_cycle
+                if pause_intent is not None:
+                    if not resident_run or start_pending:
+                        raise HTTPException(409, "exact resident Syslog owner unavailable", headers=_NO_STORE)
+                    try:
+                        application.close_run_ingress(raw_scope)
+                    except (OSError, RuntimeError, ValueError):
+                        raise HTTPException(503, "resident Syslog ingress close is unconfirmed", headers=_NO_STORE) from None
+                    record_resident_pause(pause_intent)
                 if owned_cycle_run and switch_cycle is not None and not start_pending:
                     switch_cycle.close_admission()
                     cycle = unattended_cycles.snapshot()
@@ -4512,7 +4525,9 @@ def open_v2_persistent_catalog(
                 return None
             from netconsole.backend.v2_unattended_plan import ac_plan_target
             from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, SWITCH_PLAN_FIELD, plan_digest
-            from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
+            from netconsole.repositories.v2_persistent_unattended_plan import (
+                read_unattended_plan, read_unattended_plan_generation,
+            )
 
             selected_plan = {
                 "site_id": site.site_id,
@@ -4541,10 +4556,11 @@ def open_v2_persistent_catalog(
                 selected_plan[AC_MESH_PLAN_FIELD] = list(ac_mesh_targets)
             with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
                 saved_plan = read_unattended_plan(selected_site)
+                plan_generation = read_unattended_plan_generation(selected_site)
             if saved_plan is None or plan_digest(saved_plan) != plan_digest(selected_plan):
                 return None
             with runtime_admission.hold_site() as (selected_site, _, __), runtime_admission.hold_local_source(selected_site) as source:
-                return selected_plan, source.source_id, source.generation_id
+                return selected_plan, source.source_id, source.generation_id, plan_generation
 
         # A superseded Catalog can drain its own resources, but cannot revoke
         # the successor's persistent intent.
@@ -4552,7 +4568,7 @@ def open_v2_persistent_catalog(
 
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, mesh_targets,
                                   syslog_revision, period, *, ac_targets=(), switch_targets=(), switch_endpoints=None,
-                                  optical_targets=(), ac_mesh_targets=(), resident_recovery=None):
+                                  optical_targets=(), ac_mesh_targets=(), resident_recovery=None, resident_review=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
             nonlocal aggregate_pending_heartbeat_run_id
@@ -4607,14 +4623,27 @@ def open_v2_persistent_catalog(
                                        or resident_uncertain_prior is not None or resident_recovery_fault in {
                                            "RESIDENT_SWITCH_RECOVERY_BLOCKED", "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED",
                                        } else None)
+                    terminal_resident = (runtime_admission.read_resident_plan_intent(include_revoked=True)
+                                         if selected_resident is not None and latest_resident is None else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE) from None
                 if dedicated_owners and selected_resident is None:
                     raise HTTPException(409, "save and review the exact resident capture plan before starting", headers=_NO_STORE)
+                if terminal_resident is not None and terminal_resident.action != "REVOKED":
+                    raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
+                if resident_review is not None:
+                    if selected_resident is None or resident_review != (
+                        resident_action_token(selected_resident[0], selected_resident[3], terminal_resident)
+                    ):
+                        raise HTTPException(409, "resident plan changed before admission", headers=_NO_STORE)
+                elif (terminal_resident is not None and terminal_resident.stop_reason == "PAUSE"
+                      and terminal_resident.plan_generation == selected_resident[3]):
+                    raise HTTPException(409, "resume the explicitly paused resident plan", headers=_NO_STORE)
                 if resident_recovery is not None:
                     if (selected_resident is None or latest_resident is None
                             or latest_resident.record_sha256 != resident_recovery.record_sha256
-                            or selected_resident != (latest_resident.plan, latest_resident.source_id, latest_resident.generation_id)
+                            or selected_resident != (latest_resident.plan, latest_resident.source_id,
+                                                     latest_resident.generation_id, latest_resident.plan_generation)
                             or not latest_resident.can_recover_in(runtime_admission.launch_id)):
                         raise HTTPException(409, "resident unattended recovery scope changed", headers=_NO_STORE)
                 elif latest_resident is not None:
@@ -4829,6 +4858,7 @@ def open_v2_persistent_catalog(
                         resident_intent = runtime_admission.append_resident_plan_event(
                             pending_action, plan=selected_resident[0], syslog_revision=syslog_revision,
                             source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
+                            **({"plan_generation": selected_resident[3]} if selected_resident[3] != 1 else {}),
                             **({"mr_targets": resident_mr_targets} if resident_mr_targets is not None else {}),
                             **({"switch_cycle_id": switch_cycle.cycle_id} if switch_cycle is not None else {}),
                         )
@@ -5624,15 +5654,132 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
 
-        def read_saved_unattended_plan():
+        def resident_action_token(plan, generation, intent):
+            from netconsole.core.v2_unattended_plan_contract import plan_digest
+
+            journal_revision = "" if intent is None else intent.record_sha256
+            return sha256(f"{binding['launch_id']}:{generation}:{plan_digest(plan)}:{journal_revision}".encode()).hexdigest()
+
+        def read_resident_plan_view():
+            from netconsole.backend.v2_product_runtime_resident_plan import (
+                _is_resident_plan, _read_pinned_resident_plan_intent,
+            )
             from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
-            from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan,unattended_plan_schema_present
+            from netconsole.repositories.v2_persistent_unattended_plan import (
+                read_unattended_plan, read_unattended_plan_generation, unattended_plan_schema_present,
+            )
+
             try:
-                with runtime_metadata.hold_site() as (current,_,__),current.transaction_guard():
-                    return reviewed_unattended_plan(current,read_unattended_plan(current),
-                                                    schema_ready=unattended_plan_schema_present(current))
-            except (PermissionError,OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
-                raise HTTPException(503,"saved unattended configuration unavailable",headers=_NO_STORE) from None
+                with runtime_metadata.hold_site() as (current, _, __), current.transaction_guard():
+                    plan = read_unattended_plan(current)
+                    generation = read_unattended_plan_generation(current)
+                    result = reviewed_unattended_plan(current, plan, schema_ready=unattended_plan_schema_present(current))
+                    try:
+                        intent = _read_pinned_resident_plan_intent(runtime_metadata, include_revoked=True)
+                        journal_available = True
+                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        intent = None
+                        journal_available = False
+            except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                raise HTTPException(503, "saved unattended configuration or lifecycle unavailable", headers=_NO_STORE) from None
+
+            same_plan = plan is not None and intent is not None and intent.plan_generation == generation
+            unresolved = intent is not None and intent.action != "REVOKED"
+            matching_owner = same_plan and result["revision"] == intent.plan_digest
+            idle = not (aggregate_start_lock.locked() or unattended_cycles.reserved or aggregate_switch_cycle is not None)
+            journal_available = journal_available and (intent is None or intent.plan_generation <= generation)
+            available = (journal_available and not quick_ping_stopping.is_set()
+                         and resident_recovery_fault != _RESIDENT_JOURNAL_READ_UNCONFIRMED)
+            state = "ABSENT" if plan is None else "READY"
+            if not journal_available:
+                state = "BLOCKED"
+            elif unresolved:
+                if same_plan and intent.action == "STOP_REQUESTED":
+                    state = "PAUSE_PENDING" if intent.stop_reason == "PAUSE" else "STOP_PENDING"
+                elif not matching_owner or intent.launch_id != binding["launch_id"]:
+                    state = "BLOCKED"
+                elif intent.action == "ACTIVE":
+                    state = "ACTIVE"
+                else:
+                    state = "STARTING"
+            elif same_plan:
+                state = "PAUSED" if intent.stop_reason == "PAUSE" else "STOPPED"
+
+            result["management"] = {
+                "state": state,
+                "plan_generation": str(generation) if plan is not None else None,
+                "action_token": resident_action_token(plan, generation, intent) if plan is not None and journal_available else None,
+                "can_pause": (available and not aggregate_start_lock.locked()
+                              and state in {"ACTIVE", "STARTING", "PAUSE_PENDING"}),
+                "can_resume": (available and idle and not unresolved and plan is not None and _is_resident_plan(plan)
+                               and resident_recovery_fault is None),
+                "can_delete": available and idle and not unresolved and plan is not None,
+            }
+            return result, plan, generation, intent
+
+        def read_saved_unattended_plan():
+            return read_resident_plan_view()[0]
+
+        def require_resident_plan_action(operation, expected, token):
+            view, plan, generation, intent = read_resident_plan_view()
+            management = view["management"]
+            if (expected != view["revision"] or token != management["action_token"]
+                    or not management[f"can_{operation}"]):
+                raise HTTPException(409, "resident plan or lifecycle changed; refresh before retrying", headers=_NO_STORE)
+            return plan, generation, intent
+
+        @contextmanager
+        def reserve_resident_plan_write():
+            with quick_ping_scope_lock:
+                if (quick_ping_stopping.is_set() or aggregate_start_lock.locked()
+                        or not runtime_plan_write.acquire(blocking=False)):
+                    raise HTTPException(409, "resident plan action already pending or launch is stopping", headers=_NO_STORE)
+            try:
+                yield
+            finally:
+                runtime_plan_write.release()
+
+        def delete_saved_unattended_plan(response, site_id, expected, token):
+            from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
+            from netconsole.repositories.v2_persistent_unattended_plan import delete_unattended_plan
+
+            with reserve_resident_plan_write():
+                _, generation, _ = require_resident_plan_action("delete", expected, token)
+                writer = write_scope(site_id, response, metadata=True)
+                if writer is not runtime_metadata:
+                    raise HTTPException(403, "ordinary saved plan writer unavailable", headers=_NO_STORE)
+
+                def delete(current):
+                    if _read_pinned_resident_plan_intent(runtime_metadata) is not None:
+                        raise HTTPException(409, "resident plan owner has not drained", headers=_NO_STORE)
+                    return delete_unattended_plan(current, expected, generation)
+
+                try:
+                    next_generation = mutate(writer, delete, unattended_plan=True, unattended_plan_generation=True)
+                    view, plan, saved_generation, _ = read_resident_plan_view()
+                    if plan is not None or saved_generation != next_generation or not view["schema_ready"]:
+                        raise RuntimeError("deleted resident plan readback differs")
+                except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    raise HTTPException(409, "resident plan deletion could not be confirmed", headers=_NO_STORE) from None
+                return view
+
+        def resume_saved_unattended_plan(response, site_id, launch_id, expected, token, syslog_revision):
+            from netconsole.backend.v2_persistent_unattended import parse_saved_resident_start
+
+            plan, _, _ = require_resident_plan_action("resume", expected, token)
+            try:
+                (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets,
+                 switch_targets, switch_endpoints, optical_targets, ac_mesh_targets) = parse_saved_resident_start(
+                    plan, syslog_revision,
+                )
+            except (ValueError, TypeError):
+                raise HTTPException(409, "saved resident selection or Syslog settings require review", headers=_NO_STORE) from None
+            results = start_unattended_plan(
+                response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision, period,
+                ac_targets=ac_targets, switch_targets=switch_targets, switch_endpoints=switch_endpoints,
+                optical_targets=optical_targets, ac_mesh_targets=ac_mesh_targets, resident_review=token,
+            )
+            return {**read_saved_unattended_plan(), "start_results": results}
 
         def save_saved_unattended_plan(response, site_id, plan, expected, syslog_revision):
             from netconsole.backend.v2_unattended_plan import require_distinct_mixed_plan_resources, reviewed_unattended_plan
@@ -5686,13 +5833,13 @@ def open_v2_persistent_catalog(
                 runtime_plan_write.release()
 
         finite_plan_stop_lock=Lock()
-        def stop_finite_unattended_plan(generation):
+        def stop_finite_unattended_plan(generation, *, pause_intent=None):
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal aggregate_pending_heartbeat_run_id
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id, aggregate_switch_cycle
             nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal ground_syslog_archive_confirmed
-            nonlocal resident_cycle_launch_id, resident_stop_pending
+            nonlocal resident_cycle_launch_id, resident_stop_pending, resident_recovery_fault
             nonlocal resident_dedicated_owners
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
@@ -5705,7 +5852,7 @@ def open_v2_persistent_catalog(
                         return True
                     if not cycle_status["local_stop_available"] or cycle_status["generation"] != generation:
                         raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE)
-                resident_stop = None
+                resident = resident_stop = None
                 if runtime_admission is not None and resident_cycle_launch_id is not None:
                     resident = runtime_admission.read_resident_plan_intent()
                     if resident is not None and resident.launch_id == resident_cycle_launch_id and resident.action in {
@@ -5713,11 +5860,14 @@ def open_v2_persistent_catalog(
                     }:
                         if resident.plan["period_seconds"] is None or unattended_cycles.snapshot()["generation"] != generation:
                             raise HTTPException(409, "resident unattended cycle generation changed", headers=_NO_STORE)
-                        resident_stop = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
-                            "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
-                            source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
-                        )
-                        resident_cycle_launch_id = resident_stop.launch_id
+                        if pause_intent is None:
+                            resident_stop = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
+                                "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
+                                source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
+                            )
+                            resident_cycle_launch_id = resident_stop.launch_id
+                if pause_intent is not None and resident != pause_intent:
+                    raise HTTPException(409, "exact resident cycle changed before pause", headers=_NO_STORE)
                 with quick_ping_scope_lock:
                     try:unattended_cycles.request_local_stop(generation)
                     except ValueError:
@@ -5735,6 +5885,21 @@ def open_v2_persistent_catalog(
                 if hb_selected:runtime_heartbeat_batch.request_stop()
                 if mesh_cycle_id is not None:
                     runtime_mr.cycle.stop_if_current(mesh_cycle_id)
+                if pause_intent is not None:
+                    # All exact local admissions close before the durable pause
+                    # fence is published. Previously admitted work uses the
+                    # same native drain and can still seal its original Raw.
+                    if switch_cycle is not None:
+                        switch_cycle.close_admission()
+                    if pause_intent.ac_mesh_cycle_id is not None:
+                        runtime_ac.cycle.stop_if_current(pause_intent.ac_mesh_cycle_id)
+                    if owned_syslog is not None:
+                        with syslog_lock:
+                            application, expected_scope = owned_syslog
+                            if syslog_application is not application or owned_syslog != ground_syslog_scope:
+                                raise RuntimeError("Ground Syslog owner changed before pause")
+                            application.close_run_ingress(expected_scope)
+                    resident_stop = record_resident_pause(pause_intent)
                 dedicated_drained = True
                 if resident_stop is not None and resident_stop.optical_cycle_id is not None:
                     dedicated_drained = drain_confirmed(lambda: app.state.stop_resident_optical(resident_stop))
@@ -5742,7 +5907,9 @@ def open_v2_persistent_catalog(
                     runtime_ac.cycle.stop_if_current(resident_stop.ac_mesh_cycle_id)
                     dedicated_drained = (drain_confirmed(lambda: runtime_ac.cycle.drained_for_cycle(resident_stop.ac_mesh_cycle_id))
                                          and dedicated_drained)
-                switch_drained = switch_cycle is None or drain_confirmed(switch_cycle.stop)
+                switch_drained = switch_cycle is None or (
+                    (pause_intent is None or not unattended_cycles.active) and drain_confirmed(switch_cycle.stop)
+                )
                 ac_drained = True
                 if ac_batch_id is not None:
                     batch = runtime_ac_resources.batch
@@ -5795,6 +5962,7 @@ def open_v2_persistent_catalog(
                         )
                         if resident_stop_pending == resident_stop:
                             resident_stop_pending = None
+                        resident_recovery_fault = None
                     if ac_cycle_owner is not None:
                         runtime_ac_resources.batch.release_cycle(ac_cycle_owner)
                     if switch_cycle is not None:
@@ -5815,6 +5983,45 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
             finally:
                 finite_plan_stop_lock.release()
+
+        def record_resident_pause(intent):
+            nonlocal resident_cycle_launch_id, resident_stop_pending
+            try:
+                if runtime_admission.read_resident_plan_intent() != intent:
+                    raise HTTPException(409, "resident plan changed before pause", headers=_NO_STORE)
+                if intent.action != "STOP_REQUESTED":
+                    intent = runtime_admission.append_resident_plan_event(
+                        "STOP_REQUESTED", plan=intent.plan, syslog_revision=intent.syslog_revision,
+                        source_id=intent.source_id, generation_id=intent.generation_id, prior=intent,
+                        stop_reason="PAUSE",
+                    )
+                resident_stop_pending = intent
+                resident_cycle_launch_id = intent.launch_id
+                return intent
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                raise HTTPException(503, "resident plan pause fence is unconfirmed", headers=_NO_STORE) from None
+
+        def pause_saved_unattended_plan(response, expected, token):
+            with reserve_resident_plan_write():
+                _, _, intent = require_resident_plan_action("pause", expected, token)
+                cycle = unattended_cycles.snapshot()
+                if (intent.launch_id == binding["launch_id"] and intent.plan["period_seconds"] is not None
+                        and cycle["local_stop_available"]):
+                    drained = stop_finite_unattended_plan(cycle["generation"], pause_intent=intent)
+                elif intent.launch_id == binding["launch_id"] and resident_syslog_only_scope is not None:
+                    _, scope = resident_syslog_only_scope
+                    drained = stop_exact_syslog_run(
+                        response, scope.run_id, scope.session_id, binding["launch_id"], pause_intent=intent,
+                    )["archive_confirmed"]
+                else:
+                    # An unbound startup has no local admission handle. For a
+                    # retired run, only the existing journal proof can close it.
+                    with shutdown_lock:
+                        record_resident_pause(intent)
+                        drained = intent.launch_id != binding["launch_id"] and confirm_resident_revoke_locked()
+                result = read_saved_unattended_plan()
+                response.status_code = 200 if drained and result["management"]["state"] == "PAUSED" else 202
+                return result
 
         def drain_failed_finite_start(generation):
             def drain():
@@ -5884,6 +6091,11 @@ def open_v2_persistent_catalog(
                     # A later Static selection cannot discard a stop for the
                     # exact resident plan that previously owned collection.
                     resident_stop_pending = intent
+                    if intent.stop_reason == "PAUSE":
+                        # A killed launch can leave only the durable pause fence.
+                        # The normal revocation gate must prove its original drain.
+                        with shutdown_lock:
+                            confirm_resident_revoke_locked()
                     return
                 can_recover = intent.can_recover_in(runtime_admission.launch_id)
                 if switch_rows and not can_recover:
@@ -5909,27 +6121,8 @@ def open_v2_persistent_catalog(
                     from netconsole.backend.v2_product_runtime_resident_plan import verify_resident_switch_recovery
 
                     verify_resident_switch_recovery(runtime_admission, intent)
-                payload = {
-                    "quick_ping_targets": [{key: str(row[key]) for key in ("device_id", "address_id")}
-                                             for row in intent.plan["quick_ping"]],
-                    "heartbeat_targets": [{key: str(row[key]) for key in ("device_id", "address_id")}
-                                            for row in intent.plan["heartbeat"]],
-                    "mr_mesh_targets": [{key: str(row[key]) for key in ("device_id", "address_id")}
-                                          for row in intent.plan["mr_mesh_link"]],
-                    "syslog": intent.plan["syslog_enabled"],
-                    "syslog_revision": intent.syslog_revision,
-                    "period_seconds": intent.plan["period_seconds"],
-                }
-                from netconsole.backend.v2_persistent_unattended import parse_unattended_selection
-                from netconsole.backend.v2_unattended_plan import endpoint_plan_wire, optical_plan_wire
-                from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
+                from netconsole.backend.v2_persistent_unattended import parse_saved_resident_start
 
-                if ac_rows := intent.plan.get(AC_PLAN_FIELD):
-                    payload["ac_resource_targets"] = [endpoint_plan_wire(row) for row in ac_rows]
-                if switch_rows:
-                    payload[SWITCH_PLAN_FIELD] = [endpoint_plan_wire(row) for row in switch_rows]
-                if optical_rows:
-                    payload[OPTICAL_PLAN_FIELD] = [optical_plan_wire(row) for row in optical_rows]
                 if ac_mesh_rows:
                     from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
 
@@ -5941,9 +6134,10 @@ def open_v2_persistent_catalog(
                     runtime_ac.cycle.read_resident_rounds(
                         origin_launch_id=intent.launch_id, cycle_id=intent.ac_mesh_cycle_id, targets=previous_targets,
                     )
-                    payload[AC_MESH_WIRE_FIELD] = [endpoint_plan_wire(row) for row in ac_mesh_rows]
                 (targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets,
-                 switch_targets, switch_endpoints, optical_targets, ac_mesh_targets) = parse_unattended_selection(payload)
+                 switch_targets, switch_endpoints, optical_targets, ac_mesh_targets) = parse_saved_resident_start(
+                    intent.plan, intent.syslog_revision,
+                )
                 recover_trackside_parents = getattr(app.state, "recover_trackside_parents", None)
                 if recover_trackside_parents is not None and getattr(runtime_admission, "recovered_writer_launch_id", None):
                     # Settle retired parents before a new cycle acquires the site's collector lease.
@@ -5967,8 +6161,6 @@ def open_v2_persistent_catalog(
                     "RESIDENT_UNATTENDED_RECOVERY_BLOCKED site=%s error=%s",
                     site.site_id, exc.__class__.__name__,
                 )
-
-        recover_resident_unattended_plan()
 
         def confirm_resident_revoke_locked() -> bool:
             nonlocal resident_stop_pending, resident_cycle_launch_id, resident_recovery_fault
@@ -6069,6 +6261,7 @@ def open_v2_persistent_catalog(
                         return "pending"
                 return result
 
+        recover_resident_unattended_plan()
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot,
             drain=None if prior_launch_readonly else stop_unattended_and_revoke,
@@ -6077,6 +6270,9 @@ def open_v2_persistent_catalog(
             stop_finite_plan=stop_finite_unattended_plan if runtime_admission is not None else None,
             read_saved_plan=read_saved_unattended_plan if runtime_metadata is not None else None,
             save_saved_plan=save_saved_unattended_plan if runtime_metadata is not None else None,
+            delete_saved_plan=delete_saved_unattended_plan if runtime_metadata is not None else None,
+            pause_saved_plan=pause_saved_unattended_plan if runtime_metadata is not None else None,
+            resume_saved_plan=resume_saved_unattended_plan if runtime_metadata is not None else None,
         )
 
         def product_probe_shutdown():

@@ -62,6 +62,10 @@ def test_resident_plan_event_requires_exact_json_types_and_scope():
         {"site_schema": True},
         {"source_id": True},
         {"plan_digest": 4},
+        {"plan_generation": True},
+        {"plan_generation": 0},
+        {"plan_generation": "2"},
+        {"stop_reason": "PAUSE"},
     ):
         with pytest.raises((ValueError, TypeError)):
             _parse_event(_canonical(event | mutation), _METADATA, sequence=1, previous_sha256="0" * 64)
@@ -151,6 +155,20 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
         _verify_transitions([pending, active, _event("REVOKED", 3, "2" * 64)])
     with pytest.raises(PermissionError, match="overlaps"):
         _verify_transitions([pending, active, claim, resumed, stop, _event("START_PENDING", 6, "5" * 64)])
+
+
+def test_resident_pause_preserves_reason_and_plan_generation():
+    pending = _event("START_PENDING", 1, "0" * 64)
+    active = _event("ACTIVE", 2, "1" * 64)
+    pause = _event("STOP_REQUESTED", 3, "2" * 64) | {"stop_reason": "PAUSE"}
+    paused = _event("REVOKED", 4, "3" * 64) | {"stop_reason": "PAUSE"}
+    recreated = _event("START_PENDING", 5, "4" * 64) | {"plan_generation": 2}
+    activated = _event("ACTIVE", 6, "5" * 64) | {"plan_generation": 2}
+    _verify_transitions([pending, active, pause, paused, recreated, activated])
+    with pytest.raises(PermissionError, match="revocation"):
+        _verify_transitions([pending, active, pause, _event("REVOKED", 4, "3" * 64)])
+    with pytest.raises(PermissionError, match="activation"):
+        _verify_transitions([pending, active, pause, paused, recreated, _event("ACTIVE", 6, "5" * 64)])
 
 
 @pytest.mark.parametrize("selection", ["heartbeat", "quick_ping", "mixed", "mixed_syslog", "syslog_only"])
