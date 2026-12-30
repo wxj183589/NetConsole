@@ -63,7 +63,7 @@ from netconsole.core import app_logger
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import (
-    PriorLaunchCloseProofMissing, rotate_stopped_product_native_launch,
+    PriorLaunchCloseProofMissing, rotate_interrupted_product_native_launch, rotate_stopped_product_native_launch,
 )
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
@@ -1253,6 +1253,7 @@ def serve_from_parent(
         runtime_admission = None
         live_catalog = None
         prior_launch_close_proof_missing = False
+        recovered_writer_launch_id = None
 
         if product_approval_provider is not None and site_id == selection.site_id and not selection.additive:
             renewed_identity = False
@@ -1276,6 +1277,15 @@ def serve_from_parent(
                         renewed_identity = True
                 except PriorLaunchCloseProofMissing:
                     prior_launch_close_proof_missing = True
+                    if private_credential is None:
+                        try:
+                            approved_launch, recovered_writer_launch_id = rotate_interrupted_product_native_launch(
+                                selection, receipt, native_writer,
+                            )
+                            renewed_identity = True
+                            prior_launch_close_proof_missing = False
+                        except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                            pass
                 except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     pass
             if approved_launch is not None:
@@ -1371,7 +1381,9 @@ def serve_from_parent(
                 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
                 try:
-                    runtime = ProductRuntimeAdmission(selection, receipt, approved_launch)
+                    recovery = ({"recovered_writer_launch_id": recovered_writer_launch_id}
+                                if recovered_writer_launch_id is not None else {})
+                    runtime = ProductRuntimeAdmission(selection, receipt, approved_launch, **recovery)
                     if live_catalog is not None and runtime.live_static_enrollment != live_catalog:
                         raise PermissionError("runtime Static identity conflicts with current owner")
                     runtime_admission = runtime

@@ -503,7 +503,10 @@ from test_v2_product_quick_ping_native_control import control_temp as control_te
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows first-run directory admission")
-@pytest.mark.parametrize("case", ["fresh", "missing", "abrupt", "abrupt-writer", "acl", "junction", "pending", "ready-mismatch"])
+@pytest.mark.parametrize("case", [
+    "fresh", "missing", "abrupt", "abrupt-writer", "abrupt-writer-corrupt", "abrupt-writer-sidecar",
+    "acl", "junction", "pending", "ready-mismatch",
+])
 def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, case):  # noqa: F811
     from netconsole.backend.v2_product_first_run import verify_first_run_completion
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -580,6 +583,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
     wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
             "session_token": _TOKEN, "launch_id": "b" * 32}
     blocked = case in {"acl", "junction", "pending", "ready-mismatch"}
+    interrupted = case.startswith("abrupt-writer")
 
     @contextmanager
     def start():
@@ -616,6 +620,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
         if read_only:
             assert ready["write_enabled"] is False
             assert ready["metadata_edit_enabled"] is False
+        return ready
 
     def assert_read_only_start():
         with start() as (child, events, _, announced):
@@ -643,7 +648,7 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
                         assert in_use.value.winerror == 32
                 else:
                     assert not list(control.glob("*-writer.proof"))
-                if case == "abrupt-writer":
+                if interrupted:
                     assert_read_only_start()
                     assert len(list(control.glob("*-writer.proof"))) == 1
                     assert process_identity(pid) == creation_stamp
@@ -684,11 +689,49 @@ def test_first_run_runtime_directory_precedes_launch_consumption(control_temp, c
         else:
             with pin_operator_private_windows_profile(runtime):
                 pass
-            assert len(list(control.glob("*-consumed.proof"))) == 1
-            assert len(list(control.glob("*-closed.proof"))) == (0 if case in {"abrupt", "abrupt-writer"} else 1)
-            if case == "abrupt-writer":
-                assert_read_only_start()
-                assert path.read_bytes() == writer_proof
+            if interrupted:
+                old_launch = announced["launch_id"]
+                retired = control / f"product-native-launch-{old_launch}-retired.json"
+                if case == "abrupt-writer-corrupt":
+                    proof = json.loads(writer_proof)
+                    proof["consumed_file_id"] = "d" * 32
+                    path.write_bytes(launch._canonical(proof))
+                    compromised = path.read_bytes()
+                    assert_read_only_start()
+                    assert path.read_bytes() == compromised
+                    assert not retired.exists()
+                elif case == "abrupt-writer-sidecar":
+                    sidecar = receipt.root / "1" / "tasks.sqlite3-journal"
+                    sidecar.write_bytes(b"synthetic unverified sidecar")
+                    try:
+                        with start() as (successor, _, _, next_announcement):
+                            assert next_announcement == {
+                                "event": "startup-blocked", "reason": "DATABASE_SIDECARS_REQUIRE_REVIEW",
+                            }
+                            assert successor.wait(timeout=15) == 1
+                        assert sidecar.read_bytes() == b"synthetic unverified sidecar"
+                        assert not retired.exists()
+                    finally:
+                        sidecar.unlink()
+                else:
+                    restart_ids = []
+                    for _ in range(2):
+                        with start() as (successor, events, _, next_announcement):
+                            ready = assert_ready(next_announcement, read_only=False)
+                            assert ready["metadata_edit_enabled"] is True
+                            assert next_announcement["launch_id"] not in {old_launch, wire["launch_id"], *restart_ids}
+                            restart_ids.append(next_announcement["launch_id"])
+                            successor.stdin.close()
+                            assert successor.wait(timeout=15) == 0
+                            assert events.get(timeout=5) == {"event": "closed"}
+                    assert retired.is_file()
+                    assert path.read_bytes() == writer_proof
+                assert not (control / f"product-native-launch-{old_launch}-closed.proof").exists()
+                assert len(list(control.glob("*-consumed.proof"))) == (3 if case == "abrupt-writer" else 1)
+                assert len(list(control.glob("*-closed.proof"))) == (2 if case == "abrupt-writer" else 0)
+            else:
+                assert len(list(control.glob("*-consumed.proof"))) == 1
+                assert len(list(control.glob("*-closed.proof"))) == (0 if case == "abrupt" else 1)
     finally:
         if case == "junction" and runtime.is_junction():
             runtime.rmdir()
