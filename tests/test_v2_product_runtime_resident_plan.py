@@ -221,7 +221,8 @@ def test_mr_journal_preserves_ordered_endpoints_and_gives_each_launch_its_own_cy
 
 @pytest.mark.parametrize(("target_count", "with_heartbeat", "abrupt", "connection_hold"), [
     (1, False, False, False), (2, False, False, False), (2, True, False, False),
-    (1, False, True, False), (2, True, True, False), (1, False, False, True),
+    (1, False, True, False), (2, True, True, False), (1, False, False, "resume"),
+    (1, False, False, "cancel"),
 ])
 def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_original_cycle(
     monkeypatch, tmp_path, enrolled, target_count, with_heartbeat, abrupt, connection_hold,
@@ -251,6 +252,7 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     from netconsole.core.v2_collection_scheduler import CollectionScheduler
     from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
     from netconsole.storage import v2_host_operator_approval as grants
     from test_v2_persistent_heartbeat import _STAMP
     from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
@@ -444,6 +446,30 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
                 _, pending, history = evidence()
                 assert len(pending) == 1 and not history and not pending[0][4]
                 held_round = pending[0][:4]
+                if connection_hold == "cancel":
+                    task, session = held_round[2:4]
+                    cancel = ground + f"/tasks/{task}/cancel"
+                    exact = params | {"session_id": str(session), "operation": "MR_MESH_LINK"}
+                    assert client.post(cancel, params=exact | {"session_id": str(session + 1)},
+                                       headers=headers).status_code == 403
+                    cancelled = client.post(cancel, params=exact, headers=headers)
+                    assert cancelled.status_code in (200, 202), cancelled.text
+                    _wait(lambda: not cycle(client, runtime)["active"])
+                    cancelled = client.post(cancel, params=exact, headers=headers)
+                    assert cancelled.status_code == 200, cancelled.text
+                    reply = cancelled.json()
+                    assert (int(reply["task_id"]), int(reply["session_id"]), reply["state"], reply["drain"]) == (
+                        task, session, "CANCELLED", "DRAINED",
+                    )
+                    _, finished, history = evidence()
+                    assert len(finished) == 1 and finished[0][:4] == held_round and finished[0][4]
+                    assert len(history) == 1 and not calls
+                    with runtime.hold_site() as (site, _, __):
+                        item = read_collection_history_task(site, task)
+                        assert item is not None and item.session_id == session and item.outcome == "CANCELLED"
+                        assert item.raw_locator is None and item.raw_receipt_sha256 is None and item.fact_count is None
+                    _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+                    return
             finally:
                 release_hold.set()
         observe_round(client, runtime, target_count)
