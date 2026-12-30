@@ -4,7 +4,7 @@ export interface StaticCatalogImportPreview {
   readonly site_id: string
   readonly display_name: string
   readonly filename: string
-  readonly snapshot_schema: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
+  readonly snapshot_schema: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 29
   readonly snapshot_sha256: string
   readonly has_syslog_settings: boolean
   readonly organizations: number
@@ -27,6 +27,7 @@ export interface StaticCatalogImportPreview {
   readonly fit_ap_controller_transitions?: number
   readonly fit_ap_mac_periods?: number
   readonly unattended_plan_dedicated_targets?: number
+  readonly unattended_plan_radio_targets?: number
   readonly vehicles: number
   readonly device_metadata?: number
   readonly organization_retirements?: number

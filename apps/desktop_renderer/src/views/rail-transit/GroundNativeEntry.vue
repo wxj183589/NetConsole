@@ -12,7 +12,7 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { ApiRequestError } from '../../api/client'
 import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, isExactGroundSyslogTerminalRecovery, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
-import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
+import type { IntegerUnattendedReservedOwner, IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
 const QuickPing = defineAsyncComponent(() => import('./QuickPingPage.vue'))
@@ -293,6 +293,9 @@ const cycleFaultLabel = computed(() => ({
   AC_MESH_PLAN_CHANGED:'AC Mesh-Link 采集方案已变更',
   AC_MESH_CYCLE_CHANGED:'AC Mesh-Link 周期身份不一致',
   AC_MESH_ROUND_INCOMPLETE:'AC Mesh-Link 轮次未完整结束',
+  MR_RADIO_PLAN_CHANGED:'MR 射频统计采集方案已变更',
+  MR_RADIO_CYCLE_CHANGED:'MR 射频统计周期身份不一致',
+  MR_RADIO_ROUND_INCOMPLETE:'MR 射频统计轮次未完整结束',
   RESIDENT_SWITCH_ADMISSION_UNCONFIRMED:'交换机常驻计划启动记录未确认，请先确认停止和排空',
   RESIDENT_SWITCH_RECOVERY_BLOCKED:'上次常驻交换机计划未自动续跑，请先确认停止和排空',
   RESIDENT_MR_RECOVERY_UNCONFIRMED:'上次常驻计划的 MR 采集终态未确认',
@@ -309,11 +312,11 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: UnattendedOwner | 'switch_collection'): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', switch_collection: '交换机采集', config_snapshot: '配置采集', device_diagnostic: 'Device diagnostic' } as const)[value]
+const unattendedOwnerLabel = (value: UnattendedOwner | 'switch_collection' | 'mr_radio_statistics'): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', mr_radio_statistics: 'MR 射频统计', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', switch_collection: '交换机采集', config_snapshot: '配置采集', device_diagnostic: 'Device diagnostic' } as const)[value]
 const cycleSelectedSources = computed(() => {
   const status = unattendedStatus.value
   if (!status?.cycle || !cycleReserved.value) return []
-  const sources: UnattendedOwner[] = [...(status.aggregate_reserved_owners ?? [])]
+  const sources: Array<UnattendedOwner | IntegerUnattendedReservedOwner> = [...(status.aggregate_reserved_owners ?? [])]
   if (status.cycle.syslog_ownership === 'OWNED' || status.cycle.syslog_ownership === 'RETAINED_INDEPENDENT') sources.push('syslog')
   return sources.map(unattendedOwnerLabel)
 })

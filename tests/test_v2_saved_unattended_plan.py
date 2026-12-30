@@ -104,7 +104,7 @@ def test_combined_dedicated_plan_keeps_exact_targets_and_rejects_ac_dependency_c
     assert plan.payload() == payload
     require_distinct_mixed_plan_resources(plan.repository_payload(8))
     selection = parse_unattended_selection(payload | {"syslog_revision": "b" * 64})
-    assert selection[-2:] == (plan.fit_ap_optical_targets, plan.ac_mesh_targets)
+    assert selection[-3:] == (plan.fit_ap_optical_targets, plan.ac_mesh_targets, ())
 
     overlapping = payload | {"ac_mesh_targets": [ac_mesh | {"device_id": optical["ac_id"]}]}
     with pytest.raises(ValueError, match="competing collection owners"):

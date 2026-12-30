@@ -3,6 +3,7 @@
 from netconsole.core.v2_unattended_plan_contract import (
     AC_MESH_PLAN_FIELD,
     AC_PLAN_FIELD,
+    MR_RADIO_PLAN_FIELD,
     OPTICAL_PLAN_FIELD,
     SWITCH_PLAN_FIELD,
     is_combined_dedicated_plan,
@@ -15,7 +16,7 @@ _EXECUTION_FIELDS = (
 )
 
 
-def read_resident_plan_execution(intent, unattended_cycles, *, mr_cycle, ac_cycle):
+def read_resident_plan_execution(intent, unattended_cycles, *, mr_cycle, ac_cycle, mr_radio_cycle=None):
     """Read cycle locks outside the site transaction used to verify the active intent."""
     if intent.action != "ACTIVE" or intent.previous_sha256 is None:
         return None
@@ -24,6 +25,9 @@ def read_resident_plan_execution(intent, unattended_cycles, *, mr_cycle, ac_cycl
         return None
 
     plan = intent.plan
+    if getattr(intent, "mr_radio_cycle_id", None) is not None:
+        return _read_native_execution(mr_radio_cycle, MR_RADIO_PLAN_FIELD, intent.mr_radio_cycle_id,
+                                      plan[MR_RADIO_PLAN_FIELD], cycle)
     if intent.ac_mesh_cycle_id is not None and not is_combined_dedicated_plan(plan):
         return _read_native_execution(ac_cycle, "ac_mesh_link", intent.ac_mesh_cycle_id, plan[AC_MESH_PLAN_FIELD], cycle)
     if intent.mr_cycle is not None and not any(plan.get(field) for field in (

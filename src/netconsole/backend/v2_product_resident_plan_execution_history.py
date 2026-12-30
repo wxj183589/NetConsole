@@ -21,7 +21,7 @@ from netconsole.backend.v2_product_runtime_syslog_history import (
     _syslog_task_raw_scope,
 )
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
-from netconsole.core.v2_unattended_plan_contract import AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, OPTICAL_PLAN_FIELD, SWITCH_PLAN_FIELD
+from netconsole.core.v2_unattended_plan_contract import AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, MR_RADIO_PLAN_FIELD, OPTICAL_PLAN_FIELD, SWITCH_PLAN_FIELD
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_collection_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
@@ -29,9 +29,10 @@ from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_pi
 from netconsole.repositories.v2_resident_probe_execution import resident_probe_execution_schema
 
 
-_SOURCES = ("SWITCH", "FIT_AP_OPTICAL", "MR_MESH_LINK", "SYSLOG", "AC_FIT_AP_RESOURCES", "AC_MESH_LINK", "QUICK_PING", "HEARTBEAT")
+_SOURCES = ("SWITCH", "FIT_AP_OPTICAL", "MR_MESH_LINK", "SYSLOG", "AC_FIT_AP_RESOURCES", "AC_MESH_LINK",
+            "QUICK_PING", "HEARTBEAT", "MR_RADIO_STATISTICS")
 _TERMINAL = frozenset(("COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"))
-_CURSOR = re.compile(r"v1[.]([1-9][0-9]{0,18})[.](0|[1-9][0-9]{0,18})[.]([1-9][0-9]{0,18})[.]([0-7])[.]([1-9][0-9]{0,18})")
+_CURSOR = re.compile(r"v1[.]([1-9][0-9]{0,18})[.](0|[1-9][0-9]{0,18})[.]([1-9][0-9]{0,18})[.]([0-8])[.]([1-9][0-9]{0,18})")
 
 
 class ResidentExecutionQueryError(ValueError):
@@ -169,6 +170,8 @@ def _unindexed_sources(db, owners):
                 missing.add(operation)
         if plan["mr_mesh_link"] and "mr_cycle" not in owner:
             missing.add("MR_MESH_LINK")
+        if plan.get(MR_RADIO_PLAN_FIELD) and owner.get("mr_radio_cycle_id") is None:
+            missing.add("MR_RADIO_STATISTICS")
         if plan["syslog_enabled"] and "switch_syslog_run_id" not in owner:
             missing.add("SYSLOG")
     return sorted(missing)
@@ -180,6 +183,9 @@ def _execution_units(runtime, site, root, control, db, history, owner, source, b
             yield from _syslog_units(runtime, site, control, history, owner, before, current=current)
         return
     if owner["action"] != "ACTIVE":
+        return
+    if source == "MR_RADIO_STATISTICS":
+        yield from origins.mr_radio_units(runtime, site, root, db, history, owner, before)
         return
     plan = owner["plan"]
     activation_sha256 = sha256(_canonical(owner)).hexdigest()
@@ -317,6 +323,16 @@ def _completion_origins(db, owner, source):
         return """SELECT r.round_number,r.task_id,r.session_id FROM mr_online_session_rounds r
                   JOIN mr_online_cycle_members m USING(online_session_id)
                   WHERE m.launch_id=? AND m.cycle_id=? AND r.confirmed=1""", (launch, owner["mr_cycle"]["cycle_id"])
+    if (source == "MR_RADIO_STATISTICS" and plan.get(MR_RADIO_PLAN_FIELD)
+            and owner.get("mr_radio_cycle_id") is not None
+            and _has_tables(db, "mr_radio_statistics_cycle_rounds")):
+        return """SELECT r.round_number,r.task_id,a.session_id
+                  FROM mr_radio_statistics_cycle_rounds r
+                  JOIN collection_admissions a USING(task_id)
+                  JOIN history_db.collection_history_index h USING(task_id)
+                  WHERE r.launch_id=? AND r.cycle_id=? AND h.operation='MR_RADIO_STATISTICS'""", (
+            launch, owner["mr_radio_cycle_id"],
+        )
     if (source == "AC_MESH_LINK" and plan.get(AC_MESH_PLAN_FIELD)
             and _has_tables(db, "ac_mesh_resident_rounds", "ac_mesh_runtime_origins")):
         return """SELECT r.task_id,r.task_id,o.session_id FROM ac_mesh_resident_rounds r

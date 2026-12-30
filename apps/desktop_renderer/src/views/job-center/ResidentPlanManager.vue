@@ -31,7 +31,7 @@ const stateLabels: Record<ResidentPlanManagement['state'], string> = {
 }
 const sourceLabels: Record<string, string> = {
   SWITCH: '交换机采集', FIT_AP_OPTICAL: 'FIT-AP 光衰', MR_MESH_LINK: 'MR Mesh', SYSLOG: 'Syslog',
-  AC_FIT_AP_RESOURCES: 'AC / FIT-AP', AC_MESH_LINK: 'AC Mesh-Link', HEARTBEAT: 'Heartbeat', QUICK_PING: 'Quick Ping',
+  AC_FIT_AP_RESOURCES: 'AC / FIT-AP', AC_MESH_LINK: 'AC Mesh-Link', MR_RADIO_STATISTICS: 'MR 射频统计', HEARTBEAT: 'Heartbeat', QUICK_PING: 'Quick Ping',
 }
 const ownerLabel = (owner: string) => sourceLabel(owner === 'switch_collection' ? 'SWITCH' : owner.toUpperCase())
 const outcomeLabels: Record<string, string> = {

@@ -54,6 +54,21 @@ test('Static preview requires verified FIT-AP MAC periods for schema 25', () => 
   }
 })
 
+test('Static schema 29 confirms the exact standalone MR radio plan count', () => {
+  const radio = {...summary, snapshot_schema:29, base_snapshot_schema:7, unattended_plan_options:1,
+    unattended_plan_targets:0, unattended_plan_radio_targets:1}
+  const {unattended_plan_radio_targets, ...missingRadio} = radio
+  for (const valid of [radio, {...radio, unattended_plan_options:0, unattended_plan_radio_targets:0},
+    {...radio, fit_ap_mac_periods:4, unattended_plan_dedicated_targets:0}]) {
+    assert.deepEqual(validateStaticImportPreview(valid, summary.site_id), valid)
+  }
+  for (const invalid of [missingRadio, {...radio, snapshot_schema:24, unattended_plan_dedicated_targets:0},
+    {...radio, unattended_plan_options:0}, {...radio, unattended_plan_dedicated_targets:1},
+    {...radio, unattended_plan_targets:1}, {...radio, unattended_plan_radio_targets:2}]) {
+    assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid approved/)
+  }
+})
+
 test('native confirmation receives exact verified preview; cancel and stale cannot write', async () => {
   const seen = []
   const owned = { importSiteId: summary.site_id, importPreview: summary, importStaticSnapshot: async (...args) => {

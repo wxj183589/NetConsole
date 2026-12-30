@@ -246,8 +246,6 @@ def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, gen
         if not _radio_cycle_schema(tasks):
             raise PermissionError("MR radio cycle has no durable original rounds")
         resident_count = _read_resident_cycle(tasks, launch_id, cycle_id, resident_digest)
-        has_origins = _mr_runtime_dispatch_origin_schema_ready(tasks)
-        has_radios = _mr_radio_statistics_dispatch_radio_schema_ready(tasks)
         rounds = tasks.execute(
             """SELECT task_id,round_number,address,radio,period_seconds,scope_sha256,round_count
                FROM mr_radio_statistics_cycle_rounds WHERE launch_id=? AND cycle_id=? ORDER BY round_number""",
@@ -269,35 +267,46 @@ def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, gen
                 _radio_cycle_digest(admitted, launch_id, cycle_id, expected, address, radio, period_seconds),
             ):
                 raise PermissionError("MR radio cycle round differs from its original scope")
-            status = _collection_task_status(row)
-            item = history.execute(
-                """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
-                          observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
-                   FROM collection_history_index WHERE task_id=?""", (task_id,),
-            ).fetchone()
-            if status.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"} or item != (
-                task_id, row[1], site.site_id, _RADIO_STATISTICS, source_id, generation_id, device_id, address_id,
-                role, status.completed_at_ns, status.outcome, status.fact_count, *row[7:11],
-            ):
-                raise PermissionError("MR radio cycle terminal Task, Session or History is unconfirmed")
-            if status.outcome in {"OBSERVED", "RAW_ONLY"} and item[12] is None:
-                raise PermissionError("MR radio cycle terminal lacks its original Raw")
-            if status.outcome != "OBSERVED" and (status.fact_count is not None or history.execute(
-                "SELECT 1 FROM mr_radio_statistics_facts WHERE session_id=? LIMIT 1", (row[1],),
-            ).fetchone()):
-                raise PermissionError("MR radio cycle non-observation cannot retain Facts")
-            (started,) = tasks.execute("SELECT started_at_ns FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone()
-            origin = _read_radio_cycle_dispatch(tasks, admitted, started, has_origins=has_origins, has_radios=has_radios)
-            if origin is not None and (origin.launch_id, origin.address, origin.radio) != (launch_id, address, radio):
-                raise PermissionError("MR radio cycle dispatch differs from its original scope")
-            if item[12] is not None and (origin is None or (origin.raw_file_id, origin.receipt_file_id) != item[13:15]):
-                raise PermissionError("MR radio cycle terminal Raw differs from its dispatch")
-            verified.append((CollectionHistoryItem(*item), origin))
+            verified.append(require_mr_radio_round_terminal(tasks, history, admitted, launch_id, address, radio))
         if resident_count == 0 and not verified:
             return ()
         if not verified or len(verified) != count or (resident_count is not None and resident_count != count):
             raise PermissionError("MR radio cycle lacks its complete original rounds")
         return tuple(verified)
+
+
+def require_mr_radio_round_terminal(tasks, history, admission, launch_id, address, radio):
+    """Reconcile one bounded history row with its terminal Task and dispatch."""
+    _require_committed_admission(tasks, admission)
+    row = tasks.execute(_COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?", (admission.task_id,)).fetchone()
+    status = _collection_task_status(row)
+    item = history.execute(
+        """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                  observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+           FROM collection_history_index WHERE task_id=?""", (admission.task_id,),
+    ).fetchone()
+    if status.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"} or item != (
+        admission.task_id, admission.session_id, admission.site_id, _RADIO_STATISTICS, admission.source_id,
+        admission.generation_id, admission.device_id, admission.address_id, admission.role,
+        status.completed_at_ns, status.outcome, status.fact_count, *row[7:11],
+    ):
+        raise PermissionError("MR radio cycle terminal Task, Session or History is unconfirmed")
+    if status.outcome in {"OBSERVED", "RAW_ONLY"} and item[12] is None:
+        raise PermissionError("MR radio cycle terminal lacks its original Raw")
+    if status.outcome != "OBSERVED" and (status.fact_count is not None or history.execute(
+        "SELECT 1 FROM mr_radio_statistics_facts WHERE session_id=? LIMIT 1", (admission.session_id,),
+    ).fetchone()):
+        raise PermissionError("MR radio cycle non-observation cannot retain Facts")
+    (started,) = tasks.execute("SELECT started_at_ns FROM collection_admissions WHERE task_id=?", (admission.task_id,)).fetchone()
+    origin = _read_radio_cycle_dispatch(
+        tasks, admission, started, has_origins=_mr_runtime_dispatch_origin_schema_ready(tasks),
+        has_radios=_mr_radio_statistics_dispatch_radio_schema_ready(tasks),
+    )
+    if origin is not None and (origin.launch_id, origin.address, origin.radio) != (launch_id, address, radio):
+        raise PermissionError("MR radio cycle dispatch differs from its original scope")
+    if item[12] is not None and (origin is None or (origin.raw_file_id, origin.receipt_file_id) != item[13:15]):
+        raise PermissionError("MR radio cycle terminal Raw differs from its dispatch")
+    return CollectionHistoryItem(*item), origin
 
 
 def _read_radio_cycle_dispatch(db, admission, started, *, has_origins, has_radios):
