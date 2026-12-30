@@ -28,8 +28,11 @@ def _owner(runtime, operation):
     )
 
 
-def _write_closed_launch_fixture(runtime, launch_id, *, successor=None):
+def _write_closed_launch_fixture(runtime, launch_id, *, successor=None, previous_receipt=None):
     receipt = runtime._receipt
+    if previous_receipt is not None:
+        assert successor is None
+        receipt, successor = previous_receipt, receipt
     issued = int(time()) - 10
     record = {
         "kind": native_launch._KIND, "schema": 1, "site_id": str(receipt.site_id), "launch_id": launch_id,

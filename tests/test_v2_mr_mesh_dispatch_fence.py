@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+import json
 from shutil import copyfile
 from sqlite3 import connect
 from threading import Event
@@ -23,9 +24,11 @@ from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_runtime_mr_mesh_recovery as recovery
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+from netconsole.backend.v2_product_static_publication import catalog_successor_bytes
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_mr_runtime_dispatch_origins as mr_origins
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -43,6 +46,7 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import start_mr_mesh_dis
 from netconsole.repositories.v2_persistent_rail_base_data import (
     add_vehicle_device_address_assignment, close_vehicle_device_address_assignment,
 )
+from netconsole.storage.v2_catalog_operator_receipt import read_approved_catalog_receipt
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
 from test_v2_integer_catalog import isolated  # noqa: F401
 from test_v2_persistent_mr_mesh_link import _CHANNEL_BUSY_RESPONSE, _RESPONSE
@@ -56,6 +60,7 @@ def mr_admission(monkeypatch, tmp_path, enrolled, request):
     operation, radio = selection if isinstance(selection, tuple) else (selection, None)
     runtime, leaf, _, pin, _ = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, channel_busy=True, switch_history=operation == "MR_MESH_SWITCH_HISTORY",
+        writable_receipt=True,
     )
     with closing(connect(leaf / "static.sqlite3")) as db, db:
         db.execute("UPDATE devices SET kind='mr' WHERE device_id=11")
@@ -88,6 +93,21 @@ def mr_admission(monkeypatch, tmp_path, enrolled, request):
     old.prepare(11, 21, request_id, radio=radio)
     prior = old.exact_dispatch_owner(11, 21, request_id)._drain_admission()
     return runtime, owner, prior, calls, old
+
+
+def _publish_replacement_fixture(runtime, site):
+    previous = runtime.static_receipt
+    marker = previous.root / ".netconsole-v2-persistent"
+    receipt_file = runtime._selection.location.directory / "catalog-enrollment.json"
+    digest = sha256(site._export_complete_static_snapshot()).hexdigest()
+    marker_bytes, receipt_bytes = catalog_successor_bytes(json.loads(marker.read_bytes()), receipt_file.read_bytes(), digest)
+    marker.write_bytes(marker_bytes)
+    receipt_file.write_bytes(receipt_bytes)
+    successor = read_approved_catalog_receipt(
+        runtime._selection.location, expected_site_id=previous.site_id, expected_site_schema=previous.site_schema,
+    )
+    runtime.accept_static_successor(previous, successor)
+    return previous
 
 
 _ORDINARY_MR_RECOVERY_CASES = (
@@ -154,7 +174,6 @@ def test_observed_mr_archive_replays_original_retired_device(mr_admission, route
         backup = next(address for address in detail.addresses.items if address.role == "BACKUP")
     assert item.outcome == "OBSERVED" and item.fact_count == expected_facts
     assert primary.address_id == prior.address_id
-    _write_closed_launch_fixture(runtime, runtime.launch_id)
     persistent = PersistentIntegerSite(runtime.enrollment.root, prior.site_id)
     received = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
     from_at = (received - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -169,11 +188,17 @@ def test_observed_mr_archive_replays_original_retired_device(mr_admission, route
     close_vehicle_device_address_assignment(
         persistent, assignment_id=assignment, expected_effective_until=None, effective_until=before_at,
     )
-    assert persistent.retire_managed_device(prior.device_id)
+    # Retirement occurs after the closed assignment window, without waiting on wall time.
+    retired_at = received + timedelta(seconds=3)
+    with monkeypatch.context() as retirement_clock:
+        retirement_clock.setattr(foundation, "datetime", SimpleNamespace(now=retired_at.astimezone))
+        assert persistent.retire_managed_device(prior.device_id)
     replacement = register_device_replacement(
         persistent, prior.device_id, expected_primary_address_id=primary.address_id, name=detail.device.name,
         kind="mr", org_id=detail.device.org_id, primary_address=primary.address, backup_address=backup.address,
     )
+    previous_receipt = _publish_replacement_fixture(runtime, persistent)
+    _write_closed_launch_fixture(runtime, runtime.launch_id, previous_receipt=previous_receipt)
     cold = admission.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "9" * 32)
     with cold.hold_site() as (site, _, __):
         successor = IntegerCatalog(site).get_device(replacement)
@@ -341,10 +366,11 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
             return handle, identity
 
         monkeypatch.setattr(type(root.api), "open_checked", replaced_file)
-    _write_closed_launch_fixture(old_runtime, "8" * 32 if proof == "different-launch" else old_runtime.launch_id)
+    retired_launch_id = "8" * 32 if proof == "different-launch" else old_runtime.launch_id
     device_replaced = proof in {"replaced-sealed", "replaced-wrong-task"}
     retired = proof == "retired-empty" or device_replaced
     replacement = None
+    previous_receipt = None
     if retired:
         persistent = PersistentIntegerSite(old_runtime.enrollment.root, prior.site_id)
         assert persistent.retire_managed_device(prior.device_id)
@@ -356,6 +382,8 @@ def test_cold_start_recovers_only_the_exact_closed_ordinary_mr_dispatch(mr_admis
                 name=detail.device.name, kind="mr", org_id=detail.device.org_id,
                 primary_address=slot.address, backup_address=backup,
             )
+            previous_receipt = _publish_replacement_fixture(old_runtime, persistent)
+    _write_closed_launch_fixture(old_runtime, retired_launch_id, previous_receipt=previous_receipt)
     if proof == "stopped-schema-upgrade":
         backup = tmp_path / "stopped-backup"
         backup.mkdir()
