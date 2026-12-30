@@ -1390,16 +1390,12 @@ def serve_from_parent(
                         raise PermissionError("runtime Static identity conflicts with current owner")
                     runtime_admission = runtime
                     live_catalog = runtime.live_static_enrollment
-                    # Advertise a finite operation only when its exact native
-                    # History schema is already present in the owned site.
-                    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+                    # Advertise only operations provisioned in the selected site.
                     from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
                     from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
                     from netconsole.repositories.v2_persistent_switch_lldp import _qualify as qualify_switch_lldp
-                    from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as qualify_mr
                     from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as qualify_optical
                     for operation, domain, qualify, coordinator in (
-                        ("MR_MESH_LINK", "history", qualify_mr, ProductRuntimeMeshCoordinator),
                         ("FIT_AP_OPTICAL", "dynamic", qualify_optical, ProductRuntimeOpticalCoordinator),
                         ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
                     ):
@@ -1517,19 +1513,22 @@ def serve_from_parent(
             from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
             from netconsole.repositories.v2_persistent_ac_mesh_link import _qualify as qualify_ac_mesh
-            try:
-                with (
-                    runtime_admission.hold_site() as (native_site, _, __),
-                    native_site.transaction_guard(),
-                    closing(native_site._open("history")) as db,
-                ):
-                    qualify_ac_mesh(db, native_site.site_id)
-                runtime_finite_owners["AC_MESH_LINK"] = ProductRuntimeMeshCoordinator(
-                    runtime_admission, "AC_MESH_LINK", budget=ResourceBudget(),
-                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
-                )
-            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
-                pass
+            from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify as qualify_mr
+            for operation, qualify in (("AC_MESH_LINK", qualify_ac_mesh), ("MR_MESH_LINK", qualify_mr)):
+                try:
+                    with (
+                        runtime_admission.hold_site() as (native_site, _, __),
+                        native_site.transaction_guard(),
+                        closing(native_site._open("history")) as db,
+                    ):
+                        qualify(db, native_site.site_id)
+                    runtime_finite_owners[operation] = ProductRuntimeMeshCoordinator(
+                        runtime_admission, operation, budget=ResourceBudget(),
+                        sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    # Only advertise operations provisioned in the selected site.
+                    pass
             try:
                 ac_mesh_link_history_schema_upgrade_available = config_upgrade_needed(
                     runtime_admission, AC_MESH_LINK_HISTORY_SCHEMA,
