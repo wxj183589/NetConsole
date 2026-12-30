@@ -8,6 +8,9 @@ from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from io import BytesIO
 import os
+from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -41,6 +44,22 @@ _CLOCK = b"[1] 2025/12/03 10:12:33.579 (3)\r\n"
 _ACTIVE = ("[1] Active 30f5-277a-5a2f 2025/12/03 10:12:30 0d 00h 00m 03s 1 "
            + " ".join(["36/43"] * len(PAIRED_METRICS)) + "\r\n").encode()
 _STANDBY = _ACTIVE.replace(b"Active", b"Standy").replace(b"30f5-277a-5a2f", b"30f5-277a-5a30")
+
+
+def test_product_local_mesh_analysis_does_not_load_legacy_sqlite_service():
+    src = Path(__file__).resolve().parents[1] / "src"
+    check = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+sys.modules["netconsole.services.mesh_log_analysis_service"] = None
+from netconsole.backend.v2_local_mesh_log import install_local_mesh_log_inspection
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", check, str(src)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 @pytest.fixture
