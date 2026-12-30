@@ -123,8 +123,6 @@ def complete_ac_resource_envelope(outputs: object) -> bool:
     if frozenset(outputs) - {FIT_AP_CAPTURE_IDENTITY} not in _AC_RESOURCE_ENVELOPES:
         return False
     if FIT_AP_CAPTURE_IDENTITY in outputs:
-        if CONNECTION_RECORD_COMMAND not in outputs:
-            return False
         try:
             read_capture_fit_ap_identity_periods(outputs)
         except (TypeError, ValueError):
@@ -382,7 +380,9 @@ def capture_native_ac_fit_ap_resources(
                 except ValueError:
                     continue
                 outputs, payload = candidate, bounded
-        if capture_fit_ap_identity is not None and CONNECTION_RECORD_COMMAND in outputs:
+        # The required inventory is complete even if connection-record timed out.
+        # Its enrolled AP identities are needed for Current and state History.
+        if capture_fit_ap_identity is not None:
             identity = capture_fit_ap_identity()
             if identity is not None:
                 candidate = {**outputs, FIT_AP_CAPTURE_IDENTITY: identity}
