@@ -3,12 +3,13 @@ import { mount,flushPromises } from '@vue/test-utils'
 import { beforeEach,it,expect,vi } from 'vitest'
 import Workspace from './RailBaseDataNativeWorkspace.vue'
 const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)},listeners:new Set<(status:{state:string})=>void>()}))
+const emptyOperatingScope={station_ids:[],segment_ids:[]}
 vi.mock('../../api/client',()=>({apiRequest:m.request}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 beforeEach(()=>{vi.resetAllMocks();m.scope={siteId:'8',launchId:'a'.repeat(32)};m.listeners.clear();m.confirm.mockResolvedValue(true)})
 it('maintains native rail resources and verifies the registered station pair on readback',async()=>{
-  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[],vehicle_assignments:[] as {assignment_id:number;vehicle_id:number;fleet_code:string;device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP';effective_from:string;effective_until:string|null}[],mr_addresses:[] as {device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP'}[],vehicle_assignment_schema_enabled:false}
+  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null;operating_scope:{station_ids:number[];segment_ids:number[]}}[],vehicle_assignments:[] as {assignment_id:number;vehicle_id:number;fleet_code:string;device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP';effective_from:string;effective_until:string|null}[],mr_addresses:[] as {device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP'}[],vehicle_assignment_schema_enabled:false}
   m.confirm.mockResolvedValue(true)
   let current={...data}
   let mismatchedReadback=true
@@ -27,8 +28,8 @@ it('maintains native rail resources and verifies the registered station pair on 
       current={...current,segments:[{...segment,to_org_id:mismatchedReadback?1:2,from_station:'A-renamed',to_station:'A'}]}
       return {site_id:8,launch_id:m.scope.launchId,stations:current.stations,segments:[segment],aps:[],placements:[],segment_id:7}
     }
-    if(options?.method==='POST'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:5,home_name:'Depot'}]};return {...current,vehicle_id:6}}
-    if(options?.method==='PUT'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null}]};return {...current,vehicle_id:6}}
+    if(options?.method==='POST'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:5,home_name:'Depot',operating_scope:emptyOperatingScope}]};return {...current,vehicle_id:6}}
+    if(options?.method==='PUT'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null,operating_scope:emptyOperatingScope}]};return {...current,vehicle_id:6}}
     return current
   })
   const wrapper=mount(Workspace,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
@@ -45,7 +46,7 @@ it('maintains native rail resources and verifies the registered station pair on 
   expect(home.text()).toContain('Line 2 / Depot (#5)')
   await home.setValue('5')
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
-  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles?'),expect.objectContaining({method:'POST',body:'{"fleet_code":"Train-A","home":{"org_id":"5","name":"Depot","kind":"depot","parent_org_id":"20"}}'}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles?'),expect.objectContaining({method:'POST',body:JSON.stringify({fleet_code:'Train-A',home:{org_id:'5',name:'Depot',kind:'depot',parent_org_id:'20'},operating_scope:emptyOperatingScope})}))
   expect(m.confirm).toHaveBeenLastCalledWith(expect.objectContaining({message:expect.stringContaining('Line 2 / Depot (#5)')}))
   expect(wrapper.text()).toContain('车辆基础信息已保存并独立读回')
   expect(wrapper.text()).toContain('Train-A')
@@ -54,7 +55,7 @@ it('maintains native rail resources and verifies the registered station pair on 
   await wrapper.get('input').setValue('Train-A-corrected')
   await wrapper.get('[data-testid="vehicle-home"]').setValue('__unknown__')
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
-  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:'{"fleet_code":"Train-A-corrected","home":null,"expected_fleet_code":"Train-A","expected_home_org_id":"5"}'}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:JSON.stringify({fleet_code:'Train-A-corrected',home:null,expected_fleet_code:'Train-A',expected_home_org_id:'5',operating_scope:emptyOperatingScope,expected_operating_scope:emptyOperatingScope})}))
   expect(wrapper.text()).toContain('Train-A-corrected')
   m.download.mockResolvedValue({status:'saved'})
   await wrapper.get('[data-testid="rail-export-vehicles"]').trigger('click');await flushPromises()
@@ -102,7 +103,7 @@ function organizationData(name='Depot A') {
 }
 
 it('records a confirmed native vehicle to MR address assignment and verifies the Static readback',async()=>{
-  const initial={...organizationData(),vehicle_assignment_schema_enabled:true,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot A'}],
+  const initial={...organizationData(),vehicle_assignment_schema_enabled:true,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot A',operating_scope:emptyOperatingScope}],
     mr_addresses:[{device_id:9,device_name:'MR-9',address_id:12,address:'192.0.2.9',role:'PRIMARY' as const}]}
   const assignment={assignment_id:20,vehicle_id:6,fleet_code:'Train-A',device_id:9,device_name:'MR-9',address_id:12,address:'192.0.2.9',role:'PRIMARY' as const,effective_from:'2026-12-21T00:00:00.000Z',effective_until:null as string|null}
   let current={...initial,vehicle_assignments:[] as typeof assignment[]}
@@ -128,13 +129,14 @@ it('records a confirmed native vehicle to MR address assignment and verifies the
   wrapper.unmount()
 })
 
+const SelectStub={props:['modelValue','multiple'],emits:['update:modelValue'],template:'<select :multiple="multiple" :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'}
 function mountOrganizations(){
   return mount(Workspace,{global:{stubs:{
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
     ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
     ElTabs:{template:'<section><slot/></section>'},ElTabPane:{template:'<section><slot/></section>'},
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
-    ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
+    ElSelect:SelectStub,
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},RouterLink:true,
     ElDialog:{props:['modelValue'],template:'<section v-if="modelValue"><slot/><slot name="footer"/></section>'},
     NcDataTable:{props:['data'],template:'<div>{{JSON.stringify(data)}}<slot v-for="row in data" name="cell-actions" :row="row"/></div>'},
@@ -147,6 +149,60 @@ function organizationFixture(){
     :path.includes('/organizations/')?{site_id:m.scope.siteId,launch_id:m.scope.launchId,org_id:4,retired:true}:data)
   return data
 }
+
+it('saves multiple operating references and verifies an independent reload before showing success',async()=>{
+  const stations=[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line'},
+    {org_id:2,name:'B',parent_org_id:10,parent_name:'Line'}]
+  const segments=['UP','DOWN'].map((direction,index)=>({segment_id:7+index,from_org_id:1,to_org_id:2,
+    from_station:'A',to_station:'B',direction}))
+  const operating={station_ids:[1,2],segment_ids:[7,8]}
+  const original={...organizationData(),stations,segments,vehicles:[{vehicle_id:6,fleet_code:'Train A',
+    home_org_id:null,home_name:null,operating_scope:emptyOperatingScope}]}
+  let current={...original,vehicles:[{...original.vehicles[0]!,operating_scope:emptyOperatingScope as typeof operating}]}
+  let staleReadback=true
+  m.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
+    if(path.includes('/ready'))return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}
+    if(options?.method==='PUT'){
+      const submitted=JSON.parse(options.body??'{}')
+      const scope=submitted.operating_scope.station_ids.length?operating:emptyOperatingScope
+      const updated={...current,vehicles:[{...current.vehicles[0]!,operating_scope:scope}]}
+      if(!staleReadback)current=updated
+      return {...updated,vehicle_id:6}
+    }
+    return current
+  })
+  const wrapper=mountOrganizations();await flushPromises()
+  await wrapper.findAll('button').find(button=>button.text()==='编辑')!.trigger('click')
+  const stationSelect=wrapper.findAllComponents(SelectStub).find(select=>select.attributes('data-testid')==='vehicle-operating-stations')!
+  const segmentSelect=wrapper.findAllComponents(SelectStub).find(select=>select.attributes('data-testid')==='vehicle-operating-segments')!
+  expect(segmentSelect.text()).toContain('UP')
+  expect(segmentSelect.text()).toContain('DOWN')
+  stationSelect.vm.$emit('update:modelValue',['1','2'])
+  segmentSelect.vm.$emit('update:modelValue',['7','8'])
+  await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('车辆登记回执未核实')
+  expect(wrapper.text()).not.toContain('车辆基础信息已保存并独立读回')
+
+  staleReadback=false
+  await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+  const updates=m.request.mock.calls.filter(([,options])=>options?.method==='PUT')
+  expect(JSON.parse(updates.at(-1)![1].body)).toMatchObject({
+    operating_scope:{station_ids:['1','2'],segment_ids:['7','8']},expected_operating_scope:emptyOperatingScope,
+  })
+  expect(wrapper.text()).toContain('车辆基础信息已保存并独立读回')
+  await wrapper.findAll('button').find(button=>button.text()==='编辑')!.trigger('click')
+  expect(stationSelect.props('modelValue')).toEqual(['1','2'])
+  expect(segmentSelect.props('modelValue')).toEqual(['7','8'])
+  stationSelect.vm.$emit('update:modelValue',[])
+  segmentSelect.vm.$emit('update:modelValue',[])
+  await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+  const cleared=m.request.mock.calls.filter(([,options])=>options?.method==='PUT').at(-1)!
+  expect(JSON.parse(cleared[1].body)).toMatchObject({
+    operating_scope:emptyOperatingScope,expected_operating_scope:{station_ids:['1','2'],segment_ids:['7','8']},
+  })
+  expect(wrapper.text()).toContain('车辆基础信息已保存并独立读回')
+  wrapper.unmount()
+})
 async function organizationAction(wrapper:ReturnType<typeof mountOrganizations>,action:'rename'|'retire'){
   if(action==='rename'){
     await wrapper.findAll('button').find(button=>button.text()==='修改名称')!.trigger('click')
@@ -314,7 +370,7 @@ it('ignores the retired organization readback after rebinding to another site',a
 
 for(const action of ['create','edit'] as const){
   it.each(['revoked','unavailable','wrong-launch'] as const)(`rechecks vehicle ${action} permission after confirmation when %s`,async state=>{
-    const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A'}]}
+    const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A',operating_scope:emptyOperatingScope}]}
     const ready={site_id:'8',launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}
     m.request.mockImplementation(async(path:string)=>path.includes('/ready')?ready:{...data,vehicle_id:6})
     const wrapper=mountOrganizations();await flushPromises()
@@ -340,7 +396,7 @@ for(const action of ['create','edit'] as const){
 }
 
 it.each(['create','edit'] as const)('cancels vehicle %s without rechecking or writing',async action=>{
-  const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A'}]}
+  const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A',operating_scope:emptyOperatingScope}]}
   m.request.mockImplementation(async(path:string)=>path.includes('/ready')
     ?{site_id:'8',launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}:data)
   const wrapper=mountOrganizations();await flushPromises()

@@ -22,8 +22,11 @@ from netconsole.repositories.v2_persistent_device_replacement import replacement
 from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
 )
-from netconsole.repositories.v2_integer_foundation import fit_ap_point_metadata_schema, fit_ap_segment_period_schema_present
+from netconsole.repositories.v2_integer_foundation import (
+    fit_ap_point_metadata_schema, fit_ap_segment_period_schema_present, vehicle_operating_scope_schema_present,
+)
 from netconsole.repositories.v2_persistent_fit_ap_point_metadata import FitApPointSchemaRequired
+from netconsole.repositories.v2_persistent_rail_base_data import VehicleOperatingScopeSchemaRequired
 from netconsole.repositories.v2_persistent_management_address import (
     ManagementAddressPeriodSchemaRequired, management_address_period_schema_present,
 )
@@ -352,13 +355,13 @@ class PersistentCatalogWriteSession:
         self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False,
         unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False,
         device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False,
-        fit_ap_point_metadata=False,
+        fit_ap_point_metadata=False, vehicle_operating_scope=False,
     ):
         """Run one DB transaction and publish its generation under one native gate."""
         if (not callable(operation) or any(type(flag) is not bool for flag in (
                 device_metadata, managed_transfer, organization_retirement, unattended_plan, unattended_ac_plan,
                 unattended_switch_plan, device_engineering, device_replacement, fit_ap_segment_periods,
-                management_address_periods, fit_ap_point_metadata,
+                management_address_periods, fit_ap_point_metadata, vehicle_operating_scope,
         ))
                 or (unattended_ac_plan or unattended_switch_plan) and not unattended_plan):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
@@ -394,6 +397,7 @@ class PersistentCatalogWriteSession:
                     segment_periods_before = fit_ap_segment_period_schema_present(db)
                     address_periods_before = management_address_period_schema_present(db)
                     point_metadata_before = fit_ap_point_metadata_schema(db)
+                    vehicle_scope_before = vehicle_operating_scope_schema_present(db)
                 new_extensions = [
                     name for requested, present, name in (
                         (unattended_plan, plan_before[0], "unattended-plan"),
@@ -415,6 +419,7 @@ class PersistentCatalogWriteSession:
                 segment_period_schema_approved = False
                 address_period_schema_approved = False
                 point_schema_approved = None
+                vehicle_scope_approved = False
                 try:
                     try:
                         result = operation(self.site)
@@ -441,6 +446,12 @@ class PersistentCatalogWriteSession:
                         self._backup_before_device_metadata(marker_raw, receipt_raw, extension=extension)
                         point_schema_approved = exc.schema
                         result = operation(self.site, allow_point_schema=True)
+                    except VehicleOperatingScopeSchemaRequired:
+                        if not vehicle_operating_scope or vehicle_scope_before:
+                            raise
+                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension="vehicle-operating-scope")
+                        vehicle_scope_approved = True
+                        result = operation(self.site, allow_scope_schema=True)
                     committed = True
                     if not metadata_before and self._metadata_extension_present() and not (device_metadata or organization_retirement):
                         raise PermissionError("unapproved Static device metadata extension publication")
@@ -460,6 +471,7 @@ class PersistentCatalogWriteSession:
                         segment_periods_after = fit_ap_segment_period_schema_present(db)
                         address_periods_after = management_address_period_schema_present(db)
                         point_metadata_after = fit_ap_point_metadata_schema(db)
+                        vehicle_scope_after = vehicle_operating_scope_schema_present(db)
                     if (replacement_before and not replacement_after
                             or not replacement_before and replacement_after and not device_replacement):
                         raise PermissionError("unapproved Static device replacement extension change")
@@ -470,6 +482,8 @@ class PersistentCatalogWriteSession:
                         raise PermissionError("unapproved Static management address period extension change")
                     if point_metadata_before != point_metadata_after and point_metadata_after != point_schema_approved:
                         raise PermissionError("unapproved Static FIT-AP point metadata extension change")
+                    if vehicle_scope_before != vehicle_scope_after and (not vehicle_scope_after or not vehicle_scope_approved):
+                        raise PermissionError("unapproved Static vehicle operating scope extension change")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
@@ -477,7 +491,8 @@ class PersistentCatalogWriteSession:
                 except BaseException as exc:
                     if not committed and (device_metadata or managed_transfer or organization_retirement
                                           or unattended_plan or device_engineering or device_replacement
-                                          or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata):
+                                          or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata
+                                          or vehicle_operating_scope):
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:

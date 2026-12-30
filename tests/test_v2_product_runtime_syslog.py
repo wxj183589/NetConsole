@@ -547,6 +547,10 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         def record_assignments(site):
             with closing(site._open("static", writable=True)) as db, db:
                 _create_vehicle_assignment_schema(db)
+                line_id, = db.execute("SELECT line_org_id FROM site_profile WHERE site_id=?", (site.site_id,)).fetchone()
+            start = site.register_organization("Operating station A", "station", line_id)
+            end = site.register_organization("Operating station B", "station", line_id)
+            segment = site.register_rail_segment(start, end, "UP")
             previous = site.register_vehicle("WMESH-Previous")
             current = site.register_vehicle("WMESH-Current")
             target = dict(device_id=11, address_id=22, role="BACKUP", expected_address="127.0.0.1")
@@ -556,10 +560,10 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             close_vehicle_device_address_assignment(site, assignment_id=interval, expected_effective_until=None,
                                                      effective_until=cutover)
             add_vehicle_device_address_assignment(site, vehicle_id=current, **target, effective_from=cutover)
-            return previous, current
+            return previous, current, {"station_ids": [str(start), str(end)], "segment_ids": [str(segment)]}
 
         with owned.metadata_writer().open(runtime=owned) as writer:
-            previous_vehicle, current_vehicle = writer.mutate(record_assignments)
+            previous_vehicle, current_vehicle, operating_scope = writer.mutate(record_assignments)
     assert_runtime_syslog_counts(leaf)
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
     if additive:
@@ -685,6 +689,29 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             continuation=next_cursor
         assert scanned==4 and empty==1 and len(seen)==3
         assert {item["event_kind"] for item in seen}=={"LINK_UP","LINK_DOWN","ACTIVE_LINK_SWITCH"}
+        if not additive:
+            all_events = ap_query | {"scan_limit": 4}
+            initial = client.get(ap_endpoint, params=all_events, headers=headers)
+            assert initial.status_code == 200, initial.text
+            assert initial.json()["items"] == seen
+            vehicle_route = f"/api/v2/integer/catalog/rail-base-data/vehicles/{current_vehicle}"
+            vehicle_query = {key: params[key] for key in ("site_id", "requested_launch_id")}
+            blank_scope = {"station_ids": [], "segment_ids": []}
+            vehicle = {"fleet_code": "WMESH-Current", "expected_fleet_code": "WMESH-Current",
+                       "home": None, "expected_home_org_id": None}
+            for old_scope, new_scope in ((blank_scope, operating_scope), (operating_scope, blank_scope)):
+                saved = client.put(vehicle_route, params=vehicle_query, headers=headers, json={
+                    **vehicle, "expected_operating_scope": old_scope, "operating_scope": new_scope,
+                })
+                assert saved.status_code == 200, saved.text
+                replayed = client.get(ap_endpoint, params=all_events, headers=headers)
+                assert replayed.status_code == 200, replayed.text
+                assert replayed.json() == initial.json()
+                for raw_query in raw_queries.values():
+                    observed = client.get(ap_endpoint, params=raw_query, headers=headers)
+                    assert observed.status_code == 200, observed.text
+                    assert sha256(observed.content).hexdigest() == raw_query["raw_sha256"]
+                    assert observed.headers["x-netconsole-raw-receipt-sha256"] == raw_query["segment_receipt_sha256"]
         expected={(str(row["session_id"]),str(row["raw_stream_id"]),str(row["sequence"])):row for row in doc["items"]}
         for item in seen:
             row=expected[(str(item["raw_session_id"]),str(item["raw_stream_id"]),str(item["sequence"]))]

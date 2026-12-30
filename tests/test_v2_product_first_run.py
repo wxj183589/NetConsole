@@ -21,6 +21,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_collector_
 @pytest.mark.parametrize("schema6,filename",[
     (False,"Static.json"),(True,"Static.json"),("empty","Static.json"),(True,"杭州9号线-基础资料.json"),
     ("plan","无人值守轻量包.json"),("legacy-plan","旧版无人值守轻量包.json"),
+    ("vehicle-scope", "车辆运营范围.json"),
 ])
 def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6,filename):
     empty=schema6=="empty"
@@ -35,7 +36,7 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     source=foundation.initialize_integer_site(source_root,55)
     line=source.register_organization("first line","line")
     source.register_site_profile("First imported line",line)
-    source.register_organization("Station","station",line)
+    station = source.register_organization("Station","station",line)
     device=source.save_device("Switch",kind="switch",org_id=line,primary_address="192.0.2.55")
     if schema6 is True:
         source.set_syslog_settings()
@@ -60,6 +61,16 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
             save_unattended_plan(source,saved_plan,None)
             raw=writer._static_snapshot(source)
             assert json.loads(raw)["schema"]==10
+    elif schema6 == "vehicle-scope":
+        from netconsole.repositories.v2_persistent_rail_base_data import VehicleOperatingScope, add_registered_vehicle
+        source.set_syslog_settings()
+        operating = VehicleOperatingScope((station,), ())
+        add_registered_vehicle(source, "Vehicle with scope", None, operating_scope=operating, allow_scope_schema=True)
+        snapshot = json.loads(source._export_complete_static_snapshot())
+        assert (snapshot["schema"], snapshot["base_schema"]) == (21, 4)
+        del snapshot["records"]["syslog_settings"]
+        snapshot["base_schema"] = 3
+        raw = first._canonical(snapshot)
     else:
         raw=source.export_static_snapshot(include_site_profile=True)
     downloads=tmp_path/"Downloads";downloads.mkdir()
@@ -171,6 +182,13 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
             assert export_static_catalog(site,site_id=site_id)==raw
             with closing(site._open("tasks")) as db:
                 assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()==(0,)
+        if schema6 == "vehicle-scope":
+            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data
+            from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+
+            installed = json.loads(export_static_catalog(site, site_id=site_id))
+            assert (installed["schema"], installed["base_schema"]) == (21, 4)
+            assert read_rail_base_data(site)["vehicles"][0]["operating_scope"] == operating.wire()
     if empty:
         _assert_first_vehicle_assignment(operator, target, reopened, pin, parse, Native, Acl, monkeypatch)
     before={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}
@@ -199,10 +217,14 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
 
 
 def _assert_first_vehicle_assignment(operator, target, owner, pin, parse, native_handles, acl, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
     from fastapi.testclient import TestClient
 
     from netconsole.backend import v2_persistent_catalog as catalog, v2_product_primary_anchor as primary_anchor
+    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
     from netconsole.repositories import v2_persistent_catalog as repo_catalog
+    from netconsole.repositories.v2_static_catalog_export import export_static_catalog
     from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
 
     monkeypatch.setattr(storage_bootstrap, "pin_persistent_windows_root", pin)
@@ -216,6 +238,9 @@ def _assert_first_vehicle_assignment(operator, target, owner, pin, parse, native
 
     headers = {"x-netconsole-session": "a" * 32}
     rail = "/api/v2/integer/catalog/rail-base-data"
+    organizations = "/api/v2/integer/catalog/organizations"
+    segments = "/api/v2/integer/catalog/rail-placement/segments"
+    empty_scope = {"station_ids": [], "segment_ids": []}
     databases = [target / "1" / f"{domain}.sqlite3" for domain in ("dynamic", "tasks", "history")]
     before = {path: path.read_bytes() for path in databases}
 
@@ -240,6 +265,8 @@ def _assert_first_vehicle_assignment(operator, target, owner, pin, parse, native
         assert base.status_code == 200, base.text
         assert base.json()["vehicle_assignment_schema_enabled"]
         assert base.json()["vehicle_assignments"] == []
+        vehicle_id = vehicle.json()["vehicle_id"]
+        assert base.json()["vehicles"][0]["operating_scope"] == empty_scope
         address, = base.json()["mr_addresses"]
         assert address["device_id"] == device.json()["device_id"]
         saved = client.post(f"{rail}/vehicle-assignments", params=scope, headers=headers, json={
@@ -254,12 +281,98 @@ def _assert_first_vehicle_assignment(operator, target, owner, pin, parse, native
         }
         assert saved.json()["vehicle_assignments"] == [assignment]
 
+        stations = []
+        for name in ("Origin", "Next", "Independent station"):
+            registered = client.post(organizations, params=scope, headers=headers, json={
+                "name": name, "kind": "station", "parent_id": "1",
+                "expected_parent": {"name": "Blank first line", "kind": "line", "parent_id": None},
+            })
+            assert registered.status_code == 200, registered.text
+            stations.append(registered.json()["org_id"])
+        segment_ids = []
+        for direction in ("UP", "DOWN"):
+            registered = client.post(segments, params=scope, headers=headers, json={
+                "from_org_id": str(stations[0]), "to_org_id": str(stations[1]), "direction": direction,
+            })
+            assert registered.status_code == 200, registered.text
+            segment_ids.append(registered.json()["segment_id"])
+
+        vehicle_path = f"{rail}/vehicles/{vehicle_id}"
+        vehicle_update = {"fleet_code": "Train A", "home": None, "expected_fleet_code": "Train A", "expected_home_org_id": None}
+        saved_scope = {"station_ids": stations[1:], "segment_ids": segment_ids}
+        requested_scope = {field: list(map(str, values)) for field, values in saved_scope.items()}
+        wrong = client.put(vehicle_path, params=scope, headers=headers, json={
+            **vehicle_update, "fleet_code": "Must not change", "operating_scope": {"station_ids": ["1"], "segment_ids": []},
+            "expected_operating_scope": empty_scope,
+        })
+        assert wrong.status_code == 409, wrong.text
+        with owner.hold_site() as (site, _, __):
+            assert preflight_static_snapshot(export_static_catalog(site, site_id=1), expected_site_id=1).schema == 9
+        successful = client.put(vehicle_path, params=scope, headers=headers, json={
+            **vehicle_update, "operating_scope": {**requested_scope, "station_ids": requested_scope["station_ids"][::-1]},
+            "expected_operating_scope": empty_scope,
+        })
+        assert successful.status_code == 200, successful.text
+        assert successful.json()["vehicles"][0]["operating_scope"] == saved_scope
+        with owner.hold_site() as (site, _, __):
+            full_snapshot = export_static_catalog(site, site_id=1)
+            assert sha256(full_snapshot).hexdigest() == owner._receipt.static_snapshot_sha256
+            proof = preflight_static_snapshot(full_snapshot, expected_site_id=1)
+            assert (proof.schema, proof.base_schema) == (21, 9)
+        backup, = (operator / "catalog-control").glob("vehicle-operating-scope-before-*.sqlite3")
+        assert backup.with_suffix(".json").is_file()
+        stale = client.put(vehicle_path, params=scope, headers=headers, json={
+            **vehicle_update, "fleet_code": "Must not change", "operating_scope": empty_scope,
+            "expected_operating_scope": empty_scope,
+        })
+        assert stale.status_code == 409
+        legacy = client.put(vehicle_path, params=scope, headers=headers, json=vehicle_update)
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["vehicles"][0]["operating_scope"] == saved_scope
+
+        def revise_scope(station_ids):
+            return client.put(vehicle_path, params=scope, headers=headers, json={
+                **vehicle_update, "expected_operating_scope": requested_scope,
+                "operating_scope": {**requested_scope, "station_ids": list(map(str, station_ids))},
+            })
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(revise_scope, ([stations[0], stations[-1]], stations)))
+        assert sorted(result.status_code for result in results) == [200, 409]
+        winner = next(result for result in results if result.status_code == 200)
+        saved_scope = winner.json()["vehicles"][0]["operating_scope"]
+        requested_scope = {field: list(map(str, values)) for field, values in saved_scope.items()}
+        retirement = client.request("DELETE", f"{organizations}/{stations[-1]}/retire", params={"site_id": "1"}, headers=headers, json={
+            "expected_name": "Independent station", "expected_kind": "station", "expected_parent_id": 1,
+        })
+        assert retirement.status_code == 400
+        assert "vehicle operating scope" in retirement.text
+
     selection = controls.read_fixed_catalog_selection(operator)
     receipt = controls.read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=3)
     first.verify_first_run_completion(operator, receipt)
     restarted = runtime.ProductRuntimeAdmission(selection, receipt, "b" * 32)
     with open_catalog(restarted) as app, TestClient(app) as client:
-        read = client.get(rail, params={"site_id": "1", "requested_launch_id": restarted.launch_id}, headers=headers)
+        scope = {"site_id": "1", "requested_launch_id": restarted.launch_id}
+        read = client.get(rail, params=scope, headers=headers)
         assert read.status_code == 200, read.text
         assert read.json()["vehicle_assignments"] == [assignment]
+        assert read.json()["vehicles"][0]["operating_scope"] == saved_scope
+        cleared = client.put(vehicle_path, params=scope, headers=headers, json={
+            **vehicle_update, "operating_scope": empty_scope, "expected_operating_scope": requested_scope,
+        })
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["vehicles"][0]["operating_scope"] == empty_scope
+        assert cleared.json()["vehicle_assignments"] == [assignment]
+        rejected = client.post(f"{rail}/vehicles", params=scope, headers=headers, json={
+            "fleet_code": "Rejected train", "home": None,
+            "operating_scope": {"station_ids": [str(stations[-1])], "segment_ids": ["999999"]},
+        })
+        assert rejected.status_code == 409
+        created = client.post(f"{rail}/vehicles", params=scope, headers=headers, json={
+            "fleet_code": "Train B", "home": None,
+            "operating_scope": {"station_ids": list(map(str, stations[:2])), "segment_ids": list(map(str, segment_ids))},
+        })
+        assert created.status_code == 200, created.text
+        assert [row["fleet_code"] for row in created.json()["vehicles"]] == ["Train A", "Train B"]
     assert all(path.read_bytes() == snapshot for path, snapshot in before.items())

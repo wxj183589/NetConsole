@@ -452,7 +452,11 @@ def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitte
         readback = client.get(path, params=scope, headers=headers)
         assert readback.status_code == 200, readback.text
         assert readback.json()["vehicles"] == [
-            {"vehicle_id": vehicle_id, "fleet_code": "Train", "home_org_id": second_home, "home_name": "Shared"},
+            {
+                "vehicle_id": vehicle_id, "fleet_code": "Train",
+                "home_org_id": second_home, "home_name": "Shared",
+                "operating_scope": {"station_ids": [], "segment_ids": []},
+            },
         ]
     restarted = admitted.admission()
     with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:

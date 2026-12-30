@@ -1374,9 +1374,9 @@ def open_v2_persistent_catalog(
 
         from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False):
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False, vehicle_operating_scope=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
-                    or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata) and write_session is not runtime_metadata:
+                    or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1388,6 +1388,7 @@ def open_v2_persistent_catalog(
                                               **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
                                               **({"management_address_periods": True} if management_address_periods else {}),
                                               **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),
+                                              **({"vehicle_operating_scope": True} if vehicle_operating_scope else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -1673,9 +1674,12 @@ def open_v2_persistent_catalog(
             writer=write_scope(site_id,response,metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403,"ordinary vehicle base-data writer unavailable",headers=_NO_STORE)
-            if type(payload) is not dict or set(payload)!={"fleet_code","home"} or type(payload["fleet_code"]) is not str:
+            fields = {"fleet_code", "home"}
+            if type(payload) is not dict or set(payload) not in (fields, fields | {"operating_scope"}) or type(payload["fleet_code"]) is not str:
                 raise HTTPException(422,"explicit fleet code and optional registered home required",headers=_NO_STORE)
-            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,add_registered_vehicle
+            from netconsole.repositories.v2_persistent_rail_base_data import (
+                read_rail_base_data, add_registered_vehicle, decode_vehicle_operating_scope,
+            )
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 home=payload["home"]
@@ -1683,9 +1687,14 @@ def open_v2_persistent_catalog(
                     if type(home) is not dict or set(home)!={"org_id","name","kind","parent_org_id"} or type(home["name"]) is not str or home["kind"] not in ("depot","parking_yard"):
                         raise ValueError("exact registered depot or parking yard required")
                     home=(_id(home["org_id"]),home["name"],home["kind"],_id(home["parent_org_id"],True))
-                identity=mutate(writer,lambda current:add_registered_vehicle(current,payload["fleet_code"],home))
+                operating = decode_vehicle_operating_scope(payload["operating_scope"]) if "operating_scope" in payload else None
+                identity = mutate(writer, lambda current, **options: add_registered_vehicle(
+                    current, payload["fleet_code"], home, operating_scope=operating, **options,
+                ), vehicle_operating_scope=operating is not None)
                 with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
-                if not any(r["vehicle_id"]==encode_id(identity) and r["fleet_code"]==payload["fleet_code"].strip() and r["home_org_id"]==(None if home is None else encode_id(home[0])) for r in data["vehicles"]):
+                if not any(r["vehicle_id"]==encode_id(identity) and r["fleet_code"]==payload["fleet_code"].strip()
+                           and r["home_org_id"]==(None if home is None else encode_id(home[0]))
+                           and (operating is None or r["operating_scope"] == operating.wire()) for r in data["vehicles"]):
                     raise BatchScopeChanged("vehicle readback mismatch")
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
@@ -1699,9 +1708,13 @@ def open_v2_persistent_catalog(
             writer=write_scope(site_id,response,metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403,"ordinary vehicle base-data writer unavailable",headers=_NO_STORE)
-            if type(payload) is not dict or set(payload)!={"fleet_code","home","expected_fleet_code","expected_home_org_id"} or type(payload["fleet_code"]) is not str or type(payload["expected_fleet_code"]) is not str:
+            fields = {"fleet_code", "home", "expected_fleet_code", "expected_home_org_id"}
+            if (type(payload) is not dict or set(payload) not in (fields, fields | {"operating_scope", "expected_operating_scope"})
+                    or type(payload["fleet_code"]) is not str or type(payload["expected_fleet_code"]) is not str):
                 raise HTTPException(422,"exact prior and requested vehicle metadata required",headers=_NO_STORE)
-            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,edit_registered_vehicle
+            from netconsole.repositories.v2_persistent_rail_base_data import (
+                read_rail_base_data, edit_registered_vehicle, decode_vehicle_operating_scope,
+            )
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 home=payload["home"]
@@ -1711,9 +1724,19 @@ def open_v2_persistent_catalog(
                     home=(_id(home["org_id"]),home["name"],home["kind"],_id(home["parent_org_id"],True))
                 identity=_id(vehicle_id)
                 expected=_id(payload["expected_home_org_id"],True)
-                mutate(writer,lambda current:edit_registered_vehicle(current,identity,payload["expected_fleet_code"],expected,payload["fleet_code"],home))
+                operating = None
+                expected_operating = None
+                if "operating_scope" in payload:
+                    operating = decode_vehicle_operating_scope(payload["operating_scope"])
+                    expected_operating = decode_vehicle_operating_scope(payload["expected_operating_scope"])
+                mutate(writer, lambda current, **options: edit_registered_vehicle(
+                    current, identity, payload["expected_fleet_code"], expected, payload["fleet_code"], home,
+                    expected_operating_scope=expected_operating, operating_scope=operating, **options,
+                ), vehicle_operating_scope=operating is not None)
                 with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
-                if not any(r["vehicle_id"]==encode_id(identity) and r["fleet_code"]==payload["fleet_code"].strip() and r["home_org_id"]==(None if home is None else encode_id(home[0])) for r in data["vehicles"]):
+                if not any(r["vehicle_id"]==encode_id(identity) and r["fleet_code"]==payload["fleet_code"].strip()
+                           and r["home_org_id"]==(None if home is None else encode_id(home[0]))
+                           and (operating is None or r["operating_scope"] == operating.wire()) for r in data["vehicles"]):
                     raise BatchScopeChanged("vehicle readback mismatch")
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None

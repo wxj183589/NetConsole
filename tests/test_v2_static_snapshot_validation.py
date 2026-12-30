@@ -206,3 +206,90 @@ def test_schema_11_round_trips_device_engineering_reason_extension() -> None:
     assert proof.records["device_engineering_reasons"] == (
         {"device_id": 1, "work_scope_reason": "现场联调阶段", "updated_at_ns": 12},
     )
+
+
+@pytest.mark.parametrize("point_schema", [0, 18, 19, 20])
+def test_vehicle_operating_scope_round_trips_existing_static_extensions(tmp_path, monkeypatch, point_schema):
+    from contextlib import closing
+
+    from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade
+    from netconsole.repositories import v2_integer_foundation as foundation
+    from netconsole.repositories.v2_persistent_rail_base_data import (
+        VehicleOperatingScope, add_registered_vehicle, read_rail_base_data,
+    )
+
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    run = tmp_path / "_runs" / "vehicle-scope" / "source"
+    run.mkdir(parents=True)
+    site_id = 37
+    site = foundation.initialize_integer_site(run, site_id)
+    line = site.register_organization("Test line", "line")
+    site.register_site_profile("Test line", line)
+    site.set_syslog_settings()
+    start = site.register_organization("Start", "station", line)
+    end = site.register_organization("End", "station", line)
+    segment = site.register_rail_segment(start, end, "UP")
+    if point_schema:
+        ap = site.register_device("Test AP", kind="fit_ap", org_id=start)
+        with closing(site._open("static", writable=True)) as db, db:
+            db.execute(foundation.FIT_AP_POINT_METADATA_SCHEMAS[point_schema])
+            db.execute("INSERT INTO fit_ap_point_metadata(fit_ap_id,mileage,updated_at_ns) VALUES (?,?,?)", (ap, "K1+010", 2))
+            if point_schema >= 19:
+                db.execute("UPDATE fit_ap_point_metadata SET station_org_id=?", (start,))
+            if point_schema >= 20:
+                db.execute("UPDATE fit_ap_point_metadata SET direction='UP'")
+    legacy = site._export_complete_static_snapshot()
+    operating = VehicleOperatingScope((start, end), (segment,))
+    vehicle_id = add_registered_vehicle(site, "Train 1", None, operating_scope=operating, allow_scope_schema=True)
+    raw = site._export_complete_static_snapshot()
+    proof = validation.preflight_static_snapshot(raw, expected_site_id=site_id)
+    assert proof.schema == 21 and proof.base_schema == (point_schema or 4)
+    assert proof.records["vehicle_operating_segments"] == ({"vehicle_id": vehicle_id, "segment_id": segment},)
+    assert proof.records.get("fit_ap_point_metadata") == validation.preflight_static_snapshot(legacy, expected_site_id=site_id).records.get("fit_ap_point_metadata")
+    with pytest.raises(ValueError, match="native vehicle workspace"):
+        compare_static_upgrade(legacy, raw, site_id=site_id, allow_existing=True)
+
+    payload = json.loads(raw)
+    payload["records"]["vehicle_operating_stations"][0]["station_org_id"] = line
+    with pytest.raises(ValueError, match="active station"):
+        validation.preflight_static_snapshot(_wire(payload), expected_site_id=site_id)
+
+    destination = run.parent / "restored"
+    destination.mkdir()
+    restored = foundation.initialize_integer_site_from_snapshot(destination, site_id, raw)
+    assert restored._export_complete_static_snapshot() == raw
+    assert read_rail_base_data(restored)["vehicles"][0]["operating_scope"] == operating.wire()
+    preview = _snapshot_preview(raw, proof, "Test.json")
+    assert (preview.base_snapshot_schema, preview.vehicle_operating_stations, preview.vehicle_operating_segments) == (point_schema or 4, 2, 1)
+
+
+def test_vehicle_scope_rejects_retired_station_and_preserves_vehicle_registration(tmp_path, monkeypatch):
+    from netconsole.repositories import v2_integer_foundation as foundation
+    from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+    from netconsole.repositories.v2_persistent_rail_base_data import (
+        VehicleOperatingScope, add_registered_vehicle, read_rail_base_data,
+    )
+
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    run = tmp_path / "_runs" / "vehicle-scope" / "retired"
+    run.mkdir(parents=True)
+    site = foundation.initialize_integer_site(run, 37)
+    line = site.register_organization("Test line", "line")
+    site.register_site_profile("Test line", line)
+    site.set_syslog_settings()
+    station = site.register_organization("Closed", "station", line)
+    site.retire_unused_organization(station, expected_name="Closed", expected_kind="station", expected_parent_id=line)
+    before = site._export_complete_static_snapshot()
+
+    with pytest.raises(BatchScopeChanged, match="active registered station"):
+        add_registered_vehicle(site, "Rejected", None, operating_scope=VehicleOperatingScope((station,), ()), allow_scope_schema=True)
+
+    assert read_rail_base_data(site)["vehicles"] == []
+    assert site._export_complete_static_snapshot() == before

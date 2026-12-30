@@ -13,6 +13,10 @@ const schemaKeys = value => [...keys,
   ...(value.snapshot_schema === 9 ? ['vehicle_device_address_assignments',
     ...['device_metadata', 'organization_retirements', 'device_engineering_attributes'].filter(key => Object.hasOwn(value, key)),
     ...(Object.hasOwn(value, 'unattended_plan_options') ? ['unattended_plan_options', 'unattended_plan_targets'] : [])] : []),
+  ...([10, 11].includes(value.snapshot_schema) ? [
+    ...['device_metadata', 'organization_retirements', 'device_engineering_attributes',
+      'vehicle_device_address_assignments'].filter(key => Object.hasOwn(value, key)),
+    ...(Object.hasOwn(value, 'unattended_plan_options') ? ['unattended_plan_options', 'unattended_plan_targets'] : [])] : []),
   ...(value.snapshot_schema === 12 ? ['device_replacements',
     ...['device_metadata', 'organization_retirements', 'device_engineering_attributes',
       'vehicle_device_address_assignments'].filter(key => Object.hasOwn(value, key)),
@@ -47,6 +51,23 @@ export function normalizeStaticImportResult(value) {
 
 /** Private child-to-Main summary only. It never provides authority or an input path. */
 export function validateStaticImportPreview(value, siteId) {
+  if (value?.snapshot_schema === 21) {
+    const {base_snapshot_schema: baseSchema, vehicle_operating_stations: stations,
+      vehicle_operating_segments: segments, ...base} = value
+    validateBaseStaticImportPreview({...base, snapshot_schema: baseSchema}, siteId, true)
+    const baseCount = Object.entries(base).reduce((sum, [key, item]) => sum + (Number.isSafeInteger(item)
+      && !['snapshot_schema', 'fit_ap_station_overrides', 'fit_ap_point_directions'].includes(key) ? item : 0), 0)
+    if (!Number.isSafeInteger(stations) || stations < 0 || stations > Math.min(5000, base.organizations * base.vehicles)
+        || !Number.isSafeInteger(segments) || segments < 0 || segments > Math.min(5000, base.rail_segments * base.vehicles)
+        || baseCount + stations + segments > 50000) {
+      throw new Error('Invalid approved Static import preview')
+    }
+    return Object.freeze({...value})
+  }
+  return validateBaseStaticImportPreview(value, siteId)
+}
+
+function validateBaseStaticImportPreview(value, siteId, scoped = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
       || Object.keys(value).sort().join(',') !== schemaKeys(value) || value.site_id !== siteId
       || typeof siteId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(siteId) || BigInt(siteId) > 9223372036854775807n
@@ -54,7 +75,8 @@ export function validateStaticImportPreview(value, siteId) {
       || [...value.display_name].length > 255 || /\p{C}/u.test(value.display_name)
       || typeof value.filename !== 'string' || !/^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-](?:[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff -]{0,94}[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-])?\.json$/u.test(value.filename)
       || /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json$/i.test(value.filename)
-      || ![3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
+      || (![3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(value.snapshot_schema)
+        && !(scoped && [10, 11].includes(value.snapshot_schema))) || typeof value.snapshot_sha256 !== 'string'
       || !/^[0-9a-f]{64}$/.test(value.snapshot_sha256)
       || typeof value.has_syslog_settings !== 'boolean' || (value.snapshot_schema === 3 && value.has_syslog_settings)
       || !counts.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000)

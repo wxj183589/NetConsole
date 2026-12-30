@@ -22,7 +22,8 @@ afterEach(() => vi.resetAllMocks())
 
 it('loads only exact assigned vehicle facts and displays assignment conflicts with Raw receipts', async () => {
   readCatalog.mockResolvedValue({ site_id: '41', launch_id: 'a'.repeat(32), stations: [], segments: [], homes: [],
-    vehicles: [{ vehicle_id: '71', fleet_code: 'T-071', home_org_id: null, home_name: null }],
+    vehicles: [{ vehicle_id: '71', fleet_code: 'T-071', home_org_id: null, home_name: null,
+      operating_scope: { station_ids: [], segment_ids: [] } }],
     vehicle_assignments: [{ assignment_id: '81', vehicle_id: '71', fleet_code: 'T-071', device_id: '21',
       device_name: 'MR-21', address_id: '23', address: '192.0.2.2', role: 'PRIMARY',
       effective_from: '2026-12-22T00:00:00.000Z', effective_until: null }],

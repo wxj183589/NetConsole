@@ -20,6 +20,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     FIT_AP_POINT_DIRECTION_SNAPSHOT_SCHEMA, FIT_AP_POINT_METADATA_SNAPSHOT_SCHEMA, FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA,
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS,
     SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight,
+    VEHICLE_OPERATING_SCOPE_FIELDS, VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
     preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
@@ -35,6 +36,40 @@ from netconsole.repositories.v2_persistent_unattended_plan import (
 )
 
 _SCHEMA_VERSION = 3
+
+VEHICLE_OPERATING_SCOPE_PROJECTIONS = tuple(
+    (table, columns, (0, 1)) for table, columns in VEHICLE_OPERATING_SCOPE_FIELDS.items()
+)
+_VEHICLE_OPERATING_SCOPE_DDL = {
+    "vehicle_operating_stations": """CREATE TABLE vehicle_operating_stations (
+        vehicle_id INTEGER NOT NULL REFERENCES vehicles(vehicle_id),
+        station_org_id INTEGER NOT NULL REFERENCES organizations(org_id),
+        PRIMARY KEY(vehicle_id, station_org_id)
+    ) STRICT, WITHOUT ROWID""",
+    "vehicle_operating_segments": """CREATE TABLE vehicle_operating_segments (
+        vehicle_id INTEGER NOT NULL REFERENCES vehicles(vehicle_id),
+        segment_id INTEGER NOT NULL REFERENCES rail_segments(segment_id),
+        PRIMARY KEY(vehicle_id, segment_id)
+    ) STRICT, WITHOUT ROWID""",
+}
+
+
+def vehicle_operating_scope_schema_present(db: sqlite3.Connection) -> bool:
+    tables = {name for name, in db.execute(
+        "SELECT name FROM sqlite_schema WHERE name IN ('vehicle_operating_stations','vehicle_operating_segments')"
+    )}
+    if not tables:
+        return False
+    if tables != _VEHICLE_OPERATING_SCOPE_DDL.keys():
+        raise ValueError("Static vehicle operating scope schema is incomplete")
+    for table, ddl in _VEHICLE_OPERATING_SCOPE_DDL.items():
+        _verify_exact_table(db, table, ddl, "Static vehicle operating scope")
+    return True
+
+
+def create_vehicle_operating_scope_schema(db: sqlite3.Connection) -> None:
+    for ddl in _VEHICLE_OPERATING_SCOPE_DDL.values():
+        db.execute(ddl)
 
 # Additive capabilities for new operator-built sites, not a version migration.
 _QUICK_PING_ADMISSION_DDL = """CREATE TABLE quick_ping_admissions (
@@ -1823,7 +1858,6 @@ class IntegerSite:
         def canonical(value: object) -> bytes:
             return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
-        append(b'{"kind":"netconsole-v2-static-snapshot","records":{')
         with (closing(self._open("static")) if _connection is None else nullcontext(_connection)) as db:
             if _connection is None:
                 db.execute("BEGIN")
@@ -1933,12 +1967,21 @@ class IntegerSite:
             if point_schema:
                 schema = point_schema
                 projections += fit_ap_point_metadata_projections(point_schema)
+            if vehicle_operating_scope_schema_present(db):
+                if not include_site_profile:
+                    raise ValueError("vehicle operating scope requires the complete site profile")
+                projections += VEHICLE_OPERATING_SCOPE_PROJECTIONS
+                append(b'{"base_schema":' + canonical(schema) + b',')
+                schema = VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA
+            else:
+                append(b'{')
+            append(b'"kind":"netconsole-v2-static-snapshot","records":{')
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
                 append(canonical(table))
                 append(b":[")
-                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
+                order_by = ",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets", *VEHICLE_OPERATING_SCOPE_FIELDS} else columns[0]
                 with closing(db.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?", (remaining + 1,),
                 )) as cursor:
@@ -2037,12 +2080,21 @@ class IntegerSite:
                 raise ValueError("site profile already exists")
             db.execute("INSERT INTO site_profile VALUES (?, ?, ?)", (self.site_id, _name(display_name), line_org_id))
 
-    def register_vehicle(self, fleet_code: str, *, home_org_id: int | None = None) -> int:
+    def register_vehicle(
+        self, fleet_code: str, *, home_org_id: int | None = None, _connection: sqlite3.Connection | None = None,
+    ) -> int:
         code = _name(fleet_code)
         if len(code) > 80:
             raise ValueError("vehicle fleet code is too long")
-        with closing(self._open("static", writable=True)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with ExitStack() as stack:
+            if _connection is None:
+                db = stack.enter_context(closing(self._open("static", writable=True)))
+                stack.enter_context(db)
+                db.execute("BEGIN IMMEDIATE")
+            elif _connection.in_transaction:
+                db = _connection
+            else:
+                raise ValueError("vehicle registration requires an active Static transaction")
             if home_org_id is not None and db.execute(
                 "SELECT kind FROM organizations WHERE org_id=?", (require_id(home_org_id),),
             ).fetchone() not in (("depot",), ("parking_yard",)):
@@ -2248,6 +2300,10 @@ class IntegerSite:
             if (fit_ap_point_metadata_schema(db) >= FIT_AP_STATION_OVERRIDE_SNAPSHOT_SCHEMA
                     and db.execute("SELECT 1 FROM fit_ap_point_metadata WHERE station_org_id=? LIMIT 1", (org_id,)).fetchone() is not None):
                 raise ValueError("organization is referenced by a FIT-AP station override")
+            if vehicle_operating_scope_schema_present(db) and db.execute(
+                "SELECT 1 FROM vehicle_operating_stations WHERE station_org_id=? LIMIT 1", (org_id,),
+            ).fetchone() is not None:
+                raise ValueError("organization is referenced by a vehicle operating scope")
             try:
                 self._hold_no_collection_evidence(held)
             except ValueError as exc:
@@ -2846,13 +2902,15 @@ def _build_integer_site(
                 if "management_address_periods" in snapshot.records:
                     connection.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
                 if "fit_ap_point_metadata" in snapshot.records:
-                    connection.execute(FIT_AP_POINT_METADATA_SCHEMAS[snapshot.schema])
+                    connection.execute(FIT_AP_POINT_METADATA_SCHEMAS[snapshot.base_schema])
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_REASON_DDL)
                 if "vehicle_device_address_assignments" in snapshot.records:
                     _create_vehicle_assignment_schema(connection)
+                if snapshot.schema == VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA:
+                    create_vehicle_operating_scope_schema(connection)
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 if "unattended_plan_options" in snapshot.records:
@@ -2873,7 +2931,8 @@ def _build_integer_site(
                     + _STATIC_FIT_AP_ASSIGNMENT_PROJECTION
                     + _STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION
                     + MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS
-                    + fit_ap_point_metadata_projections(snapshot.schema)
+                    + fit_ap_point_metadata_projections(snapshot.base_schema)
+                    + VEHICLE_OPERATING_SCOPE_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
