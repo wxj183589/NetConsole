@@ -3,7 +3,7 @@ import re
 from contextlib import closing
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_integer_foundation import _verify_org_retirement_schema
+from netconsole.repositories.v2_integer_foundation import _installation_identity_role_filter, _verify_org_retirement_schema
 from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
@@ -93,17 +93,18 @@ def move_device_organizations(site,targets,destination):
         if changed:
             marks = ",".join("?" for _ in changed)
             active = active_management_address_filter(db)
-            # Use the same name/type/org/PRIMARY identity as creation, including retired peers.
+            # Reserve matching installation identities, including retired peers.
             # The destination also includes all devices moving there in this transaction.
             conflict = db.execute(f"""
                 WITH moving(device_id) AS (SELECT device_id FROM devices WHERE device_id IN ({marks}))
                 SELECT 1 FROM moving m
                 JOIN devices incoming ON incoming.device_id = m.device_id
-                JOIN management_addresses a ON a.device_id = incoming.device_id AND a.role = 'PRIMARY'{active}
+                JOIN management_addresses a ON a.device_id = incoming.device_id{active}
+                    AND {_installation_identity_role_filter('a')}
                 JOIN devices peer ON peer.name = incoming.name AND peer.kind = incoming.kind
                     AND peer.device_id <> incoming.device_id
                 JOIN management_addresses p ON p.device_id = peer.device_id
-                    AND p.role = 'PRIMARY' AND p.address = a.address
+                    AND p.role = a.role AND p.address = a.address AND {_installation_identity_role_filter('p')}
                 WHERE peer.org_id IS ? OR peer.device_id IN (SELECT device_id FROM moving)
                 LIMIT 1
                 """, (*changed, target)).fetchone()
