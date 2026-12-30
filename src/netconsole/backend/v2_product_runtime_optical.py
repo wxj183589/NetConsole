@@ -22,12 +22,13 @@ from netconsole.backend.v2_persistent_collection_admission import catalog_collec
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
+    CollectionAdmission, CollectionHistoryItem, CollectionTaskStatus, finish_collection_task,
     read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history,
     read_collection_history_task, _read_completed_raw_binding, _require_raw_tasks_history_binding,
     validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_fit_ap_optical_batch_origins import admit_optical_batch_target
+from netconsole.repositories.v2_fit_ap_optical_runtime_origins import admit_runtime_optical_task
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
@@ -779,12 +780,11 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     admitted = admit_optical_batch_target(
                         site, target=target, address=ap.address, launch_id=runtime.launch_id, origin=ordinary_origin,
                     )
-            if ordinary_origin is None and parent_child is None:
-                admitted = admit_collection_task(
-                    site, operation=self.operation, session_id=None, source_id=ap.source_id,
-                    generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
-                )
-            elif parent_child is not None:
+                elif parent_child is None:
+                    admitted = admit_runtime_optical_task(
+                        site, target=target, address=ap.address, launch_id=runtime.launch_id,
+                    )
+            if parent_child is not None:
                 child_ref, admit, expected_role, expected_address, expected_ac_id = parent_child
                 if (ap.role, ap.address, controller_id) != (expected_role, expected_address, expected_ac_id):
                     raise PermissionError("runtime optical target differs from frozen parent child")

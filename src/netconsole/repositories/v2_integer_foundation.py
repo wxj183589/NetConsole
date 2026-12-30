@@ -1502,6 +1502,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
         "ac_resource_batch_origins": "SELECT 1 FROM ac_resource_batch_origins LIMIT 1",
         "fit_ap_optical_batch_origins": "SELECT 1 FROM fit_ap_optical_batch_origins LIMIT 1",
+        "fit_ap_optical_runtime_origins": "SELECT 1 FROM fit_ap_optical_runtime_origins LIMIT 1",
         "mr_runtime_dispatch_origins": "SELECT 1 FROM mr_runtime_dispatch_origins LIMIT 1",
         "mr_channel_busy_dispatch_radios": "SELECT 1 FROM mr_channel_busy_dispatch_radios LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
@@ -1607,6 +1608,8 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         if store == "tasks":
+            from netconsole.repositories.v2_fit_ap_optical_runtime_origins import optical_runtime_origin_schema_ready
+
             try:
                 _quick_ping_runtime_origin_schema_ready(db)
                 _config_read_runtime_origin_schema_ready(db)
@@ -1615,6 +1618,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
                 _ground_switch_ac_round_schema_ready(db)
+                optical_runtime_origin_schema_ready(db)
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         for table, query in proofs.items():
