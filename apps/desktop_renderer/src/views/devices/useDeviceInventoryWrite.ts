@@ -523,6 +523,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     } catch (cause) {
       if (!active(site, launch, stamp)) return
       const failure = apiErrorDetail(cause)
+      if (dispatched && failure.status === 409 && failure.code === 'STATIC_SNAPSHOT_CAPACITY_EXCEEDED') {
+        ElMessage.warning('基础资料超过快照容量上限，变更未写入。')
+        return
+      }
       if (failure.status === 409 && failure.originalMessage === 'this retired device already has a registered replacement') {
         ElMessage.warning('此退役设备已完成替换登记，请核对设备台账。')
       } else {
