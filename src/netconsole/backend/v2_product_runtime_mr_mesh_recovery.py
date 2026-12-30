@@ -89,10 +89,13 @@ def _hold_retired_mr_launch(runtime, launch_id):
     with _protected_profile(location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("Online MR recovery CONTROL identity changed")
-        require_retired_launch_closed(
-            runtime._selection, runtime._receipt, control, held,
-            launch_id=launch_id, static_file_id=runtime.pins.static_file_id,
-        )
+        # Managed startup already proved exit for its exact predecessor under
+        # DATA exclusion. Other launches still require their clean-close proof.
+        if launch_id != getattr(runtime, "recovered_writer_launch_id", None):
+            require_retired_launch_closed(
+                runtime._selection, runtime._receipt, control, held,
+                launch_id=launch_id, static_file_id=runtime.pins.static_file_id,
+            )
         yield held
 
 
