@@ -7,9 +7,10 @@ import { formatBusinessDateTime } from '../../utils/dateTime'
 import { t } from '../../i18n/runtime'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { apiRequest } from '../../api/client'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistoryRole, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
@@ -66,6 +67,12 @@ const collectionId = ref('')
 const syslogRunId = ref('')
 const syslogSessionId = ref('')
 const range = ref<Date[]>([])
+const replayWindow = computed<ReplayTimeWindow | undefined>(() => {
+  const [start, end] = range.value || []
+  if (!(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
+    || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
+  return { from: start.toISOString(), before: end.toISOString() }
+})
 const page = ref<HistoryIndexPage>()
 const syslogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
 const queryScope = ref<HistorySelection | SyslogReplaySelection>()
@@ -104,16 +111,17 @@ const exportNotice = ref('')
 const exporting = ref(false)
 const syslogSiteExportConfirmed = ref(false)
 let exportGeneration = 0
-type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP';deviceKind:string;addressClosed?:boolean;placement?:HistoryPlacementPeriod}
+type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:HistoryRole;deviceKind:string;addressClosed?:boolean;placement?:HistoryPlacementPeriod;historyScope?:ReplayTimeWindow & {kind:HistoryKind}}
 const multiTargets = ref<MultiTarget[]>([])
 const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.value && kind.value !== 'SYSLOG')
-const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
+const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value && !!replayRole.value
   && multiTargets.value.length < 16 && !multiTargets.value.some(t=>t.deviceId===deviceId.value&&t.addressId===addressId.value))
 function addMultiTarget(){
-  const d=selectedDevice.value,a=selectedAddress.value
-  if(!canAddMulti.value||!d||!a||(a.role!=='PRIMARY'&&a.role!=='BACKUP'))return
-  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role,deviceKind:d.kind,
-    ...(locationAt.value && {placement:d})}]
+  const d=selectedDevice.value,a=selectedAddress.value,role=replayRole.value
+  if(!canAddMulti.value||!d||!a||!role||kind.value==='SYSLOG')return
+  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role,deviceKind:d.kind,
+    ...('address_closed' in a && a.address_closed === true && {addressClosed:true}), ...(locationAt.value && {placement:d}),
+    ...(historyAddressScope.value && {historyScope:historyAddressScope.value})}]
 }
 function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
 const locationAddressOpen=ref(false),locationAddresses=ref<HistoryLocationAddress[]>([])
@@ -159,6 +167,8 @@ const multiExportSelection = computed(() => {
     ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
     ||kind.value==='SYSLOG')return undefined
   if (locationAt.value && multiTargets.value.some(target => !historyPlacementContains(target.placement, start, end))) return undefined
+  if (multiTargets.value.some(({historyScope}) => historyScope && (historyScope.kind !== kind.value
+    || historyScope.from !== replayWindow.value?.from || historyScope.before !== replayWindow.value?.before))) return undefined
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
     targets:multiTargets.value.map(({deviceId,addressId,role})=>({deviceId,addressId,role}))}
 })
@@ -175,7 +185,7 @@ const multiQueryTargets=computed(() => {
   type BaseTarget=Omit<MultiTarget,'deviceKind'> & Scope & {from:string;before:string}
   type AxisTarget=(BaseTarget & {kind:'QUICK_PING'|'HEARTBEAT'})|(BaseTarget & {kind:'SYSLOG'})|(BaseTarget & {kind:'MR_MESH_LINK'|'AC_MESH_LINK';peer:boolean})
   if(meshBudgetExceeded.value)return []
-  return multiTargets.value.flatMap(({deviceKind,placement: _placement,...t})=>{
+  return multiTargets.value.flatMap(({deviceKind,placement: _placement,historyScope: _historyScope,...t})=>{
     const common={...t,siteId:requested.siteId,launchId:requested.launchId,from:requested.from,before:requested.before}
     const probes:AxisTarget[]=kinds.map(kind=>({...common,kind} as AxisTarget))
     if(deviceKind==='mr'||deviceKind==='ac'){
@@ -256,13 +266,56 @@ let removeListener: (() => void) | undefined
 let visible = false
 let prefilling = false
 const approvedPrefilled = ref(false)
+const approvedReplay = shallowRef<HistorySelection>()
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
 const canUseClosedAddresses = computed(() => enrolledHistory.value && !unassociatedMode.value
   && kind.value === 'SYSLOG' && selectedDevice.value?.kind === 'mr')
-const selectableAddresses = computed(() => [
+const catalogAddresses = computed(() => [
   ...addresses.value, ...(canUseClosedAddresses.value ? closedAddresses.value ?? [] : []),
 ])
+type HistoryAddressScope = Pick<HistorySelection, 'siteId' | 'launchId' | 'kind' | 'deviceId' | 'from' | 'before'>
+type HistoryAddressCursor = { address_id: IntegerWireId; role: HistoryRole }
+type HistoryAddress = HistoryAddressCursor & { address: string; address_closed: boolean }
+type HistoryAddressPage = {
+  site_id: IntegerWireId; launch_id: string; kind: HistoryKind; device_id: IntegerWireId; received_from: string; received_before: string
+  evidence: 'COMMITTED_FACT_IDENTITIES_ONLY'; coverage: 'PERSISTED_FACTS_WITHOUT_RAW_ENUMERATION'
+  items: HistoryAddress[]; has_more: boolean; next_cursor: HistoryAddressCursor | null
+}
+const historyAddressRequest = shallowRef<AbortController>()
+let historyAddressRead: Promise<void> | undefined
+const historyAddresses = shallowRef<Map<string, HistoryAddress[]>>()
+const historyAddressFailed = ref(false)
+const approvedRole = computed(() => {
+  const approved = approvedReplay.value, window = replayWindow.value
+  if (approved && window && approved.deviceId === deviceId.value && approved.addressId === addressId.value && approved.kind === kind.value
+    && window.from >= approved.from && window.before <= approved.before) return approved.role
+})
+const directHistoryAddresses = computed(() => enrolledHistory.value && !locationKey.value && !locationAt.value
+  && kind.value !== 'SYSLOG' && !unassociatedMode.value)
+const historyAddressScope = computed<HistoryAddressScope | undefined>(() => {
+  const binding = scope.value, window = replayWindow.value
+  if (directHistoryAddresses.value && !approvedRole.value && binding && window && selectedDevice.value && kind.value !== 'SYSLOG') {
+    return { ...binding, ...window, kind: kind.value, deviceId: deviceId.value }
+  }
+})
+const selectedCatalogAddress = computed(() => catalogAddresses.value.find(item => String(item.address_id) === addressId.value))
+const selectedHistoricalAddresses = computed(() => historyAddresses.value?.get(addressId.value) ?? [])
+const selectableAddresses = computed(() => {
+  const catalog = catalogAddresses.value
+  const known = new Set(catalog.map(row => String(row.address_id)))
+  const discovered = Array.from(historyAddresses.value?.values() ?? [], rows => rows[0]!)
+  return [...catalog, ...discovered.filter(row => !known.has(String(row.address_id)))]
+})
 const selectedAddress = computed(() => selectableAddresses.value.find(item => String(item.address_id) === addressId.value))
+const replayRole = computed(() => {
+  if (approvedRole.value) return approvedRole.value
+  if (directHistoryAddresses.value) {
+    const rows = selectedHistoricalAddresses.value, catalog = selectedCatalogAddress.value
+    return rows.length === 1 && (!catalog || catalog.address === rows[0]!.address) ? rows[0]!.role : undefined
+  }
+  const role = selectedAddress.value?.role
+  return role === 'PRIMARY' || role === 'BACKUP' ? role : undefined
+})
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 const probeChart = computed(() => {
@@ -295,12 +348,10 @@ function clearObservationFocus() {
 }
 const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
 const selection = computed<HistorySelection | SyslogReplaySelection | undefined>(() => {
-  const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
-  if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
-    || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
-    || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
-  if (locationAt.value && (!location.value || !historyPlacementContains(selectedDevice.value, start, end))) return undefined
-  const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
+  const current = scope.value, role = replayRole.value, window = replayWindow.value
+  if (!current || !window || !deviceId.value || !selectedAddress.value || !role) return undefined
+  if (locationAt.value && (!location.value || !historyPlacementContains(selectedDevice.value, new Date(window.from), new Date(window.before)))) return undefined
+  const base = { ...current, ...window, deviceId: deviceId.value, addressId: addressId.value }
   if (kind.value === 'SYSLOG') {
     if (syslogIdentityFilterInvalid.value) return undefined
     const identity = syslogIdentityFilterActive.value ? {
@@ -313,19 +364,19 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
     }
     return {...base,kind:'SYSLOG',...identity}
   }
-  return { ...base, kind: kind.value, role: address.role, ...(collectionId.value ? { collectionId: collectionId.value } : {}) }
+  return { ...base, kind: kind.value, role, ...(collectionId.value ? { collectionId: collectionId.value } : {}) }
 })
 const combinedTarget = computed(() => {
-  const requested = selection.value, address = selectedAddress.value
-  if (!requested || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP') || syslogFilterActive.value || syslogIdentityFilterActive.value || (requested.kind !== 'SYSLOG' && requested.collectionId)) return undefined
+  const requested = selection.value, role = replayRole.value
+  if (!requested || !role || syslogFilterActive.value || syslogIdentityFilterActive.value || (requested.kind !== 'SYSLOG' && requested.collectionId)) return undefined
   const {kind: _kind, ...target} = requested
-  return {...target, role: address.role as 'PRIMARY' | 'BACKUP'}
+  return {...target, role}
 })
 function openCombined() { if (!combinedTarget.value || !pagedSyslog.value) return; clearHistory(); combined.value = true }
 const singleReplayTargets=computed(()=>{
-  const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value
-  if(!enrolledHistory.value||!requested||!device||!address||(address.role!=='PRIMARY'&&address.role!=='BACKUP')||unassociatedMode.value||syslogFilterActive.value||syslogIdentityFilterActive.value)return []
-  const target={...requested,name:device.name,address:address.address,role:address.role as 'PRIMARY'|'BACKUP'}
+  const requested=selection.value,device=selectedDevice.value,address=selectedAddress.value,role=replayRole.value
+  if(!enrolledHistory.value||!requested||!device||!address||!role||unassociatedMode.value||syslogFilterActive.value||syslogIdentityFilterActive.value)return []
+  const target={...requested,name:device.name,address:address.address,role}
   return [target]
 })
 function openSingleReplay(){clearHistory();if(singleReplayTargets.value.length)singleReplayOpen.value=true}
@@ -353,6 +404,56 @@ function trustedScope() {
 function current(expected: Scope, controller: AbortController) {
   const binding = trustedScope()
   return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
+}
+async function readHistoryAddresses(expected: HistoryAddressScope, signal: AbortSignal) {
+  const limit = 100
+  const params = new URLSearchParams({ site_id: expected.siteId, requested_launch_id: expected.launchId, kind: expected.kind,
+    device_id: expected.deviceId, received_from: expected.from, received_before: expected.before, limit: String(limit) })
+  const rowsById = new Map<string, HistoryAddress[]>()
+  let previous: HistoryAddressCursor | undefined
+  // Read all pages before authorizing any address. Its second role can be on the next page.
+  for (;;) {
+    signal.throwIfAborted()
+    const page = await apiRequest<HistoryAddressPage>('/api/v2/integer/history-index/device-addresses?' + params, { signal, coalesce: false })
+    signal.throwIfAborted()
+    if (!page || !scopeMatches(page, expected) || page.kind !== expected.kind || integerQuickPingIdText(page.device_id) !== expected.deviceId
+      || page.received_from !== expected.from || page.received_before !== expected.before
+      || page.evidence !== 'COMMITTED_FACT_IDENTITIES_ONLY' || page.coverage !== 'PERSISTED_FACTS_WITHOUT_RAW_ENUMERATION'
+      || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('历史地址范围不匹配')
+    for (const row of page.items) {
+      const id = integerQuickPingIdText(row?.address_id), after = BigInt(previous?.address_id ?? 0)
+      if (!row || !id || BigInt(id) < after || (BigInt(id) === after && (previous?.role !== 'PRIMARY' || row.role !== 'BACKUP'))
+        || (row.role !== 'PRIMARY' && row.role !== 'BACKUP') || typeof row.address_closed !== 'boolean'
+        || typeof row.address !== 'string' || !/^[0-9a-f:.]{2,45}$/i.test(row.address)) throw new Error('历史地址身份无效')
+      const observed = rowsById.get(id) ?? []
+      observed.push(row); rowsById.set(id, observed)
+      previous = row
+    }
+    if (!page.has_more) {
+      if (page.next_cursor !== null) throw new Error('历史地址分页无效')
+      return rowsById
+    }
+    if (page.items.length !== limit || !previous || !page.next_cursor
+      || integerQuickPingIdText(page.next_cursor.address_id) !== String(previous.address_id) || page.next_cursor.role !== previous.role) {
+      throw new Error('历史地址分页无效')
+    }
+    params.set('after_address_id', String(previous.address_id))
+    params.set('after_role', previous.role)
+  }
+}
+function loadHistoryAddresses(expected: HistoryAddressScope | undefined = historyAddressScope.value) {
+  historyAddressRequest.value?.abort(); historyAddressRequest.value = undefined
+  historyAddresses.value = undefined; historyAddressFailed.value = false; historyAddressRead = undefined
+  if (!expected || !visible || prefilling) return
+  const controller = historyAddressRequest.value = new AbortController()
+  const ownsRequest = () => historyAddressRequest.value === controller && historyAddressScope.value === expected && current(expected, controller)
+  historyAddressRead = readHistoryAddresses(expected, controller.signal).then(rows => {
+    if (ownsRequest()) historyAddresses.value = rows
+  }).catch(() => {
+    if (ownsRequest()) historyAddressFailed.value = true
+  }).finally(() => {
+    if (historyAddressRequest.value === controller) historyAddressRequest.value = undefined
+  })
 }
 function clearFacts() {
   quickPingRawRequest?.abort(); quickPingRawRequest = undefined
@@ -392,6 +493,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value='';locationTime.value=null
   priorQueriedRange.value = undefined
+  approvedReplay.value = undefined
   clearClosedAddresses()
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; syslogProtocol.value='';syslogKeyword.value='';syslogRunId.value='';syslogSessionId.value=''; approvedPrefilled.value = false; range.value = []; if (props.syslogOnly) kind.value = 'SYSLOG'; else if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
@@ -432,12 +534,13 @@ async function prefillApproved(binding: Scope, controller: AbortController): Pro
       || (detail.addresses.has_more ? detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) : detail.addresses.next_cursor !== null)
       || catalogRequest !== controller || !current(binding, controller)) return false
     const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
-    if (!valid.some(item => integerQuickPingIdText(item.address_id) === approved.addressId && item.role === approved.role)) return false
+    if (valid.filter(item => integerQuickPingIdText(item.address_id) === approved.addressId).length !== 1) return false
     prefilling = true
     try {
       devices.value = targets.items; deviceId.value = approved.deviceId
       addresses.value = valid; addressNext.value = detail.addresses.next_cursor; addressId.value = approved.addressId
       kind.value = approved.kind; range.value = [new Date(approved.from), new Date(approved.before)]
+      approvedReplay.value = approved
       approvedPrefilled.value = true
     } finally { prefilling = false }
     return true
@@ -677,24 +780,29 @@ function query() {
   queryScope.value = selected; void readPage(0)
 }
 const canRestoreQueriedRange = computed(() => !!priorQueriedRange.value && !!selection.value && sameReplayTarget(priorQueriedRange.value,selection.value))
-function setReplayWindow(window: ReplayTimeWindow) {
+async function setReplayWindow(window: ReplayTimeWindow, requested: HistorySelection | SyslogReplaySelection, restore?: HistorySelection | SyslogReplaySelection) {
   changingDrillRange = true
   try { range.value = [new Date(window.from),new Date(window.before)] }
   finally { changingDrillRange = false }
+  const addressRead = historyAddressRead
+  if (addressRead) await addressRead
+  const selected = selection.value
+  if (addressRead !== historyAddressRead || !selected || selected.from !== window.from || selected.before !== window.before
+    || !sameReplayTarget(requested, selected)) return
+  priorQueriedRange.value = restore
   query()
 }
 function drillToWindow(window: ReplayTimeWindow | undefined) {
   const requested = queryScope.value, chosen = selection.value
   if (!window || !requested || !chosen || !sameReplayTarget(requested, chosen) || loading.value || !(page.value || syslogPage.value)
     || window.from < requested.from || window.before > requested.before || window.from >= window.before) return
-  priorQueriedRange.value = requested
-  setReplayWindow(window)
+  void setReplayWindow(window, requested, requested)
 }
 function restoreQueriedRange() {
   const previous = priorQueriedRange.value
   if (!previous || !canRestoreQueriedRange.value || loading.value) return
   priorQueriedRange.value = undefined
-  setReplayWindow(previous)
+  void setReplayWindow(previous, previous)
 }
 async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
   const requested = nearbyLogScope.value
@@ -1074,9 +1182,17 @@ function toggleUnassociatedMode() {
   if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
   clearHistory(); unassociatedMode.value = !unassociatedMode.value
 }
-watch([kind, deviceId, addressId], () => { collectionId.value = '' }, { flush: 'sync' })
+watch([kind, deviceId, addressId], () => {
+  collectionId.value = ''
+  if (!prefilling) approvedReplay.value = undefined
+}, { flush: 'sync' })
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(canUseClosedAddresses, value => { if (!value) clearClosedAddresses() }, { flush: 'sync' })
+watch(historyAddressScope, expected => loadHistoryAddresses(expected), { flush: 'sync' })
+watch([kind, replayWindow], ([operation, window]) => {
+  multiTargets.value = multiTargets.value.filter(({historyScope}) => !historyScope
+    || (historyScope.kind === operation && historyScope.from === window?.from && historyScope.before === window?.before))
+}, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
 onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
@@ -1107,7 +1223,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
       <el-select v-model="addressId" :disabled="!selectableAddresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址">
         <el-option v-for="address in selectableAddresses" :key="String(address.address_id)" :value="String(address.address_id)"
-          :label="addressLabel(address.role) + ' · ' + address.address + ('closed_at_ns' in address ? '（已关闭）' : '')" />
+          :label="('address_closed' in address ? '历史地址' : addressLabel(address.role)) + ' · ' + address.address
+            + ('closed_at_ns' in address || ('address_closed' in address && address.address_closed) ? '（已关闭）' : '')" />
       </el-select>
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
       <el-button v-if="canUseClosedAddresses && (!closedAddresses || closedAddressNext !== null || closedAddressError)"
@@ -1208,6 +1325,14 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </p>
     <p v-else-if="locationChoices && !unassociatedMode" class="playback-boundary">工程位置筛选依据当前登记关系。车站筛选组织树内设备，区间筛选明确登记的 FIT-AP。{{ location ? '当前选择：' + location.label + '。' : '' }}选择归属时点可按已记录的设备历史归属筛选。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
+    <p v-if="historyAddressRequest" class="playback-boundary" role="status">正在核实所选时间范围的历史地址。</p>
+    <p v-else-if="historyAddressFailed" class="playback-boundary" role="alert">未能核实历史地址。<el-button link @click="loadHistoryAddresses()">重试</el-button></p>
+    <p v-else-if="selectedHistoricalAddresses.length > 1" class="playback-boundary" role="status">此地址在所选时间范围内有两个历史角色，请缩短时间范围。</p>
+    <p v-else-if="historyAddresses && (historyAddresses.size === 0 || (addressId && !selectedHistoricalAddresses.length))" class="playback-boundary" role="status">所选时间范围内没有已提交的历史观测。</p>
+    <p v-else-if="selectedHistoricalAddresses.length === 1 && !replayRole" class="playback-boundary" role="alert">历史地址与当前目录记录不一致。</p>
+    <p v-if="replayRole && selectedCatalogAddress && replayRole !== selectedCatalogAddress.role" class="playback-boundary" role="status">
+      {{ approvedRole ? '已批准的历史角色为' : '所选时段的历史角色为' }}{{ addressLabel(replayRole) }}，当前目录角色为{{ addressLabel(selectedCatalogAddress.role) }}。
+    </p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p class="playback-boundary" role="status" data-testid="native-history-page-loading">{{ loading && pageRetry ? t('ground.history.page_loading', '正在读取第 {page} 页…').replace('{page}', String(pageRetry.index + 1)) : '' }}</p>
@@ -1226,7 +1351,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <p class="playback-boundary">时间钻取从第一页重新查询所选子区间，不把本页记录当作完整区间。可在同次局点会话返回上次已查询区间；仍重新核验读取批准。</p>
     </section>
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
-      <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
+      <p class="playback-boundary">{{ selectedDevice?.name }} · {{ selectedCatalogAddress ? '当前目录' : '历史地址' }} {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
       <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="visibleHistoryItems" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
         <template #cell-actions="{ row }"><el-button link type="primary" @click.stop="focusObservation(rowKey(row))">定位时间</el-button><el-button v-if="kind === 'QUICK_PING' || kind === 'HEARTBEAT'" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button><el-button link type="primary" @click="showNearbyLogs(row)">附近日志</el-button></template>
       </NcDataTable>

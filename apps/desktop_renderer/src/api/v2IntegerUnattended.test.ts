@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import {
   getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus, type IntegerUnattendedSelection,
 } from './v2IntegerUnattended'
-import { isExactGroundSyslogTerminalRecovery } from './v2IntegerUnattended'
+import { getIntegerResidentPlanExecutions, isExactGroundSyslogTerminalRecovery } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
 const absent = { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' } as const
@@ -23,6 +23,53 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
   status, headers: { 'Content-Type': 'application/json' },
 })
 afterEach(() => vi.unstubAllGlobals())
+
+const residentHistoryPage = {
+  site_id: scope.siteId, launch_id: scope.launchId, plan_generation: '2',
+  items: [], next_cursor: null, unindexed_sources: [],
+}
+const residentLatest = {
+  execution_key: '7.QUICK_PING.4', plan_generation: '2', activation_sequence: '7', origin_launch_id: 'b'.repeat(32),
+  source: 'QUICK_PING', round_number: 4, run_id: null, parent_task_id: null, state: 'CANCELLED',
+  started_at_ns: null, completed_at_ns: '1798614000000000000', failure_reason: 'STOPPED_BEFORE_DISPATCH', tasks: [{
+    task_id: '8', session_id: '9', run_id: null, operation: 'QUICK_PING', state: 'CANCELLED',
+    outcome: 'CANCELLED', started_at_ns: null, completed_at_ns: '1798614000000000000',
+    failure_reason: 'STOPPED_BEFORE_DISPATCH', history: { fact_count: 0, raw_receipt_sha256: null },
+  }],
+}
+
+it('requests the latest verified completion only on an opted-in first history page', async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json({ ...residentHistoryPage, latest_completed: residentLatest }))
+    .mockResolvedValueOnce(json({ ...residentHistoryPage, latest_completed: null }))
+    .mockResolvedValueOnce(json(residentHistoryPage))
+  vi.stubGlobal('fetch', fetchMock)
+  const options = { planGeneration: '2', cursor: null, signal: new AbortController().signal, includeLatest: true }
+  await expect(getIntegerResidentPlanExecutions(scope, options)).resolves.toMatchObject({ latest_completed: residentLatest })
+  await expect(getIntegerResidentPlanExecutions(scope, options)).resolves.toHaveProperty('latest_completed', null)
+  await expect(getIntegerResidentPlanExecutions(scope, { ...options, cursor: 'next', includeLatest: false })).resolves.toEqual(residentHistoryPage)
+  await expect(getIntegerResidentPlanExecutions(scope, { ...options, cursor: 'next' })).rejects.toThrow('历史范围未确认')
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(new URL(String(fetchMock.mock.calls[0]![0]), 'http://test.invalid').searchParams.get('include_latest')).toBe('1')
+  const continuation = new URL(String(fetchMock.mock.calls[2]![0]), 'http://test.invalid').searchParams
+  expect(continuation.get('cursor')).toBe('next')
+  expect(continuation.has('include_latest')).toBe(false)
+})
+
+it.each([
+  residentHistoryPage,
+  { ...residentHistoryPage, launch_id: 'c'.repeat(32), latest_completed: residentLatest },
+  { ...residentHistoryPage, latest_completed: { ...residentLatest, plan_generation: '3' } },
+  { ...residentHistoryPage, latest_completed: { ...residentLatest, origin_launch_id: 'invalid' } },
+  { ...residentHistoryPage, latest_completed: { ...residentLatest, state: 'UNCONFIRMED' } },
+  { ...residentHistoryPage, latest_completed: { ...residentLatest, completed_at_ns: null } },
+  { ...residentHistoryPage, latest_completed: { ...residentLatest, tasks: [{}] } },
+])('rejects malformed or out-of-scope latest completion %#', async (page) => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(page)))
+  await expect(getIntegerResidentPlanExecutions(scope, {
+    planGeneration: '2', cursor: null, signal: new AbortController().signal, includeLatest: true,
+  })).rejects.toThrow('执行证据未确认')
+})
 
 const optical = { device_id:'9007199254740993', address_id:'41', role:'BACKUP', address:'192.0.2.74',
   ac_id:'7', ac_address_id:'8', ac_address:'2001:db8::7' } as const

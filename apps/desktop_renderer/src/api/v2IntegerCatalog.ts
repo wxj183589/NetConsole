@@ -27,6 +27,7 @@ export interface IntegerRuntimeReady {
   device_replacement_enabled?: boolean
   device_primary_address_change_enabled?: boolean
   device_backup_address_change_enabled?: boolean
+  device_management_address_role_swap_enabled?: boolean
   device_batch_organization_enabled?: boolean
   device_batch_retire_enabled?: boolean
   device_batch_create_enabled?: boolean

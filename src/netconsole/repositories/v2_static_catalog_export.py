@@ -24,6 +24,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     AC_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_ASSIGNMENT_SNAPSHOT_SCHEMA, FIT_AP_SEGMENT_PERIOD_SNAPSHOT_SCHEMA,
     DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA, FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA,
     DEVICE_ORGANIZATION_PERIOD_SNAPSHOT_SCHEMA, MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA,
+    MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA,
     PLAN_GENERATION_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA, VEHICLE_OPERATING_SCOPE_FIELDS,
     VEHICLE_OPERATING_SCOPE_SNAPSHOT_SCHEMA,
 )
@@ -37,7 +38,8 @@ from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
     FIT_AP_MAC_PERIOD_PROJECTIONS, fit_ap_mac_period_schema_present,
 )
 from netconsole.repositories.v2_persistent_management_address import (
-    MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
+    MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS,
+    management_address_period_schema_present, management_address_role_swap_schema_present,
 )
 from netconsole.repositories.v2_integer_foundation import (
     fit_ap_point_metadata_projections, fit_ap_point_metadata_schema,
@@ -148,6 +150,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             include_fit_ap_assignment = _fit_ap_assignment_schema_present(connection)
             include_fit_ap_segment_periods = fit_ap_segment_period_schema_present(connection)
             include_address_periods = management_address_period_schema_present(connection)
+            include_address_role_swaps = management_address_role_swap_schema_present(connection)
             point_schema = fit_ap_point_metadata_schema(connection)
             include_vehicle_scope = vehicle_operating_scope_schema_present(connection)
             include_device_org_periods = device_organization_period_schema_present(connection)
@@ -180,6 +183,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_FIT_AP_ASSIGNMENT_PROJECTION if include_fit_ap_assignment else ())
                 + (_STATIC_FIT_AP_SEGMENT_PERIOD_PROJECTION if include_fit_ap_segment_periods else ())
                 + (MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS if include_address_periods else ())
+                + (MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS if include_address_role_swaps else ())
                 + fit_ap_point_metadata_projections(point_schema)
                 + (VEHICLE_OPERATING_SCOPE_PROJECTIONS if include_vehicle_scope else ())
                 + (DEVICE_ORGANIZATION_PERIOD_PROJECTIONS if include_device_org_periods else ())
@@ -196,9 +200,10 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                       8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else
                       5 if include_device_metadata else 4 if include_collection_config else 3)
             if (include_vehicle_scope or include_device_org_periods or include_controller_history
-                    or include_unattended_dedicated or include_mac_periods or include_plan_generation):
+                    or include_unattended_dedicated or include_mac_periods or include_plan_generation or include_address_role_swaps):
                 append(b'{"base_schema":' + canonical(schema) + b',')
-                schema = (PLAN_GENERATION_SNAPSHOT_SCHEMA if include_plan_generation
+                schema = (MANAGEMENT_ADDRESS_ROLE_SWAP_SNAPSHOT_SCHEMA if include_address_role_swaps
+                          else PLAN_GENERATION_SNAPSHOT_SCHEMA if include_plan_generation
                           else FIT_AP_MAC_PERIOD_SNAPSHOT_SCHEMA if include_mac_periods
                           else DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA if include_unattended_dedicated
                           else FIT_AP_CONTROLLER_HISTORY_SNAPSHOT_SCHEMA if include_controller_history

@@ -43,15 +43,29 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 
 ## Gate A 逐项裁定
 
+组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 验收了 J003 与 A181。J003 的 [Catalog 派发](../../src/netconsole/backend/v2_persistent_collection_admission.py) 在共用 [Scheduler](../../src/netconsole/core/v2_collection_scheduler.py) 申请原生 SSH 租约，等待期间保留原票及 Raw 预留，成功派发后把租约交给连接持有方。正式提交为 `eedccceed1fb29c4719a411f37298804fbb91ec0`、`3ef1e3790f6d5f4965577561d0add5cd8b6c129e`。A181 `c9a07e376522ae8293913cb8f1e1d2a0fb4a1c09` 从[原生监听和排空](../../src/netconsole/backend/v2_product_runtime_syslog.py)保存全协议绑定失败且未准入的正向证明，由[计划停止和冷启动恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)核验原代次、Raw 目录、Tasks 和 History 后结清。
+
+| 集成复验 | 实际结果 |
+| --- | --- |
+| Scheduler、端口/LLDP、AC/MR、Ground 与 Windows CONTROL | **227 PASS，1 FAIL，5 POSIX SKIP**。6 项受管派发场景全部通过。16 个原生 SSH 租约满载时，端口和 LLDP 两张原票仍等待，派发槽为 0、Raw 预留 8 MiB，Quick Ping 与 Heartbeat 可执行，TCP/UDP Syslog 封账 2 条。精确取消约 38 ms，交互过期约 324 ms，结束后派发、队列和 Raw 预算归零，16 个租约可重取。Ground 轮次失败发生在原轮次还未准入时，父基线产生相同的初始 WAITING 时序；独立复跑 3 PASS。证据 `.local-reports/ROG-J003-Gate-A-aa820ec14-64e2.xml` 和 `.local-reports/ROG-J003-cycle-origin-aa820ec14-64e2.xml`。 |
+| D176 与 A181 原计划冷停、封账和后继启动 | **46 PASS**，另有同站 Syslog 封账期间 Quick Ping 历史并行回读 **1 PASS**。全监听失败且正向证明完备时，冷启动可结清原计划并再次合法启动；证据缺失、篡改或 Raw 不符继续拒绝，旧 Run 无可归档任务时无新增 Raw、Task、Session 或 History。有效受理的旧轮次继续按原任务排空。首次调用的 CONTROL 路径命名不合规，39 个夹具 setup 错误由更正后的批次复验。证据 `ROG-aa820ec14/a181-managed.xml` 和 `a181-archive-control.xml`。 |
+| J004 地面交换机轮次时序 | **49 PASS**，集成 `d06f1b09ee5217a316b5373d454d0d2a61883e63`。测试在轮次真正开始后辨认周期之间的 `WAITING`，保留业务断言、范围和超时。父基线及组合源码延迟首次准入后，三个原用例各 3 PASS。证据 `.local-reports/ROG-J004-postmerge-d06f1b09e.xml`。 |
+| H-GateA 四轮混合资源释放 | **PASS（有限样本）**。在 Windows CONTROL 与隔离 SQLite 中完成四轮端口、LLDP、Quick Ping、Heartbeat、TCP/UDP Syslog 混采。每轮 16 个 SSH 租约满载时保留 2 张等待票，混跑采样为 1 活跃、2 等待、12 MiB Raw 预留，精确取消 26.47–34.25 ms，LLDP 对端 EOF，Syslog 每轮按原 Run/Session 封账 2 条。每轮结束槽、票和 Raw 预留归零，16 个租约均可重取。业务线程从 13 回到 9，Catalog 退出回到 1。两轮预算文件及 ACL 竞争探查为 86/85 次、0 获取、正常退出，最长打开 1.40 ms。四轮不足以判定长稳，证据 `H-GateA-multi-round/31c0fa82-1798658117244`。 |
+| H Windows 原生 fping 回环，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **3 PASS**。本机批准的随包 fping 5.5 和 Cygwin DLL 与来源清单匹配。Quick Ping 通过正式 Catalog 路由运行，子进程退出码为 0，三条回应和原 Task/Session、Raw 回执绑定，独立批准的新启动可回读相同 Facts，进程预算归还。Heartbeat 的两项 Windows 组件探针验证正常回读与停止后仅保留已确认前缀、子进程退出。证据 `H-GateA-native-fping/f8f8b8f4-1798659076898/pytest.xml`。 |
+| H Heartbeat 正式路由，`f8f8b8f480d7288256d4e0e12f26107dfbdfcd19` | **2 PASS**。Windows 本机回环和真实随包 fping 子进程，Catalog 授权及 DATA/CONTROL 句柄使用隔离夹具。自然结束 16 条回应，精确停止保留 1 条回应并取消 15 个任务。冷启后原 16 对 Task/Session 与 Facts、Current、History 回执和 Raw 对账一致。子进程及输出流关闭，进程预算和调度槽归零。证据 `H-GateA-heartbeat-catalog/f8f8b8f4-1798659759778/pytest.xml`。 |
+| A 单设备握手超时，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。隔离 Catalog 在真实 TCP 回环故意不发送 SSH banner，端口采集由实际 Netmiko 握手进入生产连接超时处理（测试缩短超时至 3 秒）。端口原 Task/Session 持久为失败，未执行命令，因此无 Raw 回执或 Facts。独立 LLDP 等到连接容量后以原任务完成，回放 214 字节合成 Raw。两个套接字关闭，等待票、活跃槽和 Raw 预留归零，SSH 容量立即可重取。证据 `A-GateA-faults/f083156bc-mixed-ssh-setup-timeout-01/results.xml`。 |
+| A 同 Catalog 命令中断，`f083156bc853954bc61d91b910d483515f5a5cf2` | **1 PASS**。真实 TCP 回环 SSH 中，FIT-AP 光衰收到部分回显后断开，原 Task/Session 结算为 `RAW_ONLY / FIT_AP_OPTICAL_SSH_DISCONNECTED`，保留 34 字节 Raw 和收据及原有效 Current。LLDP 在光衰独占期间保留 Scheduler 准入，随后以原 Task/Session 完成 1 条 Fact 和 210 字节 Raw。两条连接均观察到客户端 EOF，等待、派发和 Raw 预留归零。重放光衰令牌返回 403，Task/Session、History 和拨号数未增加。证据 `A-GateA-faults/f083156bc-mixed-real-ssh-disconnect-04/results.xml`。 |
+| H 混合父批精确重试，`5c1262d668dcab218e01a16372739e6a4df8c8de` | **1 PASS**。隔离 Catalog 的原轨旁父批从排空未确认收敛为部分成功。AC 原 Task/Session 保留有效观测，FIT-AP 原 Task/Session 失败并保留 Raw 和收据，重复停止及启动未产生重新派发。冷启可回放原 Archive/Raw。同站真实随包 fping Heartbeat 产出两条回环回应。TCP/UDP Syslog 各归档一条，16 个 SSH 槽均可重取，调度、Raw 及进程预算归零。证据 `H-GateA-parent-retry/5c1262d6-1798661569628/pytest.xml`。 |
+
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
 | 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
 | Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。Syslog/WMESH 有受管监听生命周期和独立入站限额。A、F 与 ROG 按监听和有限任务模型确认共同管理验收，验证监听、探测与 SSH 同时满载时的限额、隔离和排空。 |
-| 准入和并发预算统一 | PARTIAL | J002 已复现默认 16 出站槽耗尽后，等待 SSH 的两个 Owner 阻塞无关探测。J003 的退出条件为保留原任务、等待期限、设备互斥及 Raw 预算，非 SSH 探测可派发，取消、过期和排空可释放资源。 |
-| 连接及资源生命周期统一 | PARTIAL | D、F、H 核验网络中断和真实传输超时后原连接、子进程和线程按期退出或保留显式未确认状态。收到退出证据后，各项资源归零。 |
-| 取消、超时、重试正确 | PARTIAL | 两对来源的等待/在途取消已验证。A、C、D、E、F 核验默认预算下单设备连接超时、断网和批量部分取消。按原 Task/Session 证明零重复派发和收据，其他来源可继续。 |
-| 排空和异常恢复正确 | PARTIAL | F、A 补 Syslog 端口冲突从未接受业务数据时的正向终止或精确失败证据。F189 的受管回环两次冷启动及重试仍为 `DRAIN_PENDING`；原来已验的 D176 行为继续单列。完成此场景及再次启动后，检查原 Task/Session、Raw、History 和零重复派发。 |
+| 准入和并发预算统一 | PARTIAL | J003 复验通过默认 16 SSH 租约满载下两张原票等待、非 SSH 探测继续派发及预算释放。四张等待票可占满 16 MiB Raw 预留，届时准入有界拒绝。仍待核验长期混合负载下派发锁内 Windows 文件/ACL 操作的延迟。 |
+| 连接及资源生命周期统一 | PARTIAL | J003/A181/H 的有限混合、取消、封账和跨进程预算证据通过，资源在每轮归零。真实 fping 已在本机回环验证 Quick Ping、Heartbeat 正式路径。真实设备、跨账户和长时间资源增长曲线待验。 |
+| 取消、超时、重试正确 | PARTIAL | 已验证等待及在途取消、端口握手超时后的 LLDP 续跑、FIT-AP 中断后的原任务归档、光衰令牌重放拒绝及混合父批精确重试。实际设备断网和长时间接近预算上限条件下的表现待验。 |
+| 排空和异常恢复正确 | PARTIAL | A181 已复验 F189 的全监听未准入冷启动、重复停止、坏证拒绝和后继合法启动。D176 的交换机与 Syslog 已受理任务原位排空回归通过。跨进程资源与真实生产负载的剩余验收见下文。 |
 | 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；监听和专用工具边界见上表。A、F 以共存时总资源上限和同一宿主排空证明入站监听受统一管理。 |
-| 跨来源资源释放通过 | PASS（隔离限额场景） | H 的两对正式路由、八项通过及同 SHA 消费者复验覆盖受控 SSH 的已请求取消、关闭和释放。默认容量、多进程运行和现场条件见上列。 |
+| 跨来源资源释放通过 | PASS（隔离限额场景） | J003 六项受管场景和 H 四轮混采覆盖受控 SSH 的保留、取消、关闭和释放。默认容量、多进程运行、真实设备和现场条件见上列。 |
 
 长期运行结论为 **NOT VERIFIED**。H 负责同一代表性工作负载持续记录打开连接、工作线程和进程、任务队列、释放耗时和 RSS，验证一轮一轮排空后状态不会持续增长。局点切换有隔离读链和生命周期证据，真实 Electron 多来源切换待独立验收。当前无需增加第二套 Scheduler 或让监听永久占用有限任务槽。

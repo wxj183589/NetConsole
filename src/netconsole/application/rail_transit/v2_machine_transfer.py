@@ -26,7 +26,10 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_integer_foundation import _verify_collection_schema
 from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
-from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_is_closed, management_address_role_at, management_address_role_swap_schema_present,
+    read_management_address_role_revision,
+)
 from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp, _qualify as _qualify_lldp
 
@@ -1819,7 +1822,7 @@ def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generati
 
 
 def _validate_import_bindings(site, source_id, generation_id, resources, saved, *, restore_missing=False,
-                              superseded_remotes=frozenset()):
+                              superseded_remotes=frozenset(), completed_observation_times=None):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
     bindings = {_positive(remote, "remote device"): _positive(local, "host device") for remote, local in saved}
@@ -1843,15 +1846,34 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
     # evidence, not an authoritative specification of the successor Static.
     # Verify the original edges first; never restore old Static over a
     # superseding resource or accept drift in an originally claimed role.
-    if superseded_remotes:
-        with closing(site._open("static")) as db:
-            for remote in superseded_remotes:
+    historical_remotes = set(superseded_remotes)
+    historical_stamps = {}
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if completed_observation_times is not None:
+            for remote, device_id in bindings.items():
+                item = by_remote[remote]
+                if item["op"] == "retire":
+                    continue
+                stamp = completed_observation_times.get(remote)
+                if stamp is None:
+                    stamp = _completed_static_role_swap_stamp(db, device_id, item, remote in superseded_remotes)
+                if stamp is None:
+                    continue
+                historical_stamps[remote] = stamp
+                addresses = db.execute(
+                    "SELECT address_id,role FROM management_addresses WHERE device_id=?", (device_id,),
+                ).fetchall()
+                if any(management_address_role_at(db, address_id, role, stamp) != role for address_id, role in addresses):
+                    historical_remotes.add(remote)
+        if historical_remotes:
+            for remote in historical_remotes:
                 local, item = bindings[remote], by_remote[remote]
                 if item["op"] == "retire":
                     continue
                 if db.execute("SELECT kind FROM devices WHERE device_id=?", (local,)).fetchone() != (item["kind"],):
                     raise ValueError("machine transfer completed Static device kind differs")
-                rows = db.execute("SELECT role,address FROM management_addresses WHERE device_id=?", (local,)).fetchall()
+                rows = _return_resource_roles(db, local, historical_stamps.get(remote))
                 expected = {role: address for role, address in (("PRIMARY", item["primary_address"]), ("BACKUP", item["backup_address"])) if address is not None}
                 actual = dict(rows)
                 if len(actual) != len(rows) or any(actual.get(role) != address for role,address in expected.items()):
@@ -1865,8 +1887,9 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
                         raise ValueError("machine transfer completed Static FIT-AP controller differs")
     if restore_missing:
         _ensure_imported_static_increment(site, source_id, generation_id,
-            [item for item in resources if item["local_id"] not in superseded_remotes], bindings)
+            [item for item in resources if item["local_id"] not in historical_remotes], bindings)
     with closing(site._open("static")) as db:
+        db.execute("BEGIN")
         for remote, local in bindings.items():
             item = by_remote[remote]
             if item["op"] == "retire":
@@ -1878,10 +1901,8 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
                 for role, address in (("PRIMARY", item["primary_address"]), ("BACKUP", item["backup_address"]))
                 if address is not None
             }
-            actual_rows = db.execute(
-                "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
-                (local,),
-            ).fetchall()
+            stamp = historical_stamps.get(remote) if remote in historical_remotes else None
+            actual_rows = _return_resource_roles(db, local, stamp)
             actual = dict(actual_rows)
             if (
                 len(actual_rows) != len(actual)
@@ -1890,6 +1911,31 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
             ):
                 raise ValueError("machine transfer completed Static address binding differs")
     return bindings
+
+
+def _completed_static_role_swap_stamp(db, device_id, resource, superseded):
+    """Find the recorded earlier pair for a ledger-bound resource without observations."""
+    backup = resource["backup_address"]
+    if not resource["primary_address"] or (backup is None and not superseded):
+        return None
+    if not management_address_role_swap_schema_present(db):
+        return None
+    event = db.execute(
+        """SELECT s.changed_at_ns FROM management_address_role_swaps AS s
+           JOIN management_addresses AS p ON p.address_id=s.primary_address_id AND p.device_id=s.device_id
+           JOIN management_addresses AS b ON b.address_id=s.backup_address_id AND b.device_id=s.device_id
+           WHERE s.device_id=? AND p.address=? AND (? IS NULL OR b.address=?)
+           ORDER BY s.changed_at_ns DESC LIMIT 1""",
+        (device_id, resource["primary_address"], backup, backup),
+    ).fetchone()
+    return event[0] - 1 if event else None
+
+
+def _return_resource_roles(db, device_id, stamp):
+    rows = db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=?", (device_id,)).fetchall()
+    if stamp is None:
+        return [(role, address) for _, role, address in rows]
+    return [(management_address_role_at(db, address_id, role, stamp), address) for address_id, role, address in rows]
 
 
 def _existing_return_ports(site, device_id, requested):
@@ -2425,7 +2471,9 @@ def _verify_imported_mesh_evidence(site, root, held, item, *, operation, include
         mapping=static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
             (bound.source_id,bound.generation_id,getattr(target,target_field))).fetchone()
         address=static.execute("SELECT device_id,role,address FROM management_addresses WHERE address_id=?",(bound.address_id,)).fetchone()
-    if mapping!=(bound.device_id,) or address!=(bound.device_id,bound.role,fact["address"]) or len(records)!=bound.fact_count:
+        observed_role = management_address_role_at(static, bound.address_id, address[1], fact["observed_at_ns"]) if address else None
+    if (mapping != (bound.device_id,) or address is None or (address[0], observed_role, address[2]) !=
+            (bound.device_id, bound.role, fact["address"]) or len(records) != bound.fact_count):
         raise PermissionError("imported Mesh-Link mapped identity differs")
     ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
     ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
@@ -2489,8 +2537,9 @@ def verify_imported_resource_history(site,root,held,item,*,_expected_optical_con
         local=static.execute("SELECT 1 FROM source_device_bindings WHERE source_id=? AND generation_id=? AND device_id=? LIMIT 1",
             (bound.source_id,bound.generation_id,bound.device_id)).fetchone()
         address=static.execute("SELECT device_id,role,address FROM management_addresses WHERE address_id=?",(bound.address_id,)).fetchone()
+        observed_role = management_address_role_at(static, bound.address_id, address[1], bound.observed_at_ns) if address else None
         source=static.execute("SELECT name FROM sources WHERE source_id=?",(bound.source_id,)).fetchone()
-    if local!=(1,) or address is None or address[:2]!=(bound.device_id,bound.role) or source is None:
+    if local!=(1,) or address is None or (address[0], observed_role)!=(bound.device_id,bound.role) or source is None:
         raise PermissionError("imported resource source/address mapping differs")
     if operation in _BASE_RETURN_OPERATIONS:
         table,device_column,field,_,_=_RETURN_OPERATIONS[operation]
@@ -3208,7 +3257,19 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
     target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
     if target is None:
         raise ValueError("machine transfer checkpoint target is missing")
-    address_id = _address_id(site, target, fact["role"], fact["address"])
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        registered = db.execute(
+            "SELECT address_id,role FROM management_addresses WHERE device_id=? AND address=?", (target, fact["address"]),
+        ).fetchall()
+        matches = [address_id for address_id, role in registered if management_address_role_at(
+            db, address_id, role, fact["observed_at_ns"],
+        ) == fact["role"]]
+        if len(matches) != 1:
+            raise ValueError("returned fact address has no exact host Static match")
+        address_id, = matches
+        role_revision = read_management_address_role_revision(db, target, address_id)
+    can_restore_current = role_revision is None or role_revision <= fact["observed_at_ns"]
     if fact["operation"]=="QUICK_PING":
         _check_completed_quick_ping_return(host,package_id,fact,payload,record,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id)
         return
@@ -3266,13 +3327,13 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
                                        source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
         _ensure_completed_heartbeat_fact(host, expected)
-    if fact["operation"] == "SWITCH_LLDP":
+    if can_restore_current and fact["operation"] == "SWITCH_LLDP":
         _ensure_completed_lldp_current(
             site, target=target, address_id=address_id, source_id=source_id,
             generation_id=generation_id, stamp=fact["observed_at_ns"],
             receipt_sha=item.raw_receipt_sha256, items=fact["items"],
         )
-    if fact["operation"] == "FIT_AP_OPTICAL":
+    if can_restore_current and fact["operation"] == "FIT_AP_OPTICAL":
         _ensure_completed_fit_ap_optical_current(
             site, fact=fact, payload=payload, target=target, address_id=address_id,
             source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
@@ -3292,13 +3353,13 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             ).fetchone()
         if found != (session,site.site_id,target,address_id,source_id,generation_id,fact["observed_at_ns"],fact["raw_sha256"],expected):
             raise ValueError("machine transfer completed immutable Facts differ; no replay")
-        if fact["operation"] == "SWITCH_PORT_INVENTORY":
+        if can_restore_current and fact["operation"] == "SWITCH_PORT_INVENTORY":
             _ensure_completed_switch_port_current(
                 site, task_id=task, session_id=session, target=target, address_id=address_id,
                 source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
                 evidence=fact["raw_sha256"], ports=fact["items"],
             )
-        elif fact["operation"] == "AC_FIT_AP_RESOURCES":
+        elif can_restore_current and fact["operation"] == "AC_FIT_AP_RESOURCES":
             _ensure_completed_fit_ap_resource_current(
                 site, task_id=task, session_id=session, target=target, address_id=address_id,
                 source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
@@ -3787,8 +3848,13 @@ def _reconcile_completed_package(site,package_id,manifest,resources,facts,raw,en
         raise ValueError("completed machine transfer sessions overlap")
     if checkpoint_tasks is not None and records != checkpoint_tasks:
         raise ValueError("completed machine transfer final checkpoint session proof differs")
+    observed = {}
+    for fact in facts:
+        remote = fact["device_local_id"]
+        stamp = fact["observed_at_ns"]
+        observed[remote] = max(stamp, observed.get(remote, 0))
     bindings=_validate_import_bindings(site,source_id,generation_id,resources,entry["device_bindings"],restore_missing=True,
-        superseded_remotes=superseded_remotes)
+        superseded_remotes=superseded_remotes,completed_observation_times=observed)
     for fact,record in zip(facts,records):
         _check_completed_return(site,host,package_id,fact,raw[fact["raw_member"]],record,source_id=source_id,generation_id=generation_id)
     return MachineImportReport(package_id,False,manifest["revision"],tuple(sorted(bindings.items())),tuple(tuple(pair) for pair in task_bindings))

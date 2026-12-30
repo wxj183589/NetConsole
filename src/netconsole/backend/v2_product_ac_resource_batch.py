@@ -351,6 +351,7 @@ class ProductAcResourceBatch:
                 self.scheduler, operation="AC_FIT_AP_RESOURCES", site_id=self.runtime.enrollment.site_id,
                 device_id=device, lease_active=self.lease_active, runtime_shared_owner=True,
                 owner_token=active.owner, connection_hold_stop=active.stop,
+                native_ssh=True,
                 run=lambda: self._capture(index, target, key, store, active, scope),
             )
         except CatalogCollectionNotStarted as blocked:

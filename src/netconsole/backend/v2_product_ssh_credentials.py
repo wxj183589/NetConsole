@@ -83,55 +83,65 @@ class ProductSshCredentialStore:
                 if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
                     raise PermissionError("local SSH CONTROL identity changed")
                 path = location.directory / f"local-ssh-credential-{receipt.site_id}-{device_id}-{address_id}.json"
-                yield control, path, scope
+                yield control, path, scope, target.role_revision
 
     @staticmethod
     def _read(control, handle):
         return control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX))
 
     @staticmethod
-    def _decode(raw, scope):
+    def _decode(raw, scope, role_revision=None):
         try:
             record = json.loads(raw)
-            if (type(record) is not dict or set(record) != {"scope", "ciphertext"}
-                    or record["scope"] != scope or _wire(record) != raw):
+            if type(record) is not dict or set(record) != {"scope", "ciphertext"} or _wire(record) != raw:
                 raise ValueError
+            # A verified Static role swap preserves the exact endpoint. Verify
+            # every original pin and authenticate with the original DPAPI scope.
+            entropy = _wire(scope)
+            recorded = _wire(record["scope"])
+            if recorded != entropy:
+                previous_role = "BACKUP" if scope["role"] == "PRIMARY" else "PRIMARY"
+                if role_revision is None or recorded != _wire(scope | {"role": previous_role}):
+                    raise ValueError
+                entropy = recorded
             if record["ciphertext"] is None:
                 return None
             cipher = b64decode(record["ciphertext"], validate=True)
             if not cipher:
                 raise ValueError
-            return _decode_config(unprotect_windows_data(cipher, _wire(scope)))
+            return _decode_config(unprotect_windows_data(cipher, entropy))
         except (ValueError, TypeError, RuntimeError, OSError, UnicodeError):
             raise PermissionError("local SSH configuration unreadable") from None
 
     @staticmethod
-    def _scope_key(scope):
+    def _scope_key(scope, role_revision):
+        if role_revision is not None:
+            scope = scope | {"role_revision": str(role_revision)}
         return sha256(_wire(scope)).hexdigest()
 
-    def _read_configuration(self, control, path, scope):
+    def _read_configuration(self, control, path, scope, role_revision):
         with ExitStack() as held:
             try:
                 handle, _ = _pin_raw_object(control, path, held)
             except FileNotFoundError:
                 return None
-            return self._decode(self._read(control, handle), scope)
+            return self._decode(self._read(control, handle), scope, role_revision)
 
     def resolve(self, device_id, address_id, *, expected_scope=None):
         """Private use only; this is not a network connection or admission grant."""
-        with self._hold(device_id, address_id) as (control, path, scope):
-            if expected_scope is not None and self._scope_key(scope) != expected_scope:
+        with self._hold(device_id, address_id) as (control, path, scope, role_revision):
+            if expected_scope is not None and self._scope_key(scope, role_revision) != expected_scope:
                 raise PermissionError("local SSH target scope changed")
-            return self._read_configuration(control, path, scope)
+            return self._read_configuration(control, path, scope, role_revision)
 
     def status(self, device_id, address_id):
-        with self._hold(device_id, address_id) as (control, path, scope):
+        with self._hold(device_id, address_id) as (control, path, scope, role_revision):
             try:
-                configured, unreadable = self._read_configuration(control, path, scope) is not None, False
+                configured, unreadable = self._read_configuration(control, path, scope, role_revision) is not None, False
             except PermissionError:
                 configured, unreadable = False, True
             return {key: scope[key] for key in ("site_id", "device_id", "address_id", "role", "address")} | {
-                "scope_key": self._scope_key(scope), "configured": configured, "unreadable": unreadable,
+                "scope_key": self._scope_key(scope, role_revision), "configured": configured, "unreadable": unreadable,
             }
 
     def configured(self, device_id, address_id):
@@ -147,8 +157,8 @@ class ProductSshCredentialStore:
         self._write(device_id, address_id, None, replace_existing=True, expected_scope=expected_scope)
 
     def _write(self, device_id, address_id, config, *, replace_existing, expected_scope):
-        with self._hold(device_id, address_id) as (control, path, scope):
-            if expected_scope is not None and expected_scope != self._scope_key(scope):
+        with self._hold(device_id, address_id) as (control, path, scope, role_revision):
+            if expected_scope is not None and expected_scope != self._scope_key(scope, role_revision):
                 raise PermissionError("local SSH target scope changed")
             cipher = None if config is None else b64encode(
                 protect_windows_data(_encode_config(config), _wire(scope))).decode("ascii")
@@ -164,7 +174,7 @@ class ProductSshCredentialStore:
                     handle, identity = _create_file(
                         control, path, held, {control.file_id, scope["static_file_id"]})
                 else:
-                    if not replace_existing and self._decode(self._read(control, handle), scope) is not None:
+                    if not replace_existing and self._decode(self._read(control, handle), scope, role_revision) is not None:
                         raise PermissionError("explicit SSH configuration replacement required")
                 _write_marker_handle(handle, raw)
             with ExitStack() as held:

@@ -6,6 +6,15 @@
 
 ## P0 十源业务接管矩阵
 
+本轮核对的正式主线为 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，本地和 GitHub 已回读一致。原验收结果继续按各自源码 SHA 记录。
+
+| 本轮接管证据 | 进度与退出条件 |
+| --- | --- |
+| 统一引擎和无人值守 | J003 已合入，默认 16 SSH 租约占满时，两张端口/LLDP 原票保留，Quick Ping、Heartbeat 与独立 Syslog 可以运行或封账。四票占满 Raw 预算时仍有界拒绝，待核对混合长时间负载下锁内预算 I/O 的准入和取消延迟。A181 已合入，全部监听未准入且有完备证明的计划可冷启结清，旧 Run 不重新派发。46 项受管启停和冷启通过。[Gate A](V2-Collection-Engine-Acceptance.md) |
+| 四库和基础设备 | D188 和 B200 的首个联合候选 `c8b20bb96` 后端消费者 252 PASS、1 SKIP，Renderer 221 PASS。D188 来源 `31b238f3b` 的纯 Static 和带 Facts 机器包重放各通过，旧 Resident Plan 确认令牌的角色版本保护仍在复验。B201 已接通批准历史范围的原角色预填，主线 160 项 Renderer 消费者回归和类型检查通过。F193/B202 继续接通直接选择设备的历史角色发现，历史导出仍需核验时点角色。[Gate B](V2-Four-Store-Acceptance.md) |
+| 常驻计划和任务中心 | F192 `140f4d57b` 与 C186 `aa820ec14` 已合入。最新已完成执行使用原 Task 持久化的结束时间和可核证证据，前端仍按后端运行快照显示当前状态及下次可执行时间。组合候选隔离后端 61 PASS、Renderer 206 PASS、类型检查 PASS。历史分页、计划删除后的原代次回读继续复用正式接口。[生命周期契约](V2-Resident-Plan-Lifecycle.md) |
+| V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
+
 各行均为**部分接管**。表中“接通”和“通过”只适用于列出的生产链路及隔离场景。四库列记录每源适用范围。Windows 受管 Backend 用例独立计证。十源的当前主线 Electron 窗口、真实设备、生产数据及长稳均待验。隔离 Windows 客体已核对固定 Windows Known Folder 的独立合成登记、DATA 与 CONTROL，以及交互桌面。现存 H019 安装绑定 `b830db370bbf6322e353cdca72de074e5fc0adec`，继承该 SHA 的正式窗口、合成局点回读、正常退出与冷重开证据。缺少绑定当前主线的 GUI 候选，十源窗口仍为 BLOCKED。
 
 | 来源 | V2 原生及正式入口 | Owner 与调度 | 四库链 | 无人值守 | 集成验证及 Windows Backend | Windows GUI | 真实设备 |

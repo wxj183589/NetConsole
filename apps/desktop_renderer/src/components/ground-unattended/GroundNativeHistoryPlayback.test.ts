@@ -15,6 +15,14 @@ const readQuickPingRaw = vi.hoisted(() => vi.fn())
 const readSyslogRaw = vi.hoisted(() => vi.fn())
 const readApRaw = vi.hoisted(() => vi.fn())
 const closedAddressHistory = vi.hoisted(() => vi.fn())
+const historicalAddresses = vi.hoisted(() => vi.fn())
+vi.mock('../../api/client', async original => {
+  const actual = await original<typeof import('../../api/client')>()
+  return { ...actual, apiRequest: (path: string, options: Parameters<typeof actual.apiRequest>[1]) => {
+    const prefix = '/api/v2/integer/history-index/device-addresses?'
+    return path.startsWith(prefix) ? historicalAddresses(new URLSearchParams(path.slice(prefix.length)), options) : actual.apiRequest(path, options)
+  } }
+})
 vi.mock('../../api/v2DeviceInventory', async original => ({
   ...await original<typeof import('../../api/v2DeviceInventory')>(), getSwitchManagementAddressHistory: closedAddressHistory,
 }))
@@ -56,6 +64,13 @@ const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { 
 function open(syslogOnly = false) {
   return mount(GroundNativeHistoryPlayback, { props: {syslogOnly}, global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
 }
+const observedAddress = { address_id: 13, address: '10.0.0.3', role: 'BACKUP', address_closed: false }
+const secondObservedAddress = { address_id: 14, address: '10.0.0.4', role: 'PRIMARY', address_closed: false }
+function observedAddressPage(params: URLSearchParams, items = [observedAddress, secondObservedAddress]) {
+  return { site_id: Number(params.get('site_id')), launch_id: params.get('requested_launch_id'), kind: params.get('kind'), device_id: Number(params.get('device_id')),
+    received_from: params.get('received_from'), received_before: params.get('received_before'), evidence: 'COMMITTED_FACT_IDENTITIES_ONLY',
+    coverage: 'PERSISTED_FACTS_WITHOUT_RAW_ENUMERATION', items, has_more: false, next_cursor: null }
+}
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
   siteContextState.value = 'ready'
@@ -65,6 +80,7 @@ beforeEach(() => {
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
   mocks.scope.mockResolvedValue(undefined)
+  historicalAddresses.mockReset().mockImplementation(async (params: URLSearchParams) => observedAddressPage(params))
   mocks.devices.mockResolvedValue({ ...wire, items: [device], has_more: false, next_cursor: null })
   mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }], has_more: false, next_cursor: null } })
   mocks.index.mockResolvedValue({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
@@ -253,8 +269,8 @@ it.each(['single', 'multi'] as const)('shows safe retry feedback and clears busy
     const multi=open();await flushPromises()
     multi.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
     multi.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
-    await multi.findAll('button').find(item=>item.text()==='加入多地址范围')!.trigger('click')
     multi.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+    await multi.findAll('button').find(item=>item.text()==='加入多地址范围')!.trigger('click')
     mocks.download.mockRejectedValueOnce(new Error('private native save path detail'))
     await multi.findAll('button').find(item=>item.text()==='导出所选多地址 Raw/Facts')!.trigger('click');await flushPromises()
     expect(multi.text()).toContain('多地址导出失败，可重试。')
@@ -499,10 +515,206 @@ it('prefills only a real catalog-matched approved native target and time range',
   wrapper.unmount()
 })
 
-it('does not prefill when the current address role differs from saved approval', async () => {
-  mocks.scope.mockResolvedValue({ ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' })
+it.each(['QUICK_PING', 'HEARTBEAT'] as const)('uses the observed %s address role for each selected time window', async kind => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const from = '2026-12-21T00:00:00.000Z', swap = '2026-12-21T12:00:00.000Z', before = '2026-12-22T00:00:00.000Z'
+  historicalAddresses.mockImplementation(async (params: URLSearchParams) => observedAddressPage(params, [
+    { ...observedAddress, role: params.get('received_before') === swap ? 'PRIMARY' : 'BACKUP' },
+  ]))
+  mocks.index.mockResolvedValue({ items:[], has_more:false, next_cursor:null })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const select = (label: string, value: string) => wrapper.findAllComponents({ name:'ElSelect' }).find(item => item.attributes('aria-label') === label)!.vm.$emit('update:modelValue', value)
+    const selectRange = (start: string, end: string) => wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date(start), new Date(end)])
+    const query = () => wrapper.findAll('button').find(item => item.text() === '查询回放')!
+    select('采集来源', kind); select('设备', '17'); await flushPromises()
+    select('管理地址', '13'); selectRange(from, swap); await flushPromises()
+    expect(historicalAddresses).toHaveBeenCalledTimes(1)
+    expect(Object.fromEntries(historicalAddresses.mock.calls[0]![0])).toMatchObject({ site_id:'19', requested_launch_id:binding.launchId, kind, device_id:'17', received_from:from, received_before:swap })
+    expect(wrapper.text()).toContain('所选时段的历史角色为主管理地址，当前目录角色为备用管理地址')
+    await query().trigger('click'); await flushPromises()
+    expect(mocks.index).toHaveBeenLastCalledWith({ ...binding, kind, deviceId:'17', addressId:'13', role:'PRIMARY', from, before:swap }, expect.any(Object))
+    selectRange(swap, before); await flushPromises()
+    await query().trigger('click'); await flushPromises()
+    expect(mocks.index).toHaveBeenLastCalledWith({ ...binding, kind, deviceId:'17', addressId:'13', role:'BACKUP', from:swap, before }, expect.any(Object))
+  } finally { wrapper.unmount() }
+})
+
+it.each(['empty', 'conflicting role', 'wrong device', 'request failure'] as const)('blocks direct history replay on %s address evidence', async failure => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  historicalAddresses.mockImplementation(async (params: URLSearchParams) => {
+    if (failure === 'request failure') throw new Error('internal error')
+    if (failure === 'wrong device') return { ...observedAddressPage(params), device_id:99 }
+    return observedAddressPage(params, failure === 'empty' ? [] : [{ ...observedAddress, role:'PRIMARY' }, observedAddress])
+  })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAllComponents({ name:'ElSelect' })
+    selectors[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+    selectors[2]!.vm.$emit('update:modelValue', '13')
+    wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')])
+    await flushPromises()
+    const button = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!
+    expect(button('查询回放').attributes('disabled')).toBeDefined()
+    expect(button('加入多地址范围').attributes('disabled')).toBeDefined()
+    await button('查询回放').trigger('click')
+    expect(mocks.index).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(failure === 'empty' ? '没有已提交的历史观测' : failure === 'conflicting role'
+      ? '请缩短时间范围' : '未能核实历史地址')
+    if (failure === 'request failure') {
+      historicalAddresses.mockImplementation(async (params: URLSearchParams) => observedAddressPage(params, [observedAddress]))
+      await button('重试').trigger('click'); await flushPromises()
+      expect(button('查询回放').attributes('disabled')).toBeUndefined()
+    }
+  } finally { wrapper.unmount() }
+})
+
+it.each(['window', 'device', 'site', 'launch'] as const)('cancels a historical address read after switching %s', async changed => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const otherDevice = { ...device, device_id:18 }
+  mocks.devices.mockResolvedValue({ ...wire, items:[device, otherDevice], has_more:false, next_cursor:null })
+  mocks.detail.mockImplementation(async (_site, id) => ({ ...wire, device: id === '17' ? device : otherDevice,
+    addresses:{ items:[observedAddress], has_more:false, next_cursor:null } }))
+  let finish!: () => void
+  historicalAddresses.mockImplementationOnce((params: URLSearchParams) => new Promise(resolve => {
+    finish = () => resolve(observedAddressPage(params, [{ ...observedAddress, role:'PRIMARY' }]))
+  })).mockImplementation(async (params: URLSearchParams) => observedAddressPage(params, [observedAddress]))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const select = (label: string, value: string) => wrapper.findAllComponents({ name:'ElSelect' }).find(item => item.attributes('aria-label') === label)!.vm.$emit('update:modelValue', value)
+    const selectRange = (start: string) => wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date(start), new Date('2026-12-22T00:00:00Z')])
+    select('设备', '17'); await flushPromises()
+    select('管理地址', '13'); selectRange('2026-12-21T00:00:00Z'); await flushPromises()
+    const signal: AbortSignal = historicalAddresses.mock.calls[0]![1].signal
+    const query = () => wrapper.findAll('button').find(item => item.text() === '查询回放')!
+    expect(query().attributes('disabled')).toBeDefined()
+
+    if (changed === 'window') selectRange('2026-12-21T11:00:00Z')
+    if (changed === 'device') { select('设备', '18'); await flushPromises(); select('管理地址', '13') }
+    if (changed === 'site') activeSiteContext.value = { siteId:'20', revision:binding.launchId, displayName:'另一局点' }
+    if (changed === 'launch') {
+      const launchId = 'c'.repeat(32)
+      mocks.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ ...binding, launchId } })
+      activeSiteContext.value = { siteId:binding.siteId, revision:launchId, displayName:'站点' }
+    }
+    expect(signal.aborted).toBe(true)
+    finish(); await flushPromises()
+    expect(wrapper.text()).not.toContain('所选时段的历史角色为主管理地址')
+    if (changed === 'window' || changed === 'device') {
+      await query().trigger('click'); await flushPromises()
+      expect(mocks.index).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ role:'BACKUP', deviceId: changed === 'device' ? '18' : '17' }), expect.any(Object))
+    } else {
+      expect(query().attributes('disabled')).toBeDefined()
+      expect(mocks.index).not.toHaveBeenCalled()
+    }
+  } finally { wrapper.unmount() }
+})
+
+it('waits for an address role on the next page before enabling direct replay', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const last = { ...observedAddress, address_id:100, role:'PRIMARY' }
+  mocks.detail.mockResolvedValue({ ...wire, device, addresses:{ items:[last], has_more:false, next_cursor:null } })
+  let finish!: () => void
+  historicalAddresses.mockImplementationOnce(async (params: URLSearchParams) => ({
+    ...observedAddressPage(params, Array.from({ length:100 }, (_, i) => ({ ...last, address_id:i + 1 }))),
+    has_more:true, next_cursor:{ address_id:last.address_id, role:last.role },
+  })).mockImplementationOnce((params: URLSearchParams) => new Promise(resolve => {
+    finish = () => resolve(observedAddressPage(params, [{ ...last, role:'BACKUP' }]))
+  }))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAllComponents({ name:'ElSelect' })
+    selectors[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+    selectors[2]!.vm.$emit('update:modelValue', '100')
+    wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')])
+    await flushPromises()
+    expect(Object.fromEntries(historicalAddresses.mock.calls[1]![0])).toMatchObject({ after_address_id:'100', after_role:'PRIMARY' })
+    const query = () => wrapper.findAll('button').find(item => item.text() === '查询回放')!
+    expect(query().attributes('disabled')).toBeDefined()
+    finish(); await flushPromises()
+    expect(query().attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('请缩短时间范围')
+  } finally { wrapper.unmount() }
+})
+
+it('replays and reads Raw for an observed closed address absent from the active Catalog', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const old = { address_id:7, address:'192.0.2.7', role:'PRIMARY', address_closed:true }
+  const fact = { ...row, address_id:old.address_id, role:old.role }
+  const receipt = 'a'.repeat(64)
+  historicalAddresses.mockImplementation(async (params: URLSearchParams) => observedAddressPage(params, [old]))
+  mocks.index.mockResolvedValue({ items:[fact], has_more:false, next_cursor:null })
+  mocks.facts.mockResolvedValue({ ...wire, model:'netconsole-v2-integer', schema_version:1,
+    task_id:fact.task_id, session_id:fact.session_id, prior_launch_id:fact.capture_launch_id,
+    source_id:fact.source_id, generation_id:fact.generation_id, evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',
+    target:{ device_id:fact.device_id, address_id:old.address_id, role:old.role, approved_address:old.address },
+    has_more:false, next_cursor:null,
+    facts:[{ probe_sequence:fact.sequence, received_at:fact.received_at, outcome:'REPLY', rtt_ms:3, raw_receipt_sha256:receipt }],
+  })
+  readQuickPingRaw.mockResolvedValue(new TextEncoder().encode('verified closed address evidence'))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const selectors = wrapper.findAllComponents({ name:'ElSelect' })
+    selectors[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+    wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')])
+    await flushPromises()
+    expect(wrapper.get('[aria-label="管理地址"] [value="7"]').attributes('label')).toContain('192.0.2.7（已关闭）')
+    selectors[2]!.vm.$emit('update:modelValue', '7'); await flushPromises()
+    const click = async (label: string) => { await wrapper.findAll('button').find(item => item.text() === label)!.trigger('click'); await flushPromises() }
+    await click('查询回放')
+    expect(mocks.index).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ deviceId:'17', addressId:'7', role:'PRIMARY' }), expect.any(Object))
+    await click('查看采样')
+    await wrapper.get('[data-testid="combined-quick-ping-raw-read"]').trigger('click'); await flushPromises()
+    expect(readQuickPingRaw).toHaveBeenCalledExactlyOnceWith(binding, {
+      task_id:'6', collection_id:'8', sequence:0, capture_launch_id:fact.capture_launch_id, receipt_sha256:receipt,
+    }, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('verified closed address evidence')
+  } finally { wrapper.unmount() }
+})
+
+it('prefills the approved historical role for an exact address ID after a role swap', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  mocks.index.mockResolvedValue({ items: [{ ...row, role: 'PRIMARY' }], has_more: false, next_cursor: null })
+  const wrapper = open(); await flushPromises()
+  expect(wrapper.text()).toContain('已选定当前局点')
+  expect(wrapper.text()).toContain('已批准的历史角色为主管理地址，当前目录角色为备用管理地址')
+  const query = wrapper.findAll('button').find(item => item.text() === '查询回放')!
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith(approved, expect.objectContaining({ signal: expect.anything() }))
+
+  const narrowed = { ...approved, from: '2026-12-21T01:00:00.000Z' }
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date(narrowed.from), new Date(narrowed.before)])
+  await flushPromises()
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith(narrowed, expect.objectContaining({ signal: expect.anything() }))
+
+  const addressSelect = wrapper.findAllComponents({ name: 'ElSelect' }).find(item => item.attributes('aria-label') === '管理地址')!
+  addressSelect.vm.$emit('update:modelValue', '')
+  addressSelect.vm.$emit('update:modelValue', '13')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('已批准的历史角色为')
+  await query.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenLastCalledWith({ ...narrowed, role: 'BACKUP' }, expect.objectContaining({ signal: expect.anything() }))
+  wrapper.unmount()
+})
+
+it.each(['unknown address', 'different device', 'ambiguous address'])('refuses approved prefill with %s', async mismatch => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(mismatch === 'unknown address' ? { ...approved, addressId: '77' } : approved)
+  if (mismatch === 'different device') mocks.devices.mockResolvedValueOnce({ ...wire, items: [{ ...device, device_id: 18 }], has_more: false, next_cursor: null })
+  if (mismatch === 'ambiguous address') {
+    const address = { address_id: 13, address: '10.0.0.3', role: 'BACKUP' }
+    mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [address, { ...address, role: 'PRIMARY' }], has_more: false, next_cursor: null } })
+  }
   const wrapper = open(); await flushPromises()
   expect(wrapper.text()).not.toContain('已选定当前局点')
+  expect(wrapper.text()).not.toContain('已批准的历史角色为')
   expect(wrapper.findAll('button').find(item => item.text() === '查询回放')!.attributes('disabled')).toBeDefined()
   expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100 }))
   wrapper.unmount()
@@ -1891,11 +2103,11 @@ it.each(['QUICK_PING', 'HEARTBEAT'] as const)('blocks multi-address actions whil
     selectors[0]!.vm.$emit('update:modelValue', kind)
     selectors[1]!.vm.$emit('update:modelValue','17');await flushPromises()
     const button = (label:string) => wrapper.findAll('button').find(item=>item.text()===label)!
+    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
     selectors[2]!.vm.$emit('update:modelValue','13');await flushPromises()
     await button('加入多地址范围').trigger('click')
     selectors[2]!.vm.$emit('update:modelValue','14');await flushPromises()
     await button('加入多地址范围').trigger('click')
-    wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
     const input = wrapper.findAllComponents({name:'ElInput'}).find(item=>item.attributes('aria-label')===(kind==='HEARTBEAT'?'运行 ID':'会话 ID'))!
     const collectionId = '9007199254740993'
     input.vm.$emit('update:modelValue', collectionId);await flushPromises()
@@ -1934,10 +2146,10 @@ it('retains two explicitly selected addresses for one exact multi-address save, 
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
   const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('加入多地址范围').trigger('click')
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
   await button('加入多地址范围').trigger('click')
-  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('导出所选多地址 Raw/Facts').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
   expect(mocks.download.mock.calls[0]?.[0].query).toEqual({site_id:'19',requested_launch_id:binding.launchId,operation:'QUICK_PING',
@@ -1958,10 +2170,10 @@ it('merges two independently queried addresses by actual received time and prese
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
   const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('加入多地址范围').trigger('click')
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
   await button('加入多地址范围').trigger('click')
-  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('查询多地址时间轴').trigger('click');await flushPromises()
   expect(mocks.index).toHaveBeenCalledTimes(2)
   const axis=wrapper.get('[aria-label="多地址接收时间轴"]')
@@ -1981,8 +2193,8 @@ it('passes actual additional selected sources into multi-address timeline and ne
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
   const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
-  await button('加入多地址范围').trigger('click')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await button('加入多地址范围').trigger('click')
   await wrapper.get('[data-testid="multi-other-probe"]').setValue(true)
   await wrapper.get('[data-testid="multi-syslog"]').setValue(true)
   await button('查询多地址时间轴').trigger('click');await flushPromises()
@@ -2013,8 +2225,8 @@ it('queries independently approved Syslog before and after a verified loss strea
     wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
     wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
     const click=async(label:string)=>{await wrapper.findAll('button').find(item=>item.text()===label)!.trigger('click');await flushPromises()}
-    await click('加入多地址范围')
     wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date(at(0)),new Date(at(8))]);await flushPromises()
+    await click('加入多地址范围')
     await click('查询多地址时间轴')
     await click('核验本页探测并绘图')
     await click('段前 Syslog')
@@ -2037,8 +2249,8 @@ it('exports both verified probe sources together only after an explicit combined
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
   const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
-  await button('加入多地址范围').trigger('click')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await button('加入多地址范围').trigger('click')
   await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
   expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13","BACKUP"]]'})
@@ -2052,18 +2264,21 @@ it('allows Mesh-Link queries only for explicitly selected registered MR or AC ad
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.devices.mockResolvedValue({...wire,items:[mr,sw],has_more:false,next_cursor:null})
   mocks.detail.mockImplementation(async (_site,id)=>({...wire,device:id==='17'?mr:sw,addresses:{items:[{address_id:id==='17'?13:14,address:'10.0.0.3',role:'BACKUP'}],has_more:false,next_cursor:null}}))
+  historicalAddresses.mockImplementation(async (params:URLSearchParams) => observedAddressPage(params, [
+    { ...observedAddress, address_id:params.get('device_id') === '17' ? 13 : 14 },
+  ]))
   mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
   mocks.mr.mockResolvedValue({items:[],has_more:false,next_cursor:null})
   const wrapper=open();await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','18');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
   const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('加入多地址范围').trigger('click')
   expect(wrapper.find('[data-testid="multi-mesh-local"]').exists()).toBe(false)
   wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
   await button('加入多地址范围').trigger('click')
-  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await wrapper.get('[data-testid="multi-mesh-local"]').setValue(true)
   await wrapper.get('[data-testid="multi-mesh-peer"]').setValue(true)
   await button('查询多地址时间轴').trigger('click');await flushPromises()

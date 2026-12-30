@@ -3,7 +3,9 @@ from contextlib import closing
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import _device, _page
 from netconsole.repositories.v2_persistent_device_organization_periods import device_organization_period_schema_present
-from netconsole.repositories.v2_persistent_management_address import management_address_period_schema_present
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_period_schema_present, management_address_role_swap_schema_present,
+)
 from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids, read_active_rail_stations
 
 _MAX_CHOICES=5000
@@ -136,7 +138,18 @@ def read_history_location_addresses(site,*,kind,location_id,role=None,after=None
                 raise ValueError("address cursor outside recorded engineering selection")
             return {"items": [], "has_more": False, "next_cursor": None}
         prefix, base, args = scope
-        base=base.replace(" FROM devices d"," FROM devices d JOIN management_addresses m ON m.device_id=d.device_id",1)
+        addresses = " FROM devices d JOIN management_addresses m ON m.device_id=d.device_id"
+        address_role = "m.role"
+        if at_ns is not None and management_address_role_swap_schema_present(db):
+            addresses += """ LEFT JOIN management_address_role_swaps swap ON swap.changed_at_ns=(
+                SELECT s.changed_at_ns FROM management_address_role_swaps s
+                WHERE s.changed_at_ns>? AND s.device_id=m.device_id
+                  AND (s.primary_address_id=m.address_id OR s.backup_address_id=m.address_id)
+                ORDER BY s.changed_at_ns LIMIT 1)"""
+            args = (at_ns, *args)
+            address_role = ("CASE WHEN swap.changed_at_ns IS NULL THEN m.role "
+                            "WHEN swap.primary_address_id=m.address_id THEN 'PRIMARY' ELSE 'BACKUP' END")
+        base = base.replace(" FROM devices d", addresses, 1)
         address_closed = "0"
         if management_address_period_schema_present(db):
             address_closed = ("EXISTS (SELECT 1 FROM management_address_periods p "
@@ -145,7 +158,7 @@ def read_history_location_addresses(site,*,kind,location_id,role=None,after=None
             base+=" AND instr(lower(d.name),lower(?))>0"
             args+=(search,)
         if role is not None:
-            base+=" AND m.role=?"
+            base += f" AND {address_role}=?"
             args+=(role,)
         remaining=1000
         def budget():
@@ -159,7 +172,7 @@ def read_history_location_addresses(site,*,kind,location_id,role=None,after=None
             base+=" AND m.address_id>?"
             args+=(after,)
         periods = "NULL,NULL" if at_ns is None else "p.effective_from_ns,p.effective_until_ns"
-        rows=db.execute(prefix+f"SELECT m.address_id,d.device_id,d.name,d.kind,d.retired,m.role,m.address,{address_closed},{periods}"+base+
+        rows=db.execute(prefix+f"SELECT m.address_id,d.device_id,d.name,d.kind,d.retired,{address_role},m.address,{address_closed},{periods}"+base+
                         " ORDER BY m.address_id LIMIT ?",(*args,limit+1)).fetchall()
     if not site.active():
         raise PermissionError("history engineering address scope ended")

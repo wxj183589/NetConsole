@@ -219,6 +219,32 @@ def parse_saved_unattended_write(payload: object) -> tuple[SavedUnattendedPlan, 
     return plan, expected, syslog_revision
 
 
+def read_resident_address_role_revisions(site, plan):
+    """Bind a plan review to the role revision of each of its selected addresses."""
+    from contextlib import closing
+
+    from netconsole.repositories.v2_persistent_management_address import management_address_role_swap_schema_present
+
+    address_ids = {row["address_id"] for source in (
+        "quick_ping", "heartbeat", "mr_mesh_link", AC_PLAN_FIELD, SWITCH_PLAN_FIELD, OPTICAL_PLAN_FIELD, AC_MESH_PLAN_FIELD,
+    ) for row in plan.get(source, ())}
+    address_ids.update(row["ac_address_id"] for row in plan.get(OPTICAL_PLAN_FIELD, ()))
+    if not address_ids:
+        return ()
+    placeholders = ",".join("?" for _ in address_ids)
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if not management_address_role_swap_schema_present(db):
+            return ()
+        return tuple(db.execute(
+            f"""SELECT a.address_id,max(s.changed_at_ns)
+                FROM management_addresses AS a JOIN management_address_role_swaps AS s ON s.device_id=a.device_id
+                  AND (s.primary_address_id=a.address_id OR s.backup_address_id=a.address_id)
+                WHERE a.address_id IN ({placeholders}) GROUP BY a.address_id ORDER BY a.address_id""",
+            tuple(address_ids),
+        ))
+
+
 def reviewed_unattended_plan(site, plan: dict | None, *, schema_ready: bool) -> dict:
     """Read current catalog relationships once; saved selections never grant capture."""
     from contextlib import closing

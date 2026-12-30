@@ -38,6 +38,8 @@ Product 和 Catalog 跳过项要求显式 Windows 原生 CONTROL 启用与一次
 
 ## Windows 制品与运行验收
 
+E204 分别从 `4765014ef7bf959c616476ca1781c2f998db3d4a`、`31c0fa82938c8de0a446943240f576d9e9718b3a` 和 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 启动固定 Product Backend 模块，并以原生 Windows CONTROL、合成四库和独立局点运行。三个源码版本各 **1 PASS**。每版完成首次和冷启动、认证 readiness、正式整数 Catalog 读取和正常子进程退出。每次加载的 390 个 NetConsole 模块集合一致，退役名单零命中。观测到 Static、Dynamic、Tasks、History 分别 71、40、95、58 次 SQLite 打开，路径和四库文件身份均匹配，未观察到 ATTACH 或未批准 SQLite 打开，关闭后 `quick_check` 全部通过。启动探针首次尝试在 SQLite 初始化前启用审计钩子导致自身失败，另一次在用例结束后遇到夹具文件占用。只有正常退出的最终探针批次计为通过，最新证据 `E204-gatec-product-runtime/0f1db80a1-source-product-tip-02/summary.json`。该结果支持源码 Product Backend 运行边界，当前同源正式包、GUI 和真实资产验收保持待验。[正式 Product child](../../src/netconsole/backend/v2_persistent_product_child.py)
+
 G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 2026-12-30 独立回读 GitHub `nc-v2@50f8c680a0727e6ead1bccb31ac4f30935255dae`。受查的 Workspace 候选和构建报告均未提供绑定该回读提交的正式可交互制品。以下 Windows 验收证据绑定各自的来源提交。
 
 | 范围 | 状态 | 复核结果 |
@@ -46,7 +48,17 @@ G035 基于 `b29ca68cc408e4b494360ae41a8979510098e8fc` 核对证据，并于 202
 | 当前主线同源制品与 GUI | **NOT VERIFIED** | 回读提交缺同 SHA 的正式双包与实际 Windows GUI 验收。需要从同一制品证明交互首登、正常关闭、冷重开、安装和卸载的数据保护，以及无 V1 环境中的独立运行。真实设备、生产数据、物理 Windows 和 72 小时长稳继续待验。 |
 | 受管 Backend 构建身份 | **源码及定向验证 PASS，正式制品 NOT VERIFIED** | G034 已合入 `096b811b05c75705481b960a27aef52527dd7c1b`。固定 Product Backend 从冻结包内读取元数据，Electron 经当前子进程的已认证 ready 后通过 `getAppInfo()` 返回构建身份。仍需在同源正式制品启动后核对该字段与包内 Backend 身份。 |
 
+独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
+
+在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
+
+F194 来源 `4f75dbd0038e40a36e9826ee5882efb849b4ab05`，正式集成 `5c1262d668dcab218e01a16372739e6a4df8c8de`。[归档入口](../../apps/desktop_renderer/src/views/rail-transit/OnlineMrAnalysisEntry.vue)和[实时入口](../../apps/desktop_renderer/src/views/rail-transit/OnlineMrRealtimeEntry.vue)在 Product 构建排除旧 MR 视图动态导入。来源 Renderer 构建的 manifest 和产物均无两个旧分块，正式主线 Renderer 文件与该构建相同，定向四文件 45 PASS。普通 Backend 和非 Product 页面继续通过原入口。证据 `F194-mr-product-entry/integrated-5c1262d6.xml`。AC Web Parity 和设备诊断下载的旧分块仍由 Product 路由守卫隔离，当前构建移出验证在途。
+
+[Product Backend 构建图](../../scripts/build/clean_build_spec.py)在 `48bfb98e7dae9ac4f7f12550590b77631306349c` 纳入 448 个项目模块，退役名单命中 0。`5c1262d66` 的构建源码相同，在该版本的入口图和归档拒绝测试 7 PASS。历史 H020 后端身份及 EXE 摘要匹配 `20ea4681`，检查实际 PYZ 和 `_internal` 均发现后来由 `23d881bc4` 迁出的旧 WMESH 转换模块，因此当前归档规则会拒绝该旧制品。本次没有验证当前 SHA 的实际安装包内资源。证据 `J003-runtime-review/gatec-freeze-70972ce4`。
+
 [打包规范](../../apps/desktop_electron/scripts/package-v2-product.mjs) · [受管 readiness](../../apps/desktop_electron/scripts/persistent-catalog-launch.mjs) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
+
+在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
 
 ## V1 资产保全证据
 

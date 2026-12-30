@@ -1427,6 +1427,7 @@ def open_v2_persistent_catalog(
                 "device_replacement_enabled": ordinary_static_write,
                 "device_primary_address_change_enabled": ordinary_static_write,
                 "device_backup_address_change_enabled": ordinary_static_write,
+                "device_management_address_role_swap_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
@@ -1502,10 +1503,11 @@ def open_v2_persistent_catalog(
                    device_engineering=False, device_replacement=False,
                    fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False,
                    vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False,
-                   fit_ap_mac_periods=False):
+                   fit_ap_mac_periods=False, management_address_role_swaps=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
                     or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope
-                    or device_organization_periods or fit_ap_controller_history or fit_ap_mac_periods) and write_session is not runtime_metadata:
+                    or device_organization_periods or fit_ap_controller_history or fit_ap_mac_periods
+                    or management_address_role_swaps) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1517,6 +1519,7 @@ def open_v2_persistent_catalog(
                                               **({"recover_replacement": True} if device_replacement else {}),
                                               **({"fit_ap_segment_periods": True} if fit_ap_segment_periods else {}),
                                               **({"management_address_periods": True} if management_address_periods else {}),
+                                              **({"management_address_role_swaps": True} if management_address_role_swaps else {}),
                                               **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),
                                               **({"vehicle_operating_scope": True} if vehicle_operating_scope else {}),
                                               **({"device_organization_periods": True} if device_organization_periods else {}),
@@ -2822,6 +2825,7 @@ def open_v2_persistent_catalog(
             return {**binding, "device_id": encode_id(device_id)}
 
         if runtime_metadata is not None:
+            from netconsole.backend.v2_product_local_source import hold_profile
             from netconsole.backend.v2_product_runtime_resident_plan import _read_pinned_resident_plan_intent
             from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 
@@ -2902,9 +2906,22 @@ def open_v2_persistent_catalog(
                     raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
                 return {**binding, "old_device_id": encode_id(original_id), "device_id": encode_id(replacement_id)}
 
+            @contextmanager
+            def hold_management_address_mutation(device, addresses, resident_message):
+                if runtime_terminal is not None and runtime_terminal.has_live_device(device):
+                    raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
+                require_resident_devices_unselected(
+                    _read_pinned_resident_plan_intent(runtime_metadata), {device}, resident_message,
+                )
+                with hold_profile(runtime_metadata) as (_, __, local, file_id):
+                    if file_id != runtime_metadata._local_profile_id:
+                        raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
+                    if local is not None and local.device_id == device and local.address_id in addresses:
+                        raise DeviceEditConflict("the current address is the enrolled local collector source endpoint")
+                    yield
+
             def change_management_address(request: Request, response: Response, site_id: str,
                                           requested_launch_id: str, device_id: str, payload: object, *, role: str) -> dict:
-                from netconsole.backend.v2_product_local_source import hold_profile
                 from netconsole.repositories.v2_persistent_management_address import (
                     change_management_address as write_management_address, read_current_management_address_successor,
                 )
@@ -2934,16 +2951,7 @@ def open_v2_persistent_catalog(
                 resident_message = "stop and drain the resident plan for this device before changing its address"
 
                 def change(current, **options):
-                    if runtime_terminal is not None and runtime_terminal.has_live_device(selected_device):
-                        raise DeviceEditConflict("drain terminal and SFTP sessions for this device before changing its address")
-                    require_resident_devices_unselected(
-                        _read_pinned_resident_plan_intent(runtime_metadata), device_ids, resident_message,
-                    )
-                    with hold_profile(runtime_metadata) as (_, __, local, file_id):
-                        if file_id != runtime_metadata._local_profile_id:
-                            raise DeviceEditConflict("local collector source provenance changed; refresh before retrying")
-                        if local is not None and (local.device_id, local.address_id) == (selected_device, old_id):
-                            raise DeviceEditConflict(f"the current {role.lower()} is the enrolled local collector source endpoint")
+                    with hold_management_address_mutation(selected_device, {old_id}, resident_message):
                         return write_management_address(current, selected_device, **addresses, **options)
 
                 try:
@@ -2978,6 +2986,84 @@ def open_v2_persistent_catalog(
             def change_backup_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
                                       device_id: str, payload: object = Body(...)) -> dict:
                 return change_management_address(request, response, site_id, requested_launch_id, device_id, payload, role="BACKUP")
+
+            def address_role_scope(request, response, site_id, requested_launch_id, device_id):
+                scope(site_id, response)
+                if (requested_launch_id != launch_id or
+                        sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
+                    raise HTTPException(409, "management address role swap requires the exact active scope", headers=_NO_STORE)
+                try:
+                    return require_id(_optional_id(device_id))
+                except ValueError as exc:
+                    raise HTTPException(400, "invalid management address device identity", headers=_NO_STORE) from exc
+
+            def address_role_response(device, state):
+                return {**binding, "device_id": encode_id(device),
+                        "role_revision": None if state.revision is None else str(state.revision),
+                        "primary_address_id": encode_id(state.primary[0]), "primary_address": state.primary[1],
+                        "backup_address_id": encode_id(state.backup[0]), "backup_address": state.backup[1]}
+
+            @app.get("/api/v2/integer/catalog/devices/{device_id}/management-address-roles")
+            def read_address_roles(request: Request, response: Response, site_id: str,
+                                   requested_launch_id: str, device_id: str) -> dict:
+                from netconsole.repositories.v2_persistent_management_address import read_management_address_roles
+
+                device = address_role_scope(request, response, site_id, requested_launch_id, device_id)
+                try:
+                    with runtime_metadata.hold_site() as (current, _, __):
+                        state = read_management_address_roles(current, device)
+                except DeviceEditConflict as exc:
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
+                except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+                    raise HTTPException(409, "management address roles could not be verified", headers=_NO_STORE) from exc
+                return address_role_response(device, state)
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/swap-management-address-roles")
+            def swap_address_roles(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                   device_id: str, payload: object = Body(...)) -> dict:
+                from netconsole.repositories.v2_persistent_management_address import (
+                    ManagementAddressRoles, read_management_address_roles, swap_management_address_roles,
+                )
+
+                writer = write_scope(site_id, response, metadata=True)
+                device = address_role_scope(request, response, site_id, requested_launch_id, device_id)
+                fields = {"expected_primary_address_id", "expected_primary_address",
+                          "expected_backup_address_id", "expected_backup_address"}
+                if (type(payload) is not dict or set(payload) != fields | {"expected_role_revision"}
+                        or any(type(payload[key]) is not str for key in fields)
+                        or payload["expected_role_revision"] is not None and type(payload["expected_role_revision"]) is not str):
+                    raise HTTPException(422, "exact management address pair and role revision required", headers=_NO_STORE)
+                try:
+                    revision = payload["expected_role_revision"]
+                    expected = ManagementAddressRoles(
+                        None if revision is None else require_id(_optional_id(revision)),
+                        (require_id(_optional_id(payload["expected_primary_address_id"])), payload["expected_primary_address"]),
+                        (require_id(_optional_id(payload["expected_backup_address_id"])), payload["expected_backup_address"]),
+                    )
+                    resident_message = "stop and drain the resident plan for this device before swapping its address roles"
+
+                    def swap(current, **options):
+                        with hold_management_address_mutation(device, {expected.primary[0], expected.backup[0]}, resident_message):
+                            return swap_management_address_roles(current, device, expected=expected, **options)
+
+                    with runtime_metadata.hold_site() as (current, _, __):
+                        state = read_management_address_roles(current, device, retry_of=expected)
+                    if state is None:
+                        with hold_unattended_device_maintenance(
+                            {device}, resident_message=resident_message,
+                            cycle_message="drain the unattended plan for this device before swapping its address roles",
+                        ):
+                            state = mutate(writer, swap, management_address_role_swaps=True)
+                            with runtime_metadata.hold_site() as (current, _, __):
+                                if read_management_address_roles(current, device, retry_of=expected) != state:
+                                    raise DeviceEditConflict("management address role swap readback differs; refresh before retrying")
+                except DeviceEditConflict as exc:
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
+                except (OSError, sqlite3.DatabaseError) as exc:
+                    raise HTTPException(409, "management address roles or drain could not be verified", headers=_NO_STORE) from exc
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+                return address_role_response(device, state)
 
         @app.post("/api/v2/integer/catalog/devices/batch-organization")
         @app.post("/api/v2/integer/catalog/devices/batch-retire")
@@ -4641,9 +4727,16 @@ def open_v2_persistent_catalog(
                 if terminal_resident is not None and terminal_resident.action != "REVOKED":
                     raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
                 if resident_review is not None:
-                    if selected_resident is None or resident_review != (
-                        resident_action_token(selected_resident[0], selected_resident[3], terminal_resident)
-                    ):
+                    if selected_resident is None:
+                        raise HTTPException(409, "resident plan changed before admission", headers=_NO_STORE)
+                    try:
+                        with runtime_admission.hold_site() as (current, _, __), current.transaction_guard():
+                            current_review = resident_action_token(
+                                current, selected_resident[0], selected_resident[3], terminal_resident,
+                            )
+                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        raise HTTPException(503, "resident plan approval could not be verified", headers=_NO_STORE) from None
+                    if resident_review != current_review:
                         raise HTTPException(409, "resident plan changed before admission", headers=_NO_STORE)
                 elif (terminal_resident is not None and terminal_resident.stop_reason == "PAUSE"
                       and terminal_resident.plan_generation == selected_resident[3]):
@@ -5681,11 +5774,16 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
 
-        def resident_action_token(plan, generation, intent):
+        def resident_action_token(current, plan, generation, intent):
+            import json
+
+            from netconsole.backend.v2_unattended_plan import read_resident_address_role_revisions
             from netconsole.core.v2_unattended_plan_contract import plan_digest
 
             journal_revision = "" if intent is None else intent.record_sha256
-            return sha256(f"{binding['launch_id']}:{generation}:{plan_digest(plan)}:{journal_revision}".encode()).hexdigest()
+            role_revisions = read_resident_address_role_revisions(current, plan)
+            review = (binding["launch_id"], generation, plan_digest(plan), journal_revision, role_revisions)
+            return sha256(json.dumps(review, separators=(",", ":")).encode()).hexdigest()
 
         def read_resident_plan_view():
             from netconsole.backend.v2_product_runtime_resident_plan import (
@@ -5707,6 +5805,9 @@ def open_v2_persistent_catalog(
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         intent = None
                         journal_available = False
+                    token = None
+                    if plan is not None and journal_available:
+                        token = resident_action_token(current, plan, generation, intent)
             except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                 raise HTTPException(503, "saved unattended configuration or lifecycle unavailable", headers=_NO_STORE) from None
 
@@ -5736,7 +5837,7 @@ def open_v2_persistent_catalog(
                 "state": state,
                 "plan_generation": str(generation) if plan is not None else None,
                 "execution": None,
-                "action_token": resident_action_token(plan, generation, intent) if plan is not None and journal_available else None,
+                "action_token": token,
                 "can_pause": (available and not aggregate_start_lock.locked()
                               and state in {"ACTIVE", "STARTING", "PAUSE_PENDING"}),
                 "can_resume": (available and idle and not unresolved and plan is not None and _is_resident_plan(plan)

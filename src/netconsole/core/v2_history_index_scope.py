@@ -59,6 +59,13 @@ def _history_timestamp_parts(value: str) -> tuple[int, str]:
     return _history_epoch(moment), _format_history_utc(moment)
 
 
+def require_history_index_window(received_from: str, received_before: str) -> None:
+    start, end = map(_parse_history_utc, (received_from, received_before))
+    if (_format_history_utc(start) != received_from or _format_history_utc(end) != received_before
+            or not timedelta(0) < end - start <= timedelta(days=31)):
+        raise ValueError("canonical bounded half-open UTC History range required")
+
+
 @dataclass(frozen=True, slots=True)
 class HistoryIndexSelection:
     kind: str
@@ -77,10 +84,7 @@ class HistoryIndexSelection:
         if (type(self.kind) is not str or self.kind not in {"QUICK_PING", "HEARTBEAT"}
                 or type(self.role) is not str or self.role not in {"PRIMARY", "BACKUP"}):
             raise ValueError("exact supported History kind and management address role required")
-        start, end = history_utc_millis(self.received_from), history_utc_millis(self.received_before)
-        if (start != self.received_from or end != self.received_before
-                or not timedelta(0) < datetime.fromisoformat(end) - datetime.fromisoformat(start) <= timedelta(days=31)):
-            raise ValueError("canonical bounded half-open UTC History range required")
+        require_history_index_window(self.received_from, self.received_before)
 
     def contains(self, requested: "HistoryIndexSelection") -> bool:
         return (

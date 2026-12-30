@@ -1,7 +1,7 @@
 """Formal Catalog admission for finite, separately Host-approved collectors."""
 
 from collections.abc import Callable, Iterator
-from concurrent.futures import CancelledError, TimeoutError
+from concurrent.futures import CancelledError, Future, TimeoutError
 from contextlib import contextmanager
 from threading import Event, Lock
 from pathlib import Path
@@ -13,11 +13,13 @@ from fastapi import HTTPException
 from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample, decide_pressure
 from netconsole.services.v2_collection_resource_probe import _cpu_ticks, _cpu_percent, _rss_bytes
+from netconsole.services.v2_native_ssh_budget import try_reserve_native_ssh_dispatch
 
 _RAW_LIMIT = 4 * 1024 * 1024
 _RAW_BUDGET = 4 * _RAW_LIMIT
 _DISK_BUDGET = ResourceBudget()
 _QUEUE_START_SECONDS = 5
+_MANAGED_DISPATCH_WAIT_SECONDS = 0.1
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -104,6 +106,37 @@ class CatalogCollectionNotStarted(HTTPException):
         super().__init__(503, detail, headers=_NO_STORE)
 
 
+def _reserve_catalog_ssh_dispatch(stop: Event):
+    try:
+        return try_reserve_native_ssh_dispatch(stop)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise CatalogCollectionNotStarted("native SSH dispatch capacity unavailable") from None
+
+
+def _await_catalog_dispatch(
+    scheduler: CollectionScheduler, job_id: str, future: Future[object], deadline: float,
+    *, keep_dispatch_wait: bool, stopped: Callable[[], bool],
+) -> object:
+    while True:
+        remaining = max(0.0, deadline - monotonic())
+        timeout = remaining
+        if keep_dispatch_wait:
+            timeout = min(remaining, _MANAGED_DISPATCH_WAIT_SECONDS) if remaining else _MANAGED_DISPATCH_WAIT_SECONDS
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            if future.running() or future.done():
+                # Owner timeout may be its own terminal result. Join it unchanged.
+                return future.result()
+        if keep_dispatch_wait and stopped() and scheduler.cancel_pending(job_id, future):
+            raise CatalogCollectionNotStarted("collection admission stopped before start")
+        if monotonic() >= deadline:
+            if scheduler.cancel_pending(job_id, future, keep_dispatch_wait=keep_dispatch_wait):
+                raise CatalogCollectionNotStarted("collection queue start deadline exceeded")
+            if not keep_dispatch_wait:
+                return future.result()
+
+
 def run_catalog_collection(
     scheduler: CollectionScheduler, *, operation: str, site_id: int, device_id: int,
     lease_active: Callable[[], bool], run: Callable[[], dict], runtime_shared_owner: bool = False,
@@ -111,6 +144,7 @@ def run_catalog_collection(
     owner_token: object | None = None,
     connection_hold_stop: Event | None = None,
     exclusive: bool | None = None,
+    native_ssh: bool = False,
 ) -> dict:
     """Dispatch only after route and Host scope validation; join started work.
 
@@ -124,22 +158,33 @@ def run_catalog_collection(
         exclusive = operation != "QUICK_PING" and not (runtime_shared_owner and operation in {
             "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "AC_FIT_AP_RESOURCES", "MR_MESH_LINK", "AC_MESH_LINK",
         })
+    managed_ssh_wait = native_ssh and connection_hold_stop is not None
 
     def stopped():
         return not lease_active() or connection_hold_stop is not None and connection_hold_stop.is_set()
 
     def dispatch(stop: Event) -> dict:
         nonlocal owner_started
-        if stop.is_set() or monotonic() >= deadline or stopped():
+        if stop.is_set() or (not waiting_for_native_ssh and monotonic() >= deadline) or stopped():
             raise CatalogCollectionNotStarted("collection admission expired or stopped before start")
         owner_started = True
         return run()
+
+    def reserve_dispatch(stop: Event):
+        nonlocal waiting_for_native_ssh
+        if not waiting_for_native_ssh and monotonic() >= deadline:
+            raise CatalogCollectionNotStarted("collection queue start deadline exceeded")
+        scope = _reserve_catalog_ssh_dispatch(stop)
+        if managed_ssh_wait and scope is None:
+            waiting_for_native_ssh = True
+        return scope
 
     while True:
         if connection_hold_stop is not None and stopped():
             raise CatalogCollectionNotStarted("collection admission stopped before start")
         deadline = monotonic() + _QUEUE_START_SECONDS
         owner_started = False
+        waiting_for_native_ssh = False
         future = None
         try:
             admission, future = scheduler.submit(
@@ -147,16 +192,13 @@ def run_catalog_collection(
                 exclusive=exclusive,
                 dependency_keys=dependency_keys, owner_token=owner_token,
                 raise_resource_blocked=connection_hold_stop is not None,
+                reserve_dispatch=reserve_dispatch if native_ssh else None,
             )
             if admission != ScheduleAdmission.ACCEPTED or future is None:
                 raise CatalogCollectionNotStarted(f"collection admission unavailable: {admission}", admission=admission)
-            try:
-                return future.result(timeout=max(0.0, deadline - monotonic()))
-            except TimeoutError:
-                if scheduler.cancel_pending(job_id, future):
-                    raise CatalogCollectionNotStarted("collection queue start deadline exceeded") from None
-                # Once started, only the owner's result can prove it drained.
-                return future.result()
+            return _await_catalog_dispatch(
+                scheduler, job_id, future, deadline, keep_dispatch_wait=managed_ssh_wait, stopped=stopped,
+            )
         except CollectionPrelaunchResourceBlocked as blocked:
             if owner_started:
                 raise
