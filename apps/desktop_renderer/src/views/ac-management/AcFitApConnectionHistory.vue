@@ -158,6 +158,7 @@ onBeforeUnmount(() => {
             <template v-if="row.record">
               <td>
                 {{ row.record.ap_name }} / {{ row.record.apid }}<template v-if="row.fit_ap_id !== undefined"> · FIT-AP ID {{ row.fit_ap_id }}</template>
+                <template v-if="row.fit_ap_assignment_period !== undefined"> · 归属期 {{ row.fit_ap_assignment_period }}</template>
               </td>
               <td>{{ row.record.state }}</td>
               <td>{{ row.record.ip || '—' }}</td>

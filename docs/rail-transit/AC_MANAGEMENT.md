@@ -116,6 +116,8 @@ AC 管理的已登记 FIT-AP 详情可维护里程、点位说明、当前线路
 
 V2 connection-record 冷读按原证据验证局点、AC、地址和采集任务。同一采集批次的 AP 名称、APID、物理 MAC 和报告序列号均可唯一核对，且该序列号在采集前后的局点 Static 档案中都唯一对应采集 AC 下的在役 FIT-AP 时，接口附带采集时的整数 FIT-AP ID。历史证据缺少确认档案或存在冲突时，保留设备记录并省略 FIT-AP ID。设备显示的月日时分秒继续按原文展示。
 
+FIT-AP 上下线历史保留前后两次采集时间、任务和 Raw 回执。两次 Raw 均证实相同 FIT-AP ID 及 AC 归属期时，事件显示原整数 ID 和已记录的归属期。AC 换址或 AP 改派后，仍可从原 AC 的地址历史按原管理地址回放。回放同时核对任务、会话、采集时间、Raw 回执、APID 以及事件中已核实的档案身份和归属期。早期事件缺少档案身份时仍可查看其原始证据。
+
 - AP 详细信息使用固定 `display wlan ap name <AP 名称> verbose` 命令，支持当前 AC 全量或页面选中 AP；只写入 `ac_fit_ap_details`、Radio 详细表和相应 raw/命令记录，不覆盖其他 FIT-AP 资源。目标 AP 必须属于当前 AC，名称只由后端从已持久化资源生成，Renderer 不提交任意命令文本。
 - FIT-AP 直连 LLDP 支持两种动态表头：`Local Interface / Chassis ID / Port ID / System Name` 和 `System Name / Local Interface / Chassis ID / Port ID`。解析先按表头字段位置切片，位置错位时再按 MAC、接口语义回退；缺少合法邻居 MAC 或邻居端口时不生成精确关系。通用邻居名 `H3C`、`Comware`、`Switch` 等只作为原始展示证据，不参与设备匹配；匹配优先级为邻居 MAC 精确匹配，其次反向设备 LLDP，名称/IP 不作为唯一设备证据，多候选返回 `ambiguous`。
 - AC 批量 LLDP 的邻居名称与直连 LLDP 分开保存。即使 AC 回显使用通用 `H3C`，只要 MAC/端口可验证，仍保留 LLDP 观测；无法把 MAC 解析到当前局点唯一交换机时显示 `partial/unresolved`，不得按 `H3C` 绑定错误设备。

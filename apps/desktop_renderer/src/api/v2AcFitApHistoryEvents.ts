@@ -17,10 +17,13 @@ export interface AcFitApHistoryEvent {
   role?: 'PRIMARY' | 'BACKUP'
   address?: string
   apid: IntegerWireId
+  fit_ap_id?: IntegerWireId
+  fit_ap_assignment_period?: IntegerWireId
   ap_mac: string | null
   ap_name: string | null
   previous_state: 'online' | 'offline'
   state: 'online' | 'offline'
+  previous_observed_at_ns?: string
   observed_at_ns: string
   previous_task_id: IntegerWireId
   task_id: IntegerWireId
@@ -45,6 +48,7 @@ export interface AcFitApCapwapEstablishmentUpdate extends Required<AcFitApHistor
   address: string
   apid: IntegerWireId
   fit_ap_id?: IntegerWireId
+  fit_ap_assignment_period?: IntegerWireId
   ap_mac: string
   ap_name: string
   device_time_source: 'AC_CONNECTION_RECORD'
@@ -112,6 +116,11 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
     && event.event_kind === (event.state === 'online' ? 'AP_ONLINE' : 'AP_OFFLINE')
     && observationNs.test(event.observed_at_ns)
     && BigInt(event.observed_at_ns) >= from && BigInt(event.observed_at_ns) < before
+    && (event.previous_observed_at_ns === undefined || (typeof event.previous_observed_at_ns === 'string'
+      && observationNs.test(event.previous_observed_at_ns) && BigInt(event.previous_observed_at_ns) <= BigInt(event.observed_at_ns)))
+    && (event.fit_ap_id === undefined || (id(event.fit_ap_id) && event.previous_observed_at_ns !== undefined
+      && id(event.session_id) && event.address !== undefined))
+    && (event.fit_ap_assignment_period === undefined || (id(event.fit_ap_id) && id(event.fit_ap_assignment_period)))
     && digest(event.previous_raw_sha256) && digest(event.raw_sha256)
     && digest(event.previous_raw_receipt_sha256) && digest(event.raw_receipt_sha256)
 }
@@ -129,6 +138,7 @@ function validCapwapUpdate(
     && [update.source_id, update.generation_id, update.apid, update.previous_task_id, update.task_id,
       update.previous_session_id, update.session_id].every(id)
     && (update.fit_ap_id === undefined || id(update.fit_ap_id))
+    && (update.fit_ap_assignment_period === undefined || (id(update.fit_ap_id) && id(update.fit_ap_assignment_period)))
     && String(update.previous_task_id) !== String(update.task_id)
     && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
     && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')
@@ -158,6 +168,7 @@ function sameSnapshotEvidence(left: AcFitApHistoryEvent, right: AcFitApHistoryEv
   return left.source_id === right.source_id && left.generation_id === right.generation_id
     && left.role === right.role && left.address === right.address
     && left.previous_task_id === right.previous_task_id
+    && left.previous_observed_at_ns === right.previous_observed_at_ns
     && left.previous_session_id === right.previous_session_id && left.session_id === right.session_id
     && left.previous_raw_sha256 === right.previous_raw_sha256 && left.raw_sha256 === right.raw_sha256
     && left.previous_raw_receipt_sha256 === right.previous_raw_receipt_sha256

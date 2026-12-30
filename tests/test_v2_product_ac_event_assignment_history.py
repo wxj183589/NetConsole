@@ -19,13 +19,19 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
     from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
     from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
+    from netconsole.repositories.v2_persistent_management_address import change_management_address
 
-    site, original_target, _, _, other_ac, *_ = enrolled_fit_ap
+    site, original_target, _, keys, other_ac, *_ = enrolled_fit_ap
+    line = site.register_organization("fixture line", "line")
+    site.register_site_profile("fixture site", line)
+    site.set_syslog_settings()
     ap = original_target.request.fit_ap_id
     ac = original_target.request.ac_id
+    other_ap = site.resolve_source_device(keys[3])
     address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
-    site.register_management_address(other_ac, "PRIMARY", "192.0.2.46")
+    other_address = site.register_management_address(other_ac, "PRIMARY", "192.0.2.46")
     write_device_metadata(site, ap, vendor=None, model=None, serial="SN-01", expected_updated_at_ns=None)
+    write_device_metadata(site, other_ap, vendor=None, model=None, serial="SN-02", expected_updated_at_ns=None)
     for module in (raw, fixed):
         monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
         monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
@@ -39,14 +45,18 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
     online = prior_online
     record_time = "10:00:00"
     record_timeout = False
+    endpoint = "192.0.2.45"
+    serial = "SN-01"
 
     class Host:
-        host = "192.0.2.45"
+        def __init__(self):
+            self.host = endpoint
 
         def send_command_timing(self, command, **_kwargs):
             if record_timeout and command == capture.CONNECTION_RECORD_COMMAND:
                 raise ReadTimeout("synthetic connection-record timeout")
-            result = _OUTPUTS[command].replace("AP-01", "same name AP").replace("10:00:00", record_time)
+            result = (_OUTPUTS[command].replace("AP-01", "same name AP").replace("10:00:00", record_time)
+                      .replace("SN-01", serial))
             return result if online else result.replace(" R/M ", " Idle ").replace(" Run ", " Offline ")
 
     @contextmanager
@@ -79,7 +89,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
             yield owner, client, params
 
     def collect(owner, client, params, dispatch):
-        scope = owner.prepare(ac, address, dispatch)
+        scope = owner.prepare(int(params["ac_id"]), int(params["address_id"]), dispatch)
         owner.provide(dispatch, scope, 22, "fixture", "synthetic")
         response = client.post(path + "/collect", params=params,
             headers=headers | {"x-netconsole-ac-resource-request": dispatch})
@@ -132,6 +142,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
 
         record_time = "10:00:03"
         same_period_task = collect(owner, client, params, "e" * 32)
+        same_period_proof = owner.read_collection_evidence(same_period_task)
         online, record_time = False, "10:00:04"
         offline_task = collect(owner, client, params, "f" * 32)
         offline_proof = owner.read_collection_evidence(offline_task)
@@ -143,9 +154,12 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         change, = history["capwap_establishment_updates"]
         assert int(change["task_id"]) == same_period_task
         assert int(change["previous_task_id"]) == new_task and int(change["fit_ap_id"]) == ap
+        assert change["fit_ap_assignment_period"] == 2
         event, = history["events"]
         assert event["event_kind"] == "AP_OFFLINE"
         assert int(event["task_id"]) == offline_task and int(event["previous_task_id"]) == same_period_task
+        assert (event["fit_ap_id"], event["fit_ap_assignment_period"]) == (ap, 2)
+        assert event["previous_observed_at_ns"] == str(same_period_proof.item.observed_at_ns)
 
         recording_scope = params | recent_window | {
             "role": "BACKUP", "address": "192.0.2.45", "ap_mac": "001122334455", "limit": "1",
@@ -161,6 +175,7 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         second_observation, = second.json()["observations"]
         assert int(second_observation["task_id"]) == same_period_task
         assert second_observation["record"]["device_time"] == "12-24 10:00:03"
+        assert (second_observation["fit_ap_id"], second_observation["fit_ap_assignment_period"]) == (ap, 2)
 
         online, record_timeout = True, True
         timeout_task = collect(owner, client, params, "1" * 32)
@@ -203,3 +218,57 @@ def test_ac_event_history_keeps_assignment_boundaries(ordinary, enrolled_fit_ap,
         timeout_results = recovered.json()
         assert set(timeout_results) == {*capture.FIT_AP_RESOURCE_COMMANDS, capture.FIT_AP_CAPTURE_IDENTITY}
         assert capture.read_capture_fit_ap_identity_periods(timeout_results)[fingerprint] == (ap, 2)
+
+    new_address = change_management_address(site, ac, role="BACKUP", expected_address_id=address,
+        expected_address="192.0.2.45", replacement_address="192.0.2.47", allow_period_schema=True)
+    replace_fit_ap_controller(site, ap, "same name AP", None, other_ac, "same name AC", None,
+                              "192.0.2.46", None, expected_ac_id=ac, expected_assignment_period=2)
+    relocated = admission_module.ProductRuntimeAdmission(runtime._selection, runtime._receipt, "3" * 32)
+    with open_client(relocated) as (owner, client, params):
+        other_scope = params | {"ac_id": str(other_ac), "address_id": str(other_address)}
+        endpoint, serial, record_timeout = "192.0.2.46", "SN-02", False
+        online = False
+        other_prior = owner.read_collection_evidence(collect(owner, client, other_scope, "4" * 32))
+        online = True
+        other_current = owner.read_collection_evidence(collect(owner, client, other_scope, "5" * 32))
+        both_windows = {"from_ns": recent_window["from_ns"], "before_ns": str(other_current.item.observed_at_ns + 1)}
+        other_events = client.get(path + "/history-events", params=other_scope | both_windows, headers=headers)
+        assert other_events.status_code == 200, other_events.text
+        other_event, = other_events.json()["events"]
+        assert (other_event["apid"], other_event["fit_ap_id"]) == (event["apid"], other_ap)
+        assert other_event["previous_observed_at_ns"] == str(other_prior.item.observed_at_ns)
+
+        archived = client.get(path + "/history-events", params=params | recent_window, headers=headers)
+        assert archived.status_code == 200, archived.text
+        archived_event, = archived.json()["events"]
+        assert (archived_event["fit_ap_id"], archived_event["fit_ap_assignment_period"]) == (ap, 2)
+        assert (archived_event["ac_id"], archived_event["address_id"], archived_event["role"], archived_event["address"]) == (
+            ac, address, "BACKUP", "192.0.2.45",
+        )
+        for wrong_scope, expected in (
+            (params | {"ac_id": str(other_ac)}, 404),
+            (params | {"address_id": str(other_address)}, 404),
+            (params | {"address_id": str(new_address)}, 200),
+        ):
+            wrong = client.get(path + "/history-events", params=wrong_scope | both_windows, headers=headers)
+            assert wrong.status_code == expected, wrong.text
+            if expected == 200:
+                assert wrong.json()["events"] == []
+
+        exact = client.get(path + "/connection-history", params=params | {
+            "role": archived_event["role"], "address": archived_event["address"], "ap_mac": archived_event["ap_mac"],
+            "from_ns": archived_event["observed_at_ns"], "before_ns": str(offline_proof.item.observed_at_ns + 1),
+        }, headers=headers)
+        assert exact.status_code == 200, exact.text
+        connection, = exact.json()["observations"]
+        assert (connection["fit_ap_id"], connection["fit_ap_assignment_period"], connection["record"]["device_time"]) == (
+            ap, 2, "12-24 10:00:04",
+        )
+        assert connection["raw_receipt_sha256"] == archived_event["raw_receipt_sha256"]
+        for prefix, proof in (("previous_", same_period_proof), ("", offline_proof)):
+            download = client.get(f"/api/v2/integer/tasks/history/{archived_event[prefix + 'task_id']}/raw", params={
+                "site_id": params["site_id"], "requested_launch_id": params["requested_launch_id"],
+                "session_id": str(archived_event[prefix + "session_id"]),
+                "receipt_sha256": archived_event[prefix + "raw_receipt_sha256"],
+            }, headers=headers)
+            assert download.status_code == 200 and download.content == proof.payload, download.text
