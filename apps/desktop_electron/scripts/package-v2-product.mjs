@@ -512,6 +512,14 @@ function runPackagePrepare() {
   runNodeScript(join(appRoot, 'scripts', 'package.mjs'), ['--v2-product'], appRoot)
 }
 
+export function verifyReusablePreparedBundle(unpackedRoot, expectedMetadata) {
+  const root = verifyPreparedBundle(unpackedRoot, expectedMetadata)
+  runNodeScript(join(appRoot, 'scripts', 'package.mjs'), [
+    '--validate-v2-backend-archive', join(root, 'resources', 'backend'),
+  ], appRoot)
+  return root
+}
+
 export function parseV2ProductArgs(args) {
   let target = 'both'
   let preparedDir
@@ -554,7 +562,7 @@ export async function packageV2Product(args = process.argv.slice(2)) {
   let unpackedRoot
   if (options.preparedDir) {
     const expectedMetadata = createPreparedBundleMetadata(productApp, backendRoot)
-    unpackedRoot = verifyPreparedBundle(options.preparedDir, expectedMetadata)
+    unpackedRoot = verifyReusablePreparedBundle(options.preparedDir, expectedMetadata)
   } else {
     const candidate = join(defaultOutputRoot, 'win-unpacked')
     if (existsSync(candidate)) {

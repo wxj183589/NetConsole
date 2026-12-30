@@ -550,16 +550,25 @@ def test_clean_build_import_graph_is_entry_file_driven(monkeypatch):
     "netconsole.services.site_import_scope",
     "netconsole.services.storage_production_authority",
 ])
-def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, monkeypatch, retired_module):
+def test_v2_backend_archive_rejects_retired_modules_in_both_locations(
+    tmp_path, monkeypatch, capsys, retired_module,
+):
     pyz = set(clean_build_spec.V2_REQUIRED_BACKEND_MODULES)
     monkeypatch.setattr(
         clean_build_spec, "read_final_archive_names", lambda _path: ({"v2_product_entrypoint"}, pyz)
     )
-    clean_build_spec.validate_v2_backend_archive(tmp_path)
+    monkeypatch.setattr(sys, "argv", [
+        "clean_build_spec", "--validate-v2-backend-archive", str(tmp_path),
+    ])
+    assert clean_build_spec.main() == 0
 
     pyz.add(retired_module)
     with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
         clean_build_spec.validate_v2_backend_archive(tmp_path)
+    with pytest.raises(SystemExit) as archive_error:
+        clean_build_spec.main()
+    assert archive_error.value.code == 1
+    assert retired_module in capsys.readouterr().err
     pyz.remove(retired_module)
 
     source = tmp_path / "_internal" / Path(*retired_module.split(".")).with_suffix(".py")
@@ -567,6 +576,10 @@ def test_v2_backend_archive_rejects_retired_modules_in_both_locations(tmp_path, 
     source.touch()
     with pytest.raises(clean_build_spec.ArtifactInventoryError, match=re.escape(retired_module)):
         clean_build_spec.validate_v2_backend_archive(tmp_path)
+    with pytest.raises(SystemExit) as layout_error:
+        clean_build_spec.main()
+    assert layout_error.value.code == 1
+    assert retired_module in capsys.readouterr().err
 
 
 def test_clean_build_runtime_subset_copies_only_imported_modules_and_assets(
