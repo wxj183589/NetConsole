@@ -95,6 +95,14 @@ def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_numbe
                              target.device_id, target.address_id, target.role)
     with _tasks_transaction(site) as db:
         _radio_cycle_schema(db, create=True)
+        if round_number == 1 and db.execute(
+            """SELECT 1 FROM mr_radio_statistics_cycle_rounds r
+               JOIN collection_admissions a USING(task_id) JOIN tasks t USING(task_id)
+               WHERE a.source_id=? AND a.generation_id=? AND a.device_id=?
+                 AND t.state NOT IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED') LIMIT 1""",
+            (target.source.source_id, target.source.generation_id, target.device_id),
+        ).fetchone():
+            raise PermissionError("MR radio cycle has an unfinished original round")
         if round_number > 1:
             # Keep the admitted count on round one so a lost tail is detectable.
             prior = db.execute(
@@ -108,7 +116,9 @@ def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_numbe
             ) or prior[12] != round_number - 1 or prior[11] != _radio_cycle_digest(
                 CollectionAdmission(site.site_id, *prior[:8]), launch_id, cycle_id, 1, address, radio, period_seconds,
             ) or not db.execute(
-                """SELECT 1 FROM mr_radio_statistics_cycle_rounds WHERE launch_id=? AND cycle_id=? AND round_number=?""",
+                """SELECT 1 FROM mr_radio_statistics_cycle_rounds r JOIN tasks t USING(task_id)
+                   WHERE r.launch_id=? AND r.cycle_id=? AND r.round_number=?
+                     AND t.state IN ('COMPLETED','RAW_ONLY','FAILED','CANCELLED')""",
                 (launch_id, cycle_id, round_number - 1),
             ).fetchone():
                 raise PermissionError("MR radio cycle round does not continue its original scope")
@@ -121,6 +131,37 @@ def admit_mr_radio_cycle_round(site, *, target, launch_id, cycle_id, round_numbe
             1 if round_number == 1 else None,
         ))
     return admitted
+
+
+def finish_mr_radio_cycle_pre_dispatch_failure(site, admission, *, launch_id, cycle_id, error_code):
+    """Settle the same admitted cycle round before releasing its reservation."""
+    if admission.operation != _RADIO_STATISTICS or not _hex(launch_id, 32) or not _hex(cycle_id, 32):
+        raise ValueError("invalid MR radio cycle preparation failure scope")
+    prepared = _prepare_collection_finish(site, admission, outcome="FAILED", error_code=error_code)
+    with _tasks_history_transaction(site) as db:
+        _require_committed_admission(db, admission)
+        if not _radio_cycle_schema(db):
+            raise PermissionError("MR radio cycle preparation failure lacks its original binding")
+        row = db.execute(
+            """SELECT t.state,r.round_number,r.address,r.radio,r.period_seconds,r.scope_sha256
+               FROM mr_radio_statistics_cycle_rounds r JOIN collection_admissions a USING(task_id)
+               JOIN tasks t USING(task_id)
+               WHERE r.task_id=? AND r.launch_id=? AND r.cycle_id=? AND a.started_at_ns IS NULL""",
+            (admission.task_id, launch_id, cycle_id),
+        ).fetchone()
+        if row is None or row[0] not in {"ADMITTED", "FAILED"} or row[-1] != _radio_cycle_digest(
+            admission, launch_id, cycle_id, *row[1:-1],
+        ):
+            raise PermissionError("MR radio cycle preparation failure differs from its original round")
+        # A cycle admission that never started cannot have dispatch proof.
+        _read_radio_cycle_dispatch(
+            db, admission, None, has_origins=_mr_runtime_dispatch_origin_schema_ready(db),
+            has_radios=_mr_radio_statistics_dispatch_radio_schema_ready(db),
+        )
+        if db.execute("SELECT 1 FROM history_db.mr_radio_statistics_facts WHERE session_id=? LIMIT 1",
+                      (admission.session_id,)).fetchone():
+            raise PermissionError("MR radio cycle preparation failure already has Facts")
+        _commit_collection_finish(db, site, admission, **prepared)
 
 
 def require_mr_radio_cycle_terminal(site, *, launch_id, cycle_id, source_id, generation_id,

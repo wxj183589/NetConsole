@@ -33,7 +33,9 @@ from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac, read_exact_ac_mesh_task
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch
-from netconsole.repositories.v2_mr_runtime_dispatch_origins import admit_mr_radio_cycle_round, record_mr_runtime_dispatch_origin
+from netconsole.repositories.v2_mr_runtime_dispatch_origins import (
+    admit_mr_radio_cycle_round, finish_mr_radio_cycle_pre_dispatch_failure, record_mr_runtime_dispatch_origin,
+)
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionHistoryItem, CollectionTaskStatus, admit_collection_task, finish_collection_task,
@@ -52,11 +54,11 @@ _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _MAX_RETAINED = 64
 
 
-class OnlineMrRoundPreparationFailed(RuntimeError):
-    """A persisted Online MR round failed before dispatch."""
+class MrCycleRoundPreparationFailed(RuntimeError):
+    """A persisted MR cycle round failed before dispatch."""
 
     def __init__(self, admission, *, error_code, confirmed):
-        super().__init__("Online MR round preparation failed")
+        super().__init__("MR cycle round preparation failed")
         self.admission = admission
         self.error_code = error_code
         self.confirmed = confirmed
@@ -649,28 +651,39 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 continue
         return rows
 
-    def _fail_pre_dispatch(self, site, admitted, online_session, exc):
+    def _settle_mr_cycle_pre_dispatch_failure(self, site, session, admission, *, cycle_id, error_code):
+        if self.operation == MR_RADIO_STATISTICS:
+            finish_mr_radio_cycle_pre_dispatch_failure(
+                site, admission, launch_id=self._admission.launch_id, cycle_id=cycle_id, error_code=error_code,
+            )
+        else:
+            finish_online_mr_pre_dispatch_failure(
+                site, session, admission, launch_id=self._admission.launch_id, error_code=error_code,
+            )
+
+    def _fail_pre_dispatch(self, site, admitted, online_session, exc, *, radio_cycle_id=None):
         # Allocated IDs and partial Raw are never reused or overwritten. The
         # owner has not entered the scheduler and no credential was delivered.
         error_code = type(exc).__name__
-        if online_session is None:
+        if online_session is None and radio_cycle_id is None:
             finish_collection_task(site, admitted, outcome="FAILED", error_code=error_code)
             return
         try:
-            finish_online_mr_pre_dispatch_failure(
-                site, online_session, admitted, launch_id=self._admission.launch_id, error_code=error_code,
+            self._settle_mr_cycle_pre_dispatch_failure(
+                site, online_session, admitted, cycle_id=radio_cycle_id, error_code=error_code,
             )
         except Exception as failure:
-            raise OnlineMrRoundPreparationFailed(admitted, error_code=error_code, confirmed=False) from failure
-        raise OnlineMrRoundPreparationFailed(admitted, error_code=error_code, confirmed=True) from exc
+            raise MrCycleRoundPreparationFailed(admitted, error_code=error_code, confirmed=False) from failure
+        raise MrCycleRoundPreparationFailed(admitted, error_code=error_code, confirmed=True) from exc
 
-    def retry_online_mr_pre_dispatch_failure(self, token, session, admission, *, error_code):
+    def retry_mr_cycle_pre_dispatch_failure(self, token, session, admission, *, cycle_id, error_code):
         with self._lock:
-            if self.operation != "MR_MESH_LINK" or self._cycle_reservations.get(token) != admission.device_id:
-                raise PermissionError("Online MR preparation failure reservation differs")
+            if (self.operation not in {"MR_MESH_LINK", MR_RADIO_STATISTICS}
+                    or self._cycle_reservations.get(token) != admission.device_id):
+                raise PermissionError("MR cycle preparation failure reservation differs")
             with self._admission.hold_site() as (site, _, __):
-                finish_online_mr_pre_dispatch_failure(
-                    site, session, admission, launch_id=self._admission.launch_id, error_code=error_code,
+                self._settle_mr_cycle_pre_dispatch_failure(
+                    site, session, admission, cycle_id=cycle_id, error_code=error_code,
                 )
 
     def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None,
@@ -703,6 +716,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         if radio_cycle_round is not None and (preview.role, preview.address) != radio_cycle_round[2:4]:
             raise PermissionError("MR radio cycle endpoint changed before allocation")
         allocated = self._admission.allocate_target(device_id,address_id,self.operation)
+        radio_cycle_id = radio_cycle_round[0] if radio_cycle_round is not None else None
         with self._admission.hold_site() as (site, root, held), self._admission.hold_local_source(site) as identity:
             selected = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id,
                                               generation_id=identity.generation_id)
@@ -761,7 +775,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 )
                 binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
             except BaseException as exc:
-                self._fail_pre_dispatch(site,admitted,online_session,exc)
+                self._fail_pre_dispatch(site, admitted, online_session, exc, radio_cycle_id=radio_cycle_id)
                 raise
         try:
             owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
@@ -774,7 +788,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             )
         except BaseException as exc:
             with self._admission.hold_site() as (site, _, __):
-                self._fail_pre_dispatch(site,admitted,online_session,exc)
+                self._fail_pre_dispatch(site, admitted, online_session, exc, radio_cycle_id=radio_cycle_id)
             raise
 
     def read_current_observation(self, device_id:int, address_id:int):

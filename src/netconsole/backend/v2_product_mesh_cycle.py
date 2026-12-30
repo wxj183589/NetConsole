@@ -16,7 +16,7 @@ from netconsole.backend.v2_persistent_collection_admission import (
 )
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
-from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationFailed, _is_sqlite_contention
+from netconsole.backend.v2_product_runtime_mesh import MrCycleRoundPreparationFailed, _is_sqlite_contention
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_ac_mesh_runtime_origins import require_resident_ac_mesh_terminal
@@ -335,14 +335,16 @@ class ProductMeshCycle:
                 except Exception as exc:
                     # A worker exception must never present a falsely drained
                     # cycle. Keep its exact owner until terminal evidence.
-                    if isinstance(exc,OnlineMrRoundPreparationFailed):
+                    if isinstance(exc,MrCycleRoundPreparationFailed):
                         with self._lock:
                             self._started+=1
                             self._lifetime_rounds+=1
                             if exc.confirmed:
                                 self._record_pre_dispatch_failure(exc.admission)
-                            elif _is_sqlite_contention(exc.__cause__):
-                                self._pending_pre_dispatch = (exc.admission, exc.error_code, token)
+                            else:
+                                retryable = _is_sqlite_contention(exc.__cause__)
+                                if retryable or self.coordinator.operation == MR_RADIO_STATISTICS:
+                                    self._pending_pre_dispatch = (exc.admission, exc.error_code, token, retryable)
                         final="failed" if exc.confirmed else "drain_unconfirmed"
                         failure=stage if exc.confirmed else "DRAIN_UNCONFIRMED"
                     elif owner is None:
@@ -395,7 +397,7 @@ class ProductMeshCycle:
                 on_failure()
 
     def recover_terminal_for_status(self, cycle_id):
-        """Retry exact Online MR terminal writes after SQLite contention."""
+        """Retry exact MR cycle terminal writes after SQLite contention."""
         with self._lock, ExitStack() as held:
             if self._cycle_id != cycle_id or self._active or self._parked is not None:
                 return
@@ -419,10 +421,12 @@ class ProductMeshCycle:
             if self._pending_pre_dispatch is not None:
                 if self._active:
                     return False
-                admission, error_code, token = self._pending_pre_dispatch
+                admission, error_code, token, retryable = self._pending_pre_dispatch
+                if not retryable:
+                    return False
                 try:
-                    self.coordinator.retry_online_mr_pre_dispatch_failure(
-                        token, self._online_session, admission, error_code=error_code,
+                    self.coordinator.retry_mr_cycle_pre_dispatch_failure(
+                        token, self._online_session, admission, cycle_id=self._cycle_id, error_code=error_code,
                     )
                     self._finish_online_session("failed")
                 except _ERRORS:

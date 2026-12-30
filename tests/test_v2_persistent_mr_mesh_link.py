@@ -2222,7 +2222,63 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 drained = owner.read_collection_evidence(int(recovered["last"]["task_id"]))
                 assert drained.payload == payload and drained.task.state == "FAILED"
                 if radio_statistics:
+                    from netconsole.repositories.v2_mr_runtime_dispatch_origins import admit_mr_radio_cycle_round
+                    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
                     assert read_terminal(**(original | {"cycle_id": new_cycle})) == (drained.item,)
+                    dynamic_before = (site.directory / "dynamic.sqlite3").read_bytes()
+                    with closing(site._open("history")) as db:
+                        facts_before = db.execute("SELECT * FROM mr_radio_statistics_facts ORDER BY session_id, ordinal").fetchall()
+                    pending_cycle = "7" * 32
+                    sibling_cycle = "8" * 32
+                    history_lock = connect((site.directory / "history.sqlite3").as_uri() + "?mode=ro", uri=True,
+                                           isolation_level=None)
+                    history_lock.execute("BEGIN")
+                    history_lock.execute("SELECT COUNT(*) FROM collection_history_index").fetchone()
+
+                    def fail_raw(*_args, **_kwargs):
+                        raise OSError("synthetic Raw preparation failure")
+
+                    with monkeypatch.context() as failure:
+                        failure.setattr(runtime, "provision_finite_raw", fail_raw)
+                        assert start_cycle(pending_cycle) == "accepted"
+                        pending = wait_cycle(lambda state: state["state"] == "drain_unconfirmed")
+                        assert (pending["rounds_started"], pending["rounds_completed"], pending["last"]) == (1, 0, None)
+                        assert stop_cycle(pending_cycle).status_code == 202
+                        assert not owner.cycle.shutdown_drained and start_cycle(sibling_cycle) == "failed"
+                        with closing(site._open("tasks")) as db:
+                            original_task, original_session = db.execute(
+                                """SELECT a.task_id,a.session_id FROM mr_radio_statistics_cycle_rounds r
+                                   JOIN collection_admissions a USING(task_id) JOIN tasks t USING(task_id)
+                                   WHERE r.cycle_id=? AND t.state='ADMITTED'""", (pending_cycle,),
+                            ).fetchone()
+                        assert read_collection_history_task(view, original_task) is None
+                        same_generation_target = replace(old_slot.target, source=SourceDeviceKey(
+                            local_source, local_generation, old_slot.target.source.local_device_id,
+                        ))
+                        with pytest.raises(PermissionError, match="unfinished original round"):
+                            admit_mr_radio_cycle_round(
+                                view, target=same_generation_target, launch_id=cold_launch, cycle_id=sibling_cycle,
+                                round_number=1, address=old_slot.address, radio=old_slot.radio, period_seconds=5,
+                            )
+                        assert host.calls == 4
+
+                    history_lock.close()
+                    history_lock = None
+                    assert stop_cycle(pending_cycle).status_code == 200
+                    terminal, = read_terminal(**(original | {"cycle_id": pending_cycle}))
+                    stopped = wait_cycle(lambda state: state["state"] == "failed")
+                    assert (stopped["rounds_started"], stopped["rounds_completed"]) == (1, 1)
+                    assert (terminal.task_id, terminal.session_id, terminal.outcome, terminal.raw_locator) == (
+                        original_task, original_session, "FAILED", None,
+                    )
+                    assert stop_cycle(pending_cycle).status_code == 200 and owner.cycle.shutdown_drained
+                    assert read_terminal(**(original | {"cycle_id": pending_cycle})) == (terminal,)
+                    assert not (site.directory / "raw" / "mr_radio_statistics" / f"session-{original_session}").exists()
+                    assert (site.directory / "dynamic.sqlite3").read_bytes() == dynamic_before
+                    with closing(site._open("history")) as db:
+                        assert db.execute("SELECT * FROM mr_radio_statistics_facts ORDER BY session_id, ordinal").fetchall() == facts_before
+                    assert host.calls == 4
             return
 
         if switch:

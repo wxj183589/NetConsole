@@ -1,6 +1,6 @@
 """Cold-start exact Radio cycle evidence in an isolated Windows Product writer."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -32,8 +32,9 @@ _RAW = (f"<MR>{_COMMAND}\n[Radio Statistics]\nRadio ID: 2\n\n"
         "TxFrameAllCnt: 12\nRxFrameAllBytes: 901\n<MR>\n").encode()
 
 
-def _serve(operator, renderer, ids, abrupt):
+def _serve(operator, renderer, ids, boundary):
     from netconsole.backend import v2_product_mr_mesh_approval as approval
+    from netconsole.backend import v2_product_runtime_admission as admission
     from netconsole.backend.v2_product_mr_mesh_dispatch import HostMrMeshDispatch
 
     @contextmanager
@@ -51,19 +52,28 @@ def _serve(operator, renderer, ids, abrupt):
         assert finalize_closed_task and projection.slot.radio == 2
         _park_until_exit(operator.parent / "radio-raw-sealed")
 
+    provision = admission.provision_finite_raw
+
+    def fail_before_raw(*args, operation_directory, **kwargs):
+        if operation_directory == _DOMAIN:
+            raise OSError("synthetic MR Raw preparation failure")
+        return provision(*args, operation_directory=operation_directory, **kwargs)
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(approval, "open_native_mr_mesh_ssh_session", transport)
-        if abrupt:
+        if boundary == "after-raw":
             patch.setattr(HostMrMeshDispatch, "_publish_captured", pause_before_facts)
-        return _serve_fixed_trackside(operator, renderer, (ids,), first=abrupt)
+        elif boundary == "pre-dispatch-lock":
+            patch.setattr(admission, "provision_finite_raw", fail_before_raw)
+        return _serve_fixed_trackside(operator, renderer, (ids,), first=boundary is not None)
 
 
 @contextmanager
-def _running(operator, renderer, env, ids, label):
+def _running(operator, renderer, env, ids, label, *, boundary=None):
     entry = (
         "from pathlib import Path; import sys; "
         "from test_v2_product_mr_radio_cycle_managed_restart import _serve; "
-        f"raise SystemExit(_serve(Path(sys.argv[1]), Path(sys.argv[2]), {ids!r}, {label == 'first'!r}))"
+        f"raise SystemExit(_serve(Path(sys.argv[1]), Path(sys.argv[2]), {ids!r}, {boundary!r}))"
     )
     log = operator.parent / f"{label}.log"
     events = Queue()
@@ -107,7 +117,8 @@ def _running(operator, renderer, env, ids, label):
 
 
 @windows_control
-def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatch(control_temp, route_runtime):  # noqa: F811
+@pytest.mark.parametrize("boundary", ["after-raw", "pre-dispatch-lock"])
+def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatch(control_temp, route_runtime, boundary):  # noqa: F811
     source, _ = route_runtime
     device = source.register_device("Synthetic radio MR", kind="mr")
     address = source.register_management_address(device, "BACKUP", _ADDRESS)
@@ -145,36 +156,58 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
         assert child.wait(timeout=15) == 0
         assert events.get(timeout=5) == {"event": "closed"}
 
-    with _running(operator, renderer, env, ids, "first") as (child, events, first):
+    admitted_only = boundary == "pre-dispatch-lock"
+    with ExitStack() as held:
+        child, events, first = held.enter_context(_running(operator, renderer, env, ids, "first", boundary=boundary))
+        if admitted_only:
+            reader = held.enter_context(closing(sqlite3.connect(
+                (site / "history.sqlite3").as_uri() + "?mode=ro", uri=True, isolation_level=None,
+            )))
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
         start(child, events, first, "c" * 32)
-        _await((operator.parent / "radio-raw-sealed").is_file)
+        if admitted_only:
+            _await(lambda: query(first)[1]["state"] == "drain_unconfirmed")
+            code, draining = query(first, _CYCLE + "/stop", "POST", cycle_id="c" * 32)
+            assert code == 202 and (draining["rounds_started"], draining["rounds_completed"]) == (1, 0)
+        else:
+            _await((operator.parent / "radio-raw-sealed").is_file)
         (task_id, session_id, state), = tasks()
-        assert state == "RUNNING"
+        assert state == ("ADMITTED" if admitted_only else "RUNNING")
         assert cycle_rounds() == [(task_id, first["launch_id"], "c" * 32, 1, _ADDRESS, 2, 30, 1)]
-        assert query(first)[1]["state"] == "running"
+        if not admitted_only:
+            assert query(first)[1]["state"] == "running"
         assert rows("history", "SELECT COUNT(*) FROM collection_history_index WHERE task_id=?", task_id) == [(0,)]
         child.kill()
         assert child.wait(timeout=10) != 0
 
     raw_dir = site / "raw" / _DOMAIN / f"session-{session_id}"
-    receipt = (raw_dir / "1.receipt").read_bytes()
-    assert (raw_dir / "1.raw").read_bytes() == _RAW
-    receipt_hash = sha256(receipt).hexdigest()
+    if admitted_only:
+        assert not raw_dir.exists()
+        receipt = receipt_hash = None
+    else:
+        receipt = (raw_dir / "1.receipt").read_bytes()
+        assert (raw_dir / "1.raw").read_bytes() == _RAW
+        receipt_hash = sha256(receipt).hexdigest()
+    cold_state = "CANCELLED" if admitted_only else "RAW_ONLY"
     dynamic = (site / "dynamic.sqlite3").read_bytes()
 
     with _running(operator, renderer, env, ids, "cold") as (child, events, cold):
         assert cold["launch_id"] != first["launch_id"]
         code, idle = query(cold)
         assert code == 200 and idle["state"] == "idle" and idle["cycle_id"] is None and idle["rounds_started"] == 0
-        assert tasks() == [(task_id, session_id, "RAW_ONLY")]
+        assert tasks() == [(task_id, session_id, cold_state)]
         old_round, = cycle_rounds()
         assert old_round == (task_id, first["launch_id"], "c" * 32, 1, _ADDRESS, 2, 30, 1)
         history = rows("history", "SELECT session_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", task_id)
-        assert history == [(session_id, "RAW_ONLY", None, receipt_hash)]
+        assert history == [(session_id, cold_state, None, receipt_hash)]
         assert rows("history", "SELECT COUNT(*) FROM mr_radio_statistics_facts") == [(0,)]
         assert (site / "dynamic.sqlite3").read_bytes() == dynamic
-        assert query(cold, f"{_API}/tasks/history/{task_id}/raw",
-                     session_id=str(session_id), receipt_sha256=receipt_hash) == (200, _RAW)
+        if admitted_only:
+            assert not raw_dir.exists()
+        else:
+            assert query(cold, f"{_API}/tasks/history/{task_id}/raw",
+                         session_id=str(session_id), receipt_sha256=receipt_hash) == (200, _RAW)
 
         start(child, events, cold, "d" * 32)
         _await(lambda: query(cold)[1]["rounds_completed"] == 1)
@@ -189,8 +222,11 @@ def test_radio_cycle_cold_start_settles_original_round_without_automatic_dispatc
 
     with _running(operator, renderer, env, ids, "reopened") as (child, events, reopened):
         assert query(reopened)[1]["state"] == "idle"
-        assert tasks() == [(task_id, session_id, "RAW_ONLY"), (new_task, new_session, "COMPLETED")]
+        assert tasks() == [(task_id, session_id, cold_state), (new_task, new_session, "COMPLETED")]
         assert cycle_rounds() == [old_round, (new_task, cold["launch_id"], "d" * 32, 1, _ADDRESS, 2, 30, 1)]
         assert rows("history", "SELECT session_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", task_id) == history
-        assert (raw_dir / "1.receipt").read_bytes() == receipt
+        if admitted_only:
+            assert not raw_dir.exists()
+        else:
+            assert (raw_dir / "1.receipt").read_bytes() == receipt
         close(child, events)
