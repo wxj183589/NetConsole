@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from threading import Event
-from time import sleep
+from time import monotonic, sleep
+
+import pytest
 
 from netconsole.core.v2_collection_engine import CollectionEngine
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction
-from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission
 
 
 def test_scheduler_constructor_rolls_back_started_workers_when_later_start_fails(monkeypatch):
@@ -350,6 +352,68 @@ def test_formal_collection_preserves_prelaunch_resource_admission(monkeypatch, t
         assert len(errors) == 1
         assert errors[0].admission == "RESOURCE_STOP"
         assert first.result(timeout=2) is not None
+
+
+@pytest.mark.parametrize("phase", ["submission", "worker"])
+@pytest.mark.parametrize("wake", ["capacity", "stop", "hard-pressure"])
+def test_catalog_cycle_retries_exact_undispatched_owner_only_after_connection_hold(phase, wake):
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, run_catalog_collection
+
+    normal = Pressure(ResourceAction.NORMAL, ())
+    held = Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+    hard = Pressure(ResourceAction.STOP_CAPTURE, ("DISK_RESERVE",))
+    pressure = held if phase == "submission" else normal
+    stop, blocker_entered, release_blocker, waiting = Event(), Event(), Event(), Event()
+    calls = []
+
+    def resource_probe():
+        if pressure is held:
+            waiting.set()
+        return pressure
+
+    def capture():
+        calls.append("exact owner")
+        return {"status": "observed"}
+
+    scheduler = CollectionScheduler(max_active=1, resource_probe=resource_probe)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            if phase == "worker":
+                _, blocker = scheduler.submit(
+                    "blocker", "1:1", lambda _: (blocker_entered.set(), release_blocker.wait(5)),
+                )
+                assert blocker_entered.wait(2)
+            future = worker.submit(run_catalog_collection, scheduler, operation="MR_MESH_LINK", site_id=1,
+                                   device_id=2, lease_active=lambda: True, run=capture, connection_hold_stop=stop)
+            if phase == "worker":
+                deadline = monotonic() + 2
+                while not scheduler.pending_count and monotonic() < deadline:
+                    sleep(.01)
+                assert scheduler.pending_count == 1
+                pressure = held
+                release_blocker.set()
+                blocker.result(2)
+            assert waiting.wait(2) and not future.done() and not calls
+
+            if wake == "capacity":
+                pressure = normal
+                assert future.result(2) == {"status": "observed"}
+                assert calls == ["exact owner"]
+            else:
+                if wake == "stop":
+                    stop.set()
+                else:
+                    pressure = hard
+                with pytest.raises(CatalogCollectionNotStarted) as failure:
+                    future.result(2)
+                assert failure.value.admission == ("RESOURCE_STOP" if wake == "hard-pressure" else None)
+                assert not calls
+            assert scheduler.active_count == scheduler.pending_count == 0
+        finally:
+            release_blocker.set()
+            stop.set()
+            scheduler.shutdown()
 
 
 def test_formal_resource_probe_labels_observed_cpu_rss_and_soft_pressure(monkeypatch, tmp_path):

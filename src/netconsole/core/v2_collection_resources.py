@@ -77,6 +77,10 @@ class Pressure:
         return self.action in (ResourceAction.NORMAL, ResourceAction.DEFER_ANALYSIS)
 
     @property
+    def connection_limited(self) -> bool:
+        return self.action is ResourceAction.HOLD_NEW_CAPTURE and self.reasons == ("CONNECTION_LIMIT",)
+
+    @property
     def may_start_analysis(self) -> bool:
         return self.action is ResourceAction.NORMAL
 

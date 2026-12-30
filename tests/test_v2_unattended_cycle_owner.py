@@ -51,6 +51,41 @@ def test_stop_before_round_admission_does_not_start_round(stop_plan: bool) -> No
     assert stopped["rounds_started"] == stopped["rounds_completed"] == 0
 
 
+@pytest.mark.parametrize("resume", [True, False], ids=["capacity-restored", "stop-while-held"])
+def test_round_wait_keeps_same_generation_without_advancing_round_counts(resume):
+    plan_stop, held, release, executed = Event(), Event(), Event(), Event()
+    owner = UnattendedCycleOwner(Event())
+
+    def await_round_admission():
+        held.set()
+        assert release.wait(5)
+
+    def execute_round():
+        executed.set()
+        return [], None
+
+    owner.start(60, execute_round, local_stop=plan_stop, await_round_admission=await_round_admission)
+    try:
+        assert held.wait(5)
+        waiting = owner.snapshot()
+        assert waiting["active"] and waiting["state"] == "WAITING" and waiting["fault"] is None
+        assert waiting["rounds_started"] == waiting["rounds_completed"] == 0
+        if resume:
+            release.set()
+            assert executed.wait(5)
+        owner.request_local_stop(waiting["generation"])
+    finally:
+        plan_stop.set()
+        release.set()
+        owner._thread.join(timeout=5)
+
+    assert owner.confirm_local_stop()
+    stopped = owner.snapshot()
+    assert stopped["generation"] == waiting["generation"] and stopped["state"] == "STOPPED"
+    assert stopped["rounds_started"] == int(resume)
+    assert executed.is_set() == resume
+
+
 @pytest.mark.parametrize("failure", ["round", "renewal", "startup"])
 def test_failed_cycle_keeps_exact_local_stop_until_confirmed(monkeypatch, failure):
     owner = UnattendedCycleOwner(Event())
