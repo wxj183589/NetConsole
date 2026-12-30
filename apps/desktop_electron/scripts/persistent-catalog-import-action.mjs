@@ -51,15 +51,25 @@ export function normalizeStaticImportResult(value) {
 
 /** Private child-to-Main summary only. It never provides authority or an input path. */
 export function validateStaticImportPreview(value, siteId) {
-  if (value?.snapshot_schema === 21) {
+  if ([21, 22, 23].includes(value?.snapshot_schema)) {
     const {base_snapshot_schema: baseSchema, vehicle_operating_stations: stations,
-      vehicle_operating_segments: segments, ...base} = value
+      vehicle_operating_segments: segments, device_organization_periods: organizationPeriods,
+      fit_ap_controller_transitions: controllerTransitions, ...base} = value
     validateBaseStaticImportPreview({...base, snapshot_schema: baseSchema}, siteId, true)
     const baseCount = Object.entries(base).reduce((sum, [key, item]) => sum + (Number.isSafeInteger(item)
       && !['snapshot_schema', 'fit_ap_station_overrides', 'fit_ap_point_directions'].includes(key) ? item : 0), 0)
-    if (!Number.isSafeInteger(stations) || stations < 0 || stations > Math.min(5000, base.organizations * base.vehicles)
-        || !Number.isSafeInteger(segments) || segments < 0 || segments > Math.min(5000, base.rail_segments * base.vehicles)
-        || baseCount + stations + segments > 50000) {
+    const schema = value.snapshot_schema
+    const hasVehicleScope = Object.hasOwn(value, 'vehicle_operating_stations') || Object.hasOwn(value, 'vehicle_operating_segments')
+    const hasOrganizationPeriods = Object.hasOwn(value, 'device_organization_periods')
+    const hasControllerTransitions = Object.hasOwn(value, 'fit_ap_controller_transitions')
+    if ((schema === 21 || hasVehicleScope) && (
+          !Number.isSafeInteger(stations) || stations < 0 || stations > Math.min(5000, base.organizations * base.vehicles)
+          || !Number.isSafeInteger(segments) || segments < 0 || segments > Math.min(5000, base.rail_segments * base.vehicles))
+        || schema === 21 && hasOrganizationPeriods
+        || (schema === 22 || hasOrganizationPeriods) && (!Number.isSafeInteger(organizationPeriods) || organizationPeriods < 1 || base.devices < 1)
+        || schema !== 23 && hasControllerTransitions
+        || schema === 23 && (!Number.isSafeInteger(controllerTransitions) || controllerTransitions < 1 || base.fit_ap_ac < 1)
+        || baseCount + (stations ?? 0) + (segments ?? 0) + (organizationPeriods ?? 0) + (controllerTransitions ?? 0) > 50000) {
       throw new Error('Invalid approved Static import preview')
     }
     return Object.freeze({...value})

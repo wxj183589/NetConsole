@@ -24,6 +24,24 @@ test('Static scope import preserves earlier schema checks and requires both exac
   }
 })
 
+test('Static preview preserves exact organization and FIT-AP controller history counts', () => {
+  const organization = {...summary, snapshot_schema: 22, base_snapshot_schema: 4, device_organization_periods: 4}
+  const controllers = {...summary, snapshot_schema: 23, base_snapshot_schema: 14,
+    fit_ap_assignment_periods: 1, fit_ap_controller_transitions: 2}
+  const together = {...controllers, device_organization_periods: 4,
+    vehicle_operating_stations: 8, vehicle_operating_segments: 9}
+  for (const valid of [organization, controllers, together]) {
+    assert.deepEqual(validateStaticImportPreview(valid, summary.site_id), valid)
+  }
+  const {fit_ap_controller_transitions: _transitions, ...missingTransitions} = controllers
+  for (const invalid of [missingTransitions, {...organization, device_organization_periods: 0},
+    {...organization, fit_ap_controller_transitions: 1}, {...controllers, fit_ap_controller_transitions: 0},
+    {...controllers, fit_ap_ac: 0}, {...controllers, fit_ap_controller_transitions: 49000},
+    {...controllers, device_organization_periods: undefined}, {...controllers, vehicle_operating_stations: 1}]) {
+    assert.throws(() => validateStaticImportPreview(invalid, summary.site_id), /Invalid approved/)
+  }
+})
+
 test('native confirmation receives exact verified preview; cancel and stale cannot write', async () => {
   const seen = []
   const owned = { importSiteId: summary.site_id, importPreview: summary, importStaticSnapshot: async (...args) => {

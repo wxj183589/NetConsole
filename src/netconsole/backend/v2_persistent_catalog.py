@@ -435,6 +435,35 @@ def _install_catalog_device_reads(app, scope, binding):
             } for row in items],
         }
 
+    @app.get("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller-history")
+    def fit_ap_controller_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                                  device_id: str, before_assignment_period: str | None = None) -> dict:
+        from netconsole.repositories.v2_persistent_fit_ap_controller_history import read_fit_ap_controller_history
+
+        catalog = scope(site_id, response)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        expected = {"site_id", "requested_launch_id"}
+        if before_assignment_period is not None:
+            expected.add("before_assignment_period")
+        if requested_launch_id != binding["launch_id"] or len(keys) != len(expected) or set(keys) != expected:
+            raise HTTPException(409, "FIT-AP controller history scope changed", headers=_NO_STORE)
+        ap_id = _optional_id(device_id)
+        if ap_id is None:
+            raise HTTPException(400, "FIT-AP controller history requires a device identity", headers=_NO_STORE)
+        before = _optional_id(before_assignment_period)
+        result = _read_catalog(lambda: read_fit_ap_controller_history(catalog.site, ap_id, before_period=before))
+        if not catalog.site.active():
+            raise HTTPException(503, "FIT-AP controller history lease ended", headers=_NO_STORE)
+        if result is None:
+            raise HTTPException(404, "persistent V2 FIT-AP not found", headers=_NO_STORE)
+        items, cursor = result
+        return {**binding, "device_id": encode_id(ap_id), "next_cursor": None if cursor is None else str(cursor),
+                "items": [{"assignment_period": str(row.assignment_period),
+                           "previous_ac_id": None if row.previous_ac_id is None else encode_id(row.previous_ac_id),
+                           "previous_ac_name": row.previous_ac_name, "ac_id": encode_id(row.ac_id), "ac_name": row.ac_name,
+                           "effective_from_ns": str(row.effective_from_ns),
+                           "effective_until_ns": None if row.effective_until_ns is None else str(row.effective_until_ns)} for row in items]}
+
     @app.get("/api/v2/integer/catalog/devices/{device_id}")
     def device(response: Response, site_id: str, device_id: str,
                after_address_id: str | None = None, after_port_id: str | None = None,
@@ -1408,10 +1437,10 @@ def open_v2_persistent_catalog(
 
         from netconsole.repositories.v2_integer_foundation import StaticSnapshotCapacityError
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False):
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, unattended_switch_plan=False, device_engineering=False, device_replacement=False, fit_ap_segment_periods=False, management_address_periods=False, fit_ap_point_metadata=False, vehicle_operating_scope=False, device_organization_periods=False, fit_ap_controller_history=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement
                     or fit_ap_segment_periods or management_address_periods or fit_ap_point_metadata or vehicle_operating_scope
-                    or device_organization_periods) and write_session is not runtime_metadata:
+                    or device_organization_periods or fit_ap_controller_history) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
@@ -1425,6 +1454,7 @@ def open_v2_persistent_catalog(
                                               **({"fit_ap_point_metadata": True} if fit_ap_point_metadata else {}),
                                               **({"vehicle_operating_scope": True} if vehicle_operating_scope else {}),
                                               **({"device_organization_periods": True} if device_organization_periods else {}),
+                                              **({"fit_ap_controller_history": True} if fit_ap_controller_history else {}),
                                               **({"unattended_ac_plan": True} if unattended_ac_plan else {}),
                                               **({"unattended_switch_plan": True} if unattended_switch_plan else {}))
                 return write_session.mutate(operation)
@@ -2973,13 +3003,14 @@ def open_v2_persistent_catalog(
                     expected_assignment_period = 0 if period == "0" else _id(period)
                     pending_optical = runtime_optical.hold_fit_ap_reassignment() if runtime_optical is not None else nullcontext()
                     with pending_optical:
-                        mutate(writer, lambda current: replace_fit_ap_controller(
+                        mutate(writer, lambda current, **options: replace_fit_ap_controller(
                             current, *args, expected_ac_id=expected_ac_id,
-                            expected_assignment_period=expected_assignment_period,
-                        ))
+                            expected_assignment_period=expected_assignment_period, **options,
+                        ), fit_ap_controller_history=True)
                     committed_period = expected_assignment_period + 1
                 else:
-                    mutate(writer, lambda current: register_fit_ap_controller(current, *args))
+                    mutate(writer, lambda current, **options: register_fit_ap_controller(current, *args, **options),
+                           fit_ap_controller_history=True)
                 with runtime_metadata.hold_site() as (current, _, __):
                     result = readback_fit_ap_controller(current, ap_id, ac_id, committed_period)
             except BatchScopeChanged as exc:

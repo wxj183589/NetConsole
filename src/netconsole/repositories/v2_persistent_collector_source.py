@@ -141,8 +141,11 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
             raise ValueError("collector source registration found unexpected optional native schema") from exc
     if domain == "static":
         from netconsole.repositories.v2_persistent_device_organization_periods import device_organization_period_schema_present
+        from netconsole.repositories.v2_persistent_fit_ap_controller_history import fit_ap_controller_history_schema_present
         if device_organization_period_schema_present(db):
             expected.add("device_organization_periods")
+        if fit_ap_controller_history_schema_present(db):
+            expected.add("fit_ap_controller_transitions")
         if fit_ap_segment_period_schema_present(db):
             expected.add("fit_ap_segment_assignment_periods")
         if management_address_period_schema_present(db):

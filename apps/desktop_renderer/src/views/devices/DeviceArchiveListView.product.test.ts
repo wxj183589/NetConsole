@@ -141,6 +141,41 @@ it('reads witnessed station assignments in the exact retired device archive', as
   } finally { wrapper.unmount() }
 })
 
+it('links the exact prior and succeeding ACs from a retired FIT-AP archive', async () => {
+  const original = await m.detail(site, device)
+  m.detail.mockResolvedValue({ ...original, device: { ...row, kind: 'fit_ap', retired: true } })
+  const oldAc = '9007199254740994'
+  const newAc = '9007199254740995'
+  const changed = '1797990123456789013'
+  m.taskRequest.mockResolvedValue({
+    ...scope, model: 'netconsole-v2-integer', schema_version: 1, device_id: device, next_cursor: null,
+    items: [
+      { assignment_period: '1', previous_ac_id: oldAc, previous_ac_name: '旧 AC', ac_id: newAc, ac_name: '新 AC',
+        effective_from_ns: changed, effective_until_ns: null },
+      { assignment_period: '0', previous_ac_id: null, previous_ac_name: null, ac_id: oldAc, ac_name: '旧 AC',
+        effective_from_ns: '1797990123456789012', effective_until_ns: changed },
+    ],
+  })
+  const wrapper = await render(site)
+  try {
+    await button(wrapper, '查看 AC 归属历史').trigger('click'); await flushPromises()
+    const section = wrapper.get('[aria-label="AC 归属历史"]')
+    expect(section.findAll('li').map(item => item.text())).toEqual([
+      expect.stringContaining('从 旧 AC #' + oldAc + ' 改派至 新 AC #' + newAc),
+      expect.stringContaining('首次登记至'),
+    ])
+    const links = section.findAll('a').map(item => new URL(item.element.href))
+    expect(links.map(url => url.pathname.split('/').at(-1))).toEqual([oldAc, newAc, oldAc])
+    expect(links.map(url => url.searchParams.get('site_id'))).toEqual([site, site, site])
+    const [[path, options]] = m.taskRequest.mock.calls
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/catalog/devices/' + device + '/fit-ap-controller-history')
+    expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: site, requested_launch_id: launch })
+    expect(options).toMatchObject({ signal: expect.any(AbortSignal), coalesce: false })
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
+})
+
 const persistedLldp = {
   task_id: task, session_id: 9, operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED',
   source_id: 1, generation_id: 1, device_id: device, address_id: backup, role: 'BACKUP',

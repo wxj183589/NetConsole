@@ -19,6 +19,7 @@ from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
+from netconsole.repositories.v2_persistent_fit_ap_controller_history import FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _AC_TARGETS_DDL, _MESH_TARGETS_DDL, _SWITCH_TARGETS_DDL,
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_AC_PROJECTION, _STATIC_UNATTENDED_MESH_PROJECTION,
@@ -55,6 +56,7 @@ def _projections(snapshot):
             +foundation.fit_ap_point_metadata_projections(snapshot.base_schema)
             +foundation.VEHICLE_OPERATING_SCOPE_PROJECTIONS
             +foundation.DEVICE_ORGANIZATION_PERIOD_PROJECTIONS
+            +FIT_AP_CONTROLLER_TRANSITION_PROJECTIONS
             +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS
               if {"device_replacements", _AC_PLAN_TABLE, _SWITCH_PLAN_TABLE, "fit_ap_assignment_periods",
                   "fit_ap_segment_assignment_periods", "management_address_periods", "fit_ap_point_metadata"} & records.keys() else ()))
@@ -69,6 +71,8 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
     following=preflight_static_snapshot(target,expected_site_id=site_id)
     if previous.records.get("fit_ap_assignment_periods") != following.records.get("fit_ap_assignment_periods"):
         raise ValueError("Static upgrade cannot change an existing FIT-AP assignment period")
+    if previous.records.get("fit_ap_controller_transitions") != following.records.get("fit_ap_controller_transitions"):
+        raise ValueError("Static upgrade cannot change witnessed FIT-AP controller history")
     if previous.records.get("fit_ap_segment_assignment_periods") != following.records.get("fit_ap_segment_assignment_periods"):
         raise ValueError("Static upgrade cannot change FIT-AP segment periods")
     if previous.records.get("device_organization_periods") != following.records.get("device_organization_periods"):
