@@ -14,7 +14,10 @@ vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config,
 import Panel from './V2SwitchBatchPanel.vue'
 
 const HistoryStub = defineComponent({
-  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String, autoLoad: Boolean },
+  props: {
+    siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String,
+    autoLoad: Boolean, persistedSwitchPorts: Boolean, persistedSwitchLldp: Boolean, lockSwitchAddress: Boolean, switchTask: Object,
+  },
   template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
 })
 
@@ -76,6 +79,16 @@ it('resolves selected switch addresses then submits one batch request', async ()
   expect(wrapper.getComponent(HistoryStub).props('autoLoad')).toBe(true)
   await wrapper.findAll('[data-testid="native-switch-batch-history"]')[0]!.trigger('click')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  mocks.getDetail.mockResolvedValueOnce(detail('12', '32', 'PRIMARY', '192.0.2.32'))
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11', '12'])
+  await flushPromises()
+  expect(wrapper.get('select[aria-label="Switch B 管理地址"]').text()).toContain('192.0.2.32')
+  await wrapper.findAll('[data-testid="native-switch-batch-history"]')[1]!.trigger('click')
+  expect(wrapper.getComponent(HistoryStub).props()).toMatchObject({
+    persistedSwitchPorts: true, persistedSwitchLldp: false, lockSwitchAddress: true,
+    deviceId: '12', addressId: '22', addressRole: 'BACKUP', switchTask: { taskId: '102', sessionId: '202', receipt: 'b'.repeat(64) },
+  })
 })
 
 it('maps LLDP batch results to the exact target History and Raw entry', async () => {
@@ -95,6 +108,10 @@ it('maps LLDP batch results to the exact target History and Raw entry', async ()
 
   expect(wrapper.text()).toContain('已发布')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_LLDP 11 21 PRIMARY')
+  expect(wrapper.getComponent(HistoryStub).props()).toMatchObject({
+    persistedSwitchPorts: false, persistedSwitchLldp: true, lockSwitchAddress: true,
+    switchTask: { taskId: '301', sessionId: '401' },
+  })
 })
 
 it('confirms an unconfirmed target drain without retrying it', async () => {

@@ -225,6 +225,47 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
   } finally { wrapper.unmount() }
 })
 
+it.each([
+  { state: 'COMPLETED', outcome: 'OBSERVED', sessionId: '9007199254740997', cursor: '9007199254740998', receipt: 'a'.repeat(64) },
+  { state: 'FAILED', outcome: 'FAILED', sessionId: '42', cursor: '43', receipt: null },
+  { state: 'CANCELLED', outcome: 'CANCELLED', sessionId: '9223372036854775807', cursor: null, receipt: null },
+])('pins batch history to the original address and session for $state', async ({ state, outcome, sessionId, cursor, receipt }) => {
+  const target = { ...props, operation: 'SWITCH_LLDP' as const, addressRole: 'BACKUP' as const,
+    persistedSwitchLldp: true, lockSwitchAddress: true, switchTask: { taskId: '41', sessionId, receipt }, autoLoad: true }
+  const row = { operation: target.operation, device_id: target.deviceId, address_id: target.addressId,
+    role: target.addressRole, session_id: sessionId, task_id: '41', state, outcome, fact_count: receipt ? 1 : null, raw_receipt_sha256: receipt }
+  persistedTaskHistoryMock.mockResolvedValue({ items: [row, { ...row, task_id: '39', session_id: '40' }], next_cursor: '39' })
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await flushPromises()
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({
+      cursor, target: { deviceId: target.deviceId, addressId: target.addressId, role: 'BACKUP' }, operation: target.operation,
+    })
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    const original = wrapper.get('tbody tr')
+    expect(original.text()).toContain(sessionId)
+    expect(original.text()).toContain(outcome)
+    expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="switch-lldp-history-all"]').exists()).toBe(false)
+    const save = original.findAll('button').find(button => button.text() === '保存 Raw')
+    if (!receipt) {
+      expect(save).toBeUndefined()
+      expect(original.get('button').attributes('disabled')).toBeDefined()
+      return
+    }
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+    await save!.trigger('click'); await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/tasks/history/41/raw',
+      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: sessionId, receipt_sha256: receipt },
+    }))
+    await wrapper.setProps({ switchTask: { ...target.switchTask, receipt: 'b'.repeat(64) } })
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Raw 收据未核对')
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('uses device-wide persisted switch history without depending on a current Static address', async () => {
   const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true }
   persistedTaskHistoryMock.mockResolvedValue({ site_id: target.siteId, launch_id: target.launchId, items: [], next_cursor: null, unknown_time_count: 0 })

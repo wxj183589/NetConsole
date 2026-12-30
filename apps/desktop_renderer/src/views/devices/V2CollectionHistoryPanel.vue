@@ -27,6 +27,7 @@ const props = withDefaults(defineProps<{
   persistedSwitchPorts?: boolean
   persistedSwitchLldp?: boolean
   lockSwitchAddress?: boolean
+  switchTask?: { taskId: string; sessionId: string; receipt?: string | null }
   autoLoad?: boolean
   fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
 }>(), { autoLoad: false })
@@ -182,7 +183,8 @@ async function exportOpticalHistory() {
     exporting.value = false
   }
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp,props.lockSwitchAddress],()=>reset(),{flush:'sync'})
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp,props.lockSwitchAddress,
+  props.switchTask?.taskId,props.switchTask?.sessionId,props.switchTask?.receipt],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{
   exportNotice.value=''
@@ -204,7 +206,14 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
   const address = selectedSwitchAddress.value
   if (props.lockSwitchAddress && (!address || allAddresses)) return
   if (operation === 'SWITCH_LLDP' && !next && !allAddresses && !address) return
-  const cursor = next ? persistedCursor.value : null
+  const exactTask = props.switchTask
+  let cursor = next ? persistedCursor.value : null
+  if (exactTask) {
+    if (next || allAddresses || !address || !validIntegerId(exactTask.taskId) || !validIntegerId(exactTask.sessionId)) return
+    // The exclusive cursor seeks directly to the original session; the largest ID is already first.
+    const beforeSession = String(BigInt(exactTask.sessionId) + 1n)
+    cursor = validIntegerId(beforeSession) ? beforeSession : null
+  }
   const target = next ? persistedTarget.value : {
     deviceId: props.deviceId, ...(allAddresses ? undefined : address),
   }
@@ -228,7 +237,12 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
       operation, state: '', cursor, target, signal,
     })
     if (current !== epoch || signal.aborted) return
-    items.value = page.items.map(row => ({
+    const rows = exactTask ? page.items.filter(row => String(row.task_id) === exactTask.taskId
+      && String(row.session_id) === exactTask.sessionId) : page.items
+    if (exactTask?.receipt && rows.some(row => row.raw_receipt_sha256 !== exactTask.receipt)) {
+      throw new Error('原批次任务的 Raw 收据未核对，无法回放。')
+    }
+    items.value = rows.map(row => ({
       persistedRow: row, site_id: siteId, operation,
       task_id: String(row.task_id), session_id: String(row.session_id),
       device_id: String(row.device_id), address_id: row.address_id === null ? null : String(row.address_id), role: row.role,
@@ -238,7 +252,7 @@ async function loadPersistedSwitchHistory(operation: 'SWITCH_LLDP' | 'SWITCH_POR
       outcome: row.outcome, fact_count: row.fact_count, raw_receipt_sha256: row.raw_receipt_sha256 ?? null,
       raw_file_id: null, receipt_file_id: null, raw_locator: null,
     }))
-    persistedCursor.value = page.next_cursor
+    persistedCursor.value = exactTask ? null : page.next_cursor
     state.value = 'ready'
   } catch (cause) {
     if (current !== epoch || signal.aborted) return
