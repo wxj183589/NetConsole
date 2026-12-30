@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import Condition, Event, Thread
 from time import monotonic
 
@@ -46,10 +46,10 @@ class _Job:
     future: Future[object]
     stop: Event
     estimated_bytes: int
+    submitted_at: float
+    ticket: int
     exclusive: bool = False
     dependency_keys: tuple[str,...] = ()
-    submitted_at: float = field(default_factory=monotonic)
-    ticket: int = 0
     owner_token: object | None = None
 
 
@@ -89,8 +89,6 @@ class CollectionScheduler:
         self._exclusive_device: str | None = None
         self._reserved_bytes = 0
         self._ticket = 0
-        self._served = 0
-        self._last_served: dict[str, int] = {}
         self._closed = False
         self._workers = [
             Thread(target=self._worker, name=f"v2-collection-{index}", daemon=True)
@@ -179,7 +177,11 @@ class CollectionScheduler:
                 return ScheduleAdmission.SATURATED, None
             future: Future[object] = Future()
             self._ticket += 1
-            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, dependency_keys=dependency_keys, ticket=self._ticket, owner_token=owner_token)
+            job = _Job(
+                job_id, device_key, priority, run, future, Event(), estimated_raw_bytes,
+                submitted_at=monotonic(), ticket=self._ticket, exclusive=exclusive,
+                dependency_keys=dependency_keys, owner_token=owner_token,
+            )
             self._jobs[job_id] = job
             self._queues[device_key] = deque((job,))
             self._reserved_bytes += estimated_raw_bytes
@@ -374,7 +376,7 @@ class CollectionScheduler:
             return None
         def score(job: _Job) -> tuple[float, float, int]:
             age_bonus = min(100.0, (now - job.submitted_at) / self.aging_seconds * 25.0)
-            return job.priority + age_bonus, now - job.submitted_at, -self._last_served.get(job.device_key, 0)
+            return job.priority + age_bonus, now - job.submitted_at, -job.ticket
         candidate = max(candidates, key=score)
         # A selected exclusive job is a drain barrier, not a competing
         # worker: do not let newer shared jobs keep it waiting forever.
@@ -398,8 +400,6 @@ class CollectionScheduler:
                 self._active_devices.add(job.device_key)
                 if job.exclusive:
                     self._exclusive_device = job.device_key
-                self._served += 1
-                self._last_served[job.device_key] = self._served
             failure = None
             try:
                 if not job.future.set_running_or_notify_cancel():
