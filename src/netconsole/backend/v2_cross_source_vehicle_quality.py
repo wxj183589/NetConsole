@@ -21,6 +21,8 @@ from typing import Any
 from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
+from netconsole.backend.v2_ap_connection_history import _MAX_SCAN as _AP_EVENT_PAGE_LIMIT
+from netconsole.backend.v2_ap_connection_history import attach_ap_connection_positions
 from netconsole.backend.v2_persistent_vehicle_history import _MAX_PAGE as _VEHICLE_HISTORY_PAGE_LIMIT
 from netconsole.backend.v2_persistent_vehicle_history import (
     _read_assignment,
@@ -94,10 +96,8 @@ def _position_evidence(details: dict[str, Any]) -> dict[str, Any]:
     latter requires a Radio/BSSID alias with a validity interval.  Do not use
     the current AP index or the vehicle operating range as a fallback.
 
-    A future reader may provide an explicit, already reconciled
-    ``position_evidence`` object.  Until then this function deliberately
-    reports UNKNOWN while retaining any independently verified vehicle
-    identity or ambiguity.
+    A verified reader can supply its reconciled position evidence. Other
+    observations retain independently verified vehicle identity or ambiguity.
     """
     supplied = details.get("position_evidence")
     if isinstance(supplied, dict) and supplied.get("status") in _POSITION_STATUSES:
@@ -252,18 +252,19 @@ def _online_events(site, *, launch_id: str, vehicle_id: int, assignment_id: int,
         cursor = (int(page["next_cursor"]["admitted_ns"]), require_id(int(page["next_cursor"]["task_id"])))
 
 
-def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, start_ns: int, before_ns: int,
-                   current_role: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _syslog_events(runtime, site, root, *, assignment: dict, start_ns: int,
+                   before_ns: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     events: list[dict[str, Any]] = []
     ap_events: list[dict[str, Any]] = []
     after = None
     while True:
         rows, more, origins, radio, originals, collections = read_held_enrolled_syslog_page(
-            runtime, site, root, device_id=device_id, address_id=address_id,
-            received_from_ns=start_ns, received_before_ns=before_ns, after=after, limit=_MAX_PAGE,
+            runtime, site, root, device_id=assignment["device_id"], address_id=assignment["address_id"],
+            received_from_ns=start_ns, received_before_ns=before_ns, after=after, limit=_AP_EVENT_PAGE_LIMIT,
             include_origins=True, include_radio_events=True, include_original_payloads=True,
             include_collection_evidence=True,
         )
+        ap_page = []
         for row, origin, event, original, bound in zip(rows, origins, radio, originals, collections, strict=True):
             ref = {
                 "kind": "SYSLOG", "task_id": str(bound.task_id), "task_session_id": str(bound.session_id),
@@ -275,24 +276,31 @@ def _syslog_events(runtime, site, root, *, device_id: int, address_id: int, star
             details = {"device_id": str(row[18]), "address_id": str(row[19]), "transport": row[5],
                        "parse_state": row[12], "mapping_state": row[20], "event_type": getattr(event, "event_type", None),
                        "reported_time_text": row[16]}
-            events.append(_event(
+            syslog_event = _event(
                 source="SYSLOG", timestamp_ns=row[8], event_id=f"syslog:{row[0]}:{row[1]}:{row[2]}",
                 event_type=str(getattr(event, "event_type", None) or row[12]).lower(),
                 state=str(getattr(event, "state", None) or row[12]), details=details,
                 raw_reference=ref,
-            ))
+            )
+            events.append(syslog_event)
             projected = project_verified_syslog_ap_connection(
                 site_id=site.site_id, row=row, event=event, origin=origin,
-                original=original, bound=bound, current_role=current_role,
+                original=original, bound=bound, current_role=assignment["role"],
             )
             if projected is not None:
-                ap_events.append(_event(
-                    source="AC_FIT_AP", timestamp_ns=row[8],
-                    event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
-                    event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
-                    state=str(projected.get("evidence_state") or "UNKNOWN"),
-                    details=projected, raw_reference=ref,
-                ))
+                ap_page.append((projected, row, syslog_event))
+        if ap_page:
+            attach_ap_connection_positions(site, [(projected, row) for projected, row, _ in ap_page], assignment=assignment)
+        for projected, row, syslog_event in ap_page:
+            if "position_evidence" in projected:
+                syslog_event["details"]["position_evidence"] = projected["position_evidence"]
+            ap_events.append(_event(
+                source="AC_FIT_AP", timestamp_ns=row[8],
+                event_id=f"ap:{row[0]}:{row[1]}:{row[2]}",
+                event_type=str(projected.get("reported_event_type") or "ap_event").lower(),
+                state=str(projected.get("evidence_state") or "UNKNOWN"),
+                details=projected, raw_reference=syslog_event["raw_reference"],
+            ))
         if not more:
             return events, ap_events
         if not rows:
@@ -629,9 +637,8 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
             syslog, ap = ([], [])
             try:
                 if lower < upper:
-                    syslog, ap = _syslog_events(runtime, site, root, device_id=assignment["device_id"],
-                        address_id=assignment["address_id"], start_ns=_ns_from_utc(lower), before_ns=_ns_from_utc(upper),
-                        current_role=assignment["role"])
+                    syslog, ap = _syslog_events(runtime, site, root, assignment=assignment,
+                        start_ns=_ns_from_utc(lower), before_ns=_ns_from_utc(upper))
                 for source, rows in (("SYSLOG", syslog), ("AC_FIT_AP", ap)):
                     if source in selected:
                         events.extend(rows)

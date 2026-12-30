@@ -415,15 +415,76 @@ def _assert_cross_source_syslog_window(client, headers, export_scope, run_ids, o
     with closing(load_workbook(BytesIO(output.content), read_only=True)) as workbook:
         report = workbook["跨来源时间轴"].values
         columns = next(report)
-        refs = [json.loads(row[columns.index("任务/Raw 证据")]) for row in report]
-    assert refs == [event["raw_reference"] for event in replay[run_ids[0]]]
+        rows = list(report)
+    expected = replay[run_ids[0]]
+    assert [json.loads(row[columns.index("任务/Raw 证据")]) for row in rows] == [event["raw_reference"] for event in expected]
+    assert [row[columns.index("实际位置状态")] for row in rows] == [event["details"]["position_evidence"]["status"] for event in expected]
+    switches = [event["details"]["position_evidence"] for event in expected if event["event_type"] == "mesh_activelink_switch"]
+    assert len(switches) == 2 and switches[0] == switches[1]
+    return switches[0]
 
 
-@pytest.mark.parametrize(("additive", "clock_case"), [
-    (False, "missing"), (True, "missing"), (False, "covered"), (False, "before_assignment"),
+def _seed_wmesh_position(writer, monkeypatch, reported_at, position_case):
+    from contextlib import closing
+    from datetime import timedelta
+
+    from netconsole.core.v2_history_index_scope import history_epoch_nanos, history_utc_millis
+    from netconsole.repositories import v2_persistent_fit_ap_controller_history as controller_history
+    from netconsole.repositories import v2_persistent_rail_placement as placement
+    from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller
+    from netconsole.repositories.v2_persistent_fit_ap_mac_periods import add_fit_ap_mac_period
+
+    event_ns = history_epoch_nanos(reported_at.isoformat(timespec="milliseconds"))
+    opened_ns = history_epoch_nanos((reported_at - timedelta(seconds=1)).isoformat(timespec="milliseconds"))
+    opened_utc = history_utc_millis((reported_at - timedelta(seconds=1)).isoformat(timespec="milliseconds"))
+
+    def create_catalog(site):
+        with closing(site._open("static")) as db:
+            line_id, = db.execute("SELECT line_org_id FROM site_profile WHERE site_id=?", (site.site_id,)).fetchone()
+        ac_id = site.register_device("WMESH-Test-AC", kind="ac")
+        ap_id = site.register_device("WMESH-Test-AP", kind="fit_ap")
+        peer_id = site.register_device("WMESH-Test-AP-2", kind="fit_ap") if position_case == "identity_overlap" else None
+        left = site.register_organization("WMESH Segment A", "station", line_id)
+        right = site.register_organization("WMESH Segment B", "station", line_id)
+        segment_id = site.register_rail_segment(left, right, "UP")
+        return ac_id, ap_id, peer_id, left, right, segment_id
+
+    ac_id, ap_id, peer_id, left, right, segment_id = writer.mutate(create_catalog)
+    devices = [(ap_id, "WMESH-Test-AP", "0200000010a0")]
+    if peer_id is not None:
+        devices.append((peer_id, "WMESH-Test-AP-2", "020000001090"))
+    with monkeypatch.context() as clock:
+        clock.setattr(controller_history, "time_ns", lambda: opened_ns)
+        clock.setattr(placement, "_assignment_timestamp", lambda: opened_utc)
+        for device_id, name, mac in devices:
+            writer.mutate(lambda site, **options: register_fit_ap_controller(site, device_id, name, None, ac_id,
+                          "WMESH-Test-AC", None, None, None, **options), fit_ap_controller_history=True)
+        writer.mutate(lambda site, **options: placement.add_rail_placement(site, ap_id, segment_id, **options),
+                      fit_ap_segment_periods=True)
+        if position_case == "placement_overlap":
+            other = writer.mutate(lambda site: site.register_rail_segment(right, left, "DOWN"))
+            writer.mutate(lambda site: placement.add_rail_placement(site, ap_id, other))
+
+    for device_id, _, mac in devices:
+        writer.mutate(lambda site: add_fit_ap_mac_period(site, device_id, ac_id, assignment_period=0,
+                      vendor="H3C", mac=mac, effective_from_ns=opened_ns,
+                      effective_until_ns=event_ns if position_case == "expired_mac" else None,
+                      evidence_reference="Isolated WMESH regression verification", allow_mac_period_schema=True))
+    if position_case == "expired_mac":
+        writer.mutate(lambda site: add_fit_ap_mac_period(site, ap_id, ac_id, assignment_period=0,
+                      vendor="H3C", mac="0200000055a0", effective_from_ns=event_ns, effective_until_ns=None,
+                      evidence_reference="Isolated WMESH regression MAC change"))
+    return {"ap_device_id": ap_id, "segment_id": segment_id, "event_time_ns": str(event_ns),
+            "from_station_id": left, "to_station_id": right}
+
+
+@pytest.mark.parametrize(("additive", "clock_case", "position_case"), [
+    (False, "missing", None), (True, "missing", None), (False, "covered", None), (False, "before_assignment", None),
+    (False, "covered", "single"), (False, "covered", "double"), (False, "covered", "identity_overlap"),
+    (False, "covered", "placement_overlap"), (False, "covered", "expired_mac"),
 ])
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
-    monkeypatch, tmp_path, enrolled, additive, clock_case,
+    monkeypatch, tmp_path, enrolled, additive, clock_case, position_case,
 ):
     import sqlite3
     from contextlib import closing
@@ -450,6 +511,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
     if reported_clock:
         device_time = reported_at.isoformat(timespec="milliseconds").encode("ascii")
         message = switch_raw.split(b"%%10", 1)[1]
+        if position_case is not None:
+            destination = b"0200-0000-10af" if position_case == "single" else b"0200-0000-10af_0200-0000-0001"
+            message = message.replace(b"0200-0000-00a1_0200-0000-0001", destination)
         switch_raw = b"<189>1 " + device_time + b" TEST-MR-CT - - - - %%10" + message
     streams=(switch_raw,b"<34>Dec 22 12:00:00 host TCP-1")
     expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
@@ -495,8 +559,12 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
         assert initial["runtime_owner"] and not initial["runtime_admission"] and initial["state"]=="READY"
         assert initial["storage"] == {}
         assert not list(control.glob("syslog-runtime*"))
-        assert client.post("/api/v2/integer/runtime/local-source", params=scope,headers=headers,
-                           json={"device_id":"11","address_id":"22"}).status_code == 200
+        registration = client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                                   json={"device_id": "11", "address_id": "22"})
+        assert registration.status_code == 200, registration.text
+        if position_case is not None:
+            with owned.metadata_writer().open(runtime=owned) as writer:
+                expected_position = _seed_wmesh_position(writer, monkeypatch, reported_at, position_case)
         assert client.get(url+"/status",params=scope,headers=headers).json()["runtime_admission"] is True
         original = client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]
         payload = {**first.as_settings(),"expected_revision":original["revision"]}
@@ -706,7 +774,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
         events={item["radio_event"]["event_type"]:item["radio_event"] for item in items}
         assert events["MESH_LINKUP"]["reported_rssi"]==25
         assert events["MESH_LINKDOWN"]["reason_code"]=="WEAK_RSSI_LOCAL"
-        assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"]=="0200-0000-00a1"
+        expected_radio = {None: "0200-0000-00a1", "single": None}.get(position_case, "0200-0000-10af")
+        assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"] == expected_radio
         assert events[None]["state"]=="UNSUPPORTED"
         assert all(item["origin"]=="NATIVE_CAPTURE" for item in items)
         import base64
@@ -727,7 +796,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
         assert {base64.b64decode(row["original_payload_base64"]) for row in doc["items"]}=={datagrams[0],datagrams[1],streams[0]}
         assert all(sha256(base64.b64decode(row["original_payload_base64"])).hexdigest()==row["raw_sha256"] for row in doc["items"])
         if clock_case == "covered":
-            _assert_cross_source_syslog_window(
+            composite_position = _assert_cross_source_syslog_window(
                 client, headers, export_scope, run_ids, doc["items"],
                 (previous_vehicle, previous_assignment, previous_start, cutover), (current_vehicle, current_assignment),
             )
@@ -821,9 +890,32 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(
                 assert item["source_catalog_name"]==local_identity.name
             assert item["ap_device_id"] is None and item["ap_identity_state"]=="UNKNOWN"
             if item["event_kind"] == "ACTIVE_LINK_SWITCH":
-                reason = {"covered": "PEER_RADIO_PERIOD_UNAVAILABLE", "missing": "DEVICE_TIME_UNAVAILABLE",
-                          "before_assignment": "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"}[clock_case]
-                assert item["reported_switch_position"] == {"status": "UNKNOWN", "reason": reason}
+                position = item["position_evidence"]
+                if clock_case == "covered":
+                    assert position == composite_position
+                if position_case in {"single", "double"}:
+                    assert position["status"] == "MATCHED"
+                    assert {key: position[key] for key in expected_position} == expected_position
+                    assert position["time_basis"] == "DEVICE_REPORTED"
+                    assert position["device_time_with_offset"] == item["device_time_with_offset"]
+                    assert position["received_ns"] == item["received_ns"]
+                    assert position["vehicle_id"] == previous_vehicle
+                    assert position["mac_evidence"]["physical_mac"] == "0200000010a0"
+                    assert position["mac_evidence"]["mac"] == "0200000010af"
+                    assert position["mac_evidence"]["mac_kind"] == ("MESH_PEER_MAC" if position_case == "single" else "MESH_PEER_RADIO_MAC")
+                    assert position["mac_evidence"]["radio_id"] == 1
+                    assert "reported_switch_position" not in item
+                else:
+                    reason = {"covered": "PEER_RADIO_PERIOD_UNAVAILABLE", "missing": "DEVICE_TIME_UNAVAILABLE",
+                              "before_assignment": "EVENT_TIME_ASSOCIATIONS_UNAVAILABLE"}[clock_case]
+                    assert item["reported_switch_position"] == {"status": "UNKNOWN", "reason": reason}
+                    if position_case in {"identity_overlap", "placement_overlap"}:
+                        assert position["status"] == "AMBIGUOUS"
+                        assert position["reason"] == ("FIT_AP_RADIO_AMBIGUOUS" if position_case == "identity_overlap" else "FIT_AP_SEGMENT_PERIOD_OVERLAP")
+                    else:
+                        assert position["status"] == "UNKNOWN"
+                        assert position["reason"] == ("FIT_AP_RADIO_PERIOD_UNAVAILABLE" if clock_case == "covered" else reason)
+                    assert "ap_device_id" not in position and "segment_id" not in position
                 assert item["reported_switch_vehicle"] == ({
                     "status": "MATCHED", "vehicle_id": previous_vehicle, "fleet_code": "WMESH-Previous",
                     "effective_from": previous_start, "effective_until": cutover,

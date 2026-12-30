@@ -12,7 +12,7 @@ from fastapi import HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import (
     describe_wmesh_switch_position, project_verified_syslog_ap_connection,
-    reported_wmesh_switch_time_ns, resolve_reported_switch_vehicle,
+    reported_wmesh_switch_time_ns, resolve_reported_switch_vehicle, resolve_verified_wmesh_switch_position,
 )
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
@@ -67,6 +67,7 @@ def _attach_reporter_vehicle_locations(site, reporter_items):
         item["reporter_role_evidence"] = role
         reported_ns = reported_wmesh_switch_time_ns(item)
         by_endpoint.setdefault((row[18], row[19], role), []).append((item, row[8], reported_ns))
+    switch_vehicles = {}
     for (device_id, address_id, role), events in by_endpoint.items():
         endpoint = dict(device_id=device_id, address_id=address_id, role=role)
         first = min(received if reported is None else reported for _, received, reported in events)
@@ -79,9 +80,32 @@ def _attach_reporter_vehicle_locations(site, reporter_items):
                 assignments, **endpoint, received_at=_utc_millis(received_ns),
             )
             if reported_ns is not None:
-                item["reported_switch_vehicle"] = resolve_reported_switch_vehicle(
+                vehicle = resolve_reported_switch_vehicle(
                     assignments, reported_ns=reported_ns, received_ns=received_ns,
                 )
+                switch_vehicles[_frame_key(item)] = vehicle
+    return switch_vehicles
+
+
+def _frame_key(item):
+    return item["raw_session_id"], item["raw_stream_id"], item["sequence"]
+
+
+def attach_ap_connection_positions(site, projected_rows, *, assignment=None):
+    """Attach one bounded page of reconciled AP events to its event-time evidence."""
+    native_wmesh = [(item, row) for item, row in projected_rows
+                    if item["origin"] == "NATIVE_CAPTURE" and item["reported_event_type"].startswith("MESH_")
+                    and item["event_kind"] is not None]
+    with site.transaction_guard():
+        switch_vehicles = _attach_reporter_vehicle_locations(site, native_wmesh)
+        for item, _ in projected_rows:
+            if item["reported_event_type"] != "MESH_ACTIVELINK_SWITCH":
+                continue
+            vehicle = switch_vehicles.get(_frame_key(item), {"status": "UNKNOWN"})
+            item["reported_switch_vehicle"] = vehicle if vehicle["status"] == "MATCHED" else {"status": "UNKNOWN"}
+            item["position_evidence"] = resolve_verified_wmesh_switch_position(site, item, vehicle=vehicle, assignment=assignment)
+            if item["position_evidence"]["status"] != "MATCHED":
+                item["reported_switch_position"] = describe_wmesh_switch_position(item)
 
 
 def install_ap_connection_history(app, runtime, *, lease_active):
@@ -150,7 +174,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 )
                 items = []
                 item_sources = []
-                reporter_items = []
+                projected_rows = []
                 selected_payload=None
                 for row, origin, event, original, bound in zip(
                     rows, origins, events, originals, collections, strict=True,
@@ -165,9 +189,8 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     if item is not None:
                         items.append(item)
                         item_sources.append(evidence_source)
-                        if (raw_selection is None and origin == "NATIVE_CAPTURE" and event.family == "WMESH"
-                                and item["event_kind"] is not None):
-                            reporter_items.append((item, row))
+                        if raw_selection is None:
+                            projected_rows.append((item, row))
                         if raw_selection is not None and item["origin"]==selected_origin and (
                             int(item["task_id"]),int(item["task_session_id"]),int(item["raw_session_id"]),
                             int(item["raw_stream_id"]),int(item["sequence"]),item["raw_sha256"],item["segment_receipt_sha256"],
@@ -178,15 +201,13 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 if raw_selection is not None and selected_payload is None:
                     raise PermissionError("selected Raw event is not in the verified page for the requested origin")
 
-                _attach_reporter_vehicle_locations(site, reporter_items)
+                if projected_rows:
+                    attach_ap_connection_positions(site, projected_rows)
                 labels = read_registered_source_names(site, tuple(item_sources))
                 for item, key in zip(items, item_sources, strict=True):
                     label = labels.get(key)
                     item["source_catalog_name"] = label
                     item["source_catalog_name_state"] = "CURRENT_STATIC_REGISTRATION" if label is not None else "UNAVAILABLE"
-                    if raw_selection is None and item["reported_event_type"] == "MESH_ACTIVELINK_SWITCH":
-                        item.setdefault("reported_switch_vehicle", {"status": "UNKNOWN"})
-                        item["reported_switch_position"] = describe_wmesh_switch_position(item)
                 if more and not rows:
                     raise ValueError("empty AP History continuation")
                 if not site.active():
