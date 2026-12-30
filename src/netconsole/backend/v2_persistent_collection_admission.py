@@ -86,6 +86,17 @@ def catalog_collection_job_id(operation: str, site_id: int, device_id: int) -> s
     return f"{operation}:{site_id}:{device_id}"
 
 
+def wait_for_catalog_connection_capacity(
+    scheduler: CollectionScheduler, stop: Event, lease_active: Callable[[], bool],
+) -> bool:
+    """Keep an active cycle cancellable without consuming a finite ticket."""
+    while not stop.is_set() and lease_active() and not scheduler.admission_closed:
+        if not scheduler.resource_pressure().connection_limited:
+            return True
+        stop.wait(0.1)
+    return False
+
+
 class CatalogCollectionNotStarted(HTTPException):
     """Exact finite ticket never reached its native owner."""
     def __init__(self, detail: str, *, admission: str | None = None):
@@ -98,6 +109,7 @@ def run_catalog_collection(
     lease_active: Callable[[], bool], run: Callable[[], dict], runtime_shared_owner: bool = False,
     dependency_keys: tuple[str,...] = (),
     owner_token: object | None = None,
+    connection_hold_stop: Event | None = None,
 ) -> dict:
     """Dispatch only after route and Host scope validation; join started work.
 
@@ -106,36 +118,52 @@ def run_catalog_collection(
     authority. Expire a pending request without beginning a hidden collection;
     once running, always await the owner's actual outcome.
     """
-    deadline = monotonic() + _QUEUE_START_SECONDS
     job_id = catalog_collection_job_id(operation, site_id, device_id)
 
+    def stopped():
+        return not lease_active() or connection_hold_stop is not None and connection_hold_stop.is_set()
+
     def dispatch(stop: Event) -> dict:
-        if stop.is_set() or monotonic() >= deadline or not lease_active():
+        nonlocal owner_started
+        if stop.is_set() or monotonic() >= deadline or stopped():
             raise CatalogCollectionNotStarted("collection admission expired or stopped before start")
+        owner_started = True
         return run()
 
-    admission, future = scheduler.submit(
-        job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
-        exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation in {"SWITCH_LLDP","SWITCH_PORT_INVENTORY","AC_FIT_AP_RESOURCES","MR_MESH_LINK","AC_MESH_LINK"}),
-        dependency_keys=dependency_keys,owner_token=owner_token,
-    )
-    if admission != ScheduleAdmission.ACCEPTED or future is None:
-        raise CatalogCollectionNotStarted(f"collection admission unavailable: {admission}", admission=admission)
-    try:
+    while True:
+        if connection_hold_stop is not None and stopped():
+            raise CatalogCollectionNotStarted("collection admission stopped before start")
+        deadline = monotonic() + _QUEUE_START_SECONDS
+        owner_started = False
+        future = None
         try:
-            return future.result(timeout=max(0.0, deadline - monotonic()))
-        except TimeoutError:
-            if scheduler.cancel_pending(job_id, future):
-                raise CatalogCollectionNotStarted("collection queue start deadline exceeded") from None
-            # It has started or already reached terminal state. A caller
-            # deadline cannot be used as proof of a drained owner or lost Raw.
-            return future.result()
-    except CollectionPrelaunchResourceBlocked as blocked:
-        raise CatalogCollectionNotStarted(
-            f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})",
-            admission=blocked.admission,
-        ) from None
-    except CancelledError:
-        if not future.cancelled():
-            raise
-        raise CatalogCollectionNotStarted("collection admission stopped before start") from None
+            admission, future = scheduler.submit(
+                job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
+                exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation in {"SWITCH_LLDP","SWITCH_PORT_INVENTORY","AC_FIT_AP_RESOURCES","MR_MESH_LINK","AC_MESH_LINK"}),
+                dependency_keys=dependency_keys, owner_token=owner_token,
+                raise_resource_blocked=connection_hold_stop is not None,
+            )
+            if admission != ScheduleAdmission.ACCEPTED or future is None:
+                raise CatalogCollectionNotStarted(f"collection admission unavailable: {admission}", admission=admission)
+            try:
+                return future.result(timeout=max(0.0, deadline - monotonic()))
+            except TimeoutError:
+                if scheduler.cancel_pending(job_id, future):
+                    raise CatalogCollectionNotStarted("collection queue start deadline exceeded") from None
+                # Once started, only the owner's result can prove it drained.
+                return future.result()
+        except CollectionPrelaunchResourceBlocked as blocked:
+            if owner_started:
+                raise
+            if connection_hold_stop is not None and blocked.pressure.connection_limited:
+                if wait_for_catalog_connection_capacity(scheduler, connection_hold_stop, lease_active):
+                    continue
+                raise CatalogCollectionNotStarted("collection admission stopped before start") from None
+            raise CatalogCollectionNotStarted(
+                f"collection not started: {blocked.admission} ({','.join(blocked.reasons)})",
+                admission=blocked.admission,
+            ) from None
+        except CancelledError:
+            if future is None or not future.cancelled():
+                raise
+            raise CatalogCollectionNotStarted("collection admission stopped before start") from None

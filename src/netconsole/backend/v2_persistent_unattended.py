@@ -279,6 +279,7 @@ class UnattendedCycleOwner:
               observe_rounds: Callable[[], tuple[int, int, str | None] | tuple[int, int, str | None, list[dict]]] | None = None,
               local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
               check_wait: Callable[[], str | None] | None = None,
+              await_round_admission: Callable[[], str | None] | None = None,
               allow_resume_after_resource_hold: bool = False) -> None:
         if (type(period) is not int or not 1 <= period <= 3600
                 or (execute_round is None) == (observe_rounds is None)
@@ -298,7 +299,7 @@ class UnattendedCycleOwner:
             try:
                 thread = self._thread = Thread(
                     target=self._run, args=(execute_round, observe_rounds, local_stop, check_renewal,
-                                            check_wait, allow_resume_after_resource_hold),
+                                            check_wait, await_round_admission, allow_resume_after_resource_hold),
                     daemon=True, name="native-unattended-continuation",
                 )
                 thread.start()
@@ -307,7 +308,8 @@ class UnattendedCycleOwner:
                 self._state, self._fault = "FAILED", "WORKER_START_FAILED"
                 raise
 
-    def _run(self, execute_round, observe_rounds, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold):
+    def _run(self, execute_round, observe_rounds, local_stop, check_renewal, check_wait,
+             await_round_admission, allow_resume_after_resource_hold):
         def stopping():
             return self._stop.is_set() or local_stop is not None and local_stop.is_set()
         try:
@@ -315,6 +317,17 @@ class UnattendedCycleOwner:
                 self._observe_rounds(observe_rounds, stopping, local_stop if local_stop is not None else self._stop)
                 return
             while True:
+                if await_round_admission is not None:
+                    with self._lock:
+                        if stopping():
+                            return
+                        self._state = "WAITING"
+                    fault = await_round_admission()
+                    if fault is not None:
+                        with self._lock:
+                            if not stopping():
+                                self._state, self._fault = "FAILED", fault
+                        return
                 with self._lock:
                     if stopping():
                         return

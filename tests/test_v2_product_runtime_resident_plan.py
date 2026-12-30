@@ -219,17 +219,18 @@ def test_mr_journal_preserves_ordered_endpoints_and_gives_each_launch_its_own_cy
         _verify_transitions([pending, active | {"mr_cycle": next_binding}])
 
 
-@pytest.mark.parametrize(("target_count", "with_heartbeat", "abrupt"), [
-    (1, False, False), (2, False, False), (2, True, False), (1, False, True), (2, True, True),
+@pytest.mark.parametrize(("target_count", "with_heartbeat", "abrupt", "connection_hold"), [
+    (1, False, False, False), (2, False, False, False), (2, True, False, False),
+    (1, False, True, False), (2, True, True, False), (1, False, False, True),
 ])
 def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_original_cycle(
-    monkeypatch, tmp_path, enrolled, target_count, with_heartbeat, abrupt,
+    monkeypatch, tmp_path, enrolled, target_count, with_heartbeat, abrupt, connection_hold,
 ):
     import json
     import sqlite3
     from collections import Counter
     from contextlib import closing
-    from threading import Event
+    from threading import Event, current_thread
     from types import SimpleNamespace
 
     from fastapi.testclient import TestClient
@@ -246,7 +247,8 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     from netconsole.backend import v2_product_runtime_syslog_history as syslog_history
     from netconsole.backend import v2_product_ssh_credentials as local_ssh
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
-    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
     from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.storage import v2_host_operator_approval as grants
@@ -297,6 +299,25 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
     calls = Counter()
     owner_runtime = None
+    held, observed_hold, release_hold = Event(), Event(), Event()
+    if connection_hold:
+        submit = CollectionScheduler.submit
+        pressure = CollectionScheduler.resource_pressure
+
+        def submit_with_connection_hold(scheduler, job_id, *args, **kwargs):
+            if job_id.startswith("MR_MESH_LINK:"):
+                held.set()
+            return submit(scheduler, job_id, *args, **kwargs)
+
+        def connection_pressure(scheduler):
+            if held.is_set() and not release_hold.is_set():
+                if current_thread().name == "v2-mesh-observation-cycle":
+                    observed_hold.set()
+                return Pressure(ResourceAction.HOLD_NEW_CAPTURE, ("CONNECTION_LIMIT",))
+            return pressure(scheduler)
+
+        monkeypatch.setattr(CollectionScheduler, "submit", submit_with_connection_hold)
+        monkeypatch.setattr(CollectionScheduler, "resource_pressure", connection_pressure)
 
     @contextmanager
     def open_session(slot, *, credential_provider, budget, sample, stop):
@@ -414,7 +435,20 @@ def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_origi
                                                                local_ssh.SshConfiguration(22, "fixture", "synthetic"))
         started = client.post(ground + "/start", params=params, headers=headers, json=plan | {"syslog_revision": None})
         assert started.status_code == 202, started.text
+        held_round = None
+        if connection_hold:
+            try:
+                assert observed_hold.wait(2)
+                running = cycle(client, runtime)
+                assert running["active"] and running["fault"] is None and not calls
+                _, pending, history = evidence()
+                assert len(pending) == 1 and not history and not pending[0][4]
+                held_round = pending[0][:4]
+            finally:
+                release_hold.set()
         observe_round(client, runtime, target_count)
+        if held_round is not None:
+            assert len(evidence()[1]) == 1 and evidence()[1][0][:4] == held_round
         active = runtime.read_resident_plan_intent()
         originals = sessions(runtime, active)
         assert [(str(member.device_id), str(member.address_id)) for member in originals] == [
