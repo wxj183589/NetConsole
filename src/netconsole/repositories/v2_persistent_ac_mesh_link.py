@@ -11,7 +11,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
-from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter, management_address_role_at
 
 # Exact schema must be pre-provisioned; neither reading nor publishing creates it.
 
@@ -37,25 +37,28 @@ class IntegerAcMeshTarget:
 
 
 def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -> str | None:
-    return _registered_ac_mesh_address(site, request, allow_closed_address=False)
+    return _registered_ac_mesh_address(site, request)
 
 
-def _registered_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget, *, allow_closed_address: bool) -> str | None:
+def _registered_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget, *, observed_at_ns=None) -> str | None:
     if type(site) is not _ReadOnlySite or not site.active() or request.site_id != site.site_id:
         raise PermissionError("AC Mesh-Link site scope is not active")
     key = request.source
     with site.transaction_guard(), closing(site._open("static")) as db:
         row = db.execute(
-            """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
-               WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=? AND a.role=?
+            """SELECT a.address,a.role FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
+               WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?
                AND ?=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)
                AND EXISTS(SELECT 1 FROM source_device_bindings b WHERE b.device_id=d.device_id
                           AND b.source_id=? AND b.generation_id=? AND b.local_device_id=?)"""
-            + ("" if allow_closed_address else active_management_address_filter(db)),
-            (request.ac_id, request.address_id, request.role, key.generation_id, key.source_id,
+            + (active_management_address_filter(db) if observed_at_ns is None else ""),
+            (request.ac_id, request.address_id, key.generation_id, key.source_id,
              key.source_id, key.generation_id, key.local_device_id),
         ).fetchone()
-    return row[0] if row else None
+        if row is None:
+            return None
+        role = row[1] if observed_at_ns is None else management_address_role_at(db, request.address_id, row[1], observed_at_ns)
+        return row[0] if role == request.role else None
 
 
 def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int) -> str:
@@ -82,14 +85,13 @@ def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, 
 def read_exact_ac_mesh_task(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int, *,
                             allow_closed_address: bool = False):
     state = exact_ac_mesh_task_state(site, request, task_id, session_id)
-    address = _registered_ac_mesh_address(
-        site, request, allow_closed_address=allow_closed_address and state in {"COMPLETED", "RAW_ONLY"},
-    )
-    if address is None:
-        raise PermissionError("AC Mesh-Link source or management address changed")
     status = read_collection_task(site, task_id)
     if status is None or (status.session_id, status.operation, status.state) != (session_id, "AC_MESH_LINK", state):
         raise PermissionError("AC Mesh-Link exact task readback changed")
+    observed = status.completed_at_ns if allow_closed_address and state in {"COMPLETED", "RAW_ONLY"} else None
+    address = _registered_ac_mesh_address(site, request, observed_at_ns=observed)
+    if address is None:
+        raise PermissionError("AC Mesh-Link source or management address changed")
     return address, status
 
 

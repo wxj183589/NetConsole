@@ -16,7 +16,9 @@ from netconsole.repositories.v2_persistent_device_batch import (
     _id,
     _validate_destination,
 )
-from netconsole.repositories.v2_persistent_management_address import active_management_address_filter, read_management_address_period
+from netconsole.repositories.v2_persistent_management_address import (
+    active_management_address_filter, management_address_has_role, read_management_address_period,
+)
 from netconsole.repositories.v2_persistent_rail_placement import _has_organization_retirements
 
 _MAX=5000
@@ -90,8 +92,8 @@ def _replace_vehicle_operating_scope(db, vehicle_id, scope, *, present, allow_sc
     if _vehicle_operating_scope(db, vehicle_id, present) != scope:
         raise BatchScopeChanged("vehicle operating scope readback mismatch")
 
-def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, changed_at_ns):
-    """Keep the reviewed vehicle assignment on a successor to the same MR and role."""
+def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, changed_at_ns, *, new_role=None):
+    """Keep the reviewed vehicle assignment across an MR address or role cutover."""
     from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
 
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='vehicle_device_address_assignments'").fetchone() is None:
@@ -105,7 +107,7 @@ def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, 
             timespec="milliseconds",
         ).replace("+00:00", "Z")
 
-    # At the cutover millisecond, exact address IDs distinguish old and new observations.
+    # Exact address ID and role distinguish observations in the cutover millisecond.
     successor_start = utc_millis(changed_ms)
     predecessor_end = utc_millis(changed_ms + bool(submillis))
     affected = db.execute(
@@ -126,7 +128,7 @@ def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, 
     db.execute(
         """INSERT INTO vehicle_device_address_assignments
            (vehicle_id,device_id,address_id,role,effective_from,effective_until) VALUES (?,?,?,?,?,?)""",
-        (vehicle, device_id, new_id, role, successor_start, finish),
+        (vehicle, device_id, new_id, new_role or role, successor_start, finish),
     )
 
 
@@ -158,7 +160,8 @@ def read_vehicle_device_address_assignments(
                 "SELECT device_id,role FROM management_addresses WHERE address_id=?", (address_id,),
             ).fetchone()
             period_fields["address_period"] = (
-                read_management_address_period(db, address_id) if binding == (device_id, role) else None
+                read_management_address_period(db, address_id)
+                if binding and binding[0] == device_id and management_address_has_role(db, address_id, binding[1], role) else None
             )
     return tuple({
         "vehicle_id": row[0], "fleet_code": row[1], "device_id": row[2], "address_id": row[3],
@@ -281,7 +284,7 @@ def read_rail_base_data(site):
                 FROM vehicle_device_address_assignments a
                 JOIN vehicles v ON v.vehicle_id=a.vehicle_id
                 JOIN devices d ON d.device_id=a.device_id AND d.kind='mr'
-                JOIN management_addresses m ON m.address_id=a.address_id AND m.device_id=a.device_id AND m.role=a.role
+                JOIN management_addresses m ON m.address_id=a.address_id AND m.device_id=a.device_id
                 ORDER BY a.assignment_id LIMIT ?""",(_MAX+1,)).fetchall()
         if max(map(len,(homes,stations,segments,vehicles,assignments,mr_addresses)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
         names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
