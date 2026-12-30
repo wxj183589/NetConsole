@@ -29,6 +29,8 @@ def install_persistent_unattended_routes(
     start_plan: Callable[..., list[dict]] | None = None,
     read_saved_plan: Callable[[], dict] | None = None, save_saved_plan: Callable[..., dict] | None = None,
     stop_finite_plan: Callable[[int], bool] | None = None,
+    delete_saved_plan: Callable[..., dict] | None = None, pause_saved_plan: Callable[..., dict] | None = None,
+    resume_saved_plan: Callable[..., dict] | None = None,
 ) -> None:
     def require_scope(request: Request, response: Response, site_id: str, launch_id: str, *, starting=False):
         response.headers.update(_NO_STORE)
@@ -95,6 +97,40 @@ def install_persistent_unattended_routes(
                 raise HTTPException(400,"select exact saved unattended configuration",headers=_NO_STORE) from None
             return {**binding,**save_saved_plan(response,site_id,plan,expected,syslog_revision)}
 
+    def plan_expectation(payload, *, resume=False):
+        fields = {"expected_revision", "action_token"}
+        if resume:
+            fields.add("syslog_revision")
+        if type(payload) is not dict or set(payload) != fields or any(
+            type(payload[key]) is not str or re.fullmatch(r"[a-f0-9]{64}", payload[key]) is None
+            for key in ("expected_revision", "action_token")
+        ):
+            raise HTTPException(400, "review the exact resident plan before changing it", headers=_NO_STORE)
+        syslog_revision = payload.get("syslog_revision")
+        if syslog_revision is not None and (type(syslog_revision) is not str
+                or re.fullmatch(r"[a-f0-9]{64}", syslog_revision) is None):
+            raise HTTPException(400, "select the exact Syslog settings revision", headers=_NO_STORE)
+        return payload["expected_revision"], payload["action_token"]
+
+    if delete_saved_plan is not None:
+        @app.delete(f"{_PATH}/plan")
+        def delete_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
+            require_scope(request, response, site_id, launch_id)
+            return {**binding, **delete_saved_plan(response, site_id, *plan_expectation(payload))}
+
+    if pause_saved_plan is not None:
+        @app.post(f"{_PATH}/plan/pause")
+        def pause_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
+            require_scope(request, response, site_id, launch_id, starting=True)
+            return {**binding, **pause_saved_plan(response, *plan_expectation(payload))}
+
+    if resume_saved_plan is not None:
+        @app.post(f"{_PATH}/plan/resume", status_code=202)
+        def resume_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
+            require_scope(request, response, site_id, launch_id, starting=True)
+            revision, token = plan_expectation(payload, resume=True)
+            return {**binding, **resume_saved_plan(response, site_id, launch_id, revision, token, payload["syslog_revision"])}
+
     if start_plan is not None:
         @app.post(f"{_PATH}/start", status_code=202)
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
@@ -110,6 +146,25 @@ def install_persistent_unattended_routes(
                                  **({"optical_targets": optical_targets} if optical_targets else {}),
                                  **({"ac_mesh_targets": ac_mesh_targets} if ac_mesh_targets else {}))
             return {**binding, **snapshot(), "start_results": results}
+
+
+def parse_saved_resident_start(plan, syslog_revision):
+    """Compile a persisted selection through the normal unattended route parser."""
+    from netconsole.backend.v2_unattended_plan import endpoint_plan_wire, optical_plan_wire
+    from netconsole.core.v2_unattended_plan_contract import AC_MESH_PLAN_FIELD, AC_PLAN_FIELD, SWITCH_PLAN_FIELD
+
+    return parse_unattended_selection({
+        "quick_ping_targets": [{key: str(row[key]) for key in ("device_id", "address_id")} for row in plan["quick_ping"]],
+        "heartbeat_targets": [{key: str(row[key]) for key in ("device_id", "address_id")} for row in plan["heartbeat"]],
+        "mr_mesh_targets": [{key: str(row[key]) for key in ("device_id", "address_id")} for row in plan["mr_mesh_link"]],
+        "syslog": plan["syslog_enabled"],
+        "syslog_revision": syslog_revision,
+        "period_seconds": plan["period_seconds"],
+        "ac_resource_targets": [endpoint_plan_wire(row) for row in plan.get(AC_PLAN_FIELD, ())],
+        SWITCH_PLAN_FIELD: [endpoint_plan_wire(row) for row in plan.get(SWITCH_PLAN_FIELD, ())],
+        OPTICAL_PLAN_FIELD: [optical_plan_wire(row) for row in plan.get(OPTICAL_PLAN_FIELD, ())],
+        AC_MESH_WIRE_FIELD: [endpoint_plan_wire(row) for row in plan.get(AC_MESH_PLAN_FIELD, ())],
+    })
 
 
 def parse_unattended_selection(payload):

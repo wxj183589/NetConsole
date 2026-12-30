@@ -321,21 +321,22 @@ class ProductRuntimeAdmission:
             pass
         return "BLOCKED"
 
-    def read_resident_plan_intent(self):
+    def read_resident_plan_intent(self, *, include_revoked=False):
         """Return the latest durable explicit resident-plan admission, if any."""
         from netconsole.backend.v2_product_runtime_resident_plan import read_resident_plan_intent
 
-        return read_resident_plan_intent(self)
+        return read_resident_plan_intent(self, include_revoked=include_revoked)
 
     def append_resident_plan_event(self, action, *, plan, syslog_revision, source_id, generation_id, prior=None,
-                                   mr_targets=None, switch_cycle_id=None, switch_syslog_run_id=None):
+                                   mr_targets=None, switch_cycle_id=None, switch_syslog_run_id=None,
+                                   plan_generation=None, stop_reason=None):
         """Append one exact-site lifecycle transition under the native admission locks."""
         from netconsole.backend.v2_product_runtime_resident_plan import append_resident_plan_event
 
         return append_resident_plan_event(
             self, action, plan=plan, syslog_revision=syslog_revision, source_id=source_id,
             generation_id=generation_id, prior=prior, mr_targets=mr_targets, switch_cycle_id=switch_cycle_id,
-            switch_syslog_run_id=switch_syslog_run_id,
+            switch_syslog_run_id=switch_syslog_run_id, plan_generation=plan_generation, stop_reason=stop_reason,
         )
 
     @staticmethod

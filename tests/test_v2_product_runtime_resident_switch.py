@@ -963,8 +963,9 @@ def test_stopping_owned_syslog_fences_new_switch_dispatch(
 @pytest.mark.parametrize("saved_switch_syslog_runtime", [True], indirect=True, ids=["with-ac"])
 @pytest.mark.parametrize("second_operation", [_LLDP_OPERATION, _PORT_OPERATION])
 @pytest.mark.parametrize("second_admitted", [False, True], ids=["stop-first", "admit-first"])
+@pytest.mark.parametrize("pause", [False, True], ids=["listener-stop", "plan-pause"])
 def test_owned_syslog_stop_orders_switch_task_admission(
-    saved_switch_syslog_runtime, monkeypatch, second_operation, second_admitted,
+    saved_switch_syslog_runtime, monkeypatch, second_operation, second_admitted, pause,
 ):
     f, guard, owners, payload, config, _, _ = saved_switch_syslog_runtime
     if payload["switch_targets"][-1]["operation"] != second_operation:
@@ -994,6 +995,23 @@ def test_owned_syslog_stop_orders_switch_task_admission(
     else:
         monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_prepare", hold_before_admission)
 
+    if pause:
+        append_event = ProductRuntimeAdmission.append_resident_plan_event
+        close_admission = switch_cycle.SwitchCollectionCycle.close_admission
+        admission_closed = Event()
+
+        def observe_close(cycle):
+            close_admission(cycle)
+            admission_closed.set()
+
+        def verify_pause_fence(runtime, action, **kwargs):
+            if kwargs.get("stop_reason") == "PAUSE":
+                assert admission_closed.is_set()
+            return append_event(runtime, action, **kwargs)
+
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "close_admission", observe_close)
+        monkeypatch.setattr(ProductRuntimeAdmission, "append_resident_plan_event", verify_pause_fence)
+
     with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
         try:
             started = request("POST", "/start", json=payload)
@@ -1017,9 +1035,20 @@ def test_owned_syslog_stop_orders_switch_task_admission(
                 udp.sendto(b"<34>Dec 22 12:00:00 switch-admission-boundary", (config.address, config.port))
             _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
                   lambda body: body["traffic"]["UDP"]["raw_confirmed_records"] == 1)
-            run_id = active.switch_syslog_run_id
-            stopped = request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
-            assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
+
+            def pause_plan():
+                plan = request("GET", "/plan").json()
+                return request("POST", "/plan/pause", json={
+                    "expected_revision": plan["revision"], "action_token": plan["management"]["action_token"],
+                })
+
+            if pause:
+                stopped = pause_plan()
+                assert stopped.status_code == 202 and stopped.json()["management"]["state"] == "PAUSE_PENDING", stopped.text
+            else:
+                run_id = active.switch_syslog_run_id
+                stopped = request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
+                assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
             assert [operation for operation, _ in guard.connections] == [first_operation]
             assert read_evidence() == before_stop
 
@@ -1028,8 +1057,12 @@ def test_owned_syslog_stop_orders_switch_task_admission(
             assert cycle["rounds_completed"] == 0
             expected_operations = [first_operation, second_operation] if second_admitted else [first_operation]
             assert [operation for operation, _ in guard.connections] == expected_operations
-            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
-                  lambda response: response.status_code == 200)
+            if pause:
+                paused = _wait(pause_plan, lambda response: response.status_code == 200)
+                assert paused.json()["management"]["state"] == "PAUSED"
+            else:
+                _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                      lambda response: response.status_code == 200)
         finally:
             release.set()
             _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")

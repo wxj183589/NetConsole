@@ -47,6 +47,8 @@ _OPTICAL_CYCLE_ID = "optical_cycle_id"
 _AC_MESH_CYCLE_ID = "ac_mesh_cycle_id"
 _DEDICATED_CYCLES = ((OPTICAL_PLAN_FIELD, _OPTICAL_CYCLE_ID), (AC_MESH_PLAN_FIELD, _AC_MESH_CYCLE_ID))
 _SWITCH_SYSLOG_RUN_ID = "switch_syslog_run_id"
+_PLAN_GENERATION = "plan_generation"
+_STOP_REASON = "stop_reason"
 _SWITCH_SYSLOG_RETIREMENT_PREFIX = "resident-switch-syslog-retired-"
 _FIELDS = {
     "kind", "schema", "site_id", "root_volume_id", "root_file_id", "static_file_id",
@@ -72,6 +74,8 @@ class ResidentPlanIntent:
     previous_sha256: str | None = None
     optical_cycle_id: str | None = None
     ac_mesh_cycle_id: str | None = None
+    plan_generation: int = 1
+    stop_reason: str | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
         """Check the recovery shape before the append verifies owner evidence."""
@@ -195,7 +199,7 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("resident plan event is not valid canonical JSON") from exc
     if (type(record) is not dict or set(record) - {_MR_CYCLE, _SWITCH_CYCLE_ID, _SWITCH_SYSLOG_RUN_ID,
-                                                  _OPTICAL_CYCLE_ID, _AC_MESH_CYCLE_ID} != _FIELDS
+                                                  _OPTICAL_CYCLE_ID, _AC_MESH_CYCLE_ID, _PLAN_GENERATION, _STOP_REASON} != _FIELDS
             or _canonical(record) != raw):
         raise ValueError("resident plan event scope or schema differs")
     if (any(type(record[key]) is not type(value) or record[key] != value
@@ -211,6 +215,9 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
                 or _HEX64.fullmatch(record["syslog_revision"]) is None)):
         raise ValueError("resident plan event scope or schema differs")
     plan = validate_unattended_plan(record["plan"])
+    require_id(record.get(_PLAN_GENERATION, 1))
+    if _STOP_REASON in record and (record[_STOP_REASON] != "PAUSE" or record["action"] not in {"STOP_REQUESTED", "REVOKED"}):
+        raise ValueError("resident plan stop reason differs")
     if (plan["site_id"] != int(expected_metadata["site_id"]) or not _is_resident_plan(plan)
             or plan_digest(plan) != record["plan_digest"]
             or plan["syslog_enabled"] != (record["syslog_revision"] is not None)
@@ -265,7 +272,8 @@ def _read_history(runtime, control, *, held, recovering_stage=None) -> list[dict
 
 
 def _same_intent(left: dict, right: dict) -> bool:
-    return all(left[key] == right[key] for key in ("site_id", "source_id", "generation_id", "plan", "plan_digest", "syslog_revision"))
+    return (left.get(_PLAN_GENERATION, 1) == right.get(_PLAN_GENERATION, 1)
+            and all(left[key] == right[key] for key in ("site_id", "source_id", "generation_id", "plan", "plan_digest", "syslog_revision")))
 
 
 def _claim_syslog_path(runtime, owner):
@@ -329,7 +337,8 @@ def _verify_transitions(records: list[dict]) -> None:
         binding = record.get(_MR_CYCLE)
         previous_binding = previous.get(_MR_CYCLE) if previous else None
         if action == "START_PENDING":
-            if previous is not None and previous["action"] != "REVOKED":
+            if previous is not None and (previous["action"] != "REVOKED"
+                    or record.get(_PLAN_GENERATION, 1) < previous.get(_PLAN_GENERATION, 1)):
                 raise PermissionError("resident plan start overlaps an unresolved lifecycle event")
         elif action == "ACTIVE":
             if (previous is None or previous["action"] not in _PENDING_ACTIONS
@@ -355,6 +364,7 @@ def _verify_transitions(records: list[dict]) -> None:
             previous is None
             or previous["action"] != "STOP_REQUESTED"
             or not _same_intent(previous, record)
+            or previous.get(_STOP_REASON) != record.get(_STOP_REASON)
         ):
             raise PermissionError("resident plan revocation lacks a drain-gated stop request")
         if previous is not None and action in {"ACTIVE", "STOP_REQUESTED", "REVOKED"}:
@@ -367,21 +377,21 @@ def _verify_transitions(records: list[dict]) -> None:
         previous = record
 
 
-def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
+def read_resident_plan_intent(runtime, *, include_revoked=False) -> ResidentPlanIntent | None:
     # The current runtime may already own the physical collector guard while
     # STOP_REQUESTED is being recorded. Serialize journal transitions under it.
     with runtime.hold_site() as (site, _root, _data_held), site.transaction_guard():
-        return _read_pinned_resident_plan_intent(runtime)
+        return _read_pinned_resident_plan_intent(runtime, include_revoked=include_revoked)
 
 
-def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
+def _read_pinned_resident_plan_intent(runtime, *, include_revoked=False) -> ResidentPlanIntent | None:
     """Read under the caller's exact collector transaction or exclusive Static writer guard."""
     location = runtime._selection.location
     with _protected_profile(location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         records = _read_history(runtime, control, held=held)
-        if not records or records[-1]["action"] == "REVOKED":
+        if not records or not include_revoked and records[-1]["action"] == "REVOKED":
             return None
         record = records[-1]
         syslog_run_id = record.get(_SWITCH_SYSLOG_RUN_ID)
@@ -392,7 +402,8 @@ def _read_pinned_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
                               record["launch_id"], sha256(_canonical(record)).hexdigest(),
                               record.get(_MR_CYCLE), record.get(_SWITCH_CYCLE_ID), syslog_run_id,
                               previous_sha256=record["previous_sha256"], optical_cycle_id=record.get(_OPTICAL_CYCLE_ID),
-                              ac_mesh_cycle_id=record.get(_AC_MESH_CYCLE_ID))
+                              ac_mesh_cycle_id=record.get(_AC_MESH_CYCLE_ID),
+                              plan_generation=record.get(_PLAN_GENERATION, 1), stop_reason=record.get(_STOP_REASON))
 
 
 def _require_retired_close(runtime, control, held, launch_id):
@@ -1076,9 +1087,14 @@ def _require_resident_mr_observations(site, root, members, round_number):
 def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revision: str | None, source_id: int,
                                generation_id: int, prior: ResidentPlanIntent | None = None,
                                mr_targets: list[dict] | None = None, switch_cycle_id: str | None = None,
-                               switch_syslog_run_id: int | None = None) -> ResidentPlanIntent:
+                               switch_syslog_run_id: int | None = None, plan_generation: int | None = None,
+                               stop_reason: str | None = None) -> ResidentPlanIntent:
     if action not in _ACTIONS:
         raise ValueError("unsupported resident plan event")
+    if stop_reason is not None and (stop_reason != "PAUSE" or action != "STOP_REQUESTED"):
+        raise ValueError("pause reason requires a stop request")
+    if plan_generation is not None:
+        require_id(plan_generation)
     if action == "RECOVERY_CLAIM" and prior is None:
         raise ValueError("resident plan recovery claim requires the exact prior event")
     plan = validate_unattended_plan(plan)
@@ -1123,6 +1139,13 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         latest = records[-1] if records else None
         if prior is not None and (latest is None or sha256(_canonical(latest)).hexdigest() != prior.record_sha256):
             raise PermissionError("resident plan event changed before transition")
+        if action != "START_PENDING" and latest is not None:
+            previous_generation = latest.get(_PLAN_GENERATION, 1)
+            if plan_generation is not None and plan_generation != previous_generation:
+                raise PermissionError("resident plan configuration generation changed")
+            plan_generation = previous_generation
+            if action == "REVOKED":
+                stop_reason = latest.get(_STOP_REASON)
         binding = latest.get(_MR_CYCLE) if latest is not None and not starting else None
         if has_switches and not starting:
             switch_cycle_id = latest.get(_SWITCH_CYCLE_ID) if latest is not None else None
@@ -1256,6 +1279,10 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                  "plan_digest": digest, "syslog_revision": syslog_revision,
                  "sequence": len(records) + 1, "previous_sha256": sha256(_canonical(latest)).hexdigest() if latest else "0" * 64,
                  "action": action, "launch_id": runtime.launch_id, "created_at_ns": time_ns()}
+        if plan_generation is not None and plan_generation != 1:
+            event[_PLAN_GENERATION] = plan_generation
+        if stop_reason is not None:
+            event[_STOP_REASON] = stop_reason
         if binding is not None:
             event[_MR_CYCLE] = binding
         if switch_cycle_id is not None:
@@ -1313,4 +1340,5 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     return ResidentPlanIntent(action, event["sequence"], plan, digest, syslog_revision, source_id, generation_id,
                               runtime.launch_id, sha256(raw).hexdigest(), binding, switch_cycle_id, switch_syslog_run_id,
                               previous_sha256=event["previous_sha256"], optical_cycle_id=event.get(_OPTICAL_CYCLE_ID),
-                              ac_mesh_cycle_id=event.get(_AC_MESH_CYCLE_ID))
+                              ac_mesh_cycle_id=event.get(_AC_MESH_CYCLE_ID),
+                              plan_generation=event.get(_PLAN_GENERATION, 1), stop_reason=event.get(_STOP_REASON))
