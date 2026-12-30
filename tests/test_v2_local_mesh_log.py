@@ -338,15 +338,25 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
     complete = interruption in {"STAGING_RAW", "RAW_READY"}
     with open_client(recovered) as (client, scope):
         settled = client.get(history, params=scope, headers=headers).json()["items"][0]
+        deadline = time.monotonic() + 10
+        while settled["state"] == "RAW_READY" and time.monotonic() < deadline:
+            time.sleep(0.02)
+            settled = client.get(history, params=scope, headers=headers).json()["items"][0]
         assert (settled["task_id"], settled["state"], settled["failure_code"]) == (
-            interrupted_task["task_id"], "RAW_ONLY" if complete else "CANCELLED", "INTERRUPTED",
+            interrupted_task["task_id"], "COMPLETED" if complete else "CANCELLED", None if complete else "INTERRUPTED",
         )
+        assert settled["session_id"] == interrupted_task["session_id"]
+        assert settled["origin_launch_id"] == runtime.launch_id
         assert settled["input_format"] == "gzip"
         raw_query = scope | {key: settled[key] for key in ("session_id", "origin_launch_id", "raw_sha256")}
         response = client.get(history + f"/{settled['task_id']}/raw", params=raw_query, headers=headers)
         assert response.status_code == (200 if complete else 404)
         if complete:
             assert response.content == interrupted
+            auto_report = client.get(history + f"/{settled['task_id']}", params=scope, headers=headers).json()
+            assert auto_report["report_id"] == settled["report_id"] and auto_report["record_count"] == 2
+        items = client.get(history, params=scope, headers=headers).json()["items"]
+        assert len(items) == 3 and items[1] == failed and items[2]["report_id"] == report_id
     if not complete:
         if interruption == "PARTIAL_RAW":
             assert interrupted_raw.read_bytes() == interrupted[:8]
@@ -416,6 +426,7 @@ def test_formal_local_mesh_history_raw_and_report_survive_backend_reopen(ordinar
             assert replacement["session_id"] == interrupted_task["session_id"]
             assert replacement["origin_launch_id"] == runtime.launch_id
             assert replacement["source"]["name"] == "mr.log.gz"
+            assert replacement["report_id"] == settled["report_id"]
         else:
             assert int(replacement["task_id"]) > int(interrupted_task["task_id"])
             assert int(replacement["session_id"]) > int(interrupted_task["session_id"])
