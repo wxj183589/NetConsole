@@ -1,0 +1,334 @@
+"""Durable Tasks, source bytes and report evidence for local MESH analysis."""
+
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager
+from hashlib import sha256
+import json
+import re
+import sqlite3
+from tempfile import SpooledTemporaryFile
+from time import time_ns
+from typing import BinaryIO
+
+from fastapi import HTTPException
+
+from netconsole.application.rail_transit.v2_local_mesh_log import (
+    LocalMeshLogInspection, MAX_MESH_LOG_BYTES, MESH_REPORT_MAX_BYTES, _safe_source_name,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_stopped_site_copy import _write_and_flush_new_file
+from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+from netconsole.repositories.v2_integer_foundation import _verify_exact_table
+from netconsole.repositories.v2_persistent_collection_tasks import _tasks_history_transaction
+from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+
+_TABLE = "local_mesh_analyses"
+_DDL = """CREATE TABLE local_mesh_analyses (
+    task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
+    origin_launch_id TEXT NOT NULL CHECK(length(origin_launch_id)=32 AND origin_launch_id NOT GLOB '*[^0-9a-f]*'),
+    writer_launch_id TEXT NOT NULL CHECK(length(writer_launch_id)=32 AND writer_launch_id NOT GLOB '*[^0-9a-f]*'),
+    source_name TEXT NOT NULL CHECK(length(source_name) BETWEEN 1 AND 240),
+    input_format TEXT NOT NULL CHECK(input_format IN ('text','gzip')),
+    raw_sha256 TEXT NOT NULL CHECK(length(raw_sha256)=64 AND raw_sha256 NOT GLOB '*[^0-9a-f]*'),
+    raw_size INTEGER NOT NULL CHECK(raw_size BETWEEN 1 AND 104857600),
+    raw_file_id TEXT CHECK(length(raw_file_id)=32 AND raw_file_id NOT GLOB '*[^0-9a-f]*'),
+    directory_id TEXT CHECK(length(directory_id)=32 AND directory_id NOT GLOB '*[^0-9a-f]*'),
+    state TEXT NOT NULL CHECK(state IN ('STAGING_RAW','RAW_READY','RAW_ONLY','COMPLETED','CANCELLED','UNCONFIRMED')),
+    report_id TEXT UNIQUE CHECK(length(report_id)=32 AND report_id NOT GLOB '*[^0-9a-f]*'),
+    report_file_id TEXT CHECK(length(report_file_id)=32 AND report_file_id NOT GLOB '*[^0-9a-f]*'),
+    report_json TEXT CHECK(length(report_json) BETWEEN 2 AND 65536),
+    failure_code TEXT CHECK(failure_code IN ('INTERRUPTED','PARSE_FAILED','REPORT_FAILED','RAW_UNCONFIRMED')),
+    created_at_ns INTEGER NOT NULL CHECK(created_at_ns > 0),
+    UNIQUE(raw_sha256,input_format),
+    CHECK((raw_file_id IS NULL) = (directory_id IS NULL)),
+    CHECK(state NOT IN ('RAW_READY','RAW_ONLY','COMPLETED') OR raw_file_id IS NOT NULL),
+    CHECK((state='COMPLETED' AND report_id IS NOT NULL AND report_file_id IS NOT NULL AND report_json IS NOT NULL)
+       OR (state<>'COMPLETED' AND report_id IS NULL AND report_file_id IS NULL AND report_json IS NULL))
+) STRICT"""
+_TASK_STATES = {"STAGING_RAW": "RUNNING", "RAW_READY": "RUNNING", "RAW_ONLY": "FAILED",
+                "COMPLETED": "COMPLETED", "CANCELLED": "CANCELLED", "UNCONFIRMED": "DRAIN_UNCONFIRMED"}
+_BLOCK = 64 * 1024
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _verify_schema(db, *, schema="main", create=False):
+    exists = db.execute(f"SELECT 1 FROM {schema}.sqlite_schema WHERE name=?", (_TABLE,)).fetchone()
+    if not exists and not create:
+        return False
+    if not exists:
+        db.execute(_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+    _verify_exact_table(db, _TABLE, _DDL, "Local MESH History", schema=schema)
+    return True
+
+
+def _chunks(stream: BinaryIO, check_active: Callable[[], None]) -> Iterator[bytes]:
+    stream.seek(0)
+    while chunk := stream.read(_BLOCK):
+        check_active()
+        yield chunk
+
+
+def _verify_file(root, handle, size, digest, check_active, copy_to=None):
+    if root.api.snapshot_length(handle, size) != size:
+        raise ValueError("Local MESH evidence size differs")
+    found = sha256()
+    for chunk in root.api.snapshot_chunks(handle, size):
+        check_active()
+        found.update(chunk)
+        if copy_to is not None:
+            copy_to.write(chunk)
+    if found.hexdigest() != digest:
+        raise ValueError("Local MESH evidence digest differs")
+
+
+def _create_file(root, target, held):
+    handle, identity = root.api.create_empty_raw_slot(target, held)
+    root.acl.check(handle, protected=False)
+    if f"{int(identity.volume):016x}" != root.volume_id:
+        raise ValueError("Local MESH file crossed the approved volume")
+    return handle, bytes(identity.file_id).hex()
+
+
+def _read_file(root, target, identity, size, digest, check_active, copy_to=None):
+    with ExitStack() as held:
+        handle, found = _pin_raw_object(root, target, held)
+        if identity != found:
+            raise ValueError("Local MESH file identity differs")
+        _verify_file(root, handle, size, digest, check_active, copy_to)
+
+
+class LocalMeshLogHistory:
+    def __init__(self, runtime):
+        self._runtime = runtime
+
+    @contextmanager
+    def _read(self, site):
+        with site.transaction_guard(), closing(site._open("history")) as history, closing(site._open("tasks")) as tasks:
+            history.execute("PRAGMA trusted_schema=OFF")
+            tasks.execute("PRAGMA trusted_schema=OFF")
+            history.row_factory = sqlite3.Row
+            yield history, tasks
+
+    @staticmethod
+    def _check_binding(tasks, row):
+        task = tasks.execute(
+            "SELECT t.state,t.parent_task_id,s.task_id,s.source_id,s.generation_id "
+            "FROM tasks t JOIN sessions s USING(task_id) WHERE t.task_id=? AND s.session_id=?",
+            (row["task_id"], row["session_id"]),
+        ).fetchone()
+        if task != (_TASK_STATES[row["state"]], None, row["task_id"], None, None):
+            raise ValueError("Local MESH Task/Session evidence differs")
+
+    def _state(self, row):
+        if row["writer_launch_id"] != self._runtime.launch_id and row["state"] in {"STAGING_RAW", "RAW_READY"}:
+            return "UNCONFIRMED"
+        return row["state"]
+
+    def _summary(self, row):
+        return {key: row[key] for key in ("origin_launch_id", "source_name", "raw_size", "raw_sha256", "report_id", "failure_code")} | {
+            "state": self._state(row), "task_id": str(row["task_id"]), "session_id": str(row["session_id"]),
+        }
+
+    def page(self, *, before_task: int | None, limit: int) -> dict:
+        with self._runtime.hold_site() as (site, _, __), self._read(site) as (db, tasks):
+            if not _verify_schema(db):
+                return {"items": [], "next_before_task": None}
+            where = "" if before_task is None else "WHERE task_id<?"
+            values = (limit + 1,) if before_task is None else (before_task, limit + 1)
+            rows = db.execute(f"SELECT * FROM {_TABLE} {where} ORDER BY task_id DESC LIMIT ?", values).fetchall()
+            for row in rows[:limit]:
+                self._check_binding(tasks, row)
+            return {"items": [self._summary(row) for row in rows[:limit]],
+                    "next_before_task": str(rows[limit - 1]["task_id"]) if len(rows) > limit else None}
+
+    @staticmethod
+    def _directory(site, root, row, held, *, create=False):
+        raw = site.directory / "raw"
+        base = raw / "local_mesh_log"
+        target = base / f"session-{row['session_id']}"
+        if create:
+            base.mkdir(exist_ok=True)
+        _, raw_id = _pin_raw_object(root, raw, held, directory=True)
+        _, base_id = _pin_raw_object(root, base, held, directory=True)
+        if create:
+            target.mkdir()
+        _, target_id = _pin_raw_object(root, target, held, directory=True)
+        if (len({raw_id, base_id, target_id, root.file_id}) != 4
+                or not create and target_id != row["directory_id"]):
+            raise ValueError("Local MESH Raw directory identity differs")
+        return target, target_id
+
+    @staticmethod
+    def _transition(site, row, state, **updates):
+        with _tasks_history_transaction(site) as db:
+            _verify_schema(db, schema="history_db")
+            LocalMeshLogHistory._check_binding(db, row)
+            db.execute(f"UPDATE history_db.{_TABLE} SET state=?"
+                       + "".join(f", {key}=?" for key in updates)
+                       + " WHERE task_id=? AND session_id=? AND writer_launch_id=? AND state=?",
+                       (state, *updates.values(), row["task_id"], row["session_id"], row["writer_launch_id"], row["state"]))
+            if db.execute("SELECT changes()").fetchone() != (1,):
+                raise ValueError("Local MESH History transition lost its binding")
+            db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=? AND parent_task_id IS NULL",
+                       (_TASK_STATES[state], row["task_id"], _TASK_STATES[row["state"]]))
+            if db.execute("SELECT changes()").fetchone() != (1,):
+                raise ValueError("Local MESH Task transition lost its binding")
+        row.update(state=state, **updates)
+
+    def _admit(self, site, *, digest, size, format, name):
+        with _tasks_history_transaction(site) as db:
+            _verify_schema(db, schema="history_db", create=True)
+            db.row_factory = sqlite3.Row
+            found = db.execute(f"SELECT * FROM history_db.{_TABLE} WHERE raw_sha256=? AND input_format=?",
+                               (digest, format)).fetchone()
+            db.row_factory = None
+            if found is not None:
+                self._check_binding(db, found)
+                if found["raw_size"] != size:
+                    raise ValueError("Local MESH source identity differs")
+                return dict(found), False
+            task = db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')").lastrowid
+            session = db.execute("INSERT INTO sessions(task_id) VALUES (?)", (task,)).lastrowid
+            row = {"task_id": task, "session_id": session, "origin_launch_id": self._runtime.launch_id,
+                   "writer_launch_id": self._runtime.launch_id,
+                   "source_name": _safe_source_name(name), "input_format": format, "raw_sha256": digest,
+                   "raw_size": size, "state": "STAGING_RAW", "created_at_ns": time_ns()}
+            db.execute(f"INSERT INTO history_db.{_TABLE} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
+                       tuple(row.values()))
+        return row, True
+
+    @staticmethod
+    def _result(row):
+        result = json.loads(row["report_json"])
+        source = result.get("source") if isinstance(result, dict) else None
+        if (not isinstance(source, dict) or result.get("report_id") != row["report_id"]
+                or source.get("raw_sha256") != row["raw_sha256"] or source.get("raw_size") != row["raw_size"]
+                or source.get("name") != row["source_name"] or result.get("report_format") not in ("json", "zip")
+                or type(result.get("report_size")) is not int or not 0 < result["report_size"] <= MESH_REPORT_MAX_BYTES
+                or not isinstance(result.get("report_sha256"), str) or not _DIGEST.fullmatch(result["report_sha256"])):
+            raise ValueError("Local MESH report metadata differs from History")
+        return result | {"task_id": str(row["task_id"]), "session_id": str(row["session_id"]),
+                         "origin_launch_id": row["origin_launch_id"]}
+
+    def _replay(self, site, root, held, row, check_active, copy_to=None):
+        result = self._result(row)
+        directory, _ = self._directory(site, root, row, held)
+        _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"], check_active)
+        _read_file(root, directory / (row["report_id"] + "." + result["report_format"]), row["report_file_id"],
+                   result["report_size"], result["report_sha256"], check_active, copy_to)
+        return result
+
+    def get(self, *, task_id=None, report_id=None, check_active, copy_to=None):
+        with self._runtime.hold_site() as (site, root, held):
+            with self._read(site) as (db, tasks):
+                if not _verify_schema(db):
+                    return None
+                if task_id is not None:
+                    row = db.execute(f"SELECT * FROM {_TABLE} WHERE task_id=?", (task_id,)).fetchone()
+                else:
+                    row = db.execute(f"SELECT * FROM {_TABLE} WHERE report_id=?", (report_id,)).fetchone()
+                if row is None or row["state"] != "COMPLETED":
+                    return None
+                self._check_binding(tasks, row)
+            return self._replay(site, root, held, row, check_active, copy_to)
+
+    @contextmanager
+    def _prior_writer_closed(self, row):
+        prior = row["writer_launch_id"]
+        runtime = self._runtime
+        if prior == runtime.launch_id:
+            raise PermissionError("Local MESH writer still belongs to the current launch")
+        if runtime.recovered_writer_launch_id == prior:
+            yield
+            return
+        location = runtime._selection.location
+        with _protected_profile(location.directory) as control, ExitStack() as held:
+            if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+                raise PermissionError("Local MESH CONTROL identity changed")
+            try:
+                require_retired_launch_closed(runtime._selection, runtime._receipt, control, held,
+                                              launch_id=prior, static_file_id=runtime.pins.static_file_id)
+            except (OSError, ValueError) as exc:
+                raise PermissionError("Local MESH previous writer closure is unconfirmed") from exc
+            yield
+
+    def _capture_raw(self, site, root, held, row, raw, check_active):
+        try:
+            check_active()
+            directory, directory_id = self._directory(site, root, row, held, create=True)
+            raw_path = directory / "input.raw"
+            with ExitStack() as writer:
+                handle, raw_id = _create_file(root, raw_path, writer)
+                self._transition(site, row, "STAGING_RAW", raw_file_id=raw_id, directory_id=directory_id)
+                _write_and_flush_new_file(handle, _chunks(raw, check_active))
+            _read_file(root, raw_path, raw_id, row["raw_size"], row["raw_sha256"], check_active)
+        except (TimeoutError, HTTPException):
+            self._transition(site, row, "CANCELLED", failure_code="INTERRUPTED")
+            raise
+        except Exception:
+            self._transition(site, row, "UNCONFIRMED", failure_code="RAW_UNCONFIRMED")
+            raise
+        self._transition(site, row, "RAW_READY")
+        return directory
+
+    def _resume_raw(self, site, root, held, row, check_active):
+        state = row["state"]
+        if row["raw_file_id"] is None or (state not in {"STAGING_RAW", "RAW_READY"}
+                and (state != "RAW_ONLY" or row["failure_code"] not in {"INTERRUPTED", "REPORT_FAILED"})):
+            raise ValueError("Local MESH source already has an unconfirmed or non-retryable analysis")
+        directory, _ = self._directory(site, root, row, held)
+        if state in {"STAGING_RAW", "RAW_READY"}:
+            with self._prior_writer_closed(row):
+                if state == "STAGING_RAW":
+                    with ExitStack() as writer:
+                        handle, identity = _pin_raw_object(root, directory / "input.raw", writer, write=True)
+                        if identity != row["raw_file_id"]:
+                            raise ValueError("Local MESH Raw file identity differs")
+                        _write_and_flush_new_file(handle, ())
+                _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"], check_active)
+                self._transition(site, row, "RAW_READY", writer_launch_id=self._runtime.launch_id)
+        else:
+            _read_file(root, directory / "input.raw", row["raw_file_id"], row["raw_size"], row["raw_sha256"], check_active)
+            self._transition(site, row, "RAW_READY", writer_launch_id=self._runtime.launch_id, failure_code=None)
+        return directory
+
+    def capture(self, raw, *, digest, size, format, name, check_active):
+        with self._runtime.hold_site() as (site, root, held):
+            row, created = self._admit(site, digest=digest, size=size, format=format, name=name)
+            if row["state"] == "COMPLETED":
+                return self._replay(site, root, held, row, check_active)
+            directory = (self._capture_raw(site, root, held, row, raw, check_active) if created
+                         else self._resume_raw(site, root, held, row, check_active))
+            parsed = False
+            try:
+                with SpooledTemporaryFile(max_size=1024 * 1024, prefix="netconsole-mesh-analysis-") as content:
+                    scanner = LocalMeshLogInspection(compressed=format == "gzip", content=content)
+                    for chunk in _chunks(raw, check_active):
+                        scanner.feed(chunk)
+                    result, report = scanner.analyze_report(
+                        expected_sha256=digest, source_name=row["source_name"], check_active=check_active,
+                        evidence={"site_id": str(site.site_id), "task_id": str(row["task_id"]),
+                                  "session_id": str(row["session_id"]), "origin_launch_id": row["origin_launch_id"],
+                                  "input_format": row["input_format"]},
+                    )
+                parsed = True
+                with report:
+                    report_path = directory / (result["report_id"] + "." + result["report_format"])
+                    with ExitStack() as writer:
+                        handle, report_id = _create_file(root, report_path, writer)
+                        _write_and_flush_new_file(handle, _chunks(report, check_active))
+                _read_file(root, report_path, report_id, result["report_size"], result["report_sha256"], check_active)
+                check_active()
+                self._transition(site, row, "COMPLETED", report_id=result["report_id"], report_file_id=report_id,
+                                 report_json=json.dumps(result, sort_keys=True, separators=(",", ":")))
+            except Exception as exc:
+                if isinstance(exc, (TimeoutError, HTTPException)):
+                    failure = "INTERRUPTED"
+                elif parsed or isinstance(exc, (OSError, sqlite3.DatabaseError)):
+                    failure = "REPORT_FAILED"
+                else:
+                    failure = "PARSE_FAILED"
+                self._transition(site, row, "RAW_ONLY", failure_code=failure)
+                raise
+            return self._result(row)

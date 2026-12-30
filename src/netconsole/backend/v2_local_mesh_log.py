@@ -2,16 +2,19 @@
 
 import asyncio
 import re
+import sqlite3
 import zlib
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 from tempfile import SpooledTemporaryFile
 from threading import Event, Lock, Timer
 from time import monotonic
 from typing import BinaryIO
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
@@ -20,6 +23,8 @@ from netconsole.application.rail_transit.v2_local_mesh_log import (
     LocalMeshLogInspection,
     MeshInspectionLimit,
 )
+from netconsole.backend.v2_local_mesh_log_history import LocalMeshLogHistory
+from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 
 LOCAL_MESH_INSPECT_PATH = "/api/v2/integer/local-mesh-log/inspect"
 _HEADERS = {"Cache-Control": "no-store"}
@@ -53,11 +58,12 @@ class _ReportDownload(StreamingResponse):
             self._release()
 
 
-def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> None:
+def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str, *, runtime_admission=None) -> None:
     active = Lock()
     report_lock = Lock()
     stopping = Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-local-mesh")
+    history = LocalMeshLogHistory(runtime_admission) if runtime_admission is not None else None
 
     def require_open() -> None:
         if stopping.is_set() or not site.active():
@@ -203,12 +209,15 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         worker = None
         content = None
         payload = None
+        durable = history is not None
         interrupted = Event()
         try:
             with report_lock:
                 epoch = report_epoch
             content = SpooledTemporaryFile(max_size=_INPUT_SPOOL_MEMORY_BYTES, prefix="netconsole-mesh-analysis-")
-            scanner = LocalMeshLogInspection(compressed=format == "gzip", content=content)
+            scanner = None if durable else LocalMeshLogInspection(compressed=format == "gzip", content=content)
+            digest = sha256()
+            size = 0
             deadline = monotonic() + _ANALYSIS_TIMEOUT_SECONDS
 
             def check_active() -> None:
@@ -221,21 +230,39 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                     pass
                 interrupted.set()
 
+            def stage(chunk):
+                nonlocal size
+                size += len(chunk)
+                if size > MAX_MESH_LOG_BYTES:
+                    raise MeshInspectionLimit("MESH log exceeds the supported byte limit")
+                if durable:
+                    digest.update(chunk)
+                    content.write(chunk)
+                else:
+                    scanner.feed(chunk)
+
+            def finish():
+                if not durable:
+                    return scanner.analyze_report(expected_sha256=expected_sha256, source_name=source_name,
+                                                  check_active=check_active)
+                raw_digest = digest.hexdigest()
+                if size < 1 or expected_sha256 is not None and raw_digest != expected_sha256:
+                    raise ValueError("empty MESH log or original SHA-256 differs from the supplied digest")
+                return history.capture(content, digest=raw_digest, size=size, format=format,
+                                       name=source_name, check_active=check_active), None
+
             async with asyncio.timeout(_ANALYSIS_TIMEOUT_SECONDS):
                 async for chunk in request.stream():
                     for start in range(0, len(chunk), _BLOCK):
                         check_active()
-                        worker = submit(scanner.feed, chunk[start:start + _BLOCK])
+                        worker = submit(stage, chunk[start:start + _BLOCK])
                         await asyncio.shield(wait_for_worker(worker))
                         worker = None
-                if length is not None and scanner.raw_size != int(length):
+                if length is not None and size != int(length):
                     raise ValueError("incomplete MESH file upload")
                 disconnect = asyncio.create_task(watch_disconnect())
                 try:
-                    worker = submit(
-                        scanner.analyze_report, expected_sha256=expected_sha256, source_name=source_name,
-                        check_active=check_active,
-                    )
+                    worker = submit(finish)
                     await asyncio.wait((wait_for_worker(worker), disconnect), return_when=asyncio.FIRST_COMPLETED)
                     # A disconnect observed before publication wins even if the report is already staged.
                     if disconnect.done():
@@ -250,6 +277,8 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                 check_active()
                 if epoch != report_epoch:
                     raise HTTPException(503, "MESH report scope ended", headers=_HEADERS)
+                if durable:
+                    return {"site_id": site_id, "launch_id": launch_id, **result}
                 retire_report_locked()
                 candidate = _MeshReport(
                     result["report_id"], payload, result["report_sha256"], result["report_size"],
@@ -269,7 +298,7 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(422, "invalid gzip MESH log", headers=_HEADERS) from None
         except ValueError as exc:
             raise HTTPException(422, str(exc), headers=_HEADERS) from None
-        except OSError:
+        except (OSError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "MESH analysis staging unavailable", headers=_HEADERS) from None
         finally:
             def release_input(finished: Future | None = None) -> None:
@@ -277,7 +306,7 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                     try:
                         if finished is not None and not finished.cancelled() and finished.exception() is None:
                             completed_report = finished.result()
-                            if completed_report is not None:
+                            if completed_report is not None and completed_report[1] is not None:
                                 completed_report[1].close()
                         if payload is not None:
                             payload.close()
@@ -292,6 +321,74 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             else:
                 interrupted.set()
                 worker.add_done_callback(release_input)
+
+    def require_history_scope(request: Request, site_id: str, requested_launch_id: str, optional=()) -> None:
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_HEADERS)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "MESH history scope changed", headers=_HEADERS)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {"site_id", "requested_launch_id", *optional}:
+            raise HTTPException(400, "invalid MESH history scope", headers=_HEADERS)
+        require_open()
+
+    @app.get(LOCAL_MESH_INSPECT_PATH + "/history")
+    def page_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                     before_task: int | None = Query(None, gt=0, le=SQLITE_MAX_ID),
+                     limit: int = Query(20, ge=1, le=100)):
+        require_history_scope(request, site_id, requested_launch_id, ("before_task", "limit"))
+        response.headers.update(_HEADERS)
+        try:
+            result = history.page(before_task=before_task, limit=limit) if history is not None else {
+                "items": [], "next_before_task": None,
+            }
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+            raise HTTPException(503, "MESH history could not be verified", headers=_HEADERS) from None
+        return {"site_id": site_id, "launch_id": launch_id, "available": history is not None, **result}
+
+    @app.get(LOCAL_MESH_INSPECT_PATH + "/history/{task_id}")
+    def replay_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                       task_id: str):
+        require_history_scope(request, site_id, requested_launch_id)
+        if history is None or not re.fullmatch(r"[1-9][0-9]{0,18}", task_id) or int(task_id) > SQLITE_MAX_ID:
+            raise HTTPException(404, "MESH analysis is unavailable", headers=_HEADERS)
+        acquire()
+        try:
+            result = history.get(task_id=int(task_id), check_active=require_open)
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+            raise HTTPException(503, "MESH analysis could not be verified", headers=_HEADERS) from None
+        finally:
+            active.release()
+        if result is None:
+            raise HTTPException(404, "MESH analysis is unavailable", headers=_HEADERS)
+        response.headers.update(_HEADERS)
+        return {"site_id": site_id, "launch_id": launch_id, **result}
+
+    def download_persisted(report_id: str):
+        acquire()
+        with ExitStack() as cleanup:
+            cleanup.callback(active.release)
+            payload = cleanup.enter_context(SpooledTemporaryFile(max_size=_INPUT_SPOOL_MEMORY_BYTES,
+                                                                  prefix="netconsole-mesh-download-"))
+            try:
+                result = history.get(report_id=report_id, check_active=require_open, copy_to=payload)
+            except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                raise HTTPException(503, "MESH report could not be verified", headers=_HEADERS) from None
+            if result is None:
+                raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+            payload.seek(0)
+
+            def chunks():
+                while site.active() and not stopping.is_set():
+                    chunk = payload.read(_BLOCK)
+                    if not chunk:
+                        return
+                    yield chunk
+
+            stream_cleanup = cleanup.pop_all()
+            return _ReportDownload(chunks(), release=stream_cleanup.close, media_type="application/" + result["report_format"],
+                                   headers={**_HEADERS, "Content-Length": str(result["report_size"]),
+                                            "X-Content-SHA256": result["report_sha256"]})
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
@@ -308,6 +405,8 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         if not site.active():
             clear_reports()
             raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+        if history is not None:
+            return download_persisted(report_id)
         with report_lock:
             if stopping.is_set():
                 raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
