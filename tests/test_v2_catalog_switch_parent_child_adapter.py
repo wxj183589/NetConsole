@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from threading import Event
 
 import pytest
 
@@ -29,6 +30,7 @@ class _Owner:
             device_id=device_id, address_id=address_id, role="PRIMARY",
         )
         self.pending = SimpleNamespace(scope={"switch_id": str(device_id)})
+        self._stop = Event()
         self._task_state = task_state
         self.unattended_state = unattended_state
 
@@ -75,8 +77,10 @@ class _Service:
     def _owner(self, operation):
         return self.owners[operation]
 
-    def run(self, *args):
-        self.runs.append(args)
+    def _run(self, owner, *args, connection_hold_stop, admission_active, prepare_connection):
+        assert connection_hold_stop is owner.owner._stop and admission_active()
+        prepare_connection()
+        self.runs.append((owner.operation, *args))
 
 
 class _Admission:
@@ -331,7 +335,7 @@ def test_switch_cycle_reservation_is_checked_before_manual_or_parent_allocation(
         parent = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="5" * 32,
                                        scope=scope, children=(child,))
 
-        def stop_prepared(prepared):
+        def stop_prepared(prepared, *, stop_requested):
             with pytest.raises(RuntimeError, match="occupied"):
                 service.reserve_cycle(selection)
             admission = prepared.owner._drain_admission()
@@ -533,15 +537,16 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_before_
                 raise PermissionError("local SSH target scope changed")
 
         monkeypatch.setattr("netconsole.backend.v2_catalog_switch_parent_child_adapter.ProductSshCredentialStore", _Credentials)
-        monkeypatch.setattr(switch_service, "run", lambda *args: pytest.fail("unavailable credentials reached scheduler"))
+        monkeypatch.setattr(lldp, "run", lambda *args, **kwargs: pytest.fail("unavailable credentials reached SSH owner"))
+        monkeypatch.setattr(ports, "run", lambda *args, **kwargs: pytest.fail("unavailable credentials reached SSH owner"))
 
-        def stop_at_dispatch(prepared):
+        def stop_at_dispatch(prepared, *, stop_requested):
             nonlocal attempted
             owner = prepared.owner._drain_admission()
             dispatches.append(owner.session_id)
             if len(dispatches) == 1 and failure.startswith("credential_"):
                 attempted = prepared
-                return native_dispatch(prepared)
+                return native_dispatch(prepared, stop_requested=stop_requested)
             return adapter.cancel_unstarted_parent_child(owner.task_id, owner.session_id)
 
         monkeypatch.setattr(adapter, "dispatch_parent_child", stop_at_dispatch)

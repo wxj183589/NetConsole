@@ -8,6 +8,7 @@ from sqlite3 import DatabaseError
 from threading import RLock
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 
 _MAX_RETAINED_BINDINGS = 128
@@ -192,24 +193,33 @@ class CatalogSwitchParentChildAdapter:
             self._prepared[key] = binding
         return binding
 
-    def dispatch_parent_child(self, prepared):
+    def dispatch_parent_child(self, prepared, *, stop_requested=lambda: False):
         if type(prepared) is not PreparedSwitchChild:
             raise PermissionError("exact prepared switch parent child required")
         admission = prepared.owner._drain_admission()
         with self._lock:
             if self._prepared.get((admission.task_id, admission.session_id)) is not prepared:
                 raise PermissionError("prepared switch child identity changed")
-        rejection = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
-        try:
+        rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
+
+        def prepare_connection():
+            nonlocal rejection
+            rejection = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
             provide_saved_switch_credentials(prepared.coordinator, prepared, admission.role)
             rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
-            self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
+
+        try:
+            self._service._run(
+                prepared.coordinator, prepared.device_id, prepared.address_id, prepared.request_id,
+                connection_hold_stop=prepared.owner._stop, admission_active=lambda: not stop_requested(),
+                prepare_connection=prepare_connection,
+            )
         except HostFitApSshCloseUnconfirmed:
             evidence = self.read_parent_child(admission.task_id, admission.session_id)
             if not isinstance(evidence, ParentChildEvidence) or evidence.outcome != "DRAIN_UNCONFIRMED":
                 raise
             return evidence
-        except (OSError, RuntimeError, ValueError, DatabaseError) as error:
+        except (CatalogCollectionNotStarted, OSError, RuntimeError, ValueError, DatabaseError) as error:
             try:
                 settled = prepared.owner.reject_unstarted(error_code=rejection)
             except (OSError, RuntimeError, ValueError, DatabaseError) as settle_error:

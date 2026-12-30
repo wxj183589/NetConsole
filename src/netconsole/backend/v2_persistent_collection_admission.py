@@ -110,6 +110,7 @@ def run_catalog_collection(
     dependency_keys: tuple[str,...] = (),
     owner_token: object | None = None,
     connection_hold_stop: Event | None = None,
+    exclusive: bool | None = None,
 ) -> dict:
     """Dispatch only after route and Host scope validation; join started work.
 
@@ -119,6 +120,10 @@ def run_catalog_collection(
     once running, always await the owner's actual outcome.
     """
     job_id = catalog_collection_job_id(operation, site_id, device_id)
+    if exclusive is None:
+        exclusive = operation != "QUICK_PING" and not (runtime_shared_owner and operation in {
+            "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "AC_FIT_AP_RESOURCES", "MR_MESH_LINK", "AC_MESH_LINK",
+        })
 
     def stopped():
         return not lease_active() or connection_hold_stop is not None and connection_hold_stop.is_set()
@@ -139,7 +144,7 @@ def run_catalog_collection(
         try:
             admission, future = scheduler.submit(
                 job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
-                exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation in {"SWITCH_LLDP","SWITCH_PORT_INVENTORY","AC_FIT_AP_RESOURCES","MR_MESH_LINK","AC_MESH_LINK"}),
+                exclusive=exclusive,
                 dependency_keys=dependency_keys, owner_token=owner_token,
                 raise_resource_blocked=connection_hold_stop is not None,
             )
