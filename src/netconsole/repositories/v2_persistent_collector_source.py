@@ -11,14 +11,15 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_static_snapshot_validation import VEHICLE_OPERATING_SCOPE_FIELDS
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA, _SCHEMA_VERSION, _STORES,
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _MR_RADIO_STATISTICS_FACTS_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
     _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,_MR_SWITCH_HISTORY_FACTS_DDL,
     _DEVICE_ENGINEERING_DDL,
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
     _ac_resource_batch_origin_schema_ready, _optical_batch_origin_schema_ready, _quick_ping_runtime_origin_schema_ready,
     _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready,
     _ground_switch_ac_round_schema_ready,
-    _mr_channel_busy_dispatch_radio_schema_ready, _mr_runtime_dispatch_origin_schema_ready,
+    _mr_channel_busy_dispatch_radio_schema_ready, _mr_radio_statistics_dispatch_radio_schema_ready,
+    _mr_runtime_dispatch_origin_schema_ready,
     _FIT_AP_ASSIGNMENT_PERIOD_DDL, _FIT_AP_OPTICAL_PERIOD_DDL, fit_ap_segment_period_schema_present,
     _organization_retirement_triggers, _syslog_reporter_role_schema_present,
     fit_ap_point_metadata_schema, vehicle_operating_scope_schema_present,
@@ -86,7 +87,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     optional = {}
     if domain == "history":
         optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL,
-            "mr_mesh_switch_history_facts":_MR_SWITCH_HISTORY_FACTS_DDL, "config_snapshot_facts":_CONFIG_SNAPSHOT_FACTS_DDL,"quick_ping_completion_evidence":_QUICK_PING_COMPLETION_EVIDENCE_DDL}
+            "mr_mesh_switch_history_facts":_MR_SWITCH_HISTORY_FACTS_DDL, "mr_radio_statistics_facts": _MR_RADIO_STATISTICS_FACTS_DDL,
+            "config_snapshot_facts":_CONFIG_SNAPSHOT_FACTS_DDL,"quick_ping_completion_evidence":_QUICK_PING_COMPLETION_EVIDENCE_DDL}
     elif domain == "dynamic":
         optional = {
             "heartbeat_current": _HEARTBEAT_CURRENT_DDL,
@@ -138,6 +140,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                 expected.add("mr_runtime_dispatch_origins")
             if _mr_channel_busy_dispatch_radio_schema_ready(db):
                 expected.add("mr_channel_busy_dispatch_radios")
+            if _mr_radio_statistics_dispatch_radio_schema_ready(db):
+                expected.add("mr_radio_statistics_dispatch_radios")
             if _ground_switch_dispatch_origin_schema_ready(db):
                 expected.add("ground_switch_dispatch_origins")
             if _ground_switch_cycle_origin_schema_ready(db):

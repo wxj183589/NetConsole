@@ -28,6 +28,9 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import (
 )
 from netconsole.repositories.v2_persistent_mr_channel_busy import commit_channel_busy_observations
 from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
+from netconsole.services.online_mr.v2_native_mr_radio_statistics import (
+    MR_RADIO_SCOPED_OPERATIONS, MR_RADIO_STATISTICS, native_mr_radio_statistics_command, parse_native_mr_radio_statistics,
+)
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 from netconsole.services.online_mr.v2_native_switch_history_projection import MR_SWITCH_HISTORY_COMMAND, parse_native_mr_switch_history
@@ -45,6 +48,9 @@ def mr_command_contract(operation, radio=None):
         if type(radio) is not int or radio not in (1, 2, 3):
             raise ValueError("native Channel Busy requires exact radio scope")
         return "mr_channel_busy", "mr-channel-busy-command", f"display ar5drv {radio} channelbusy", parse_native_channel_busy_rows
+    if operation == MR_RADIO_STATISTICS:
+        return ("mr_radio_statistics", "mr-radio-statistics-command", native_mr_radio_statistics_command(radio),
+                parse_native_mr_radio_statistics)
     raise ValueError("unsupported native MR command")
 
 
@@ -67,8 +73,8 @@ class ApprovedMrMeshRawSlot:
 
     def __post_init__(self):
         mr_command_contract(self.operation, self.radio)
-        if self.operation != "MR_CHANNEL_BUSY" and self.radio is not None:
-            raise ValueError("radio scope is only accepted by native Channel Busy")
+        if self.operation not in MR_RADIO_SCOPED_OPERATIONS and self.radio is not None:
+            raise ValueError("radio scope is only accepted by radio-scoped native MR commands")
         identities = (self.static_file_id, self.tasks_file_id, self.history_file_id, self.directory_id,
                       self.raw_file_id, self.receipt_file_id)
         if (type(self.reservation) is not ApprovedV2CollectorReservation or type(self.target) is not IntegerMrMeshTarget
@@ -191,7 +197,9 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
                     slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
                     slot.target.source.source_id, slot.target.source.generation_id, received,
                     *record, approval.receipt_sha256,
-                ) for ordinal, record in enumerate(parse(payload), 1))
+                ) for ordinal, record in enumerate(
+                    parse(payload, radio=slot.radio) if slot.operation == MR_RADIO_STATISTICS else parse(payload), 1,
+                ))
         except ValueError:
             if slot.operation != "MR_CHANNEL_BUSY":
                 raise
@@ -212,7 +220,8 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
             index_closed_mr_mesh_raw_only(
                 site, admission, sequence=slot.sequence, observed_at_ns=require_id(approval.received_ns),
                 raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
-                receipt_file_id=slot.receipt_file_id, error_code="CHANNEL_BUSY_RESPONSE_UNRECOGNIZED",
+                receipt_file_id=slot.receipt_file_id,
+                error_code="CHANNEL_BUSY_RESPONSE_UNRECOGNIZED",
             )
             return 0
         if slot.operation == "MR_CHANNEL_BUSY":

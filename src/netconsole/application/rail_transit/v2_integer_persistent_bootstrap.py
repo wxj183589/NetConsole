@@ -113,12 +113,12 @@ class IntegerPersistentBootstrapOperator:
                     _verify_staging_directory(admission, stage)
                     foundation._build_integer_site(
                         stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
-                        include_formal_heartbeat=True, include_formal_ac_mesh=True, include_formal_mr_mesh=True,
+                        include_formal_heartbeat=True, include_formal_ac_mesh=True, include_formal_mr_mesh=True, include_formal_mr_radio_statistics=True,
                     )
                     stage_id, guard_id = _provision_fresh_collector_guard(admission, stage)
                     _verify_built_site(
                         stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
-                        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True,
+                        require_formal_heartbeat=True, require_formal_ac_mesh=True, require_formal_mr_mesh=True, require_formal_mr_radio_statistics=True,
                         require_collector_guard=True,
                     )
                     _verify_staging_directory(admission, stage)
@@ -219,7 +219,7 @@ class IntegerPersistentAddSiteOperator:
             foundation._build_integer_site(
                 stage, site_id, snapshot=snapshot, include_formal_quick_ping=True,
                 include_formal_syslog=True, include_formal_heartbeat=True, include_formal_ac_mesh=True,
-                include_formal_mr_mesh=True,
+                include_formal_mr_mesh=True, include_formal_mr_radio_statistics=True,
             )
             # Fresh additive sites provision the same empty local exclusion
             # guard as a fresh primary; no collector approval is conferred.
@@ -227,7 +227,7 @@ class IntegerPersistentAddSiteOperator:
             _verify_built_site(
                 stage, site_id, require_formal_quick_ping=True,
                 require_formal_syslog=True, require_formal_heartbeat=True, require_formal_ac_mesh=True,
-                require_formal_mr_mesh=True, require_collector_guard=True,
+                require_formal_mr_mesh=True, require_formal_mr_radio_statistics=True, require_collector_guard=True,
             )
             ready_bytes = _additive_ready_bytes(self._pin)
             marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
@@ -581,7 +581,8 @@ def _restore_incomplete_marker(
 def _verify_built_site(
     folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
     require_formal_heartbeat: bool = False, require_formal_ac_mesh: bool = False,
-    require_formal_mr_mesh: bool = False, require_collector_guard: bool = False,
+    require_formal_mr_mesh: bool = False, require_formal_mr_radio_statistics: bool = False,
+    require_collector_guard: bool = False,
 ) -> None:
     safe_path(folder)
     expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
@@ -626,6 +627,24 @@ def _verify_built_site(
 
                 if not _mr_mesh_current_present(connection, site_id):
                     raise ValueError("fresh V2 site is missing MR Mesh-Link Dynamic Current")
+            if require_formal_mr_radio_statistics and domain in {"tasks", "history"}:
+                from netconsole.repositories.v2_config_snapshot_schema import (
+                    _mr_radio_statistics_contract, _mr_radio_statistics_history_stores,
+                )
+
+                if domain == "tasks":
+                    ready, _, _ = _mr_radio_statistics_contract(
+                        connection, "main", "collection_admissions", foundation._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS,
+                        foundation._MR_RADIO_STATISTICS_ADMISSION_VARIANTS,
+                    )
+                else:
+                    ready, _, _ = _mr_radio_statistics_contract(
+                        connection, "main", "collection_history_index", foundation._CONFIG_SAVE_FORCE_HISTORY_VARIANTS,
+                        foundation._MR_RADIO_STATISTICS_HISTORY_VARIANTS,
+                    )
+                    _mr_radio_statistics_history_stores(connection, "main", ready=True)
+                if not ready:
+                    raise ValueError("fresh V2 site is missing MR radio statistics")
             if domain == "tasks":
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 if not _check_product_export_tasks_schema(connection):

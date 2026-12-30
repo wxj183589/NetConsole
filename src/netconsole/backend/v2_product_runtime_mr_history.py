@@ -20,6 +20,7 @@ _PATH = "/api/v2/integer/history-index/mr-mesh"
 _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _SWITCH_PATH = "/api/v2/integer/history-index/mr-mesh-switch-history"
 _CHANNEL_BUSY_PATH = "/api/v2/integer/history-index/mr-channel-busy"
+_RADIO_STATISTICS_PATH = "/api/v2/integer/history-index/mr-radio-statistics"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
@@ -38,7 +39,7 @@ def _archive_items(site, page):
         raw_only = item.outcome == "RAW_ONLY"
         raw_domain = {"MR_MESH_LINK": "mr_mesh_link",
                       "MR_MESH_SWITCH_HISTORY": "mr_mesh_switch_history",
-                      "MR_CHANNEL_BUSY": "mr_channel_busy"}.get(item.operation)
+                      "MR_CHANNEL_BUSY": "mr_channel_busy", "MR_RADIO_STATISTICS": "mr_radio_statistics"}.get(item.operation)
         if (raw_domain is None or task is None or (task.session_id, task.operation, task.state, task.outcome, task.fact_count,
                             task.completed_at_ns, task.raw_receipt_sha256) != (
                 item.session_id, item.operation, "RAW_ONLY" if raw_only else "COMPLETED", item.outcome,
@@ -99,13 +100,14 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
     channel_busy = item.operation == "MR_CHANNEL_BUSY"
-    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY","MR_CHANNEL_BUSY"}:
+    radio_statistics = item.operation == "MR_RADIO_STATISTICS"
+    if item.operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}:
         raise ValueError("invalid Mesh-Link operation")
     from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
     if ac:
         domain_name,kind,wire_command,parser = "ac_mesh_link","ac-mesh-link-v9",C08_MESH_V9,None
-    elif channel_busy:
-        domain_name,kind,wire_command,parser = "mr_channel_busy","mr-channel-busy-command",None,None
+    elif channel_busy or radio_statistics:
+        domain_name = item.operation.lower()
     else:
         domain_name,kind,wire_command,parser = mr_command_contract(item.operation)
     raw_only = allow_raw_only and item.outcome == "RAW_ONLY"
@@ -124,11 +126,15 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
         if type(target) is not dict or type(target.get("source")) is not dict:
             raise ValueError("MR original receipt target malformed")
         radio = None
-        if channel_busy:
-            radio_match = re.fullmatch(r"display ar5drv ([123]) channelbusy", fields.get("command", ""))
+        if channel_busy or radio_statistics:
+            command_name = "channelbusy" if channel_busy else "statistics"
+            radio_match = re.fullmatch(rf"display ar5drv ([123]) {command_name}", fields.get("command", ""))
             if radio_match is None:
-                raise ValueError("MR Channel Busy Raw receipt radio binding is invalid")
+                raise ValueError("MR Raw receipt radio binding is invalid")
             radio = int(radio_match[1])
+            if radio_statistics:
+                from netconsole.repositories.v2_mr_runtime_dispatch_origins import require_mr_radio_statistics_dispatch_radio
+                require_mr_radio_statistics_dispatch_radio(site, item.task_id, radio)
             domain_name, kind, wire_command, parser = mr_command_contract(item.operation, radio)
         source=target["source"]
         target_field = "ac_id" if ac else "device_id"
@@ -162,7 +168,8 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
                      "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                      "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
                      **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE"),
-                     "observation_semantics":"RAW_ONLY_UNPARSED","observations":[]}
+                     "observation_semantics":"RAW_ONLY_UNPARSED","observations":[],
+                     **({"radio": radio} if radio_statistics else {})}
             return (command,payload,body) if include_raw else command
         located = ()
         if ac:
@@ -182,7 +189,8 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
             rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
                         item.observed_at_ns,*record,item.raw_receipt_sha256)
                        for ordinal,record in enumerate(
-                           (record for _, record in located) if item.operation == "MR_MESH_LINK" else parser(payload),1))
+                           (record for _, record in located) if item.operation == "MR_MESH_LINK"
+                           else parser(payload, radio=radio) if radio_statistics else parser(payload), 1))
         if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
             raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
@@ -198,6 +206,9 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
                  **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE")}
         if switch:
             command["observation_semantics"]="DEVICE_REPORTED_SWITCH_HISTORY"
+        if radio_statistics:
+            command["radio"] = radio
+            command["observation_semantics"] = "DEVICE_REPORTED_RADIO_COUNTERS"
         return (command,payload,body) if include_raw else command
 
 
@@ -223,6 +234,10 @@ def wire_mesh_observations(operation,records,*,raw_rows=()):
                  "ctl_busy":r[3],"tx_busy":r[4],"rx_busy":r[5],"ext_busy":r[6],
                  "ctl_channel":r[7],"channel_band":r[8],"bandwidth_mhz":r[9],
                  "record_interval_seconds":r[10]} for i,r in enumerate(records,1)]
+    if operation == "MR_RADIO_STATISTICS":
+        return [{"ordinal": index, "radio": radio, "raw_line_number": line, "counter": counter,
+                 "component": component, "value": str(value), "unit": "bytes" if counter.endswith("Bytes") else "frames"}
+                for index, (radio, line, counter, component, value) in enumerate(records, 1)]
     raise ValueError("invalid Mesh-Link observations operation")
 
 
@@ -251,6 +266,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_PATH + "/archive")
     @app.get(_SWITCH_PATH + "/archive")
     @app.get(_CHANNEL_BUSY_PATH + "/archive")
+    @app.get(_RADIO_STATISTICS_PATH + "/archive")
     def archive(request: Request, response: Response, site_id: str, requested_launch_id: str, device_id: str,
                 address_id: str, role: str, from_ns: str, before_ns: str, after_ns: str | None = None,
                 after_task_id: str | None = None, limit: int = Query(50, ge=1, le=50)):
@@ -258,7 +274,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
         operation = {_SWITCH_PATH + "/archive": "MR_MESH_SWITCH_HISTORY",
-                     _CHANNEL_BUSY_PATH + "/archive": "MR_CHANNEL_BUSY"}.get(request.url.path, "MR_MESH_LINK")
+                     _CHANNEL_BUSY_PATH + "/archive": "MR_CHANNEL_BUSY",
+                     _RADIO_STATISTICS_PATH + "/archive": "MR_RADIO_STATISTICS"}.get(request.url.path, "MR_MESH_LINK")
         if (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id):
             raise HTTPException(409, "MR archive scope changed", headers=_NO_STORE)
         try:
@@ -301,11 +318,12 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_AC_PATH)
     @app.get(_SWITCH_PATH)
     @app.get(_CHANNEL_BUSY_PATH)
+    @app.get(_RADIO_STATISTICS_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
                 limit:int=Query(4,ge=1,le=8),outcome:str="OBSERVED"):
         operation = {_AC_PATH:"AC_MESH_LINK",_SWITCH_PATH:"MR_MESH_SWITCH_HISTORY",
-                     _CHANNEL_BUSY_PATH:"MR_CHANNEL_BUSY"}.get(request.url.path,"MR_MESH_LINK")
+                     _CHANNEL_BUSY_PATH:"MR_CHANNEL_BUSY", _RADIO_STATISTICS_PATH:"MR_RADIO_STATISTICS"}.get(request.url.path,"MR_MESH_LINK")
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -315,7 +333,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             keys=[k for k,_ in request.query_params.multi_items()]
             if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit","outcome"}:
                 raise ValueError("invalid keys")
-            if ("outcome" in keys and operation not in {"MR_MESH_SWITCH_HISTORY","MR_CHANNEL_BUSY"}) or outcome not in {"OBSERVED","RAW_ONLY"}:
+            if ("outcome" in keys and operation not in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}) or outcome not in {"OBSERVED","RAW_ONLY"}:
                 raise ValueError("invalid keys")
             device,address,start,end=map(_history_number,(device_id,address_id,from_ns,before_ns))
             if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
@@ -351,6 +369,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_SWITCH_PATH+"/{task_id}/result/raw")
     @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result")
     @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result/raw")
+    @app.get(_RADIO_STATISTICS_PATH + "/{task_id}/result")
+    @app.get(_RADIO_STATISTICS_PATH + "/{task_id}/result/raw")
     def exact_mesh_result(request:Request,response:Response,task_id:str,site_id:str,requested_launch_id:str,
                           device_id:str,address_id:str,role:str,session_id:str,receipt_sha256:str):
         """Read exactly the native batch's selected durable command, not the first history page."""
@@ -361,7 +381,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(409,"Mesh-Link result scope changed",headers=_NO_STORE)
         operation=("AC_MESH_LINK" if request.url.path.startswith(_AC_PATH+"/") else
                    "MR_MESH_SWITCH_HISTORY" if request.url.path.startswith(_SWITCH_PATH+"/") else
-                   "MR_CHANNEL_BUSY" if request.url.path.startswith(_CHANNEL_BUSY_PATH+"/") else "MR_MESH_LINK")
+                   "MR_CHANNEL_BUSY" if request.url.path.startswith(_CHANNEL_BUSY_PATH+"/") else
+                   "MR_RADIO_STATISTICS" if request.url.path.startswith(_RADIO_STATISTICS_PATH + "/") else "MR_MESH_LINK")
         try:
             if(sorted(k for k,_ in request.query_params.multi_items())!=
                     ["address_id","device_id","receipt_sha256","requested_launch_id","role","session_id","site_id"]

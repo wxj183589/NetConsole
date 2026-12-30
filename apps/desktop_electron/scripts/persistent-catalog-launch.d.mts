@@ -197,6 +197,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareMrSwitchHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareQuickPingHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrMeshLinkCurrentSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
+  readonly prepareMrRadioStatisticsSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrOnlineSessionSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareSyslogReporterRoleSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareVehicleQualityExportSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]

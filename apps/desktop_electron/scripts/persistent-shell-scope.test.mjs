@@ -170,3 +170,22 @@ test('exact prepared recovery binds without claiming capture and remains fenced 
   next.finish('observed')
   assert.equal(scope.busyForFile(),false)
 })
+
+test('MR radio statistics recovery requires the original radio', async () => {
+  const scope = createPersistentNativeCollectionScope()
+  const context = { operation: 'mr-radio-statistics', addressId: '22', radio: 3 }
+  const admitted = scope.reserve('11', context)
+  let calls = 0
+  admitted.bindPreparedRecovery(async () => {
+    calls++
+    return true
+  })
+  admitted.finish('unconfirmed')
+  assert.equal(await scope.recover('11', { ...context, radio: 2 }), false)
+  assert.equal(await scope.recover('11', { ...context, radio: undefined }), false)
+  assert.equal(calls, 0)
+  assert.equal(scope.busyForFile(), true)
+  assert.equal(await scope.recover('11', context), true)
+  assert.equal(calls, 1)
+  assert.equal(scope.busyForFile(), false)
+})

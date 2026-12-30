@@ -29,7 +29,7 @@ export interface DesktopRuntimeConfig {
   integerTest?: { siteId: string; launchId: string }
 }
 
-export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'mr-radio-statistics' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
 
 export interface V2NativeCollectionScope {
   readonly operation: V2NativeCollectionOperation

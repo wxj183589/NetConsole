@@ -40,6 +40,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
+from netconsole.services.online_mr.v2_native_mr_radio_statistics import (
+    MR_RADIO_SCOPED_OPERATIONS, MR_RADIO_STATISTICS, SUPPORTED_AR5DRV_RADIOS,
+)
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     read_latest_native_mesh_history, require_mr_device_dispatch_clear, start_mr_mesh_dispatch,
 )
@@ -291,6 +294,12 @@ class RuntimeMrChannelBusyOwner(RuntimeMrMeshOwner):
     _raw_domain = "mr_channel_busy"
 
 
+class RuntimeMrRadioStatisticsOwner(RuntimeMrMeshOwner):
+    """One standalone approved ar5drv statistics capture."""
+    _operation = MR_RADIO_STATISTICS
+    _raw_domain = "mr_radio_statistics"
+
+
 class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
     """AC-specific transport and Facts with ordinary Host-owned admission."""
 
@@ -504,7 +513,7 @@ class ProductRuntimeFiniteCoordinator:
 class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
-    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"})
+    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", *MR_RADIO_SCOPED_OPERATIONS})
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
@@ -547,11 +556,11 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 if radio is not None:
                     raise ValueError("MR switch-history does not accept a radio selector")
                 return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
-            if self.operation == "MR_CHANNEL_BUSY":
-                if type(radio) is not int or radio not in (1, 2, 3):
-                    raise ValueError("MR Channel Busy requires an exact radio selector")
+            if self.operation in MR_RADIO_SCOPED_OPERATIONS:
+                if type(radio) is not int or radio not in SUPPORTED_AR5DRV_RADIOS:
+                    raise ValueError("native MR command requires an exact approved radio selector")
             elif radio is not None:
-                raise ValueError("radio selector is reserved for MR Channel Busy")
+                raise ValueError("radio selector is reserved for radio-scoped MR commands")
             reserved=set(self._cycle_reservations.values())
             if device_id in reserved or (reserved and self.operation == "MR_CHANNEL_BUSY"):
                 raise PermissionError("runtime Mesh-Link cycle owns this device")
@@ -559,7 +568,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 live={self._prepared[key].device_id for key in self._unresolved_preparations if self._is_live(self._prepared[key])}
                 if len(reserved|live|{device_id})>2:
                     raise RuntimeError("runtime Mesh-Link unrelated preparation budget occupied")
-            if self.operation == "MR_CHANNEL_BUSY":
+            if self.operation in MR_RADIO_SCOPED_OPERATIONS:
                 return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
@@ -582,10 +591,11 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                                         resident_ac_round=resident_ac_round)
             return scope,self._get(request_id,device_id,address_id).owner
 
-    def require_channel_busy_radio(self, device_id, address_id, dispatch_id, radio):
+    def require_prepared_radio(self, device_id, address_id, dispatch_id, radio):
         owner = self.exact_dispatch_owner(device_id, address_id, dispatch_id)
-        if type(owner) is not RuntimeMrChannelBusyOwner or owner._runtime_binding.slot.radio != radio:
-            raise PermissionError("runtime MR Channel Busy radio differs from the prepared task")
+        if (self.operation not in MR_RADIO_SCOPED_OPERATIONS or owner._operation != self.operation
+                or owner._runtime_binding.slot.radio != radio):
+            raise PermissionError("runtime MR radio differs from the prepared task")
 
     def request_shutdown(self):
         with self._lock:
@@ -606,12 +616,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         return state
 
     def _check_preparation(self, device_id):
-        if self.operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
+        if self.operation in {"MR_MESH_SWITCH_HISTORY", *MR_RADIO_SCOPED_OPERATIONS}:
             return ProductRuntimeFiniteCoordinator._check_preparation(self,device_id)
         return super()._check_preparation(device_id)
 
     def _retain_prepared(self):
-        if self.operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
+        if self.operation in {"MR_MESH_SWITCH_HISTORY", *MR_RADIO_SCOPED_OPERATIONS}:
             return ProductRuntimeFiniteCoordinator._retain_prepared(self)
         return super()._retain_prepared()
 
@@ -671,6 +681,10 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             from netconsole.repositories.v2_config_snapshot_schema import require_channel_busy_schema
             with self._admission.hold_site() as (site,_,__):
                 require_channel_busy_schema(site)
+        if self.operation == MR_RADIO_STATISTICS:
+            from netconsole.repositories.v2_config_snapshot_schema import require_mr_radio_statistics_schema
+            with self._admission.hold_site() as (site, _, __):
+                require_mr_radio_statistics_schema(site)
         p = self._admission.pins
         preview = self._admission.preview_target(device_id,address_id)
         if preview.kind != ("ac" if ac else "mr"):
@@ -732,7 +746,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise
         try:
             owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
-                          else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)
+                          else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrRadioStatisticsOwner
+                          if self.operation == MR_RADIO_STATISTICS else RuntimeMrMeshOwner)
             origin_options = ({"ordinary_dispatch": True}
                               if not ac and online_session is None else {})
             return owner_type(
@@ -793,7 +808,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
     from sqlite3 import DatabaseError
 
     names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK", "mr-mesh-switch-history": "MR_MESH_SWITCH_HISTORY",
-             "mr-channel-busy": "MR_CHANNEL_BUSY",
+             "mr-channel-busy": "MR_CHANNEL_BUSY", "mr-radio-statistics": MR_RADIO_STATISTICS,
              "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
              "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES",
              "config-snapshot": "CONFIG_SNAPSHOT", "device-diagnostic": "DEVICE_DIAGNOSTIC"}
@@ -842,7 +857,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
             expected = common | {"device_id", "address_id"} if mode in {"prepare", "recover_preparation"} else common
             if mode == "recover_preparation":
                 expected.add("dispatch_id")
-            if mode == "prepare" and operation == "mr-channel-busy":
+            if mode == "prepare" and names[operation] in MR_RADIO_SCOPED_OPERATIONS:
                 expected.add("radio")
             if mode == "prepare" and operation == "fit-ap":
                 expected.add("optical_selection")
@@ -853,8 +868,8 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 if any(type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in ids):
                     raise PermissionError("runtime Mesh-Link requires canonical integer selectors")
                 radio = message.get("radio")
-                if operation == "mr-channel-busy" and (type(radio) is not int or radio not in (1, 2, 3)):
-                    raise PermissionError("runtime MR Channel Busy radio selector differs")
+                if names[operation] in MR_RADIO_SCOPED_OPERATIONS and (type(radio) is not int or radio not in SUPPORTED_AR5DRV_RADIOS):
+                    raise PermissionError("runtime MR radio selector differs")
                 target_ids = tuple(require_id(int(value)) for value in ids)
                 if mode == "recover_preparation":
                     result["status"] = "cancelled" if coordinator.recover_prepared_target(message["dispatch_id"], *target_ids) else "unconfirmed"
@@ -875,7 +890,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 else:
                     result["scope"] = (
                         coordinator.prepare(*target_ids, request_id, radio=radio)
-                        if operation == "mr-channel-busy" else coordinator.prepare(*target_ids, request_id)
+                        if names[operation] in MR_RADIO_SCOPED_OPERATIONS else coordinator.prepare(*target_ids, request_id)
                     )
                     result["status"] = "prepared"
             else:

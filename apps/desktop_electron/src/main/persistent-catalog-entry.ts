@@ -101,12 +101,12 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  const channelBusy = request.operation === 'mr-channel-busy'
+  const radioScoped = ['mr-channel-busy', 'mr-radio-statistics'].includes(request.operation as string)
   const opticalSelection = request.operation === 'fit-ap' && isFitApOpticalSelection(request.opticalSelection)
     ? request.opticalSelection : undefined
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(request.operation as string)
-    || Object.keys(request).length !== (channelBusy || opticalSelection ? 4 : 3)
-    || (channelBusy ? ![1, 2, 3].includes(request.radio as number) : request.radio !== undefined)
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'mr-radio-statistics', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(request.operation as string)
+    || Object.keys(request).length !== (radioScoped || opticalSelection ? 4 : 3)
+    || (radioScoped ? ![1, 2, 3].includes(request.radio as number) : request.radio !== undefined)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
     || BigInt(request.deviceId) > 9223372036854775807n || BigInt(request.addressId) > 9223372036854775807n) {
@@ -116,7 +116,7 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
     operation: request.operation as ProductNativeCollectionOperation,
     deviceId: request.deviceId,
     addressId: request.addressId,
-    ...(channelBusy ? { radio: request.radio as 1 | 2 | 3 } : {}),
+    ...(radioScoped ? { radio: request.radio as 1 | 2 | 3 } : {}),
     ...(opticalSelection ? { opticalSelection } : {}),
   }
 }
@@ -684,6 +684,7 @@ async function presentPersistentCatalog(
     [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
     [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],
     [owned.prepareAcMeshLinkHistorySchemaUpgrade, 'AC Mesh-Link 历史'],
+    [owned.prepareMrRadioStatisticsSchemaUpgrade, 'MR 射频统计'],
     [owned.prepareMrOnlineSessionSchemaUpgrade, '在线 MR 会话记录'],
     [owned.prepareSyslogReporterRoleSchemaUpgrade, 'WMESH 报告来源角色记录'],
     [owned.prepareVehicleQualityExportSchemaUpgrade, '车辆探测质量报告'],
@@ -1150,7 +1151,7 @@ async function presentPersistentCatalog(
           opticalRecovery = recover
         } : undefined, request.opticalSelection)
       if (typeof prepared === 'string') return { status: prepared }
-      const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
+      const mesh=['mr-mesh-link','mr-mesh-switch-history','mr-channel-busy','mr-radio-statistics','ac-mesh-link'].includes(request.operation)
       const recover=opticalRecovery ?? (prepared.recover?()=>prepared.recover!(mesh):undefined)
       if(mesh&&recover)bindPreparedRecovery?.(recover)
       if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
@@ -1161,15 +1162,15 @@ async function presentPersistentCatalog(
       if (!isCurrent()) { await prepared.cancel(); return { status:'unconfirmed' } }
       if (typeof saved !== 'string' && saved.configured) {
         const choice = await dialog.showMessageBox(window,{
-          type:'question', title:'采集登录凭据', message:`${prepared.scope.address} · ${prepared.scope.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}`,
+          type:'question', title:'采集登录凭据', message:`${prepared.scope.address} · ${prepared.scope.role === 'PRIMARY' ? '主管理地址' : '备用管理地址'}${request.radio === undefined ? '' : ' · Radio ' + request.radio}`,
           detail:'此地址已有本机加密凭据。明确选择用于本次采集，不改变已保存配置。',
           buttons:['使用已配置凭据','本次单独输入','取消'], defaultId:2,cancelId:2,
         })
         credentials = !isCurrent() ? 'cancelled' : choice.response === 0 ? await prepared.provideSaved(saved)
-          : choice.response === 1 ? await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation)
+          : choice.response === 1 ? await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation,request.radio)
           : 'cancelled'
       } else {
-        credentials = await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation)
+        credentials = await promptFitApCredential(window,prepared.scope,isCurrent,prepared.provide,request.operation,request.radio)
       }
       if (!isCurrent() || credentials !== 'accepted') {
         const cancelled = await prepared.cancel()
@@ -1314,11 +1315,11 @@ async function presentPersistentCatalog(
     if(surface!=='product'||owned.copyReadonly||fileActionPending|| !value || typeof value!=='object') return {status:'unconfirmed'}
     const request=value as Record<string,unknown>
     const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
-    if(Object.keys(request).sort().join(',')!==(request.operation==='mr-channel-busy'?'addressId,deviceId,operation,radio':'addressId,deviceId,operation')||!valid(request.deviceId)||!valid(request.addressId)
-      || (request.operation==='mr-channel-busy'&&![1,2,3].includes(request.radio as number))
-      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='mr-channel-busy'&&request.operation!=='ac-mesh-link'&&request.operation!=='config-snapshot'&&request.operation!=='device-diagnostic')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+    if(Object.keys(request).sort().join(',')!==(['mr-channel-busy', 'mr-radio-statistics'].includes(request.operation as string)?'addressId,deviceId,operation,radio':'addressId,deviceId,operation')||!valid(request.deviceId)||!valid(request.addressId)
+      || (['mr-channel-busy', 'mr-radio-statistics'].includes(request.operation as string)&&![1,2,3].includes(request.radio as number))
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='mr-channel-busy'&&request.operation!=='mr-radio-statistics'&&request.operation!=='ac-mesh-link'&&request.operation!=='config-snapshot'&&request.operation!=='device-diagnostic')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
     const deviceId=request.deviceId,addressId=request.addressId
-    const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
+    const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId,radio:request.radio as 1|2|3|undefined})
     return {status:confirmed?'drained':'unconfirmed'}
   })
   ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
@@ -1633,7 +1634,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     const ordinary = owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection
     if (fileActionPending || (!ordinary && fileActionBusy())) throw new Error('已有 V2 凭据或文件操作正在执行')
     if (ordinary) {
-      const admission = nativeCollectionScope.reserve(request.deviceId,{operation:request.operation,addressId:request.addressId})
+      const admission = nativeCollectionScope.reserve(request.deviceId,{operation:request.operation,addressId:request.addressId,radio:request.radio})
       let pending: Promise<V2NativeCollectionResult>
       pending = requestNativeCollection(request, recover => {
         admission.captureStarted(recover)

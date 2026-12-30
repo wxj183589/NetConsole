@@ -31,7 +31,7 @@ import type {
   ExternalToolSystemSettingKey,
 } from './bridge'
 
-export const v2MrAcRawDownloadPath = /^\/api\/v2\/integer\/history-index\/(?:mr-mesh|ac-mesh|mr-mesh-switch-history|mr-channel-busy)\/([1-9][0-9]{0,18})\/result\/raw$/
+export const v2MrAcRawDownloadPath = /^\/api\/v2\/integer\/history-index\/(?:mr-mesh|ac-mesh|mr-mesh-switch-history|mr-channel-busy|mr-radio-statistics)\/([1-9][0-9]{0,18})\/result\/raw$/
 export const v2SwitchHistoryReportDownloadPath = /^\/api\/v2\/integer\/tasks\/history\/([1-9][0-9]{0,18})\/(?:switch-lldp-neighbors|switch-port-facts)$/
 
 export function validateV2ConfigSaveForceRequest(value: unknown): V2ConfigSaveForceRequest {
@@ -1374,7 +1374,7 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
     const validCommandScope = 'include_raw_only' in query
       ? query.include_raw_only === 'true' && query.origin === 'NATIVE_CAPTURE'
-        && ['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'].includes(query.operation)
+        && ['MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY', 'MR_RADIO_STATISTICS'].includes(query.operation)
       : ['MR_MESH_LINK', 'AC_MESH_LINK'].includes(query.operation) && ['NATIVE_CAPTURE', 'MACHINE_RETURN'].includes(query.origin)
     if (!['PRIMARY','BACKUP'].includes(query.role) || !validCommandScope) throw new TypeError('invalid exact Mesh-Link export scope')
   }

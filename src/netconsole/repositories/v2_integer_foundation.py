@@ -440,6 +440,34 @@ _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMIS
 _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[5]
 _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[7]
 _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[7]
+def _with_mr_radio_statistics(ddl: str) -> str:
+    return ddl.replace("'MR_MESH_LINK'", "'MR_MESH_LINK','MR_RADIO_STATISTICS'", 1)
+
+
+_MR_RADIO_STATISTICS_ADMISSION_VARIANTS = tuple(
+    _with_mr_radio_statistics(ddl) for ddl in _CONFIG_SAVE_FORCE_ADMISSION_VARIANTS
+)
+_MR_RADIO_STATISTICS_HISTORY_VARIANTS = tuple(
+    _with_mr_radio_statistics(ddl) for ddl in _CONFIG_SAVE_FORCE_HISTORY_VARIANTS
+)
+_MR_RADIO_STATISTICS_FACTS_DDL = """CREATE TABLE mr_radio_statistics_facts (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+    radio INTEGER NOT NULL CHECK(radio IN (1,2,3)),
+    raw_line_number INTEGER NOT NULL CHECK(raw_line_number > 0),
+    counter TEXT NOT NULL CHECK(counter IN ('TxFrameAllCnt','TxFrameAllBytes','RxFrameAllCnt','RxFrameAllBytes',
+        'TxRetryFrmCnt','TxErrFrmCnt','TxDiscardFrmCnt')),
+    component INTEGER CHECK(component BETWEEN 1 AND 4),
+    value INTEGER NOT NULL CHECK(value >= 0),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    PRIMARY KEY(session_id,sequence,ordinal)
+) STRICT, WITHOUT ROWID"""
 _MR_CHANNEL_BUSY_FACTS_DDL = """CREATE TABLE mr_channel_busy_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
     sequence INTEGER NOT NULL CHECK(sequence > 0),
@@ -605,6 +633,9 @@ _MR_CHANNEL_BUSY_DISPATCH_RADIOS_DDL = """CREATE TABLE mr_channel_busy_dispatch_
     task_id INTEGER PRIMARY KEY REFERENCES mr_runtime_dispatch_origins(task_id),
     radio INTEGER NOT NULL CHECK(radio IN (1,2,3))
 ) STRICT"""
+_MR_RADIO_STATISTICS_DISPATCH_RADIOS_DDL = _MR_CHANNEL_BUSY_DISPATCH_RADIOS_DDL.replace(
+    "mr_channel_busy_dispatch_radios", "mr_radio_statistics_dispatch_radios", 1,
+)
 # Stopped collector upgrades rebuild collection_admissions. The Ground reader
 # verifies the original admission against this origin and its stable Task and Session.
 _GROUND_SWITCH_DISPATCH_ORIGINS_DDL = """CREATE TABLE ground_switch_dispatch_origins (
@@ -758,8 +789,13 @@ def _collection_contract(connection, schema, table, previous, current, *extended
     row = connection.execute(
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone()
-    return next((ddl for ddl in (previous, current, *extended)
-                 if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
+    variants = (previous, current, *extended)
+    if table == "collection_admissions":
+        radio_base, radio_extended = _CONFIG_SAVE_FORCE_ADMISSION_VARIANTS, _MR_RADIO_STATISTICS_ADMISSION_VARIANTS
+    else:
+        radio_base, radio_extended = _CONFIG_SAVE_FORCE_HISTORY_VARIANTS, _MR_RADIO_STATISTICS_HISTORY_VARIANTS
+    variants += tuple(extension for base, extension in zip(radio_base, radio_extended) if base in variants)
+    return next((ddl for ddl in variants if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
 
 
 def _quick_ping_runtime_origin_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
@@ -792,6 +828,13 @@ def _mr_channel_busy_dispatch_radio_schema_ready(db: sqlite3.Connection, *, crea
     return _finite_batch_origin_schema_ready(
         db, "mr_channel_busy_dispatch_radios", _MR_CHANNEL_BUSY_DISPATCH_RADIOS_DDL,
         "MR Channel Busy dispatch radio", create=create,
+    )
+
+
+def _mr_radio_statistics_dispatch_radio_schema_ready(db: sqlite3.Connection, *, create: bool = False) -> bool:
+    return _finite_batch_origin_schema_ready(
+        db, "mr_radio_statistics_dispatch_radios", _MR_RADIO_STATISTICS_DISPATCH_RADIOS_DDL,
+        "MR radio statistics dispatch radio", create=create,
     )
 
 
@@ -896,12 +939,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, *_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS, _CONFIG_SAVE_FORCE_PRE_ADMISSION_DDL, *_CONFIG_SAVE_FORCE_ADMISSION_VARIANTS),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, *_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS, _CONFIG_SAVE_FORCE_PRE_ADMISSION_DDL, *_CONFIG_SAVE_FORCE_ADMISSION_VARIANTS, *_MR_RADIO_STATISTICS_ADMISSION_VARIANTS),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, *_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS, _CONFIG_SAVE_FORCE_PRE_HISTORY_DDL, *_CONFIG_SAVE_FORCE_HISTORY_VARIANTS),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, *_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS, _CONFIG_SAVE_FORCE_PRE_HISTORY_DDL, *_CONFIG_SAVE_FORCE_HISTORY_VARIANTS, *_MR_RADIO_STATISTICS_HISTORY_VARIANTS),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -1512,6 +1555,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "switch_runtime_origins": "SELECT 1 FROM switch_runtime_origins LIMIT 1",
         "mr_runtime_dispatch_origins": "SELECT 1 FROM mr_runtime_dispatch_origins LIMIT 1",
         "mr_channel_busy_dispatch_radios": "SELECT 1 FROM mr_channel_busy_dispatch_radios LIMIT 1",
+        "mr_radio_statistics_dispatch_radios": "SELECT 1 FROM mr_radio_statistics_dispatch_radios LIMIT 1",
         "ground_switch_dispatch_origins": "SELECT 1 FROM ground_switch_dispatch_origins LIMIT 1",
         "ground_switch_cycle_origins": "SELECT 1 FROM ground_switch_cycle_origins LIMIT 1",
         "ground_switch_ac_round_batches": "SELECT 1 FROM ground_switch_ac_round_batches LIMIT 1",
@@ -1534,6 +1578,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_mesh_link_observations": "SELECT 1 FROM mr_mesh_link_observations LIMIT 1",
         "mr_mesh_switch_history_facts": "SELECT 1 FROM mr_mesh_switch_history_facts LIMIT 1",
         "mr_channel_busy_facts": "SELECT 1 FROM mr_channel_busy_facts LIMIT 1",
+        "mr_radio_statistics_facts": "SELECT 1 FROM mr_radio_statistics_facts LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
 }
@@ -1625,6 +1670,7 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _config_read_runtime_origin_schema_ready(db)
                 _mr_runtime_dispatch_origin_schema_ready(db)
                 _mr_channel_busy_dispatch_radio_schema_ready(db)
+                _mr_radio_statistics_dispatch_radio_schema_ready(db)
                 _ground_switch_dispatch_origin_schema_ready(db)
                 _ground_switch_cycle_origin_schema_ready(db)
                 _ground_switch_ac_round_schema_ready(db)
@@ -2898,12 +2944,13 @@ def _build_integer_site(
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
     include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
     include_formal_mr_switch_history: bool = False, include_formal_mr_channel_busy: bool = False,
+    include_formal_mr_radio_statistics: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history) and (
+    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history or include_formal_mr_radio_statistics) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
         capability = ("Quick Ping" if include_formal_quick_ping else "Syslog" if include_formal_syslog
@@ -2930,6 +2977,8 @@ def _build_integer_site(
         elif domain == "history":
             schema = next(schema.replace(ddl, _with_config_save_force(ddl))
                           for ddl in _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS if ddl in schema)
+        if include_formal_mr_radio_statistics and domain in {"tasks", "history"}:
+            schema = _with_mr_radio_statistics(schema)
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -2964,6 +3013,8 @@ def _build_integer_site(
             if include_formal_mr_switch_history and domain == "history":
                 connection.execute(_MR_SWITCH_HISTORY_FACTS_DDL)
                 connection.execute(_MR_SWITCH_HISTORY_RANGE_DDL)
+            if include_formal_mr_radio_statistics and domain == "history":
+                connection.execute(_MR_RADIO_STATISTICS_FACTS_DDL)
             if include_formal_mr_channel_busy and domain == "history":
                 connection.execute(_MR_CHANNEL_BUSY_FACTS_DDL)
                 connection.execute(_MR_CHANNEL_BUSY_RANGE_DDL)

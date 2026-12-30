@@ -7,7 +7,8 @@ import json
 from time import time_ns
 
 from netconsole.repositories.v2_integer_foundation import (
-    _mr_channel_busy_dispatch_radio_schema_ready, _mr_runtime_dispatch_origin_schema_ready,
+    _mr_channel_busy_dispatch_radio_schema_ready, _mr_radio_statistics_dispatch_radio_schema_ready,
+    _mr_runtime_dispatch_origin_schema_ready,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish,
@@ -18,14 +19,15 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 _CHANNEL_BUSY = "MR_CHANNEL_BUSY"
-_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", _CHANNEL_BUSY)
+_RADIO_STATISTICS = "MR_RADIO_STATISTICS"
+_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", _CHANNEL_BUSY, _RADIO_STATISTICS)
 _RUNNING_ORIGIN = """SELECT a.task_id,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
                             o.launch_id,o.address,o.local_device_id,o.directory_id,o.raw_file_id,o.receipt_file_id,
                             o.scope_sha256,a.started_at_ns,r.radio
                      FROM mr_runtime_dispatch_origins o JOIN collection_admissions a USING(task_id,session_id)
                      JOIN tasks t USING(task_id)
-                     LEFT JOIN ({radios}) r ON r.task_id=o.task_id AND a.operation='MR_CHANNEL_BUSY'
-                     WHERE t.state='RUNNING' AND (a.operation IN (?,?) OR (a.operation=? AND r.radio IS NOT NULL))
+                     LEFT JOIN ({radios}) r ON r.task_id=o.task_id AND a.operation=r.operation
+                     WHERE t.state='RUNNING' AND (a.operation IN (?,?) OR (a.operation IN (?,?) AND r.radio IS NOT NULL))
                        AND a.started_at_ns IS NOT NULL AND a.completed_at_ns IS NULL"""
 
 
@@ -44,9 +46,12 @@ class MrRuntimeDispatchOrigin:
 
 
 def _running_origin_sql(db):
-    radios = ("SELECT task_id,radio FROM mr_channel_busy_dispatch_radios"
-              if _mr_channel_busy_dispatch_radio_schema_ready(db) else "SELECT NULL AS task_id,NULL AS radio WHERE 0")
-    return _RUNNING_ORIGIN.format(radios=radios)
+    radios = ["SELECT NULL AS task_id,NULL AS radio,NULL AS operation WHERE 0"]
+    if _mr_channel_busy_dispatch_radio_schema_ready(db):
+        radios.append("SELECT task_id,radio,'MR_CHANNEL_BUSY' FROM mr_channel_busy_dispatch_radios")
+    if _mr_radio_statistics_dispatch_radio_schema_ready(db):
+        radios.append("SELECT task_id,radio,'MR_RADIO_STATISTICS' FROM mr_radio_statistics_dispatch_radios")
+    return _RUNNING_ORIGIN.format(radios=" UNION ALL ".join(radios))
 
 
 def _scope_digest(slot, launch_id):
@@ -60,7 +65,7 @@ def _scope_digest(slot, launch_id):
         slot.static_file_id, slot.tasks_file_id, slot.history_file_id, slot.directory_id,
         slot.raw_file_id, slot.receipt_file_id,
     )
-    if slot.operation == _CHANNEL_BUSY:
+    if slot.operation in {_CHANNEL_BUSY, _RADIO_STATISTICS}:
         values += (slot.radio,)
     return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
 
@@ -82,6 +87,9 @@ def record_mr_runtime_dispatch_origin(db, admission, slot, launch_id):
     if slot.operation == _CHANNEL_BUSY:
         _mr_channel_busy_dispatch_radio_schema_ready(db, create=True)
         db.execute("INSERT INTO mr_channel_busy_dispatch_radios VALUES (?,?)", (slot.task_id, slot.radio))
+    elif slot.operation == _RADIO_STATISTICS:
+        _mr_radio_statistics_dispatch_radio_schema_ready(db, create=True)
+        db.execute("INSERT INTO mr_radio_statistics_dispatch_radios VALUES (?,?)", (slot.task_id, slot.radio))
 
 
 def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, generation, after_task_id, limit):
@@ -94,6 +102,14 @@ def read_retired_mr_runtime_dispatch_origins(site, *, current_launch, source, ge
             " ORDER BY a.task_id LIMIT ?", (*_OPERATIONS, current_launch, source, generation, after_task_id, limit),
         ).fetchall()
     return tuple(MrRuntimeDispatchOrigin(CollectionAdmission(site.site_id, *row[:8]), *row[8:]) for row in rows)
+
+
+def require_mr_radio_statistics_dispatch_radio(site, task_id, radio):
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        if (not _mr_radio_statistics_dispatch_radio_schema_ready(db) or db.execute(
+            "SELECT radio FROM mr_radio_statistics_dispatch_radios WHERE task_id=?", (task_id,),
+        ).fetchone() != (radio,)):
+            raise PermissionError("MR radio statistics receipt differs from the task's approved radio")
 
 
 def require_mr_runtime_dispatch_scope(origin, slot):

@@ -126,21 +126,30 @@ interface MrArchivePage {
 type MrArchiveWireRow=Omit<MrArchiveRow,'site_id'|'device_id'|'address_id'|'task_id'|'session_id'> & {
   site_id:string|number; device_id:string|number; address_id:string|number; task_id:string|number; session_id:string|number
 }
-export type NativeMrArchiveOperation='MR_MESH_LINK'|'MR_MESH_SWITCH_HISTORY'|'MR_CHANNEL_BUSY'
+const mrArchiveRoutes = {
+  MR_MESH_LINK: 'mr-mesh', MR_MESH_SWITCH_HISTORY: 'mr-mesh-switch-history',
+  MR_CHANNEL_BUSY: 'mr-channel-busy', MR_RADIO_STATISTICS: 'mr-radio-statistics',
+} as const
+export type NativeMrArchiveOperation = keyof typeof mrArchiveRoutes
 export interface NativeMrArchiveRawTarget {
   siteId:string;launchId:string;deviceId:string;addressId:string;role:'PRIMARY'|'BACKUP'
   operation:NativeMrArchiveOperation;taskId:string;sessionId:string;receiptSha256:string
 }
-export interface NativeMrChannelBusyResultTarget extends NativeMrArchiveRawTarget {
+export interface NativeMrCommandResultTarget extends NativeMrArchiveRawTarget {
   outcome:'OBSERVED'|'RAW_ONLY';factCount:number|null
 }
 export interface NativeMrChannelBusyObservation {
   ordinal:number;radio:number;row_index:number;device_time:string;ctl_busy:number|null;tx_busy:number|null;rx_busy:number|null;ext_busy:number|null
   ctl_channel:number;channel_band:string;bandwidth_mhz:number;record_interval_seconds:number
 }
-export interface NativeMrChannelBusyResult {
-  outcome:'OBSERVED'|'RAW_ONLY';fact_count:number|null;command:{observations:NativeMrChannelBusyObservation[]}
+type NativeMrCommandResult<Row> = {
+  outcome:'OBSERVED'|'RAW_ONLY';fact_count:number|null;command:{observations:Row[]}
 }
+export type NativeMrChannelBusyResult = NativeMrCommandResult<NativeMrChannelBusyObservation>
+export interface NativeMrRadioStatisticsObservation {
+  ordinal: number; radio: number; raw_line_number: number; counter: string; component: number | null; value: string; unit: 'bytes' | 'frames'
+}
+export type NativeMrRadioStatisticsResult = NativeMrCommandResult<NativeMrRadioStatisticsObservation> & {command: {radio: number}}
 function validNativeMrChannelBusyObservation(row:NativeMrChannelBusyObservation,index:number):boolean {
   return !!row&&row.ordinal===index+1&&Number.isSafeInteger(row.radio)&&row.radio>=1&&row.radio<=3&&
     Number.isSafeInteger(row.row_index)&&row.row_index>=1&&row.row_index<=999&&
@@ -153,26 +162,29 @@ function validNativeMrChannelBusyObservation(row:NativeMrChannelBusyObservation,
 }
 function nativeMrArchiveRawPath(target:NativeMrArchiveRawTarget):string {
   if([target.siteId,target.deviceId,target.addressId,target.taskId,target.sessionId].some(value=>!validIntegerId(value))||
-    !['PRIMARY','BACKUP'].includes(target.role)||!['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'].includes(target.operation)||
+    !['PRIMARY','BACKUP'].includes(target.role)||!Object.hasOwn(mrArchiveRoutes, target.operation)||
     !/^[a-f0-9]{64}$/.test(target.receiptSha256))
     throw Error('MR 归档 Raw 证据身份无效')
   const query=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,
     address_id:target.addressId,role:target.role,session_id:target.sessionId,receipt_sha256:target.receiptSha256})
-  const route=target.operation==='MR_MESH_LINK'?'mr-mesh':target.operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-mesh-switch-history'
+  const route=mrArchiveRoutes[target.operation]
   return `/api/v2/integer/history-index/${route}/${target.taskId}/result/raw?${query}`
 }
-export async function getNativeMrChannelBusyResult(target:NativeMrChannelBusyResultTarget,signal:AbortSignal):Promise<NativeMrChannelBusyResult>{
-  if(target.operation!=='MR_CHANNEL_BUSY'||(target.outcome==='RAW_ONLY'?target.factCount!==null:
+async function getNativeMrCommandResult<Row>(target:NativeMrCommandResultTarget,signal:AbortSignal,
+  operation:'MR_CHANNEL_BUSY'|'MR_RADIO_STATISTICS',
+  validObservations:(rows:Row[],radio:unknown)=>boolean,
+){
+  if(target.operation!==operation||(target.outcome==='RAW_ONLY'?target.factCount!==null:
     !Number.isSafeInteger(target.factCount)||target.factCount!<1||target.factCount!>256))
-    throw Error('MR Channel Busy 历史事实范围无效')
+    throw Error('MR 历史事实范围无效')
   const rawPath=nativeMrArchiveRawPath(target)
   const path=rawPath.replace('/result/raw?','/result?')
-  const result=await apiRequest<NativeMrChannelBusyResult & {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;evidence:string;command:{site_id:string|number;device_id:string|number;address_id:string|number;historical_role:string;task_id:string|number;session_id:string|number;source_id:string|number;generation_id:string|number;received_ns:string;terminal_at_ns:string;origin:string;observation_semantics:string;raw_sha256:string;raw_receipt_sha256:string;original_receipt_sha256:string;observations:NativeMrChannelBusyObservation[]}}>(path,{signal,coalesce:false})
+  const result=await apiRequest<NativeMrCommandResult<Row> & {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;evidence:string;command:{site_id:string|number;device_id:string|number;address_id:string|number;historical_role:string;task_id:string|number;session_id:string|number;source_id:string|number;generation_id:string|number;received_ns:string;terminal_at_ns:string;origin:string;observation_semantics:string;raw_sha256:string;raw_receipt_sha256:string;original_receipt_sha256:string;observations:Row[];radio:number}}>(path,{signal,coalesce:false})
   signal.throwIfAborted()
   const rawOnly=target.outcome==='RAW_ONLY',command=result?.command
   if(!command||integerQuickPingIdText(result.site_id)!==target.siteId||result.launch_id!==target.launchId||
     integerQuickPingIdText(result.device_id)!==target.deviceId||integerQuickPingIdText(result.address_id)!==target.addressId||
-    result.role!==target.role||result.operation!=='MR_CHANNEL_BUSY'||result.outcome!==target.outcome||result.fact_count!==target.factCount||
+    result.role!==target.role||result.operation!==operation||result.outcome!==target.outcome||result.fact_count!==target.factCount||
     result.evidence!==(rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||
     integerQuickPingIdText(command.site_id)!==target.siteId||integerQuickPingIdText(command.device_id)!==target.deviceId||
     integerQuickPingIdText(command.address_id)!==target.addressId||command.historical_role!==target.role||
@@ -181,11 +193,27 @@ export async function getNativeMrChannelBusyResult(target:NativeMrChannelBusyRes
     command.terminal_at_ns!==command.received_ns||
     command.origin!=='NATIVE_CAPTURE'||command.observation_semantics!==(rawOnly?'RAW_ONLY_UNPARSED':'OBSERVATION_ONLY')||
     !/^[a-f0-9]{64}$/.test(command.raw_sha256)||command.raw_receipt_sha256!==target.receiptSha256||command.original_receipt_sha256!==target.receiptSha256||
-    !Array.isArray(command.observations)||(rawOnly?command.observations.length!==0:
-      command.observations.length!==target.factCount||command.observations.some((row,index)=>!validNativeMrChannelBusyObservation(row,index))||
-      new Set(command.observations.map(row=>row.row_index)).size!==command.observations.length))
-    throw Error('MR Channel Busy 原始回显或事实证据不一致')
+    !Array.isArray(command.observations)||command.observations.length!==(rawOnly?0:target.factCount)||
+    !validObservations(command.observations,command.radio))
+    throw Error('MR 原始回显或事实证据不一致')
   return result
+}
+export function getNativeMrChannelBusyResult(target:NativeMrCommandResultTarget,signal:AbortSignal):Promise<NativeMrChannelBusyResult>{
+  return getNativeMrCommandResult<NativeMrChannelBusyObservation>(target,signal,'MR_CHANNEL_BUSY',(rows)=>
+    rows.every(validNativeMrChannelBusyObservation)&&new Set(rows.map(row=>row.row_index)).size===rows.length)
+}
+
+const radioStatisticsCounters = ['TxFrameAllCnt','TxFrameAllBytes','RxFrameAllCnt','RxFrameAllBytes','TxRetryFrmCnt','TxErrFrmCnt','TxDiscardFrmCnt']
+export function getNativeMrRadioStatisticsResult(target:NativeMrCommandResultTarget,signal:AbortSignal):Promise<NativeMrRadioStatisticsResult>{
+  return getNativeMrCommandResult<NativeMrRadioStatisticsObservation>(target,signal,'MR_RADIO_STATISTICS',(rows,radio)=>{
+    if (radio!==1&&radio!==2&&radio!==3) return false
+    return rows.every((row,index)=>row?.ordinal===index+1&&row.radio===radio&&
+      Number.isSafeInteger(row.raw_line_number)&&row.raw_line_number>0&&
+      radioStatisticsCounters.includes(row.counter)&&row.unit===(row.counter.endsWith('Bytes')?'bytes':'frames')&&
+      (row.component===null||radioStatisticsCounters.indexOf(row.counter)>=4&&Number.isSafeInteger(row.component)&&row.component>=1&&row.component<=4)&&
+      typeof row.value==='string'&&/^(?:0|[1-9][0-9]{0,18})$/.test(row.value)&&BigInt(row.value)<=9223372036854775807n)&&
+      new Set(rows.map(row=>row.counter+'/'+row.component)).size===rows.length
+  })
 }
 export function nativeMrArchiveRawDownloadRequest(target:NativeMrArchiveRawTarget):BackendDownloadRequest {
   const url=new URL(nativeMrArchiveRawPath(target),'http://localhost')
@@ -215,7 +243,7 @@ export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal,op
   if(after){params.set('after_ns',after.observed_at_ns);params.set('after_task_id',after.task_id)}
   const page=await apiRequest<Omit<MrArchivePage,'items'|'next_cursor'> & {
     items:MrArchiveWireRow[]; next_cursor:{observed_at_ns:string;task_id:string|number}|null
-  }>(`/api/v2/integer/history-index/${operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-mesh-switch-history':'mr-mesh'}/archive?`+params,{signal,coalesce:false})
+  }>(`/api/v2/integer/history-index/${mrArchiveRoutes[operation]}/archive?`+params,{signal,coalesce:false})
   signal.throwIfAborted()
   if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||page.role!==target.role||
     integerQuickPingIdText(page.device_id)!==target.deviceId||integerQuickPingIdText(page.address_id)!==target.addressId||
@@ -230,7 +258,7 @@ export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal,op
     if(!row||siteId!==target.siteId||row.operation!==operation||deviceId!==target.deviceId||addressId!==target.addressId||
       row.role!==target.role||!taskId||!sessionId||time===null||time<from||time>=before||
       !row.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||
-      typeof row.raw_locator!=='string'||!new RegExp(`^${operation==='MR_CHANNEL_BUSY'?'mr_channel_busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr_mesh_switch_history':'mr_mesh_link'}/session-${sessionId}/[1-9][0-9]*\\.raw$`).test(row.raw_locator)||
+      typeof row.raw_locator!=='string'||!new RegExp(`^${operation.toLowerCase()}/session-${sessionId}/[1-9][0-9]*\\.raw$`).test(row.raw_locator)||
       !['OBSERVED','RAW_ONLY'].includes(row.outcome)||
       (row.outcome==='OBSERVED'?typeof row.fact_count!=='number'||!Number.isSafeInteger(row.fact_count)||row.fact_count<1||row.fact_count>256:row.fact_count!==null)||
       (previous&&(time<BigInt(previous.observed_at_ns)||time===BigInt(previous.observed_at_ns)&&BigInt(taskId)<=BigInt(previous.task_id))))
@@ -288,7 +316,7 @@ export function meshObservationDownloadRequest(target:MrHistoryTarget,options:{a
 export function nativeMrArchiveDownloadRequest(
   target:MrHistoryTarget,operation:NativeMrArchiveOperation,
 ):BackendDownloadRequest {
-  const name=operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':'mr-mesh-link'
+  const name=operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':operation==='MR_MESH_LINK'?'mr-mesh-link':mrArchiveRoutes[operation]
   return {apiPath:'/api/v2/integer/history-index/mesh-observation-export',
     query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
       role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json',include_raw_only:'true'},
