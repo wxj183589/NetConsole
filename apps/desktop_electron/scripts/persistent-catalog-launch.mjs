@@ -1692,18 +1692,44 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
   })
   const statusListeners = new Set()
+  const acceptsHealthProbe = () => !childExited && !protocolFailure && !shutdown.requested()
+  const readOwnedReadiness = signal => readCatalogReadiness({
+    port: announced, token, launchId, siteId, signal, copyReadonly,
+  })
   const getBackendStatus = async () => {
     if (childExited && childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0)) return { state: 'stopped' }
-    if (childExited || protocolFailure || shutdown.requested() || announced === undefined || launchId === undefined) {
+    if (!acceptsHealthProbe() || announced === undefined || launchId === undefined) {
       return { state: 'failed' }
     }
     try {
-      const baseUrl = await confirmCatalogReadiness({
-        port: announced, token, launchId, siteId, signal: AbortSignal.timeout(2000), copyReadonly,
-      })
-      return childExited || protocolFailure || shutdown.requested()
-        ? { state: 'failed' } : { state: 'ready', baseUrl }
+      const { baseUrl } = await readOwnedReadiness(AbortSignal.timeout(2000))
+      return acceptsHealthProbe() ? { state: 'ready', baseUrl } : { state: 'failed' }
     } catch { return { state: 'failed' } }
+  }
+  const observeStablePrimaryWriter = onStable => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const active = () => !signal.aborted && acceptsHealthProbe() && !copyRequest && !configUpgradeRequest
+    let consecutive = 0
+    let timer
+    const schedule = () => {
+      if (active()) timer = setTimeout(check, 10_000).unref()
+    }
+    async function check() {
+      if (!active()) return
+      try {
+        const readiness = await readOwnedReadiness(AbortSignal.any([signal, AbortSignal.timeout(2000)]))
+        consecutive = readiness.primaryWriter ? consecutive + 1 : 0
+      } catch { consecutive = 0 }
+      // Refill one restart after a sustained writable period on this exact child.
+      if (active() && consecutive === 3) onStable()
+      else schedule()
+    }
+    schedule()
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
   }
   const onBackendStatusChanged = listener => {
     statusListeners.add(listener)
@@ -1730,15 +1756,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     while (!deadline.aborted && !protocolFailure && !childExited && startupReason === undefined) {
       if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
-          const { baseUrl, primaryWriter } = await readCatalogReadiness({
-            port: announced, token, launchId, siteId, signal: deadline, copyReadonly,
-          })
+          const { baseUrl, primaryWriter } = await readOwnedReadiness(deadline)
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             get siteLabels(){return siteLabels},onSiteLabelsChanged,
             getBackendStatus, onBackendStatusChanged, copyReadonly,
             ...(surface === 'product' && primaryWriter && !copyReadonly
-              ? { interruptedWriterExited: () => unexpectedExit } : {}),
+              ? { interruptedWriterExited: () => unexpectedExit, observeStablePrimaryWriter } : {}),
             get copyReaderScope(){return copyReaderScope},
             ...(selectedStaticExport ? { exportSelectedStatic } : {}),
             ...(selectedStaticImport ? { previewSelectedStatic, importSelectedStatic } : {}),

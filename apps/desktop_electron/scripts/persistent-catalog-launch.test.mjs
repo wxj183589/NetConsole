@@ -305,7 +305,7 @@ test('readiness requires existing session header, no-store, exact persistent sco
   } finally { await new Promise(resolve => server.close(resolve)) }
 })
 
-async function withStaticImportWire(context, preview, run) {
+async function withStaticImportWire(context, preview, run, readyFields = {}) {
   const child = new EventEmitter()
   const requests = new EventEmitter()
   child.stdin = new EventEmitter()
@@ -318,7 +318,7 @@ async function withStaticImportWire(context, preview, run) {
     assert.equal(req.headers['x-netconsole-session'], first.session_token)
     res.setHeader('Cache-Control', 'no-store')
     res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
-      profile: 'persistent-readonly', site_id: '8', launch_id: first.launch_id }))
+      profile: 'persistent-readonly', site_id: '8', launch_id: first.launch_id, ...readyFields }))
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   child.stdin.write = line => {
@@ -397,6 +397,46 @@ const vehiclePreview = { site_id: '1', display_name: 'Synthetic performance test
   has_syslog_settings: true, organizations: 1, devices: 3, management_addresses: 1, ports: 8,
   fit_ap_ac: 0, rail_segments: 0, fit_ap_segments: 0, vehicles: 1, vehicle_device_address_assignments: 1 }
 const vehicleStaticFile = 'D:\\Downloads\\synthetic-vehicle.json'
+
+test('writer observation requires consecutive authenticated writable readiness replies', async context => {
+  const writer = { site_create_enabled: true, metadata_edit_enabled: true }
+  await withStaticImportWire(context, vehiclePreview, async ({ launch, child }) => {
+    const owned = await launch()
+    const modes = ['writer', 'writer', 'readonly', 'writer', 'writer', 'wrong-launch', 'writer', 'writer', 'writer']
+    let checks = 0
+    let stable = 0
+    const fetch = context.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, owned.baseUrl + '/api/v2/integer/ready')
+      assert.equal(options.headers['X-NetConsole-Session'], owned.token)
+      const mode = modes[checks++]
+      return new Response(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+        profile: 'persistent-readonly', site_id: owned.siteId,
+        launch_id: mode === 'wrong-launch' ? 'e'.repeat(32) : owned.launchId,
+        ...(mode === 'readonly' ? { site_create_enabled: false, metadata_edit_enabled: false } : writer),
+      }), { headers: { 'Cache-Control': 'no-store' } })
+    })
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const stop = owned.observeStablePrimaryWriter(() => { ++stable })
+    try {
+      for (let i = 0; i < modes.length; ++i) {
+        context.mock.timers.tick(10_000)
+        await new Promise(setImmediate)
+        assert.equal(checks, i + 1)
+        assert.equal(stable, i === modes.length - 1 ? 1 : 0)
+      }
+      const cancelled = owned.observeStablePrimaryWriter(() => assert.fail('cancelled observation continued'))
+      cancelled()
+      context.mock.timers.tick(30_000)
+      assert.equal(checks, modes.length)
+    } finally {
+      stop()
+      context.mock.timers.reset()
+      fetch.mock.restore()
+      child.emit('exit', 1, null)
+      child.emit('close', 1, null)
+    }
+  }, writer)
+})
 
 test('schema-9 approved and selected imports confirm the exact preview through the child protocol', async context => {
   await withStaticImportWire(context, vehiclePreview, async ({ launch, requests, emit }) => {
