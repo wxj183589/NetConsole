@@ -2,9 +2,11 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from ipaddress import ip_address
 
 from netconsole.core.v2_history_index_scope import (
     HistoryIndexCursor, HistoryIndexSelection, _history_timestamp_parts, history_epoch_millis,
+    require_history_index_window,
 )
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
@@ -13,8 +15,12 @@ from netconsole.repositories.v2_integer_foundation import (
     _MR_MESH_LINK_DDL, _QUICK_PING_HISTORY_RANGE_DDL, _verify_collection_schema,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema,
 )
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_has_role, management_address_period_schema_present,
+)
 
 _MAX_PAGE = 100
+_ADDRESS_ROLES = ("PRIMARY", "BACKUP")
 # Only these two compile-time schemas can construct SQL identifiers.
 _KINDS = {
     "QUICK_PING": ("quick_ping_facts", "quick_ping_history_range", _QUICK_PING_HISTORY_RANGE_DDL,
@@ -114,10 +120,10 @@ class HistoryIndexItem:
         return HistoryIndexCursor(self.received_utc, self.collection_id, self.sequence)
 
 
-def _verify_index(db, selection):
-    table, index, ddl, *_ = _KINDS[selection.kind]
+def _verify_index(db, kind):
+    table, index, ddl, *_ = _KINDS[kind]
     try:
-        if selection.kind == "QUICK_PING":
+        if kind == "QUICK_PING":
             _verify_formal_quick_ping_schema(db, "history")
         else:
             _verify_formal_heartbeat_schema(db)
@@ -158,7 +164,6 @@ def _validate_item(row, site_id, selection):
 
 
 def _read_page(db, site_id, selection, after, limit):
-    _verify_index(db, selection)
     table, index, _ddl, key, seq, task, launch = _KINDS[selection.kind]
     columns = (f"{key},{seq},site_id,source_id,generation_id,device_id,address_id,role,"
                f"received_at,{_HISTORY_RECEIVED_MS},{task},{launch}")
@@ -221,10 +226,82 @@ def read_history_index(site, selection, *, after=None, limit=32):
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
+        _verify_index(db, selection.kind)
         page = _read_page(db, site.site_id, selection, after, limit)
         if not site.active():
             raise HistoryIndexUnavailable("persistent History metadata lease ended during read")
         return page
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryAddressChoice:
+    address_id: int
+    role: str
+    address: str
+    address_closed: bool
+
+
+def read_history_device_addresses(site, *, kind, device_id, received_from, received_before, after=None, limit=32):
+    """Enumerate committed address/role choices by seeking the existing observation index."""
+    require_id(device_id)
+    require_history_index_window(received_from, received_before)
+    if kind not in _KINDS or type(limit) is not int or not 1 <= limit <= _MAX_PAGE:
+        raise ValueError("bounded History address choice page required")
+    if after is not None:
+        require_id(after[0])
+        if after[1] not in _ADDRESS_ROLES:
+            raise HistoryIndexCursorInvalid("History address choice cursor has an invalid role")
+    if not site.active() or not {"static", "history"}.issubset(site.domains):
+        raise PermissionError("History address choices require pinned Static and History domains")
+
+    # Static controls exact device membership, IP and closure. Each possible
+    # role is a separate range seek, even when observations share an address ID.
+    with site.transaction_guard(), closing(site._open("static")) as static, closing(site._open("history")) as history:
+        static.execute("BEGIN")
+        history.execute("PRAGMA trusted_schema=OFF")
+        history.execute("BEGIN")
+        if static.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is None:
+            raise PermissionError("History address choice device is not registered in this site")
+        _verify_index(history, kind)
+        closed = "0"
+        if management_address_period_schema_present(static):
+            closed = ("EXISTS (SELECT 1 FROM management_address_periods p "
+                      "WHERE p.address_id=a.address_id AND p.closed_at_ns IS NOT NULL)")
+        rows = static.execute(
+            f"SELECT a.address_id,a.role,a.address,{closed} FROM management_addresses a "
+            "WHERE a.device_id=? AND a.address_id>=? ORDER BY a.address_id",
+            (device_id, 1 if after is None else after[0]),
+        )
+        items = []
+        cursor_found = after is None
+        for address_id, current_role, address, address_closed in rows:
+            if not cursor_found and address_id != after[0]:
+                break
+            for role in _ADDRESS_ROLES:
+                is_cursor = (address_id, role) == after
+                if not cursor_found and not is_cursor:
+                    continue
+                if not management_address_has_role(static, address_id, current_role, role):
+                    continue
+                selection = HistoryIndexSelection(kind, device_id, address_id, role, received_from, received_before)
+                observations, _ = _read_page(history, site.site_id, selection, None, 1)
+                if not observations:
+                    continue
+                if is_cursor:
+                    cursor_found = True
+                    continue
+                if str(ip_address(address)) != address:
+                    raise HistoryIndexUnavailable("registered History management address differs")
+                items.append(HistoryAddressChoice(address_id, role, address, bool(address_closed)))
+                if len(items) > limit:
+                    break
+            if len(items) > limit:
+                break
+        if not cursor_found:
+            raise HistoryIndexCursorInvalid("History address choice cursor lacks committed evidence in scope")
+        if not site.active():
+            raise HistoryIndexUnavailable("persistent History metadata lease ended during address read")
+        return tuple(items[:limit]), len(items) > limit
 
 
 def _verify_mesh_index(db, selection):
