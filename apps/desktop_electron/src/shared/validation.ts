@@ -151,7 +151,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/heartbeat\/history$/, query: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']), required: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']) },
   { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
-  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-facts$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','run_id','session_id','after_received_ns','after_session_id','after_raw_stream_id','after_sequence','limit','transport','keyword','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']), required: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-facts$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','source_ip','mapping_state','received_from_ns','received_before_ns','run_id','session_id','after_received_ns','after_session_id','after_raw_stream_id','after_sequence','limit','transport','keyword','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']), required: new Set(['site_id','requested_launch_id','received_from_ns','received_before_ns','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
   { pattern: v2SwitchHistoryReportDownloadPath, query: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']), required: new Set(['site_id', 'requested_launch_id', 'session_id', 'receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
@@ -1250,8 +1250,13 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
     const validNs = (value: string | undefined): boolean => Boolean(value && /^(?:0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n)
     const cursor = ['after_received_ns','after_session_id','after_raw_stream_id','after_sequence']
+    const unassociated = 'source_ip' in query || 'mapping_state' in query
+    const validSelection = unassociated
+      ? /^[0-9a-f:.]{1,45}$/.test(query.source_ip ?? '') && ['UNMAPPED','AMBIGUOUS'].includes(query.mapping_state)
+        && !['device_id','address_id','run_id','session_id','transport','keyword'].some(key => key in query)
+      : validId(query.device_id) && validId(query.address_id)
     if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
-      || !validId(query.device_id) || !validId(query.address_id)
+      || !validSelection
       || !validNs(query.received_from_ns) || !validNs(query.received_before_ns)
       || BigInt(query.received_from_ns) >= BigInt(query.received_before_ns)
       || BigInt(query.received_before_ns) - BigInt(query.received_from_ns) > 31n * 86_400_000_000_000n

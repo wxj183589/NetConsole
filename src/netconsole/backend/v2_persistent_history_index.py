@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from ipaddress import ip_address
 import re
 from sqlite3 import DatabaseError
 
@@ -57,6 +58,12 @@ def _id(value, *, zero=False):
     if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
         raise ValueError("noncanonical integer History scope")
     return require_id(int(value))
+
+
+def _require_unassociated_syslog_scope(source_ip, mapping_state):
+    if (source_ip is None or "%" in source_ip or str(ip_address(source_ip)) != source_ip
+            or mapping_state not in {"UNMAPPED", "AMBIGUOUS"}):
+        raise ValueError("exact saved source/state required")
 
 
 def _wire_cursor(cursor):
@@ -353,7 +360,9 @@ def install_persistent_history_index_route(
     @app.get(f"{_PATH}/syslog-facts")
     def syslog_facts(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
-        device_id: str, address_id: str, received_from_ns: str, received_before_ns: str,
+        received_from_ns: str, received_before_ns: str,
+        device_id: str | None = None, address_id: str | None = None,
+        source_ip: str | None = None, mapping_state: str | None = None,
         run_id: str | None = None, session_id: str | None = None,
         after_received_ns: str | None = None, after_session_id: str | None = None,
         after_raw_stream_id: str | None = None, after_sequence: str | None = None,
@@ -368,7 +377,7 @@ def install_persistent_history_index_route(
             raise HTTPException(409, "persistent V2 History scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
         if len(keys) != len(set(keys)) or set(keys) - {
-            "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
+            "site_id", "requested_launch_id", "device_id", "address_id", "source_ip", "mapping_state", "received_from_ns",
             "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
             "after_sequence", "limit", "run_id", "session_id", "transport", "keyword",
             "raw_run_id", "raw_segment_id", "raw_session_id", "raw_stream_id", "raw_sequence", "raw_received_ns",
@@ -377,8 +386,14 @@ def install_persistent_history_index_route(
             raise HTTPException(400, "invalid enrolled Syslog Facts query", headers=_NO_STORE)
         if runtime_admission is None:
             raise HTTPException(403, "enrolled History runtime required", headers=_NO_STORE)
+        unassociated = source_ip is not None or mapping_state is not None
         try:
-            device, address = _id(device_id), _id(address_id)
+            if unassociated:
+                _require_unassociated_syslog_scope(source_ip, mapping_state)
+                if {"device_id", "address_id", "run_id", "session_id", "transport", "keyword"}.intersection(keys):
+                    raise ValueError("cannot mix mapped and unassociated Syslog scope")
+            else:
+                device, address = _id(device_id), _id(address_id)
             run, session = (_id(value) if value is not None else None for value in (run_id, session_id))
             start, end = (_id(value, zero=True) for value in (received_from_ns, received_before_ns))
             if not 0 <= start < end or end-start > 31*86_400*10**9:
@@ -394,6 +409,8 @@ def install_persistent_history_index_route(
             raw_ids = (raw_session_id, raw_stream_id, raw_sequence, raw_run_id, raw_segment_id)
             raw_fields = (*raw_ids, raw_received_ns, raw_origin, raw_sha256, segment_receipt_sha256)
             raw_requested = any(value is not None for value in raw_fields)
+            if unassociated and not raw_requested:
+                raise ValueError("unassociated Syslog selection requires an exact Raw identity")
             if raw_requested:
                 if (any(value is None for value in raw_fields) or raw_origin not in {"NATIVE_CAPTURE", "MACHINE_RETURN"}
                         or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (raw_sha256, segment_receipt_sha256))):
@@ -404,14 +421,21 @@ def install_persistent_history_index_route(
             raise HTTPException(400, "invalid enrolled Syslog Facts scope", headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_page
+        from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_page, read_held_enrolled_syslog_page
         try:
-            rows, more, origins, radio, *originals = read_enrolled_syslog_page(
-                runtime_admission, device_id=device, address_id=address, received_from_ns=start,
-                received_before_ns=end, after=after, limit=limit, include_origins=True, include_radio_events=True,
-                include_original_payloads=raw_requested, run_id=run, session_id=session,
-                transport=transport, keyword=keyword,
-            )
+            page = dict(received_from_ns=start, received_before_ns=end, after=after, limit=limit,
+                        include_origins=True, include_radio_events=True, include_original_payloads=raw_requested)
+            if unassociated:
+                # The existing unassociated export requires a stopped site lease.
+                with runtime_admission.hold_site(exclusive=True) as (site, root, _held):
+                    rows, more, origins, radio, *originals = read_held_enrolled_syslog_page(
+                        runtime_admission, site, root, source_ip=source_ip, mapping_state=mapping_state, **page,
+                    )
+            else:
+                rows, more, origins, radio, *originals = read_enrolled_syslog_page(
+                    runtime_admission, device_id=device, address_id=address, run_id=run, session_id=session,
+                    transport=transport, keyword=keyword, **page,
+                )
         except PermissionError:
             raise HTTPException(403, "exact committed Syslog evidence required", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
@@ -424,6 +448,7 @@ def install_persistent_history_index_route(
             # Only a message from the same verified page and origin is exposed.
             selected = next(((payload, row[9]) for row, origin, (payload, _) in zip(rows, origins, originals[0], strict=True)
                              if row[:5] == raw_key and origin == raw_origin
+                             and (not unassociated or (row[6] == source_ip and row[18:21] == (None, None, mapping_state)))
                              and (row[8], row[10], row[11]) == (raw_received, raw_sha256, segment_receipt_sha256)), None)
             if selected is None:
                 raise HTTPException(403, "exact Syslog Raw evidence unavailable", headers=_NO_STORE)
@@ -466,7 +491,6 @@ def install_persistent_history_index_route(
         after_raw_stream_id: str | None=None,after_sequence: str | None=None,
         limit: int=Query(32,ge=1,le=64),
     ):
-        from ipaddress import ip_address
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(enrollment.site_id),launch_id):
@@ -478,8 +502,7 @@ def install_persistent_history_index_route(
         if runtime_admission is None:
             raise HTTPException(403,"enrolled History runtime required",headers=_NO_STORE)
         try:
-            if "%" in source_ip or str(ip_address(source_ip))!=source_ip or mapping_state not in {"UNMAPPED","AMBIGUOUS"}:
-                raise ValueError("exact saved source/state required")
+            _require_unassociated_syslog_scope(source_ip, mapping_state)
             start,end=(_id(value,zero=True) for value in (received_from_ns,received_before_ns))
             if not 0<=start<end or end-start>31*86_400*10**9: raise ValueError("invalid Syslog range")
             cursor=(after_received_ns,after_session_id,after_raw_stream_id,after_sequence)
@@ -508,6 +531,7 @@ def install_persistent_history_index_route(
                 "source_ip":source_ip,"mapping_state":mapping_state,"received_from_ns":str(start),"received_before_ns":str(end),
                 "evidence":"ENROLLED_TASKS_RAW_FACTS_RECONCILED","coverage":"UNASSOCIATED_COMMITTED_FACTS_ONLY",
                 "items":[{**cursor_for(row),"run_id":encode_id(row[3]),"segment_id":encode_id(row[4]),"transport":row[5],
+                           "raw_evidence":{"size":row[9],"sha256":row[10],"segment_receipt_sha256":row[11]},
                            "source_ip":row[6],"source_port":row[7],"parse_state":row[12],"format":row[13],"priority":row[14],
                            "message":row[15],"reported_time_text":row[16],"device_time_with_offset":row[17],
                            "device_id":None,"address_id":None,"mapping_state":row[20],"origin":origin} for row,origin in zip(rows,origins,strict=True)],

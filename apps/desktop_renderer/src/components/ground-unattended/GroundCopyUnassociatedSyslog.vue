@@ -6,7 +6,7 @@ import { formatBusinessDateTime } from '../../utils/dateTime'
 import { downloadBackendResource, getPlatformAdapter } from '../../platform/runtime'
 import { unassociatedSyslogDownloadRequest } from '../../api/v2WmeshEventExport'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
-import { getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
+import { enrolledUnassociatedSyslogRawDownloadRequest, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
   type UnassociatedSyslogPage, type UnassociatedSyslogSelection, type UnassociatedSyslogState } from '../../api/v2CopySyslogHistory'
 
 const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[] | null; enrolled?: boolean }>()
@@ -21,6 +21,8 @@ const copying = ref(false)
 const copyNotice = ref('')
 const exporting = ref(false)
 const exportNotice = ref('')
+const savingRaw = ref('')
+const rawNotice = ref('')
 let visible=true
 let pending: AbortController | undefined
 const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
@@ -33,7 +35,7 @@ const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
 })
 function clear() {
   pending?.abort(); pending = undefined; page.value = undefined; cursors.value = [undefined]; pageNumber.value = 0
-  loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value=''
+  loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value=''; rawNotice.value = ''
 }
 watch(selection,clear,{flush:'sync'})
 watch(() => props.enrolled,clear,{flush:'sync'})
@@ -42,7 +44,7 @@ async function readPage(index: number, after?: CopySyslogCursor) {
   const requested = selection.value
   if (!requested || loading.value) return
   const owner = pending = new AbortController()
-  loading.value = true; error.value = ''; copyNotice.value = ''
+  loading.value = true; error.value = ''; copyNotice.value = ''; rawNotice.value = ''
   try {
     const reader = props.enrolled ? getEnrolledUnassociatedSyslogHistory : getCopyUnassociatedSyslogHistory
     const result = await reader(requested,{after,limit:32,signal:owner.signal})
@@ -120,6 +122,25 @@ async function exportSelectedSource() {
   }catch{if(current())exportNotice.value='导出失败，请确认采集已停止并缩小时间范围后重试。'}
   finally{exporting.value=false}
 }
+async function saveRaw(row: UnassociatedSyslogFact) {
+  const requested = selection.value, currentPage = page.value
+  if (!props.enrolled || !requested || loading.value || savingRaw.value || !row.raw_evidence
+      || currentPage?.evidence !== 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' || !currentPage.items.includes(row)) return
+  const current = () => visible && props.enrolled && selection.value === requested && page.value === currentPage && !loading.value
+  const failure = '原始报文保存失败，请确认采集已停止并核对所选记录。'
+  savingRaw.value = rowKey(row)
+  rawNotice.value = ''
+  try {
+    const result = await downloadBackendResource(enrolledUnassociatedSyslogRawDownloadRequest(requested, row, { after: cursors.value[pageNumber.value] }))
+    if (current()) rawNotice.value = result.status === 'saved' ? '已核验并保存所选原始报文。'
+      : result.status === 'cancelled' ? '已取消保存原始报文。'
+      : result.status === 'started' ? '已发起保存，尚未确认完成。' : failure
+  } catch {
+    if (current()) rawNotice.value = failure
+  } finally {
+    savingRaw.value = ''
+  }
+}
 const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'received_ns',label:'接收时间 (UTC+8)',valueType:'datetime',displayValue:row=>format(row.received_ns)},
   {key:'source_ip',label:'实际来源 IP',valueType:'ip'},
@@ -130,6 +151,9 @@ const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'device_time_with_offset',label:'设备自报时间',showOverflowTooltip:true,displayValue:reportedDeviceTime},
   {key:'parse_state',label:'解析状态',displayValue:row=>row.parse_state === 'PARSED' ? '已解析' : '未解释'},
   {key:'message',label:'消息',valueType:'description',showOverflowTooltip:true,displayValue:row=>row.message ?? '未解析消息'},
+]
+const enrolledColumns: NcTableColumn<UnassociatedSyslogFact>[] = [
+  ...columns, {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['保存原始报文']},
 ]
 const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session_id}:${row.raw_stream_id}:${row.sequence}`
 </script>
@@ -147,9 +171,15 @@ const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session
     </div>
     <p v-if="enrolled">先停止采集再导出。严格按所选来源 IP、保存关联状态和时间范围逐条核对原始消息及事实，不推断设备或角色，不包含整封段其他日志；最多 4096 条或 32 MiB，超限不保存部分文件。</p>
     <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
+    <p v-if="rawNotice" role="status">{{ rawNotice }}</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <template v-if="page">
-      <NcDataTable table-id="ground-native-copy-unassociated-syslog" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="该明确来源和保存状态在所选范围内无已提交事实" auto-height />
+      <NcDataTable table-id="ground-native-copy-unassociated-syslog" route-key="rail.ground-history-playback" :data="page.items" :columns="enrolled ? enrolledColumns : columns" :row-key="rowKey" max-height="360" empty-text="该明确来源和保存状态在所选范围内无已提交事实" auto-height>
+        <template #cell-actions="{ row }">
+          <el-button v-if="enrolled && row.raw_evidence && row.origin" link type="primary" :disabled="loading || !!savingRaw"
+            :loading="savingRaw === rowKey(row)" data-testid="save-unassociated-syslog-raw" @click.stop="saveRaw(row)">保存原始报文</el-button>
+        </template>
+      </NcDataTable>
       <div class="copy-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">复制当前页</el-button><span v-if="copyNotice" role="status">{{ copyNotice }}</span><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber-1,cursors[pageNumber-1])">未关联上一页</el-button><span>第 {{pageNumber+1}} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber+1,page.next_cursor ?? undefined)">未关联下一页</el-button></div>
     </template>
   </section>

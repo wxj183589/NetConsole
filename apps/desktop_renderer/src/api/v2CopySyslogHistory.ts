@@ -36,12 +36,12 @@ export interface CopySyslogObservation extends CopySyslogCursor {
   device_time_with_offset: string | null
   origin?: 'NATIVE_CAPTURE' | 'MACHINE_RETURN'
   radio_event?: IntegerSyslogRadioEvent | null
+  raw_evidence?: { size: number; sha256: string; segment_receipt_sha256: string }
 }
 export interface MappedSyslogFact extends CopySyslogObservation {
   device_id: IntegerWireId
   address_id: IntegerWireId
   mapping_state: 'MAPPED'
-  raw_evidence?: { size: number; sha256: string; segment_receipt_sha256: string }
 }
 export interface CopySyslogPage {
   model: 'netconsole-v2-integer'
@@ -91,11 +91,6 @@ export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogR
       || (selection.runId !== undefined && integerQuickPingIdText(row.run_id) !== selection.runId)
       || (selection.sessionId !== undefined && integerQuickPingIdText(row.session_id) !== selection.sessionId)
       || row.mapping_state !== 'MAPPED') throw new Error('Syslog 事实无效或映射不匹配')
-  if (row.raw_evidence !== undefined && (!row.raw_evidence || !row.origin
-      || !Number.isSafeInteger(row.raw_evidence.size) || row.raw_evidence.size < 0 || row.raw_evidence.size > 65535
-      || !validDigest(row.raw_evidence.sha256) || !validDigest(row.raw_evidence.segment_receipt_sha256))) {
-    throw new Error('Syslog 原始报文证据无效')
-  }
 }
 function validDigest(value: unknown): boolean {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
@@ -121,11 +116,16 @@ function assertCopySyslogObservation(row: CopySyslogObservation): void {
       || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
       || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))
       || [row.format, row.message, row.reported_time_text, row.device_time_with_offset].some(value => value !== null && typeof value !== 'string')) throw new Error('Syslog 事实无效或映射不匹配')
+  if (row.raw_evidence !== undefined && (!row.raw_evidence || !row.origin
+      || !Number.isSafeInteger(row.raw_evidence.size) || row.raw_evidence.size < 0 || row.raw_evidence.size > 65535
+      || !validDigest(row.raw_evidence.sha256) || !validDigest(row.raw_evidence.segment_receipt_sha256))) {
+    throw new Error('Syslog 原始报文证据无效')
+  }
 }
 
 /** Only for a separately opened stopped-copy scope. Stored mappings and received nanoseconds, not inferred role/Radio classification. */
 type SyslogPageOptions = { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal }
-const MAPPED_HISTORY_PATH = '/api/v2/integer/history-index/syslog-facts'
+const SYSLOG_FACTS_PATH = '/api/v2/integer/history-index/syslog-facts'
 export function getCopySyslogHistory(selection: SyslogReplaySelection, options: SyslogPageOptions = {}): Promise<CopySyslogPage> {
   return getVerifiedSyslogHistory(selection, 'MANIFEST_BOUND_COMMITTED_FACTS', options)
 }
@@ -160,7 +160,7 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   const { signal } = options
   let previous = cursor
   signal?.throwIfAborted()
-  const page = await apiRequest<CopySyslogPage>(MAPPED_HISTORY_PATH + '?' + params, { signal, coalesce: false })
+  const page = await apiRequest<CopySyslogPage>(SYSLOG_FACTS_PATH + '?' + params, { signal, coalesce: false })
   signal?.throwIfAborted()
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
@@ -181,8 +181,13 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
 }
 
 function enrolledSyslogRawQuery(selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions) {
-  const { params, from, before, previous } = mappedHistoryQuery(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options)
   assertMappedSyslogFact(row, selection)
+  return exactRawQuery(row, mappedHistoryQuery(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options))
+}
+
+function exactRawQuery(row: CopySyslogObservation, { params, from, before, previous }: {
+  params: URLSearchParams; from: bigint; before: bigint; previous?: bigint[]
+}) {
   const cursor = cursorKey(row, from, before)
   const evidence = row.raw_evidence
   if (!evidence || !row.origin || (previous && compare(previous, cursor) >= 0)) throw new Error('Syslog 原始报文范围无效')
@@ -198,7 +203,7 @@ export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, ro
   const { signal } = options
   signal?.throwIfAborted()
   const runtime = getRuntimeConfig()
-  const response = await fetch(resolveApiUrl(MAPPED_HISTORY_PATH + '?' + params), { signal, redirect: 'error',
+  const response = await fetch(resolveApiUrl(SYSLOG_FACTS_PATH + '?' + params), { signal, redirect: 'error',
     credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
     headers: runtime.apiToken ? { 'X-NetConsole-Session': runtime.apiToken } : undefined,
   })
@@ -218,9 +223,12 @@ export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, ro
 export function enrolledSyslogRawDownloadRequest(
   selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions = {},
 ) {
-  const { params, evidence } = enrolledSyslogRawQuery(selection, row, options)
+  return rawDownloadRequest(row, enrolledSyslogRawQuery(selection, row, options))
+}
+
+function rawDownloadRequest(row: CopySyslogObservation, { params, evidence }: ReturnType<typeof exactRawQuery>) {
   return {
-    apiPath: MAPPED_HISTORY_PATH,
+    apiPath: SYSLOG_FACTS_PATH,
     query: Object.fromEntries(params),
     suggestedName: `NetConsole-V2-Syslog-${row.run_id}-${row.session_id}-${row.raw_stream_id}-${row.sequence}.raw`,
     expectedSizeBytes: evidence.size, expectedSha256: evidence.sha256,
@@ -254,10 +262,21 @@ export function getCopyUnassociatedSyslogHistory(selection: UnassociatedSyslogSe
 export function getEnrolledUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: SyslogPageOptions = {}) {
   return getVerifiedUnassociatedSyslogHistory(selection, options, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED')
 }
-async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: {
-  after?: CopySyslogCursor; limit?: number; signal?: AbortSignal
-}, evidence: CopySyslogPage['evidence']): Promise<UnassociatedSyslogPage> {
-  const {after, limit = 32, signal} = options
+
+function assertUnassociatedSyslogFact(row: UnassociatedSyslogFact, selection: UnassociatedSyslogSelection) {
+  assertCopySyslogObservation(row)
+  if (row.source_ip !== selection.sourceIp || row.mapping_state !== selection.mappingState || row.device_id !== null || row.address_id !== null)
+    throw new Error('副本未关联 Syslog 保存状态或来源不匹配')
+}
+
+export function enrolledUnassociatedSyslogRawDownloadRequest(
+  selection: UnassociatedSyslogSelection, row: UnassociatedSyslogFact, options: SyslogPageOptions = {},
+) {
+  assertUnassociatedSyslogFact(row, selection)
+  return rawDownloadRequest(row, exactRawQuery(row, unassociatedHistoryQuery(selection, options)))
+}
+
+function unassociatedHistoryQuery(selection: UnassociatedSyslogSelection, {after, limit = 32}: SyslogPageOptions) {
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (!validIntegerId(selection.siteId) || !/^[0-9a-f]{32}$/.test(selection.launchId)
       || !/^[0-9a-f:.]{1,45}$/.test(selection.sourceIp) || !['UNMAPPED', 'AMBIGUOUS'].includes(selection.mappingState)
@@ -265,11 +284,20 @@ async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslo
       || !Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('副本未关联 Syslog 查询范围无效')
   const params = new URLSearchParams({site_id:selection.siteId, requested_launch_id:selection.launchId,
     source_ip:selection.sourceIp, mapping_state:selection.mappingState, received_from_ns:String(from), received_before_ns:String(before),limit:String(limit)})
-  let previous = after ? cursorKey(after, from, before) : undefined
+  const previous = after ? cursorKey(after, from, before) : undefined
   if (after) {
     params.set('after_received_ns', after.received_ns); params.set('after_session_id', String(after.session_id))
     params.set('after_raw_stream_id', String(after.raw_stream_id)); params.set('after_sequence', String(after.sequence))
   }
+  return { params, from, before, limit, previous }
+}
+
+async function getVerifiedUnassociatedSyslogHistory(
+  selection: UnassociatedSyslogSelection, options: SyslogPageOptions, evidence: CopySyslogPage['evidence'],
+): Promise<UnassociatedSyslogPage> {
+  const { params, from, before, limit, previous: cursor } = unassociatedHistoryQuery(selection, options)
+  let previous = cursor
+  const { signal } = options
   const page = await apiRequest<UnassociatedSyslogPage>(`/api/v2/integer/history-index/syslog-unassociated-facts?${params}`, {signal, coalesce:false})
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId
       || page.launch_id !== selection.launchId || page.source_ip !== selection.sourceIp || page.mapping_state !== selection.mappingState
@@ -277,9 +305,7 @@ async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslo
       || page.evidence !== evidence || page.coverage !== 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
       || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本未关联 Syslog 范围或证据不匹配')
   for (const row of page.items) {
-    assertCopySyslogObservation(row)
-    if (row.source_ip !== selection.sourceIp || row.mapping_state !== selection.mappingState || row.device_id !== null || row.address_id !== null)
-      throw new Error('副本未关联 Syslog 保存状态或来源不匹配')
+    assertUnassociatedSyslogFact(row, selection)
     const current = cursorKey(row, from, before)
     if (previous && compare(previous,current) >= 0) throw new Error('副本 Syslog 历史顺序无效')
     previous = current

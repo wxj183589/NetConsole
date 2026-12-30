@@ -1767,9 +1767,10 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         original=client.get(url+"/config",params=params,headers=headers).json()["saved_listener"]
         assert client.put(url+"/config",params=params,headers=headers,json={**config.as_settings(),"expected_revision":original["revision"]}).status_code==200
         assert client.post(url+"/reopen",params=params,headers=headers).status_code==200
+        unknown_payload = b"<34>Dec 22 12:00:00 host unknown"
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.2",0))
-            udp.sendto(b"<34>Dec 22 12:00:00 host unknown",("127.0.0.1",config.port))
+            udp.sendto(unknown_payload,("127.0.0.1",config.port))
         # The interruption cases require two distinct durable segments;
         # concurrent UDP/TCP ingress may legitimately batch both messages.
         _wait(lambda: client.get(url+"/status",params=params,headers=headers).json()["storage"]["sealed_records"]==1)
@@ -2066,6 +2067,16 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert len(unknown.json()["items"])==1
         unknown_row=unknown.json()["items"][0]
         assert unknown_row["origin"]=="MACHINE_RETURN" and unknown_row["device_id"] is None and unknown_row["address_id"] is None
+        raw_evidence = unknown_row["raw_evidence"]
+        raw_query = query | {f"raw_{key}": str(unknown_row[key]) for key in (
+            "session_id", "sequence", "run_id", "segment_id", "received_ns", "origin",
+        )} | {"raw_stream_id": str(unknown_row["raw_stream_id"]), "raw_sha256": raw_evidence["sha256"],
+              "segment_receipt_sha256": raw_evidence["segment_receipt_sha256"]}
+        raw_path = "/api/v2/integer/history-index/syslog-facts"
+        original = client.get(raw_path, params=raw_query, headers=headers)
+        assert original.status_code == 200 and original.content == unknown_payload
+        assert original.headers["x-netconsole-raw-receipt-sha256"] == raw_evidence["segment_receipt_sha256"]
+        assert client.get(raw_path, params=raw_query | {"raw_origin": "NATIVE_CAPTURE"}, headers=headers).status_code == 403
     from datetime import UTC,datetime,timedelta
     from netconsole.backend import v2_unattended_history_export as export
     epoch=datetime(1970,1,1,tzinfo=UTC)

@@ -253,17 +253,20 @@ describe('backend download manager', () => {
     await manager.shutdown()
   })
 
-  it('saves exact enrolled Syslog fact Raw bytes through the fixed Save As contract', async () => {
+  it.each(['mapped', 'unassociated'])('saves exact %s Syslog fact Raw bytes through the fixed Save As contract', async selection => {
     const scope = { siteId: '19', launchId: 'a'.repeat(32) }
     const payload = Buffer.from([0, 0x80, 0xff, 0x0d])
     const payloadSha = createHash('sha256').update(payload).digest('hex')
+    const selectionQuery: Record<string, string> = selection === 'mapped'
+      ? { device_id: '17', address_id: '13', transport: 'TCP', keyword: 'literal' }
+      : { source_ip: '192.0.2.5', mapping_state: 'UNMAPPED' }
     const request = {
       apiPath: '/api/v2/integer/history-index/syslog-facts',
       suggestedName: 'NetConsole-V2-Syslog-8-9-10-11.raw',
       expectedSizeBytes: payload.length, expectedSha256: payloadSha,
-      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, device_id: '17', address_id: '13',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, ...selectionQuery,
         received_from_ns: '1', received_before_ns: '100', limit: '1', after_received_ns: '2',
-        after_session_id: '9', after_raw_stream_id: '10', after_sequence: '2', transport: 'TCP', keyword: 'literal',
+        after_session_id: '9', after_raw_stream_id: '10', after_sequence: '2',
         raw_run_id: '8', raw_segment_id: '2', raw_session_id: '9', raw_stream_id: '10', raw_sequence: '11',
         raw_received_ns: '50', raw_origin: 'MACHINE_RETURN', raw_sha256: payloadSha, segment_receipt_sha256: 'c'.repeat(64) },
     }
@@ -271,6 +274,9 @@ describe('backend download manager', () => {
       { device_id: '18.0' }, { site_id: '20' }, { raw_session_id: '9223372036854775808' }, { raw_sequence: '011' },
       { raw_origin: 'LEGACY_WMESH_CONVERSION' }, { raw_sha256: 'd'.repeat(64) }, { segment_receipt_sha256: 'invalid' },
       { after_sequence: '0' }, { extra: 'yes' },
+      ...(selection === 'unassociated'
+        ? [{ address_id: '13' }, { transport: 'TCP' }, { mapping_state: 'MAPPED' }, { source_ip: 'fe80::1%7' }]
+        : [{ source_ip: '192.0.2.5', mapping_state: 'UNMAPPED' }]),
     ]) {
       expect(() => validatePersistentArtifactRequest({ ...request, query: { ...request.query, ...change } }, scope)).toThrow()
     }
