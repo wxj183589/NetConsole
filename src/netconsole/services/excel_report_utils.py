@@ -71,18 +71,25 @@ def append_rows_sheet(
     return sheet
 
 
-def apply_standard_sheet_style(sheet, *, max_scan_rows: int = 2000, max_width: float = 48.0) -> None:
+def apply_standard_sheet_style(
+    sheet,
+    *,
+    max_scan_rows: int = 2000,
+    max_width: float = 48.0,
+    format_body: bool = True,
+) -> None:
     if sheet.max_row >= 1:
         for cell in sheet[1]:
             cell.font = HEADER_FONT
             cell.fill = HEADER_FILL
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=False)
             cell.border = THIN_BORDER
-    for row in sheet.iter_rows(min_row=2, max_row=sheet.max_row):
-        for cell in row:
-            cell.font = NORMAL_FONT
-            cell.alignment = Alignment(vertical="center", wrap_text=False)
-            cell.border = THIN_BORDER
+    if format_body:
+        for row in sheet.iter_rows(min_row=2, max_row=sheet.max_row):
+            for cell in row:
+                cell.font = NORMAL_FONT
+                cell.alignment = Alignment(vertical="center", wrap_text=False)
+                cell.border = THIN_BORDER
     sheet.freeze_panes = "A2"
     if sheet.max_column and sheet.max_row:
         sheet.auto_filter.ref = f"A1:{get_column_letter(sheet.max_column)}{sheet.max_row}"
