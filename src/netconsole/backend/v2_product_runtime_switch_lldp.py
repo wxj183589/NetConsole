@@ -17,6 +17,7 @@ from netconsole.backend.v2_product_finite_collection_readback import (
 )
 from netconsole.backend.v2_product_runtime_ssh_drain import (
     RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations, RuntimeSwitchTargetChanged,
+    require_prepared_switch_vendor,
 )
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
@@ -110,9 +111,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.approved_address,):
                 raise RuntimeSwitchTargetChanged("runtime LLDP selected target changed")
-        from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
-        if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.vendor:
-            raise PermissionError("runtime LLDP confirmed vendor changed")
+        require_prepared_switch_vendor(site, request.device_id, grant.slot.vendor)
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
             grant.admission.session_id, "SWITCH_LLDP", "ADMITTED",

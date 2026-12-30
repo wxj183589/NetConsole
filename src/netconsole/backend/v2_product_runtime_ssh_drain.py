@@ -19,6 +19,19 @@ class RuntimeSwitchTargetChanged(PermissionError):
     """The exact prepared switch target changed before dispatch."""
 
 
+def require_prepared_switch_vendor(site, device_id, expected_vendor):
+    from netconsole.application.rail_transit.v2_persistent_switch_ports import (
+        confirmed_switch_port_vendor,
+    )
+
+    try:
+        vendor = confirmed_switch_port_vendor(site, device_id)
+    except PermissionError as exc:
+        raise RuntimeSwitchTargetChanged("runtime switch confirmed vendor unavailable") from exc
+    if vendor != expected_vendor:
+        raise RuntimeSwitchTargetChanged("runtime switch confirmed vendor changed")
+
+
 class RuntimeFiniteSshDrainOwner:
     def _initialize_runtime_drain(self):
         self._runtime_capture_lock = Lock()
