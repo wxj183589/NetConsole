@@ -11,7 +11,7 @@
 | 本轮接管证据 | 进度与退出条件 |
 | --- | --- |
 | 统一引擎和无人值守 | J003 已合入，默认 16 SSH 租约占满时，两张端口/LLDP 原票保留，Quick Ping、Heartbeat 与独立 Syslog 可以运行或封账。四票占满 Raw 预算时仍有界拒绝，待核对混合长时间负载下锁内预算 I/O 的准入和取消延迟。A181 已合入，全部监听未准入且有完备证明的计划可冷启结清，旧 Run 不重新派发。46 项受管启停和冷启通过。[Gate A](V2-Collection-Engine-Acceptance.md) |
-| 四库和基础设备 | D188、B200/B201、F193/B202、C187 已进入主线。主备互换和换回、旧令牌拒绝、时点角色回放及导出均通过。独立 Syslog Backend 验证 Raw 收据写入失败时准确结算，保护原有效数据且冷启零重复。八类场景 PASS，公共 Gate B 关闭。轻量包重放既有缺口由 D189 单列。[Gate B](V2-Four-Store-Acceptance.md) |
+| 四库和基础设备 | D188、B200/B201、F193/B202、C187、D189 已进入主线。主备互换和换回、旧令牌拒绝、时点角色回放及导出均通过。独立 Syslog Backend 验证 Raw 收据写入失败时准确结算，保护原有效数据且冷启零重复。八类场景 PASS，公共 Gate B 关闭。D189 以 262 项机器转移及直接消费者回归修复已完成终态恢复，不改变公共四库契约。[Gate B](V2-Four-Store-Acceptance.md) |
 | 常驻计划和任务中心 | F192 `140f4d57b` 与 C186 `aa820ec14` 已合入。最新已完成执行使用原 Task 持久化的结束时间和可核证证据，前端仍按后端运行快照显示当前状态及下次可执行时间。组合候选隔离后端 61 PASS、Renderer 206 PASS、类型检查 PASS。历史分页、计划删除后的原代次回读继续复用正式接口。[生命周期契约](V2-Resident-Plan-Lifecycle.md) |
 | V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。F194/F195 的 Product 构建已排除四个旧页分块，主线 Renderer 定向 65 PASS。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
 
@@ -362,6 +362,6 @@ E203 的 MR Radio 原凭证恢复已通过 44 项驻留回归和 3 项手动 Win
 
 ## 当前最高优先级
 
-1. 核心业务接管。E 接通 MR Radio 正式 Ground 方案保存、逐轮派发与冷启续采。D189 单列轻量包的合法原证据重放。四库公共 Gate 已在八类代表场景关闭。
+1. 核心业务接管。E 接通 MR Radio 正式 Ground 方案保存、逐轮派发与冷启续采。D189 已合入并通过 262 项机器转移及直接消费者回归。四库公共 Gate 已在八类代表场景关闭。
 2. 统一采集引擎。继承 D176、A181、J003 和跨源回环验证，由 A、F 和 ROG 核对局点切换、跨账户和实际设备资源释放，再执行正式负载长稳。
 3. V1 运行隔离。J005 处理正式 prepared-dir 的 Backend 归档检查。ROG 在同源制品补实际运行身份、Windows GUI/DPI、Portable/NSIS 和现场保全回执，H019 的历史制品证据保留原 SHA。

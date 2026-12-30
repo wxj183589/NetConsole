@@ -1,6 +1,6 @@
 # Gate C：V2 产品运行隔离与 V1 退役证据
 
-本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
+当前主线验收基线为 GitHub `nc-v2@3160e58a1e4a6907db4e8dd6d6367add676bac68`。本轮由 E201 负责源码、受管 Backend 和隔离候选验证，ROG 负责主线集成和产品验收。E201 从 `22141e3920f015685997c1872255341f0b91ac8f` 建立，在 GitHub `nc-v2@340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6` 上提交连接修复 `4f7d28d0e6447b6e5bbbe8ce735f72383d23bcf9`。自动化结果绑定到这两个实际测试提交。GitHub 冻结的 `main` 与 `nc-v1` 均回读为 `3c4c23fd2681a2058f00d69318fce51364ea2234`，冻结源码版本标记为 `v1.5.30`。
 
 **Gate C 为 PARTIAL。** 正式入口、受管调用、旧入口拒绝及构建隔离的定向验证通过。待验范围包括同源正式制品、实际运行中的 Backend 构建身份、Windows GUI、V1 实物保全和现场停用。V1 历史批量导入继续暂缓。[接管缺口](V2-Takeover-Gaps.md) · [数据保全](V1-Data-Preservation-Plan.md) · [V1 退役路线](V1-Retirement-Roadmap.md)
 

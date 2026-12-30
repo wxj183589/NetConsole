@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。源码验收基线为 GitHub `nc-v2` `ceba9233feb8185bf49c17c29716c4925f122ec7`，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。当前主线验收基线为 GitHub `nc-v2` `3160e58a1e4a6907db4e8dd6d6367add676bac68`。历史源码证据仍按各自 SHA 记录，包含 Resident Plan 暂停、恢复和删除 `304634689`，以及调度器设备键回收。本报告继承 CW W210–W214 的 Ground 十类入口证据，补核手工和无人值守执行点、调度实例及资源边界。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 
@@ -42,6 +42,8 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog 和 16 个真实预算租约，复现 2 个等待 SSH 的端口及 LLDP Owner 占住全部有限槽。独立 Quick Ping 和 Heartbeat 入队后，计数为 2 活跃、2 等待、16 MiB Raw 预留。两个探测分别在 5,004 ms 和 5,008 ms 返回 HTTP 503，均未启动 fping。精确取消原端口 Task/Session 用时 44 ms，预算仍满时两项探测均可恢复。释放一个 SSH 槽后，原 LLDP 成功，连接关闭。原 Syslog Run/Session 可独立排空、封账并回读 TCP/UDP 历史。最终票据、Raw 预留及保护占用归零，16 个 SSH 槽均可重新取得。探针 2 PASS 表示成功复现和恢复，默认预算隔离项仍为 PARTIAL。J003 负责调整共享派发与既有连接租约的交界。证据 `J002/d8f33cbd-saturation/junit.xml`、`j002_two_waiting_finite_owners.json` 和 `j002_non_ssh_progress.json`。
 
 ## Gate A 逐项裁定
+
+当前主线局点切换复核补充了 Product 的真实生命周期模型。Electron Main 在 A→B 切换时先等待旧 Catalog child 和 owned window 的关闭证明，再以新的 launch 身份启动后继 child。`persistent-catalog-switch.test.mjs` 当前 30 PASS，覆盖旧 child 未关闭时禁止新 owner、关闭确认后的新 token 和冷 SQLite 回读。隔离 Backend Manager 另有 6 项启动/取消 PASS 和 5 项 drain/退出 PASS。该证据验证的是源码与合成 child 生命周期，正式打包、真实 Windows GUI、真实设备及长稳仍未验。
 
 组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 验收了 J003 与 A181。J003 的 [Catalog 派发](../../src/netconsole/backend/v2_persistent_collection_admission.py) 在共用 [Scheduler](../../src/netconsole/core/v2_collection_scheduler.py) 申请原生 SSH 租约，等待期间保留原票及 Raw 预留，成功派发后把租约交给连接持有方。正式提交为 `eedccceed1fb29c4719a411f37298804fbb91ec0`、`3ef1e3790f6d5f4965577561d0add5cd8b6c129e`。A181 `c9a07e376522ae8293913cb8f1e1d2a0fb4a1c09` 从[原生监听和排空](../../src/netconsole/backend/v2_product_runtime_syslog.py)保存全协议绑定失败且未准入的正向证明，由[计划停止和冷启动恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)核验原代次、Raw 目录、Tasks 和 History 后结清。
 
