@@ -397,6 +397,7 @@ class LocalMeshLogInspection:
 
     def analyze_report(
         self, *, expected_sha256: str | None, source_name: str, check_active: Callable[[], None],
+        evidence: dict[str, str] | None = None,
     ) -> tuple[dict, BinaryIO]:
         inspection = self.result(expected_sha256=expected_sha256)
         if self._content is None:
@@ -429,13 +430,15 @@ class LocalMeshLogInspection:
         summary = build_summary([imported], records, events, issues, len(records) + imported.duplicate_count)
         report = {
             "schema": "netconsole.v2.local-mesh-analysis.v1",
-            "scope": "LOCAL_FILE_READ_ONLY",
+            "scope": "LOCAL_FILE_PERSISTED" if evidence is not None else "LOCAL_FILE_READ_ONLY",
             "analysis_id": uuid4().hex,
             "source": {"name": source_label, "raw_size": self.raw_size,
                        "expanded_size": self.content_size, "raw_sha256": inspection["raw_sha256"],
                        "content_sha256": inspection["content_sha256"]},
             "summary": dataclass_to_json_dict(summary),
         }
+        if evidence is not None:
+            report["evidence"] = evidence
         payload, report_format = _encode_analysis_report(
             report, {"records": records, "events": events, "issues": issues}, check_active,
         )

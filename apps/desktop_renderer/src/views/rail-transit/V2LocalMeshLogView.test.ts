@@ -7,11 +7,14 @@ import type { V2MeshPreviewCheckpoint } from '../../../../desktop_electron/src/s
 const mocks = vi.hoisted(() => ({
   inspect: vi.fn(),
   analyze: vi.fn(),
+  history: vi.fn(),
+  replay: vi.fn(),
   download: vi.fn(),
   runtime: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:39041', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
 vi.mock('../../api/v2LocalMeshLog', () => ({
   inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze, MAX_LOCAL_MESH_BYTES: 100 * 1024 * 1024,
+  localMeshHistory: mocks.history, replayLocalMeshHistory: mocks.replay,
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
 
@@ -45,6 +48,8 @@ describe('V2 local MR log preview', () => {
     localStorage.clear()
     mocks.inspect.mockReset()
     mocks.analyze.mockReset()
+    mocks.history.mockReset()
+    mocks.replay.mockReset()
     mocks.download.mockReset()
     mocks.runtime.apiBaseUrl = 'http://127.0.0.1:39041'
     mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -239,6 +244,51 @@ describe('V2 local MR log preview', () => {
     await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(mocks.analyze).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('pages through saved analyses, opens a specific Task after restart, and saves through Electron', async () => {
+    const completed = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
+      origin_launch_id: 'd'.repeat(32), raw_size: 4, raw_sha256: report.source.raw_sha256,
+      state: 'COMPLETED', report_id: report.report_id }
+    const failed = { ...completed, task_id: '9007199254741000', session_id: '16', source_name: 'invalid.gz',
+      state: 'RAW_ONLY', report_id: null }
+    mocks.history.mockResolvedValueOnce({ available: true, items: [failed], next_before_task: failed.task_id })
+      .mockResolvedValueOnce({ available: true, items: [completed], next_before_task: null })
+    mocks.replay.mockResolvedValueOnce({ ...report, task_id: completed.task_id, session_id: completed.session_id })
+    mocks.download.mockResolvedValueOnce({ status: 'saved' })
+    const wrapper = mount(V2LocalMeshLogView)
+    await wrapper.get('[data-testid="mesh-analysis-history"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已保留原始日志')
+    expect(wrapper.find('tbody button').exists()).toBe(false)
+    await wrapper.findAll('section[aria-label="MESH 分析历史"] button').at(-1)!.trigger('click')
+    await flushPromises()
+    expect(mocks.history).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, expect.any(AbortSignal), failed.task_id)
+    await wrapper.get('tbody button').trigger('click')
+    await flushPromises()
+    expect(mocks.replay).toHaveBeenLastCalledWith(mocks.runtime.integerPersistentReadOnly, completed, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="mesh-full-analysis"]').text()).toContain('任务 9007199254740999 · 会话 15')
+    await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({ expectedSha256: report.report_sha256,
+      query: { site_id: '41', requested_launch_id: 'a'.repeat(32) } }))
+    expect(mocks.analyze).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('drops an in-flight history response on site change', async () => {
+    let finish!: (value: unknown) => void
+    mocks.history.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(V2LocalMeshLogView)
+    await wrapper.get('[data-testid="mesh-analysis-history"]').trigger('click')
+    const signal = mocks.history.mock.calls[0][1]
+    setActiveSiteContext({ site_id: '42' })
+    await flushPromises()
+    finish({ available: true, items: [], next_before_task: null })
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find('section[aria-label="MESH 分析历史"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -1,11 +1,37 @@
 // @vitest-environment happy-dom
 
-import { expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => ({ apiRequest: mocks.apiRequest }))
 
-import { analyzeLocalMeshLog, inspectLocalMeshLog } from './v2LocalMeshLog'
+import { analyzeLocalMeshLog, inspectLocalMeshLog, localMeshHistory, replayLocalMeshHistory, type LocalMeshHistoryItem } from './v2LocalMeshLog'
+
+beforeEach(() => mocks.apiRequest.mockReset())
+
+it('binds history paging and replay to the current launch and exact integer Task and Session', async () => {
+  const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+  const signal = new AbortController().signal
+  const item: LocalMeshHistoryItem = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
+    origin_launch_id: 'd'.repeat(32), raw_size: 4, raw_sha256: 'e'.repeat(64),
+    state: 'COMPLETED', report_id: 'f'.repeat(32) }
+  const page = { site_id: '41', launch_id: scope.launchId, available: true, items: [item], next_before_task: item.task_id }
+  mocks.apiRequest.mockResolvedValueOnce(page)
+  await expect(localMeshHistory(scope, signal, '9007199254741000')).resolves.toEqual(page)
+  expect(new URL(mocks.apiRequest.mock.calls[0][0], 'http://localhost').searchParams.get('before_task'))
+    .toBe('9007199254741000')
+  mocks.apiRequest.mockResolvedValueOnce({ ...page, launch_id: 'b'.repeat(32) })
+  await expect(localMeshHistory(scope, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+  const report = { site_id: scope.siteId, launch_id: scope.launchId, task_id: item.task_id, session_id: item.session_id,
+    origin_launch_id: item.origin_launch_id, report_id: item.report_id, report_sha256: '1'.repeat(64), report_format: 'json',
+    report_size: 42, record_count: 1, event_count: 0, issue_count: 0, summary: {},
+    source: { name: item.source_name, raw_size: item.raw_size, raw_sha256: item.raw_sha256, content_sha256: 'a'.repeat(64) } }
+  mocks.apiRequest.mockResolvedValueOnce({ ...report, session_id: '16' })
+  await expect(replayLocalMeshHistory(scope, item, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+  mocks.apiRequest.mockResolvedValueOnce(report)
+  await expect(replayLocalMeshHistory(scope, item, signal)).resolves.toEqual(report)
+  expect(new URL(mocks.apiRequest.mock.lastCall![0], 'http://localhost').pathname).toBe('/api/v2/integer/local-mesh-log/inspect/history/' + item.task_id)
+})
 
 it('sends exactly the selected File bytes and validates the bound result and digest', async () => {
   const scope = { siteId: '41', launchId: 'a'.repeat(32) }
