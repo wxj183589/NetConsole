@@ -14,6 +14,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import _tasks_transa
 
 
 AC_MESH_LINK_HISTORY_SCHEMA = "AC_MESH_LINK_HISTORY_SCHEMA_V1"
+MR_RADIO_STATISTICS_SCHEMA = "MR_RADIO_STATISTICS_SCHEMA_V1"
 
 
 def _norm(sql):
@@ -105,6 +106,8 @@ def _base_admission_sql(sql):
     for prior_admission, _, extended_admission, _ in _config_save_force_contracts():
         if sql == _norm(extended_admission):
             return _norm(prior_admission), f._with_config_save_force
+        if sql == _norm(f._with_mr_radio_statistics(extended_admission)):
+            return _norm(prior_admission), lambda ddl: f._with_mr_radio_statistics(f._with_config_save_force(ddl))
     return sql, lambda ddl: ddl
 
 
@@ -118,7 +121,9 @@ def config_save_force_schema_upgrade_needed(site):
         history_ddl = history.execute("SELECT sql FROM sqlite_schema WHERE name='collection_history_index'").fetchone()[0]
         current = (_norm(admission_ddl), _norm(history_ddl))
         for prior_admission, prior_history, next_admission, next_history in _config_save_force_contracts():
-            if current == (_norm(next_admission), _norm(next_history)):
+            if current in {(_norm(next_admission), _norm(next_history)),
+                           (_norm(f._with_mr_radio_statistics(next_admission)),
+                            _norm(f._with_mr_radio_statistics(next_history)))}:
                 return False
             if current == (_norm(prior_admission), _norm(prior_history)):
                 return True
@@ -271,6 +276,49 @@ def _upgrade_stopped_online_mr_session_schema(site, *, backup_root, recheck_stop
     require_online_mr_session_schema(site)
 
 
+def _mr_radio_statistics_contract(db, schema, table, previous, current):
+    row = db.execute(f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+    for before, after in zip(previous, current):
+        if row and _norm(row[0]) in {_norm(before), _norm(after)}:
+            ready = _norm(row[0]) == _norm(after)
+            f._verify_exact_table(db, table, after if ready else before, "MR radio statistics", schema=schema)
+            return ready, before, after
+    raise ValueError("MR radio statistics requires an exact configuration-save Tasks/History schema")
+
+
+def _mr_radio_statistics_history_stores(db, schema, *, ready):
+    table = "mr_radio_statistics_facts"
+    if ready:
+        f._verify_exact_table(db, table, f._MR_RADIO_STATISTICS_FACTS_DDL, "MR radio statistics Facts", schema=schema)
+    elif db.execute(f"SELECT 1 FROM {schema}.sqlite_schema WHERE name COLLATE NOCASE=?", (table,)).fetchone():
+        raise ValueError("partially upgraded MR radio statistics History")
+
+
+def mr_radio_statistics_schema_upgrade_needed(site):
+    require_config_snapshot_schema(site)
+    with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        tasks_ready, tasks_before, _ = _mr_radio_statistics_contract(
+            tasks, "main", "collection_admissions", f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS,
+            f._MR_RADIO_STATISTICS_ADMISSION_VARIANTS,
+        )
+        history_ready, history_before, _ = _mr_radio_statistics_contract(
+            history, "main", "collection_history_index", f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS,
+            f._MR_RADIO_STATISTICS_HISTORY_VARIANTS,
+        )
+        if (tasks_ready != history_ready or f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS.index(tasks_before)
+                != f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS.index(history_before)):
+            raise ValueError("MR radio statistics Tasks/History schema contracts differ")
+        _mr_radio_statistics_history_stores(history, "main", ready=history_ready)
+        if not tasks_ready and f._mr_radio_statistics_dispatch_radio_schema_ready(tasks):
+            raise ValueError("partially upgraded MR radio statistics Tasks")
+        return not tasks_ready
+
+
+def require_mr_radio_statistics_schema(site):
+    if mr_radio_statistics_schema_upgrade_needed(site):
+        raise ValueError("MR radio statistics requires stopped schema upgrade")
+
+
 def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capability="CONFIG_SNAPSHOT_SCHEMA_V1"):
     """Require two independently copied exact stopped files before any DDL.
 
@@ -284,7 +332,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         )
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "CONFIG_SAVE_FORCE_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
-                          "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1",
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1", MR_RADIO_STATISTICS_SCHEMA,
                           "MR_ONLINE_SESSION_SCHEMA_V1", "SYSLOG_REPORTER_ROLE_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
     if capability == "SYSLOG_REPORTER_ROLE_SCHEMA_V1":
@@ -304,6 +352,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy = capability == "MR_CHANNEL_BUSY_SCHEMA_V1"
     device_diagnostic = capability == "DEVICE_DIAGNOSTIC_SCHEMA_V1"
+    radio_statistics = capability == MR_RADIO_STATISTICS_SCHEMA
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
@@ -341,7 +390,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             # collector contract or the immediately preceding native contract.
             prior_admission_row = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
             prior_admission_sql = None if prior_admission_row is None else _norm(prior_admission_row[0])
-            prior_admission_sql, retain_save_force = (prior_admission_sql, lambda ddl: ddl) if save_force else (
+            prior_admission_sql, retain_save_force = (prior_admission_sql, lambda ddl: ddl) if save_force or radio_statistics else (
                 _base_admission_sql(prior_admission_sql)
             )
             preconfig = prior_admission_sql == _norm(f._PRE_CONFIG_ADMISSION_DDL)
@@ -361,7 +410,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 _norm(f._MR_SWITCH_QUICK_PING_ADMISSION_DDL)}
             if channel_busy and channel_busy_prior is None:
                 raise ValueError("Channel Busy requires an exact supported stopped collection schema")
-            if not save_force and not channel_busy and not switch and not quick_ping and not device_diagnostic and not preconfig:
+            if not (save_force or channel_busy or switch or quick_ping or device_diagnostic or radio_statistics or preconfig):
                 raise ValueError("configuration schema already present or not eligible")
             if save_force:
                 if save_force_prior is None:
@@ -387,6 +436,20 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                         prior_history = f._COLLECTION_HISTORY_VARIANTS[variant]
                         new_admission = f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[variant]
                         new_history = f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[variant]
+            elif radio_statistics:
+                tasks_ready, prior_admission, new_admission = _mr_radio_statistics_contract(
+                    db, "main", "collection_admissions", f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS,
+                    f._MR_RADIO_STATISTICS_ADMISSION_VARIANTS,
+                )
+                history_ready, prior_history, new_history = _mr_radio_statistics_contract(
+                    db, "history_db", "collection_history_index", f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS,
+                    f._MR_RADIO_STATISTICS_HISTORY_VARIANTS,
+                )
+                if (tasks_ready or history_ready or f._mr_radio_statistics_dispatch_radio_schema_ready(db)
+                        or f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS.index(prior_admission)
+                        != f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS.index(prior_history)):
+                    raise ValueError("MR radio statistics requires matching pre-upgrade Tasks/History")
+                _mr_radio_statistics_history_stores(db, "history_db", ready=False)
             elif channel_busy:
                 prior_admission, prior_history, new_admission, new_history = channel_busy_prior
             else:
@@ -432,6 +495,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             if channel_busy:
                 db.execute(f._MR_CHANNEL_BUSY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
                 db.execute(f._MR_CHANNEL_BUSY_RANGE_DDL.replace("CREATE INDEX ", "CREATE INDEX history_db.", 1))
+            if radio_statistics:
+                db.execute(f._MR_RADIO_STATISTICS_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
             if device_diagnostic:
                 for schema, table, ddl in (("history_db", "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),
                                            ("dynamic_db", "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):
@@ -495,6 +560,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         require_quick_ping_history_schema(site)
     if channel_busy:
         require_channel_busy_schema(site)
+    if radio_statistics:
+        require_mr_radio_statistics_schema(site)
     if device_diagnostic:
         require_device_diagnostic_schema(site)
 
@@ -680,6 +747,7 @@ def require_quick_ping_history_schema(site):
                 allowed.update(_norm(variants) for variants in (
                     f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS[index + 8] if domain == "tasks"
                     else f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS[index + 8] for index in (4,5,6,7)))
+                allowed.update(_norm(f._with_mr_radio_statistics(ddl)) for ddl in tuple(allowed))
                 if row is None or _norm(row[0]) not in allowed:
                     raise ValueError("Quick Ping History requires stopped schema upgrade")
 
@@ -704,7 +772,9 @@ def require_channel_busy_schema(site):
             with closing(site._open(domain)) as db:
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
                 if row is None or _norm(row[0]) not in {
-                    _norm(allowed) for ddl in variants for allowed in (ddl, f._with_config_save_force(ddl))
+                    _norm(allowed) for ddl in variants for allowed in (
+                        ddl, f._with_config_save_force(ddl), f._with_mr_radio_statistics(f._with_config_save_force(ddl)),
+                    )
                 }:
                     raise ValueError("Channel Busy requires stopped schema upgrade")
                 if domain == "history":
@@ -726,7 +796,9 @@ def require_device_diagnostic_schema(site):
             with closing(site._open(domain)) as db:
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
                 if row is None or _norm(row[0]) not in {
-                    _norm(allowed) for ddl in variants for allowed in (ddl, f._with_config_save_force(ddl))
+                    _norm(allowed) for ddl in variants for allowed in (
+                        ddl, f._with_config_save_force(ddl), f._with_mr_radio_statistics(f._with_config_save_force(ddl)),
+                    )
                 }:
                     raise ValueError("Device Diagnostic requires stopped schema upgrade")
         for domain, table, ddl in (("history", "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),

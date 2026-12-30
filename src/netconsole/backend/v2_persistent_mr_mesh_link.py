@@ -149,7 +149,7 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
         dispatch_id = request.headers.get(request_header)
         try:
             if radio_selector and runtime_owner is not None:
-                runtime_owner.require_channel_busy_radio(device, address, dispatch_id, selected_radio)
+                runtime_owner.require_prepared_radio(device, address, dispatch_id, selected_radio)
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
@@ -192,7 +192,7 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         try:
             if radio_selector and runtime_owner is not None:
-                runtime_owner.require_channel_busy_radio(device, address, ticket, selected_radio)
+                runtime_owner.require_prepared_radio(device, address, ticket, selected_radio)
             confirmed=runtime_owner.recover_exact(device,address,ticket)
         except PermissionError:
             raise HTTPException(403,"original Mesh-Link recovery scope differs",headers=_NO_STORE) from None
@@ -227,5 +227,16 @@ def install_persistent_mr_channel_busy_collect_route(app: FastAPI, site, launch_
         app, site, launch_id, owner=None, scheduler=scheduler, owner_type=RuntimeMrChannelBusyOwner,
         operation="MR_CHANNEL_BUSY", route_name="mr-channel-busy",
         request_header="x-netconsole-mr-channel-busy-request",
+        target_id=lambda target: target.device_id, runtime_owner=runtime_owner, radio_selector=True,
+    )
+
+
+def install_persistent_mr_radio_statistics_collect_route(app: FastAPI, site, launch_id: str, *, scheduler=None, runtime_owner=None) -> None:
+    from netconsole.backend.v2_product_runtime_mesh import RuntimeMrRadioStatisticsOwner
+
+    _install_mesh_collect_route(
+        app, site, launch_id, owner=None, scheduler=scheduler, owner_type=RuntimeMrRadioStatisticsOwner,
+        operation="MR_RADIO_STATISTICS", route_name="mr-radio-statistics",
+        request_header="x-netconsole-mr-radio-statistics-request",
         target_id=lambda target: target.device_id, runtime_owner=runtime_owner, radio_selector=True,
     )

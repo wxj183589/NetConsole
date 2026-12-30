@@ -8,7 +8,7 @@ import sqlite3
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import (
     _MR_MESH_LINK_CURRENT_DDL,
-    _MR_CHANNEL_BUSY_FACTS_DDL, _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _SCHEMA_VERSION,
+    _MR_CHANNEL_BUSY_FACTS_DDL, _MR_MESH_LINK_DDL, _MR_RADIO_STATISTICS_FACTS_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _SCHEMA_VERSION,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -64,7 +64,7 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget, *,
 def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *,
                             operation="MR_MESH_LINK", allow_retired: bool = False):
     """Read one exact independently approved MR admission, not the site-wide task list."""
-    if operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
+    if operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}:
         raise ValueError("unsupported exact MR operation")
     require_id(task_id)
     require_id(session_id)
@@ -104,7 +104,7 @@ def _require_mr_device_dispatch_clear(db, *, source_id, generation_id, device_id
     pending = db.execute(
         """SELECT 1 FROM collection_admissions ca JOIN tasks t ON t.task_id=ca.task_id
            WHERE ca.source_id=? AND ca.generation_id=? AND ca.device_id=?
-             AND ca.operation IN ('MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY')
+             AND ca.operation IN ('MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY', 'MR_RADIO_STATISTICS')
              AND t.state IN ('DISPATCH_CLAIMED', 'RUNNING', 'DRAIN_UNCONFIRMED')
            LIMIT 1""",
         (source_id, generation_id, device_id),
@@ -122,7 +122,7 @@ def require_mr_device_dispatch_clear(site: _ReadOnlySite, *, source_id, generati
 def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission, *, record_origin=None) -> None:
     """Commit the one-use MR dispatch claim and start together before opening SSH."""
     _require_admission_identity(site, admission)
-    if admission.operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
+    if admission.operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}:
         raise ValueError("unsupported MR dispatch operation")
     with _tasks_transaction(site) as db:
         _require_mr_device_dispatch_clear(db, source_id=admission.source_id,
@@ -147,6 +147,10 @@ def _observation_contract(operation):
         return "mr_mesh_switch_history_facts", _MR_SWITCH_HISTORY_FACTS_DDL, _SWITCH_COLUMNS
     if operation == "MR_CHANNEL_BUSY":
         return "mr_channel_busy_facts", _MR_CHANNEL_BUSY_FACTS_DDL, _CHANNEL_BUSY_COLUMNS
+    if operation == "MR_RADIO_STATISTICS":
+        return ("mr_radio_statistics_facts", _MR_RADIO_STATISTICS_FACTS_DDL,
+                "session_id,sequence,ordinal,device_id,address_id,source_id,generation_id,received_ns,"
+                "radio,raw_line_number,counter,component,value,receipt_sha256")
     raise ValueError("unsupported MR observation operation")
 
 
@@ -179,7 +183,7 @@ def _write_observations(db, site, rows, *, operation, schema="main"):
         raise ValueError("MR Mesh-Link immutable response conflicts with earlier observations")
     missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
     if missing:
-        db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in range(17))})", missing)
+        db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in columns.split(','))})", missing)
     if tuple(db.execute(select, rows[0][:2])) != rows:
         raise ValueError("MR Mesh-Link committed observations differ from exact verified Raw")
 
@@ -470,12 +474,13 @@ def read_native_mesh_history_page(site, *, operation, device_id, address_id, rol
                                 start, before, after=None, limit=8, outcome="OBSERVED"):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
-    archive = operation in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"} and outcome is None
-    if (operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"} or not site.active()
+    archive = operation in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"} and outcome is None
+    if (operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"} or not site.active()
             or not 1 <= limit <= (50 if archive else 8) or not 0 < start < before):
         raise ValueError("invalid native Mesh-Link history range")
     if not archive and outcome != "OBSERVED" and (operation, outcome) not in {
-            ("MR_MESH_SWITCH_HISTORY", "RAW_ONLY"), ("MR_CHANNEL_BUSY", "RAW_ONLY")}:
+            ("MR_MESH_SWITCH_HISTORY", "RAW_ONLY"), ("MR_CHANNEL_BUSY", "RAW_ONLY"),
+            ("MR_RADIO_STATISTICS", "RAW_ONLY")}:
         raise ValueError("invalid native Mesh-Link history outcome")
     scope = (site.site_id, operation, device_id, address_id, role, source_id, generation_id, start, before)
     where = ("site_id=? AND operation=? AND device_id=? AND address_id=? AND role=? "

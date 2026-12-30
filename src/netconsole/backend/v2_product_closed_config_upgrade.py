@@ -15,7 +15,8 @@ from netconsole.application.rail_transit.v2_stopped_site_copy import (
 from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_copy_source
 from netconsole.repositories.v2_config_snapshot_schema import (
-    AC_MESH_LINK_HISTORY_SCHEMA, ac_mesh_link_history_schema_upgrade_needed,
+    AC_MESH_LINK_HISTORY_SCHEMA, MR_RADIO_STATISTICS_SCHEMA, ac_mesh_link_history_schema_upgrade_needed,
+    mr_radio_statistics_schema_upgrade_needed,
     _base_admission_sql, _digest, require_config_snapshot_schema, require_device_diagnostic_schema, require_mr_switch_history_schema,
     require_quick_ping_history_schema, require_channel_busy_schema, mr_mesh_current_schema_upgrade_needed,
     require_online_mr_session_schema, upgrade_stopped_config_schema, config_save_force_schema_upgrade_needed,
@@ -59,6 +60,9 @@ class SelectedConfigUpgrade:
 
 
 def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
+    if capability == MR_RADIO_STATISTICS_SCHEMA:
+        with runtime.hold_site() as (site, _, __):
+            return mr_radio_statistics_schema_upgrade_needed(site)
     if capability == AC_MESH_LINK_HISTORY_SCHEMA:
         with runtime.hold_site() as (site, _, __):
             return ac_mesh_link_history_schema_upgrade_needed(site)
@@ -242,7 +246,8 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
                "mr-mesh-current" if capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else
                "mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else
                "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else
-               "channel-busy" if capability=="MR_CHANNEL_BUSY_SCHEMA_V1" else "config")
+               "channel-busy" if capability=="MR_CHANNEL_BUSY_SCHEMA_V1" else
+               "mr-radio-statistics" if capability==MR_RADIO_STATISTICS_SCHEMA else "config")
         name=f"NetConsole-V2-{label}-backup-{receipt.site_id}-{runtime.launch_id[:16]}"
         destination=TrustedNewSiteCopyDestination(held.canonical_root,name,held.volume_id,held.file_id)
         from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _require_absent
@@ -316,7 +321,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     through stopped copy, backup verification, atomic DDL and cold readback.
     """
     current=catalog_successor or original
-    if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","CONFIG_SAVE_FORCE_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
+    if type(action) is not SelectedConfigUpgrade or action.capability not in {MR_RADIO_STATISTICS_SCHEMA, "CONFIG_SNAPSHOT_SCHEMA_V1","CONFIG_SAVE_FORCE_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                                                                                "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
                                                                                "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1",
                                                                                "MR_ONLINE_SESSION_SCHEMA_V1","SYSLOG_REPORTER_ROLE_SCHEMA_V1",
@@ -426,7 +431,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                     elif action.capability=="MR_ONLINE_SESSION_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_online_mr_session_schema(site)
-                    elif action.capability in {"SYSLOG_REPORTER_ROLE_SCHEMA_V1", AC_MESH_LINK_HISTORY_SCHEMA}:
+                    elif action.capability in {"SYSLOG_REPORTER_ROLE_SCHEMA_V1", AC_MESH_LINK_HISTORY_SCHEMA, MR_RADIO_STATISTICS_SCHEMA}:
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                     elif action.capability=="VEHICLE_QUALITY_EXPORT_SCHEMA_V1":
                         from netconsole.repositories.v2_product_export_tasks import upgrade_stopped_vehicle_quality_export_schema
@@ -465,7 +470,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                     rollback_files=("history.sqlite3","dynamic.sqlite3") if action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3","dynamic.sqlite3") if action.capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3")
                     if action.capability in {"MR_ONLINE_SESSION_SCHEMA_V1", "VEHICLE_QUALITY_EXPORT_SCHEMA_V1"}:
                         rollback_files=("tasks.sqlite3",)
-                    elif action.capability in {"SYSLOG_REPORTER_ROLE_SCHEMA_V1", AC_MESH_LINK_HISTORY_SCHEMA}:
+                    elif action.capability in {"SYSLOG_REPORTER_ROLE_SCHEMA_V1", AC_MESH_LINK_HISTORY_SCHEMA, MR_RADIO_STATISTICS_SCHEMA}:
                         rollback_files=("history.sqlite3",)
                     if not all(_digest(source.directory/name)==_digest(result.directory/name) for name in rollback_files):
                         raise

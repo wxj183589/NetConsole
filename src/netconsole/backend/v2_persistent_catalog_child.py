@@ -1117,6 +1117,7 @@ def serve_from_parent(
     config_save_force_upgrade_available = False
     mr_switch_upgrade_available = False
     mr_channel_busy_upgrade_available = False
+    mr_radio_statistics_upgrade_available = False
     quick_ping_history_upgrade_available = False
     device_diagnostic_schema_upgrade_available = False
     mr_mesh_link_current_schema_upgrade_available = False
@@ -1588,6 +1589,22 @@ def serve_from_parent(
                 except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
                     pass
             try:
+                from netconsole.repositories.v2_config_snapshot_schema import require_mr_radio_statistics_schema
+
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    require_mr_radio_statistics_schema(native_site)
+                runtime_finite_owners["MR_RADIO_STATISTICS"] = ProductRuntimeMeshCoordinator(
+                    runtime_admission, "MR_RADIO_STATISTICS", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                try:
+                    mr_radio_statistics_upgrade_available = config_upgrade_needed(
+                        runtime_admission, "MR_RADIO_STATISTICS_SCHEMA_V1",
+                    )
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    pass
+            try:
                 quick_ping_history_upgrade_available=config_upgrade_needed(
                     runtime_admission,"QUICK_PING_HISTORY_SCHEMA_V1",
                 )
@@ -1968,6 +1985,7 @@ def serve_from_parent(
                                                "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available,
                                                "QUICK_PING_HISTORY_SCHEMA_V1":quick_ping_history_upgrade_available,
                                                "MR_CHANNEL_BUSY_SCHEMA_V1":mr_channel_busy_upgrade_available,
+                                               "MR_RADIO_STATISTICS_SCHEMA_V1":mr_radio_statistics_upgrade_available,
                                                "DEVICE_DIAGNOSTIC_SCHEMA_V1":device_diagnostic_schema_upgrade_available,
                                                "MR_MESH_LINK_CURRENT_SCHEMA_V1":mr_mesh_link_current_schema_upgrade_available,
                                                "MR_ONLINE_SESSION_SCHEMA_V1":mr_online_session_schema_upgrade_available,
@@ -2219,6 +2237,7 @@ def serve_from_parent(
                 **({"config_save_force_schema_upgrade": True} if config_save_force_upgrade_available else {}),
                 **({"mr_switch_history_schema_upgrade":True} if mr_switch_upgrade_available else {}),
                 **({"mr_channel_busy_schema_upgrade":True} if mr_channel_busy_upgrade_available else {}),
+                **({"mr_radio_statistics_schema_upgrade":True} if mr_radio_statistics_upgrade_available else {}),
                 **({"quick_ping_history_schema_upgrade":True} if quick_ping_history_upgrade_available else {}),
                 **({"device_diagnostic_schema_upgrade":True} if device_diagnostic_schema_upgrade_available else {}),
                 **({"mr_mesh_link_current_schema_upgrade":True} if mr_mesh_link_current_schema_upgrade_available else {}),
@@ -2240,7 +2259,7 @@ def serve_from_parent(
                     for operation in ("MR_MESH_LINK","AC_MESH_LINK","MR_CHANNEL_BUSY")
                 ) else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("MR_CHANNEL_BUSY", "mr-channel-busy"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"), ("DEVICE_DIAGNOSTIC", "device-diagnostic"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("MR_CHANNEL_BUSY", "mr-channel-busy"), ("MR_RADIO_STATISTICS", "mr-radio-statistics"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"), ("DEVICE_DIAGNOSTIC", "device-diagnostic"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()

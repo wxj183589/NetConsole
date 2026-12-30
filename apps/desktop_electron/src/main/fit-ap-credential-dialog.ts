@@ -8,12 +8,13 @@ import {
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
-type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
+type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'mr-radio-statistics' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
 
 export async function promptFitApCredential(
   parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope | NativeTerminalCredentialScope | LocalSshCredentialScope, isCurrent: () => boolean,
   provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
   operation?: NativeCredentialOperation,
+  radio?: 1 | 2 | 3,
 ): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
   if (!isCurrent()) return 'cancelled'
   // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
@@ -25,18 +26,18 @@ export async function promptFitApCredential(
   const isSwitch = 'device_id' in scope
   const isAcResource = !isSwitch && !('fit_ap_id' in scope)
   const isMrSwitchHistory = operation === 'mr-mesh-switch-history'
-  const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory || operation === 'mr-channel-busy'
+  const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory || operation === 'mr-channel-busy' || operation === 'mr-radio-statistics'
   const isAcMesh = operation === 'ac-mesh-link'
   const config = operation === 'config-snapshot'
   const diagnostic = operation === 'device-diagnostic'
-  const name = diagnostic ? '设备诊断' : config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrSwitchHistory ? 'MR 主链路切换记录' : operation === 'mr-channel-busy' ? 'MR Channel Busy' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const name = diagnostic ? '设备诊断' : config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrSwitchHistory ? 'MR 主链路切换记录' : operation === 'mr-channel-busy' ? 'MR Channel Busy' : operation === 'mr-radio-statistics' ? 'MR 射频统计' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
   const identity = local ? '' : terminal ? ('主备地址：'+(scope.role==='PRIMARY'?'主用':'备用')) : isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
   const detail = diagnostic ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p><p>使用已注册的只读诊断命令；诊断输出保存在 V2 Raw。凭据仅用于本次采集。</p>` : config ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p><p>仅获取当前配置与已保存配置，不写设备。凭据仅用于本次采集。</p>` : local ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p>
 <p>凭据由 Windows 本机账户加密保存，不随轻量包传输。此操作不会启动采集。</p>` : terminal ? `<p>目标 ${scope.address} · ${identity}</p><p>凭据仅在本次连接中使用，不保存。取消请关闭窗口。</p>`
     : `<p>局点 ${scope.site_id} · ${identity} · 地址 ${scope.address_id} (${scope.role})</p>
-<p>目标 ${scope.address} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
+<p>目标 ${scope.address}${radio === undefined ? '' : ' · Radio ' + radio} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
 <p>凭据不保存；此操作不会启动采集。取消请关闭窗口。</p>`
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">

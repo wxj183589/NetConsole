@@ -40,3 +40,25 @@ it('keeps collection disabled when the V2 runtime does not advertise the operati
   expect(mocks.requestV2NativeCollection).not.toHaveBeenCalled()
   wrapper.unmount()
 })
+
+
+it('requires an explicit Radio selection for native MR statistics and clears it for a new address', async () => {
+  mocks.canRequestV2NativeCollection.mockReturnValue(true)
+  mocks.requestV2NativeCollection.mockResolvedValue({ status: 'raw_only' })
+  const wrapper = mount(Panel, { props: {
+    siteId: '8', launchId: 'a'.repeat(32), deviceId: '10', addressId: '11', addressRole: 'BACKUP', operation: 'MR_RADIO_STATISTICS',
+  } })
+  const collect = '[data-testid="collect-mr-radio-statistics"]'
+  expect(wrapper.get(collect).attributes('disabled')).toBeDefined()
+  await wrapper.get('select').setValue('3')
+  await wrapper.get(collect).trigger('click')
+  await flushPromises()
+  expect(mocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+    operation: 'mr-radio-statistics', deviceId: '10', addressId: '11', radio: 3,
+  })
+  expect(wrapper.get('[role="status"]').text()).toContain('Radio 3')
+  await wrapper.setProps({ addressId: '12', addressRole: 'PRIMARY' })
+  expect(wrapper.get(collect).attributes('disabled')).toBeDefined()
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
+  wrapper.unmount()
+})

@@ -45,6 +45,7 @@ export function createPersistentNativeCollectionScope(limit = 2) {
   const uncertain = new Map()
   const validContext = context => context && typeof context.operation === "string" && typeof context.addressId === "string"
     && context.operation.length > 0 && /^[1-9][0-9]{0,18}$/.test(context.addressId)
+    && (context.radio === undefined || [1, 2, 3].includes(context.radio))
   let prompting
   return {
     busyForFile: () => active.size > 0 || uncertain.size > 0,
@@ -52,7 +53,7 @@ export function createPersistentNativeCollectionScope(limit = 2) {
       if (context !== undefined && !validContext(context)) throw new Error("Invalid native recovery scope")
       if (prompting || active.has(deviceId) || uncertain.has(deviceId) || active.size + uncertain.size >= limit)
         throw new Error('已有设备采集或凭据操作正在执行')
-      const ticket = { deviceId, context: context === undefined ? undefined : Object.freeze({operation:context.operation,addressId:context.addressId}), pending: undefined, capturing: false, recovering: undefined, proveExit: undefined }
+      const ticket = { deviceId, context: context === undefined ? undefined : Object.freeze({operation:context.operation,addressId:context.addressId,radio:context.radio}), pending: undefined, capturing: false, recovering: undefined, proveExit: undefined }
       active.set(deviceId, ticket)
       prompting = ticket
       const owned = () => active.get(deviceId) === ticket
@@ -91,7 +92,7 @@ export function createPersistentNativeCollectionScope(limit = 2) {
     async recover(deviceId, context) {
       const ticket = uncertain.get(deviceId)
       if (prompting || !ticket || ticket.recovering || !validContext(context)
-        || !ticket.context || ticket.context.operation !== context.operation || ticket.context.addressId !== context.addressId
+        || !ticket.context || ticket.context.operation !== context.operation || ticket.context.addressId !== context.addressId || ticket.context.radio !== context.radio
         || typeof ticket.proveExit !== 'function') return false
       const pending = Promise.resolve().then(ticket.proveExit)
       ticket.recovering = pending

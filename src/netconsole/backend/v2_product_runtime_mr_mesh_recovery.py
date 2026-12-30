@@ -38,7 +38,7 @@ from netconsole.services.online_mr.v2_native_mesh_projection import MAX_MR_MESH_
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 _logger = getLogger(__name__)
-_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
+_OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS")
 _PAGE_SIZE = 64
 _DISPATCH_RECOVERY_ERRORS = (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError)
 

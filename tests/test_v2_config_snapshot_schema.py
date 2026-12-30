@@ -573,3 +573,39 @@ def test_config_history_exactly_one_page_has_no_older_page(prior):
     page = list_config_snapshot_page(view, 1, 1)
     assert len(page["items"]) == 100
     assert page["has_more"] is False
+
+
+def test_mr_radio_statistics_stopped_upgrade_rolls_back_and_preserves_other_collectors(prior, tmp_path):
+    from netconsole.repositories.v2_config_snapshot_schema import (
+        MR_RADIO_STATISTICS_SCHEMA, mr_radio_statistics_schema_upgrade_needed,
+        require_mr_radio_statistics_schema, require_mr_switch_history_schema, require_quick_ping_history_schema,
+    )
+
+    view, backup, old = prior
+    for step, capability in enumerate(("MR_SWITCH_HISTORY_SCHEMA_V1", "QUICK_PING_HISTORY_SCHEMA_V1",
+                                       "CONFIG_SAVE_FORCE_SCHEMA_V1")):
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True, capability=capability)
+        backup = tmp_path / f"after-{step}"
+        backup.mkdir()
+        for domain in ("tasks", "history"):
+            name = f"{domain}.sqlite3"
+            shutil.copyfile(view.directory / name, backup / name)
+
+    assert mr_radio_statistics_schema_upgrade_needed(view)
+    stopped = iter((True, False))
+    with pytest.raises(PermissionError, match="before commit"):
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: next(stopped),
+                                      capability=MR_RADIO_STATISTICS_SCHEMA)
+    assert mr_radio_statistics_schema_upgrade_needed(view)
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True,
+                                  capability=MR_RADIO_STATISTICS_SCHEMA)
+    assert not mr_radio_statistics_schema_upgrade_needed(view)
+    require_mr_radio_statistics_schema(view)
+    require_config_save_force_schema(view)
+    require_mr_switch_history_schema(view)
+    require_quick_ping_history_schema(view)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        assert db.execute("SELECT task_id,operation,outcome FROM collection_history_index").fetchall() == [
+            (old.task_id, "HEARTBEAT", "FAILED"),
+        ]
+        assert db.execute("SELECT count(*) FROM mr_radio_statistics_facts").fetchone() == (0,)

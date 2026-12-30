@@ -50,6 +50,8 @@ def test_mr_mesh_raw_line_numbers_preserve_blank_lines_and_separators():
 def native_mr(tmp_path, monkeypatch, request):
     operation = getattr(request, "param", "MR_MESH_LINK")
     switch = operation == "MR_MESH_SWITCH_HISTORY"
+    statistics = operation == "MR_RADIO_STATISTICS"
+    radio = 2 if operation == "MR_CHANNEL_BUSY" else 3 if statistics else None
     run = tmp_path / "_runs" / "mr-mesh" / "isolated"
     run.mkdir(parents=True)
     monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
@@ -61,6 +63,8 @@ def native_mr(tmp_path, monkeypatch, request):
     foundation._build_integer_site(
         site.directory, 8, include_formal_mr_mesh=True, include_formal_mr_switch_history=switch,
         include_formal_mr_channel_busy=operation == "MR_CHANNEL_BUSY",
+        include_formal_mr_radio_statistics=statistics, include_formal_quick_ping=statistics,
+        include_formal_syslog=statistics, include_formal_heartbeat=statistics, include_formal_ac_mesh=statistics,
     )
     mr = site.register_device("MR", kind="mr")
     address = site.register_management_address(mr, "BACKUP", "192.0.2.12")
@@ -79,7 +83,7 @@ def native_mr(tmp_path, monkeypatch, request):
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     target = mesh.IntegerMrMeshTarget(8, key, mr, address, "BACKUP")
-    folder = site.directory / "raw" / mesh.mr_command_contract(operation, 1 if operation == "MR_CHANNEL_BUSY" else None)[0] / "session-12"
+    folder = site.directory / "raw" / mesh.mr_command_contract(operation, radio)[0] / "session-12"
     folder.mkdir(parents=True)
     raw, receipt = folder / "1.raw", folder / "1.receipt"
     raw.touch()
@@ -142,7 +146,7 @@ def native_mr(tmp_path, monkeypatch, request):
     monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     slot = mesh.ApprovedMrMeshRawSlot(reservation,target,"192.0.2.12",11,12,1,"e"*32,"7"*32,
                                       identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex(),
-                                      operation, 2 if operation == "MR_CHANNEL_BUSY" else None)
+                                      operation, radio)
 
     def confirmed_response(payload=_RESPONSE, *, approved_slot=slot, received_ns=1797897600123456789):
         # TEST stand-in for the missing independently authorized production MR
@@ -1621,10 +1625,13 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
         assert host.calls == 1
 
 
-@pytest.mark.parametrize("native_mr", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"], indirect=True)
 @pytest.mark.parametrize(
-    "terminal_fault", [None, "busy_after_close", "partial_raw_then_busy", "deferred_then_busy",
-                       "unconfirmed_close", "unconfirmed_close_busy"],
+    ("native_mr", "terminal_fault"),
+    [(op, fault) for op in ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
+     for fault in (None, "busy_after_close", "partial_raw_then_busy", "deferred_then_busy",
+                   "unconfirmed_close", "unconfirmed_close_busy")]
+    + [("MR_RADIO_STATISTICS", fault) for fault in (None, "radio_mismatch", "partial_raw_then_busy", "unconfirmed_close")],
+    indirect=["native_mr"],
 )
 def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch, terminal_fault):
     from fastapi import FastAPI
@@ -1642,6 +1649,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     site,old_slot,old_raw,old_receipt,events,_=native_mr
     switch=old_slot.operation=="MR_MESH_SWITCH_HISTORY"
     channel_busy = old_slot.operation == "MR_CHANNEL_BUSY"
+    radio_statistics = old_slot.operation == "MR_RADIO_STATISTICS"
+    radio_mismatch = terminal_fault == "radio_mismatch"
+    if radio_mismatch:
+        terminal_fault = None
     command=mesh.mr_command_contract(old_slot.operation, old_slot.radio)[2]
     payload=(f"<MR>{command}\n Peer Name Peer MAC Reason In/Out RSSI Switched At ActiveTime\n"
              " bc5a-3457-cde0 bc5a-3457-cdef(A) N/A 54/0 01-01 00:00:01 01h 07m 41s\n"
@@ -1654,6 +1665,16 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         route = "mr-channel-busy"
         header = "x-netconsole-mr-channel-busy-request"
         history_url = "/api/v2/integer/history-index/mr-channel-busy"
+    if radio_statistics:
+        from netconsole.repositories.v2_persistent_collector_source import _validate
+        with closing(site._open("history")) as db:
+            _validate(db, site.site_id, "history")
+        route = "mr-radio-statistics"
+        header = "x-netconsole-mr-radio-statistics-request"
+        history_url = "/api/v2/integer/history-index/mr-radio-statistics"
+        body_radio = 2 if radio_mismatch else 3
+        payload = (f"<MR>{command}\n[Radio Statistics]\nRadio ID: {body_radio}\n\n"
+                   "TxFrameAllCnt: 9223372036854775807\nRxFrameAllBytes: 901\n<MR>\n").encode()
     if terminal_fault == "partial_raw_then_busy":
         assert payload.endswith(b"<MR>\n")
         payload = payload.removesuffix(b"<MR>\n")
@@ -1756,6 +1777,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         from netconsole.backend import v2_product_mesh_cycle as cycles
         install_persistent_mr_channel_busy_collect_route(app, view, launch, scheduler=scheduler, runtime_owner=owner)
         cycles.install_runtime_mesh_cycles(app, view, launch, scheduler=scheduler, mr=None, ac=None, channel_busy=owner)
+    elif radio_statistics:
+        from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_radio_statistics_collect_route
+        install_persistent_mr_radio_statistics_collect_route(app, view, launch, scheduler=scheduler, runtime_owner=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
         from netconsole.backend import v2_product_mesh_cycle as cycles
@@ -1764,9 +1788,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
         params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
-        if channel_busy:
+        if channel_busy or radio_statistics:
             params["radio"] = str(old_slot.radio)
-            assert owner.task_snapshot()["tasks"][0]["operation"] == "MR_CHANNEL_BUSY"
+            assert owner.task_snapshot()["tasks"][0]["operation"] == old_slot.operation
             with TestClient(app) as client:
                 for suffix in ("collect", "collect/recover"):
                     rejected = client.post(f"/api/v2/integer/catalog/{route}/{suffix}",
@@ -1833,6 +1857,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert fixed._parked_guard is None and host.calls == 1
             with closing(site._open("history")) as db:
                 table = ("mr_channel_busy_facts" if channel_busy else
+                         "mr_radio_statistics_facts" if radio_statistics else
                          "mr_mesh_switch_history_facts" if switch else "mr_mesh_link_observations")
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
             saved = fixed.read_collection_evidence(task_id)
@@ -1841,7 +1866,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert retained.with_suffix(".receipt").read_bytes() == mesh.canonical_mr_mesh_receipt(
                 slot, payload, saved.item.observed_at_ns,
             )
-            if expected == "FAILED" and (switch or channel_busy):
+            if expected == "FAILED" and (switch or channel_busy or radio_statistics):
                 from netconsole.backend.v2_product_tasks_history import (
                     install_closed_task_summaries, install_persisted_task_history,
                 )
@@ -1908,6 +1933,58 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                         with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
                             db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?",
                                        (confirmed_error, task_id))
+                assert host.calls == 1
+            return
+        if radio_statistics:
+            assert result.status_code == 200, result.text
+            saved = result.json()
+            assert saved["status"] == ("raw_only" if radio_mismatch else "observed")
+            assert saved["radio"] == 3 and host.calls == 1
+            assert saved.get("count") == (None if radio_mismatch else 2)
+            observed = owner.read_collection_evidence(int(saved["task_id"])).item.observed_at_ns
+            cold_launch = "e" * 32
+            cold_runtime = runtime.ProductRuntimeAdmission(selection, receipt, cold_launch)
+            cold = FastAPI()
+            cold.middleware("http")(desktop)
+            install_runtime_mr_history(cold, cold_runtime, lease_active=view.active)
+            from netconsole.backend.v2_mesh_observation_export import install_mesh_observation_export
+            install_mesh_observation_export(cold, cold_runtime, lease_active=view.active)
+            query = {key: value for key, value in params.items() if key != "radio"} | {
+                "requested_launch_id": cold_launch, "role": "BACKUP",
+            }
+            with TestClient(cold) as client:
+                ranged = query | {"from_ns": str(observed - 1), "before_ns": str(observed + 1)}
+                archive = client.get(history_url + "/archive", params=ranged)
+                assert archive.status_code == 200, archive.text
+                entry, = archive.json()["items"]
+                assert entry["task_id"] == saved["task_id"] and entry["outcome"] == saved["status"].upper()
+                exact = history_url + f"/{saved['task_id']}/result"
+                scoped = query | {"session_id": saved["session_id"], "receipt_sha256": saved["raw_receipt_sha256"]}
+                for _ in range(2):
+                    readback = client.get(exact, params=scoped)
+                    assert readback.status_code == 200, readback.text
+                    cmd = readback.json()["command"]
+                    assert cmd["radio"] == 3
+                    assert [(row["raw_line_number"], row["value"]) for row in cmd["observations"]] == (
+                        [] if radio_mismatch else [(5, "9223372036854775807"), (6, "901")]
+                    )
+                replay = client.get(exact + "/raw", params=scoped)
+                assert replay.status_code == 200 and replay.content == payload
+                assert client.get(exact, params=scoped | {"role": "PRIMARY"}).status_code != 200
+                from datetime import datetime, timezone
+                def export_stamp(ms):
+                    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+
+                export = client.get("/api/v2/integer/history-index/mesh-observation-export", params=query | {
+                    "operation": "MR_RADIO_STATISTICS", "origin": "NATIVE_CAPTURE", "include_raw_only": "true",
+                    "from_at": export_stamp(observed // 1_000_000), "before_at": export_stamp(observed // 1_000_000 + 1),
+                })
+                assert export.status_code == 200, export.text
+                exported, = export.json()["items"]
+                assert (exported["task_id"], exported["radio"], exported["raw_receipt_sha256"]) == (
+                    saved["task_id"], 3, saved["raw_receipt_sha256"],
+                )
+                assert exported["observations"] == cmd["observations"]
                 assert host.calls == 1
             return
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2

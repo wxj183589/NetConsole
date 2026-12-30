@@ -603,7 +603,7 @@ def open_v2_persistent_catalog(
             raise PermissionError("native terminal requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
@@ -612,6 +612,7 @@ def open_v2_persistent_catalog(
     runtime_mr = runtime_finite.get("MR_MESH_LINK")
     runtime_mr_switch = runtime_finite.get("MR_MESH_SWITCH_HISTORY")
     runtime_mr_channel_busy = runtime_finite.get("MR_CHANNEL_BUSY")
+    runtime_mr_radio_statistics = runtime_finite.get("MR_RADIO_STATISTICS")
     runtime_ac = runtime_finite.get("AC_MESH_LINK")
     runtime_optical = runtime_finite.get("FIT_AP_OPTICAL")
     runtime_ac_resources = runtime_finite.get("AC_FIT_AP_RESOURCES")
@@ -1352,6 +1353,10 @@ def open_v2_persistent_catalog(
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_channel_busy_collect_route
         install_persistent_mr_channel_busy_collect_route(app, site, launch_id, scheduler=collection_scheduler,
                                                          runtime_owner=runtime_mr_channel_busy)
+        from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_radio_statistics_collect_route
+        install_persistent_mr_radio_statistics_collect_route(
+            app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_radio_statistics,
+        )
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
         if runtime_mr is not None or runtime_ac is not None or runtime_mr_channel_busy is not None:
             from netconsole.backend.v2_product_mesh_cycle import install_runtime_mesh_cycles
@@ -3762,6 +3767,8 @@ def open_v2_persistent_catalog(
                 ) not in {"QUEUED", "RUNNING"}) and drain_confirmed(lambda: ac_mesh_owner.shutdown_drained)
             )
             mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained)) and (runtime_mr_switch is None or drain_confirmed(lambda: runtime_mr_switch.shutdown_drained)) and (runtime_mr_channel_busy is None or drain_confirmed(lambda: runtime_mr_channel_busy.shutdown_drained))
+            if runtime_mr_radio_statistics is not None:
+                mr_mesh_closed = mr_mesh_closed and drain_confirmed(lambda: runtime_mr_radio_statistics.shutdown_drained)
             ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or drain_confirmed(lambda: runtime_ac.shutdown_drained))
             config_closed = runtime_config_snapshot is None or drain_confirmed(lambda: runtime_config_snapshot.shutdown_drained)
             diagnostic_closed = runtime_device_diagnostic is None or drain_confirmed(
@@ -3867,7 +3874,9 @@ def open_v2_persistent_catalog(
             "switch_lldp": switch_lldp_owner is not None or runtime_switch_lldp is not None,
             "switch_port_inventory": switch_port_owner is not None or runtime_switch_ports is not None,
             "ac_fit_ap_resources": ac_resource_owner is not None or runtime_ac_resources is not None,
-            "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None or runtime_mr_switch is not None or runtime_mr_channel_busy is not None,
+            "mr_mesh_link": any(owner is not None for owner in (
+                mr_mesh_owner, runtime_mr, runtime_mr_switch, runtime_mr_channel_busy, runtime_mr_radio_statistics,
+            )),
             "ac_mesh_link": ac_mesh_owner is not None or runtime_ac is not None,
             "config_snapshot": runtime_config_snapshot is not None,
             "device_diagnostic": runtime_device_diagnostic is not None,
@@ -3987,6 +3996,10 @@ def open_v2_persistent_catalog(
                 switch_state=runtime_mesh_state(runtime_mr_switch,None,"MR_MESH_SWITCH_HISTORY",None)
                 if switch_state in {"DRAIN_UNCONFIRMED","BUSY","QUEUED"} or states["mr_mesh_link"]=="NOT_STARTED":
                     states["mr_mesh_link"]=switch_state
+            if runtime_mr_radio_statistics is not None:
+                radio_state = runtime_mesh_state(runtime_mr_radio_statistics, None, "MR_RADIO_STATISTICS", None)
+                if radio_state in {"DRAIN_UNCONFIRMED", "BUSY", "QUEUED"} or states["mr_mesh_link"] == "NOT_STARTED":
+                    states["mr_mesh_link"] = radio_state
             result = shutdown_result
             if (resident_stop_pending is not None or resident_stop_retry) and result == "closed":
                 # Native owners may already be drained, while the exact
@@ -4383,6 +4396,12 @@ def open_v2_persistent_catalog(
                 runs.append({"owner":"mr_mesh_switch_history","identity_origin":"HOST_BOUND_SESSION","run_id":None,
                     "session_id":switch_history_tasks["session_id"],"tasks_binding":switch_history_tasks["status"],"tasks":switch_history_tasks["tasks"],
                     "selected_target": {"device_id":encode_id(switch_history_target[0]),"address_id":encode_id(switch_history_target[1])}})
+            radio_tasks = (runtime_mr_radio_statistics.control_snapshot(collection_scheduler)
+                           if runtime_mr_radio_statistics is not None else None)
+            if radio_tasks is not None:
+                runs.append({"owner": "mr_radio_statistics", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
+                             "session_id": radio_tasks["session_id"], "tasks_binding": radio_tasks["status"],
+                             "tasks": radio_tasks["tasks"]})
             channel_busy_tasks = runtime_mr_channel_busy.control_snapshot(collection_scheduler) if runtime_mr_channel_busy is not None else None
             if channel_busy_tasks is not None:
                 runs.append({"owner":"mr_channel_busy","identity_origin":"HOST_BOUND_SESSION","run_id":None,

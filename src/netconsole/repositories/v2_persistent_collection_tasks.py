@@ -20,7 +20,7 @@ from netconsole.repositories.v2_integer_foundation import (
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 _OPERATIONS = frozenset({
-    "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "HEARTBEAT", "SYSLOG",
+    "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS", "HEARTBEAT", "SYSLOG",
     "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC", "QUICK_PING",
     "CONFIG_SAVE_FORCE",
 })
@@ -28,7 +28,7 @@ _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HOST_CLOSE_CONFIRMED_PREFIX = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
-_FINITE_MR_RAW_OPERATIONS = frozenset({"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"})
+_FINITE_MR_RAW_OPERATIONS = frozenset({"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"})
 _NATIVE_SWITCH_RAW_DOMAINS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
 _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
@@ -1492,8 +1492,9 @@ def _require_failed_mr_evidence(item, error_code, *, raw, receipt, address=None)
     if not isinstance(source, dict):
         raise PermissionError("failed MR Raw requires the original command receipt")
     radio = None
-    if item.operation == "MR_CHANNEL_BUSY":
-        match = re.fullmatch(r"display ar5drv ([123]) channelbusy", metadata.get("command", ""))
+    if item.operation in {"MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}:
+        command_name = "channelbusy" if item.operation == "MR_CHANNEL_BUSY" else "statistics"
+        match = re.fullmatch(rf"display ar5drv ([123]) {command_name}", metadata.get("command", ""))
         if match is None:
             raise PermissionError("failed MR Raw requires its original radio command")
         radio = int(match[1])
@@ -1765,6 +1766,7 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
         "MR_MESH_SWITCH_HISTORY": "mr-mesh-switch-history-command",
         "MR_CHANNEL_BUSY": "mr-channel-busy-command",
+        "MR_RADIO_STATISTICS": "mr-radio-statistics-command",
         "HEARTBEAT": "heartbeat-timed-output",
         "AC_FIT_AP_RESOURCES": "ac-fit-ap-resources",
         "SWITCH_PORT_INVENTORY": "switch-port-inventory",

@@ -25,7 +25,7 @@ _MAX_COMMANDS=256
 _MAX_OBSERVATIONS=16384
 _MAX_BYTES=32*1024*1024
 _PAGE=4
-_DEFAULT_ARCHIVE_OPERATIONS = {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
+_DEFAULT_ARCHIVE_OPERATIONS = {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "MR_RADIO_STATISTICS"}
 _MR_ARCHIVE_OPERATIONS = _DEFAULT_ARCHIVE_OPERATIONS | {"MR_MESH_LINK"}
 _EXPORT_QUERY = {"site_id", "requested_launch_id", "device_id", "address_id", "role", "operation",
                  "origin", "from_at", "before_at", "format", "include_raw_only"}

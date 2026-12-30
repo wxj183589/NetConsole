@@ -86,6 +86,8 @@ const channelBusyScope = computed(() => {
     </section>
     <MrReportedSwitchHistory :target="native.target.value" :blocked="nativeStartBlocked || native.busy.value" @fence="switchFenced=$event" />
     <NativeMrChannelBusyPanel v-if="channelBusyScope" v-bind="channelBusyScope" :disabled="native.busy.value || switchFenced" />
+    <NativeMrChannelBusyPanel v-if="channelBusyScope && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('mr-radio-statistics')"
+      v-bind="channelBusyScope" operation="MR_RADIO_STATISTICS" :disabled="native.busy.value || nativeStartBlocked || switchFenced" />
     <section v-if="native.historyItems.value.length" class="history-panel" aria-labelledby="mr-mesh-task-history">
       <h3 id="mr-mesh-task-history">此地址全部来源的采集记录</h3>
       <div v-if="native.taskHistoryHasMore.value" class="history-meta">
