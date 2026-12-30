@@ -290,10 +290,13 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     </ul>
     <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
       <V2CollectionHistoryPanel
-        :key="`${resultOperation}-${historyTarget.device_id}-${historyTarget.address_id}`"
+        :key="`${resultOperation}-${historyTarget.task_id}-${historyTarget.session_id}`"
         :site-id="props.siteId" :launch-id="props.launchId"
         :operation="resultOperation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
-        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role"
+        :persisted-switch-lldp="resultOperation === 'switch-lldp'" :persisted-switch-ports="resultOperation === 'switch-port-inventory'"
+        :switch-task="{ taskId: String(historyTarget.task_id), sessionId: String(historyTarget.session_id), receipt: historyTarget.raw_receipt_sha256 }"
+        lock-switch-address auto-load />
     </section>
   </section>
 </template>
