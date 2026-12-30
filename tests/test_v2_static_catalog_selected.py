@@ -4,6 +4,9 @@ from hashlib import sha256
 from io import StringIO
 import json
 import os
+from pathlib import Path
+from shutil import which
+from subprocess import run
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +18,7 @@ from netconsole.backend.v2_persistent_catalog_child import _SelectedStaticAction
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import add_fit_ap_mac_period
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 from test_v2_static_catalog_native_roundtrip import _add_schema9_vehicle_assignment
@@ -42,6 +46,17 @@ def session(tmp_path, monkeypatch, request):
             body = json.loads(site.export_static_snapshot(include_collection_config=True))
             body["schema"] = schema
             return json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        if schema == 25:
+            site.set_syslog_settings()
+            ac = site.register_device("Synthetic AC", kind="ac")
+            ap = site.register_device("Synthetic AP", kind="fit_ap")
+            site.enroll_fit_ap(ap, ac)
+            add_fit_ap_mac_period(
+                site, ap, ac, assignment_period=0, vendor="H3C", mac="0211-2233-4400",
+                effective_from_ns=None, effective_until_ns=None,
+                evidence_reference="synthetic field record", allow_mac_period_schema=True,
+            )
+            return site._export_complete_static_snapshot()
         return site.export_static_snapshot(include_site_profile=True)
     original, incoming=snapshot(primary_id),snapshot(candidate_id, getattr(request, "param", 3))
     volume_id="12"*8
@@ -168,6 +183,38 @@ def test_selected_static_preview_keeps_declared_vehicle_package_schema(session):
             ]
         assert imported.export_static_snapshot(include_collection_config=True) == session.incoming
     assert all((session.root/path).read_bytes() == data for path, data in session.before.items())
+
+
+@pytest.mark.parametrize("session", [25], indirect=True)
+def test_selected_static_mac_period_preview_is_accepted_by_electron(session):
+    node = which("node")
+    if node is None:
+        pytest.skip("Node is required for the Electron Static import preview check")
+    path = session.folder / "Mac-periods.json"
+    path.write_bytes(session.incoming)
+    review = session.command("preview-selected-static", path=str(path))
+    assert review["status"] == "preview"
+    assert not (session.root / str(session.candidate)).exists()
+
+    module = Path(__file__).resolve().parents[1] / "apps/desktop_electron/scripts/persistent-catalog-import-action.mjs"
+    script = """
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const { validateStaticImportPreview } = await import(process.argv[1])
+const { preview } = JSON.parse(readFileSync(0, 'utf8'))
+const verified = validateStaticImportPreview(preview, process.argv[2])
+assert.equal(verified.snapshot_schema, 25)
+assert.equal(verified.base_snapshot_schema, 4)
+assert.equal(verified.fit_ap_mac_periods, 1)
+"""
+    result = run(
+        [node, "--input-type=module", "-e", script, module.as_uri(), str(session.candidate)],
+        input=json.dumps(review), capture_output=True, text=True, encoding="utf-8", timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert session.command("import-selected-static", preview_id=review["preview_id"])["status"] == "imported"
+    imported = PersistentIntegerSite(session.root, session.candidate)
+    assert imported._export_complete_static_snapshot() == session.incoming
 
 
 def test_selected_upgrade_adds_first_exact_vehicle_assignment(admitted, monkeypatch, tmp_path):
