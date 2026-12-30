@@ -157,6 +157,7 @@ describe('mature persistent inventory', () => {
 
     expect(m.list.mock.lastCall?.[2].afterId).toBe(highId)
     expect(wrapper.text()).toContain('下一页读取失败')
+    expect(wrapper.text()).toContain('保留上次读取结果')
     expect(wrapper.text()).toContain('第 1 页')
     expect(wrapper.text()).toContain('Station switch')
     expect(wrapper.text()).toContain('GE1/0/1')

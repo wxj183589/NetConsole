@@ -338,7 +338,10 @@ async function presentPersistentCatalog(
   const webPreferences = secureWebPreferences(join(__dirname, '../preload/persistent-catalog.cjs'), false)
   const window = new BrowserWindow({
     title: surface === 'product' ? 'NetConsole V2 · 基础资料' : 'NetConsole V2 · 只读目录',
-    show: false, width: 1120, height: 760,
+    show: false,
+    ...(surface === 'product'
+      ? { width: 1280, height: 800, minWidth: 1024, minHeight: 680 }
+      : { width: 1120, height: 760 }),
     webPreferences: { ...webPreferences, partition: 'v2-catalog-' + owned.launchId },
   })
   bindCatalogWindowTitle(window, owned, surface)

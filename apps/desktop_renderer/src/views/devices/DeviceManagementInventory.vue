@@ -704,7 +704,9 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
             </NcDataTable>
           </div>
           <div class="inventory-pagination">
-            <span>第 {{ page }} 页 · 当前 {{ rows.length }} 台</span>
+            <span v-if="loading">正在读取设备列表</span>
+            <span v-else-if="error">第 {{ page }} 页 · {{ rows.length ? '保留上次读取结果' : '设备数量未知' }}</span>
+            <span v-else>第 {{ page }} 页 · 当前 {{ rows.length }} 台</span>
             <el-select v-model="size" aria-label="每页设备数"><el-option v-for="n in [20, 50, 100, 200]" :key="n" :label="n + ' 台/页'" :value="n" /></el-select>
             <el-button :disabled="loading || page <= 1" @click="previousPage">上一页</el-button>
             <el-button :disabled="loading || next === null" @click="nextPage">下一页</el-button>

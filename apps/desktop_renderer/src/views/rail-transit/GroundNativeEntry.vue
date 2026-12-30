@@ -451,7 +451,7 @@ async function changeTab(tab: string | number) {
 
 
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮</span>
-      <span v-if="unattendedStatus.cycle.period_seconds !== null">轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
+      <span v-if="unattendedStatus.cycle.period_seconds !== null">计划轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner" :data-cycle-owner="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
     </div>
