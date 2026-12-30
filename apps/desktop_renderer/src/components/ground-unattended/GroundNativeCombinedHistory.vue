@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { getIntegerHistoryIndex, type HistoryCursor, type HistoryIndexItem, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
-import { readApConnectionEvents, readApConnectionRaw, switchPositionReasons, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import { wmeshEventPosition } from '../../views/rail-transit/nativeWmeshHistory'
+import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
 import { downloadBackendResource, getRuntimeConfig } from '../../platform/runtime'
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
@@ -29,6 +30,9 @@ const rawResult = shallowRef<RawResult | null>(null)
 const syslogRawSaving = ref(false)
 const syslogRawSaveNotice = ref('')
 const apRows = ref<ApConnectionEvent[]>([])
+const positionedApRows = computed(() => apRows.value.map(row => ({
+  row, position: wmeshEventPosition(row.position_evidence, row.reported_switch_position),
+})))
 const apNext = ref<ApConnectionCursor | null>(null)
 const apCursors = ref<(ApConnectionCursor | undefined)[]>([undefined])
 const apPage = ref(0)
@@ -208,12 +212,12 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
       <p v-if="apLoaded && !apRows.length">该页没有已提交并核验的 AP 接入事件。</p>
       <p v-if="!apLoaded && !apLoading && !apError">尚未读取或已停止。</p>
       <ul>
-        <li v-for="row in apRows" :key="apMarkerKey(row)" :class="{focused:focused===apMarkerKey(row)}">
+        <li v-for="{row,position} in positionedApRows" :key="apMarkerKey(row)" :class="{focused:focused===apMarkerKey(row)}">
           接收时间：{{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
           <span> · 设备自报时间：{{row.device_time_with_offset ?? '未确认'}}</span>
           <span v-if="row.reporter_vehicle_location"> · 接收时车辆归属：{{row.reporter_vehicle_location.fleet_code ?? '未确认'}}</span>
           <span v-if="row.reported_switch_vehicle?.status==='MATCHED'"> · 报告时间对应车辆：{{row.reported_switch_vehicle.fleet_code}}</span>
-          <span v-if="row.reported_switch_position" :title="switchPositionReasons[row.reported_switch_position.reason]"> · 事件位置未确认</span>
+          <span v-if="position" :title="position.reasonLabel ?? undefined"> · {{position.summary}}</span>
           <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
           <el-button link :disabled="apLoading || !!rawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
           <span v-if="rawController && focused === apMarkerKey(row)" role="status">正在核证原始报文</span>

@@ -43,15 +43,24 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
     reported_switch_vehicle:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71',
       effective_from:'2026-12-24T00:00:00.000Z',effective_until:null},
     reported_switch_position:{status:'UNKNOWN',reason:'PEER_RADIO_PERIOD_UNAVAILABLE'}}
+  const located = { ...matched, sequence: 38, position_evidence: {
+    status: 'MATCHED', reason: 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED', ap_device_id: '9007199254740993', segment_id: 9,
+    from_station_id: 12, to_station_id: 13, event_time_ns: String(BigInt(from) + 123456789n),
+    mac_evidence: { period_id: 17 }, time_basis: 'DEVICE_REPORTED', device_time_with_offset: matched.device_time_with_offset,
+    received_ns: matched.received_ns, vehicle_id: 71, fleet_code: 'Train-71',
+  } }
+  const ambiguous = { ...matched, sequence: 39, position_evidence: {
+    status: 'AMBIGUOUS', reason: 'FIT_AP_RADIO_AMBIGUOUS',
+  } }
   m.api.mockResolvedValue({...header,items:[{...row(sha),reporter_role_evidence:'PRIMARY',
     reported_switch_position:{status:'UNKNOWN',reason:'DEVICE_TIME_UNAVAILABLE'},
-    reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},old,unlocated,matched],
-    scanned_count:4,has_more:false,next_cursor:null})
+    reporter_vehicle_location:{status:'MATCHED',vehicle_id:71,fleet_code:'Train-71'}},old,unlocated,matched,located,ambiguous],
+    scanned_count:6,has_more:false,next_cursor:null})
   const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
   try{
     await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
     const rows=wrapper.findAll('[data-testid="ap-connection-row"]')
-    expect(rows).toHaveLength(4)
+    expect(rows).toHaveLength(6)
     expect(rows[0]!.text()).toContain('当前目录备用地址')
     expect(rows[0]!.text()).toContain('采集时报告地址：主用')
     expect(rows[0]!.text()).toContain('接收时车辆归属：Train-71')
@@ -62,6 +71,12 @@ it('shows the captured WMESH reporter role and receipt-time vehicle independentl
     expect(rows[2]!.text()).toContain('接收时车辆归属：未确认')
     expect(rows[3]!.text()).toContain('报告时间对应车辆：Train-71')
     expect(rows[3]!.text()).toContain('事件位置未确认 · 缺少切入端 Radio 的有效期证据')
+    expect(rows[4]!.text()).toContain('已核证事件位置：AP 9007199254740993 · 区间 9（端站 12 / 13）')
+    expect(rows[4]!.text()).toContain('报告事件时间 UTC 2026-12-24T00:00:00.123456789Z · MAC 有效期 ID 17')
+    expect(rows[4]!.text()).not.toMatch(/事件位置未确认|AP 身份未确认/)
+    expect(rows[4]!.find('[data-testid="ap-connection-raw-read"]').exists()).toBe(true)
+    expect(rows[5]!.text()).toContain('事件位置冲突 · 切入端 Radio 对应多个 AP')
+    expect(rows[5]!.text()).not.toMatch(/缺少切入端 Radio 的有效期证据|已核证事件位置/)
   }finally{wrapper.unmount()}
 })
 
@@ -79,6 +94,7 @@ it.each([
   {reported_switch_position:{status:'MATCHED',reason:'DEVICE_TIME_UNAVAILABLE'}},
   {reported_switch_position:{status:'UNKNOWN',reason:'SWITCH_UNCONFIRMED'}},
   {reported_switch_position:{status:'UNKNOWN',reason:'NOT_SUPPORTED'}},
+  {position_evidence:{status:'MATCHED',reason:'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED'}},
 ])('rejects reporter role or vehicle data without exact native WMESH evidence',async(change)=>{
   m.api.mockResolvedValue({...header,items:[{...row('a'.repeat(64)),...change}],scanned_count:1,has_more:false,next_cursor:null})
   await expect(readApConnectionEvents(target,{signal:new AbortController().signal})).rejects.toThrow()

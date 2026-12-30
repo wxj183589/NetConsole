@@ -200,6 +200,17 @@ def test_explicit_verified_position_evidence_is_preserved_and_counted():
 
 
 def test_composite_workbook_contains_source_summary_and_timeline(tmp_path: Path):
+    reported_time = "2026-01-01T08:00:00.123456789+08:00"
+    event_time_ns = "1767225600123456789"
+    mac_evidence = {"period_id": "9007199254740995", "mac_kind": "MESH_PEER_RADIO_MAC", "mac": "0200000000b1"}
+    position = {"status": "MATCHED", "reason": "EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED", "ap_device_id": "9007199254740993",
+                "segment_id": 31, "from_station_id": 41, "to_station_id": 42, "event_time_ns": event_time_ns,
+                "device_time_with_offset": reported_time, "mac_evidence": mac_evidence}
+    matched = _event("SYSLOG", 1_767_225_600_987_654_321, "syslog:1")
+    matched["details"]["position_evidence"] = position
+    matched["raw_reference"] = {"task_id": "40", "sequence": "7"}
+    ambiguous = _event("SYSLOG", 1_767_225_600_987_654_322, "syslog:2")
+    ambiguous["details"]["position_evidence"] = position | {"status": "AMBIGUOUS", "reason": "FIT_AP_RADIO_AMBIGUOUS"}
     snapshot = {
         "selection": {"site_id": 1, "launch_id": "a" * 32, "vehicle_id": 11,
                       "assignment_id": 22, "kind": "CROSS_SOURCE",
@@ -211,18 +222,30 @@ def test_composite_workbook_contains_source_summary_and_timeline(tmp_path: Path)
                                   "unknown": 0, "error": 0, "rtt_count": 1, "rtt_avg_ms": 0,
                                   "rtt_p95_ms": 0, "coverage_minutes": 1, "first_timestamp": "2026-01-01T00:00:00.000Z",
                                   "last_timestamp": "2026-01-01T00:00:00.000Z"}},
-        "rows": [_event("QUICK_PING", 1_767_225_600_000_000_000, "quick-ping:1", outcome="REPLY", rtt_ms=0)],
+        "rows": [_event("QUICK_PING", 1_767_225_600_000_000_000, "quick-ping:1", outcome="REPLY", rtt_ms=0),
+                 matched, ambiguous],
     }
     source = tmp_path / "input.json"
     output = tmp_path / "report.xlsx"
     payload = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()
     source.write_bytes(payload)
     result = render_vehicle_quality_report(source, __import__("hashlib").sha256(payload).hexdigest(), output)
-    assert result.row_count == 1 and output.exists() and output.stat().st_size == result.size_bytes
+    assert result.row_count == 3 and output.exists() and output.stat().st_size == result.size_bytes
     from openpyxl import load_workbook
     workbook = load_workbook(output, read_only=True)
     assert workbook.sheetnames == ["报告范围", "质量汇总", "跨来源时间轴"]
-    assert "实际位置状态" in [cell.value for cell in workbook["跨来源时间轴"][1]]
+    columns, unknown, matched_row, ambiguous_row = workbook["跨来源时间轴"].values
+    assert [row[columns.index("实际位置状态")] for row in (unknown, matched_row, ambiguous_row)] == [
+        "UNKNOWN", "MATCHED", "AMBIGUOUS",
+    ]
+    assert matched_row[columns.index("位置证据说明")] == "EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED"
+    assert ambiguous_row[columns.index("位置证据说明")] == "FIT_AP_RADIO_AMBIGUOUS"
+    assert matched_row[columns.index("事件时间 UTC")] == "2026-01-01T00:00:00.987654321Z"
+    assert json.loads(matched_row[columns.index("任务/Raw 证据")]) == matched["raw_reference"]
+    location = columns.index("位置 AP ID")
+    assert matched_row[location:-1] == ("9007199254740993", "31", "41", "42", reported_time, event_time_ns)
+    assert json.loads(matched_row[-1]) == mac_evidence
+    assert unknown[location:] == ambiguous_row[location:] == (None,) * 7
     workbook.close()
 
 

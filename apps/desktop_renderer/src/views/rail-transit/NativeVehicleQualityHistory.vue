@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { qualityWindow } from './vehicleQualityWindow'
+import { wmeshEventPosition } from './nativeWmeshHistory'
 import { nativeVehicleHistoryTimelineResult } from '../../adapters/historyV2NativeVehicle'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryItem, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 import { getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
@@ -64,15 +65,15 @@ const compositeSummaryRows = computed(() => compositePage.value
   })) : [])
 const compositeEventRows = computed(() => compositePage.value
   ? compositePage.value.events.map(event => {
-    const evidence = event.details.position_evidence
-    const position = evidence && typeof evidence === 'object' && !Array.isArray(evidence)
-      ? evidence as { status?: unknown; reason?: unknown }
-      : undefined
+    const position = wmeshEventPosition(event.details?.position_evidence)
     return {
       ...event,
       raw: event.raw_reference ? '可追溯' : '—',
-      position: typeof position?.status === 'string' ? position.status : 'UNKNOWN',
-      positionReason: typeof position?.reason === 'string' ? position.reason : '缺少事件时刻 Radio/BSSID 与 AP 身份有效期证据',
+      position: position?.status ?? 'UNKNOWN',
+      reportedPosition: position?.location ?? '—',
+      reportedPositionTime: position?.eventTime ?? '—',
+      reportedPositionMacPeriod: position?.macPeriod ?? '—',
+      positionReason: position?.reason ?? '缺少事件时刻 Radio/BSSID 与 AP 身份有效期证据',
     }
   }) : [])
 const ambiguous = computed(() => page.value?.items.filter(item => item.vehicle_location.status === 'AMBIGUOUS').length ?? 0)
@@ -545,7 +546,10 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'timestamp', label: '事件时间 UTC', minWidth: 210 }, { key: 'source', label: '来源', width: 130 },
           { key: 'event_type', label: '事件类型', minWidth: 170 }, { key: 'state', label: '状态', width: 120 },
           { key: 'outcome', label: '结果', width: 110 }, { key: 'rtt_ms', label: 'RTT', width: 90 },
-          { key: 'position', label: '实际位置', width: 110 }, { key: 'positionReason', label: '位置证据说明', minWidth: 300 },
+          { key: 'position', label: '位置状态', width: 110 }, { key: 'reportedPosition', label: '实际位置', minWidth: 255 },
+          { key: 'reportedPositionTime', label: '报告事件时间 UTC', minWidth: 245 },
+          { key: 'positionReason', label: '位置证据说明', minWidth: 300 },
+          { key: 'reportedPositionMacPeriod', label: 'MAC 有效期 ID', width: 145 },
           { key: 'raw', label: '原始证据', width: 100 },
         ]" row-key="event_id" compact />
       <p v-else>所选窗口没有已核证跨来源事件。</p>

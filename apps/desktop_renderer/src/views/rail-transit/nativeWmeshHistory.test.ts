@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { approvedWmeshScope, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
+import { approvedWmeshScope, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, wmeshEventPosition, type NativeWmeshSelection } from './nativeWmeshHistory'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage } from '../../api/v2IntegerSyslog'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -18,6 +18,14 @@ const row: IntegerSyslogHistoryFact = {
     switch_reason_code: 0, old_active_link_missing: null },
 }
 const page = (items: IntegerSyslogHistoryFact[]): IntegerSyslogHistoryPage => ({ ...discovery, items, has_more: false, next_cursor: null })
+
+it('keeps location unknown when a match lacks its MAC period or timestamp proof', () => {
+  const matched = { status: 'MATCHED', reason: 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED',
+    ap_device_id: 7, segment_id: 8, from_station_id: 9, to_station_id: 10, event_time_ns: String(lower) }
+  expect(wmeshEventPosition(matched)).toMatchObject({ status: 'UNKNOWN', location: null, eventTime: null })
+  expect(wmeshEventPosition({ ...matched, mac_evidence: { period_id: 11 }, event_time_ns: '9223372036854775808' }))
+    .toMatchObject({ status: 'UNKNOWN', location: null, macPeriod: null })
+})
 
 describe('native bounded WMESH history', () => {
   it('preserves exact selected address and receive time; does not infer role, direction or device time', () => {

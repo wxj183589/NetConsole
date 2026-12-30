@@ -82,24 +82,38 @@ it('shows the device-reported AP time with its offset while the timeline follows
   const secondDeviceTime = '2026-12-24T00:00:01.234567+00:00'
   readEvents.mockResolvedValue({ items: [
     { ...row, received_ns: '1798070400987654321', device_time_with_offset: firstDeviceTime },
-    { ...row, sequence: 12, received_ns: '1798070401987654321', device_time_with_offset: secondDeviceTime },
+    { ...row, sequence: 12, received_ns: '1798070401987654321', device_time_with_offset: secondDeviceTime,
+      reported_event_type: 'MESH_ACTIVELINK_SWITCH', event_kind: 'ACTIVE_LINK_SWITCH',
+      reported_switch_position: { status: 'UNKNOWN', reason: 'PEER_RADIO_PERIOD_UNAVAILABLE' },
+      position_evidence: { status: 'MATCHED', reason: 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED',
+        ap_device_id: 51, segment_id: 71, from_station_id: 81, to_station_id: 82,
+        event_time_ns: '1798070401234567000', mac_evidence: { period_id: 31 } } },
     { ...row, sequence: 13, received_ns: '1798070402987654321', reported_time_text: 'Dec 24 08:00:03' },
+    { ...row, sequence: 14, received_ns: '1798070403987654321',
+      reported_event_type: 'MESH_ACTIVELINK_SWITCH', event_kind: 'ACTIVE_LINK_SWITCH',
+      position_evidence: { status: 'AMBIGUOUS', reason: 'FIT_AP_SEGMENT_PERIOD_OVERLAP' } },
   ], next_cursor: null })
   const wrapper = open()
   try {
     await flushPromises()
     const rows = wrapper.findAll('.ap-lane li')
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(4)
     expect(rows[0]!.text()).toContain('接收时间：2026-12-24 08:00:00.987654321')
     expect(rows[0]!.text()).toContain('设备自报时间：' + firstDeviceTime)
     expect(rows[1]!.text()).toContain('设备自报时间：' + secondDeviceTime)
+    expect(rows[1]!.text()).toContain('已核证事件位置：AP 51 · 区间 71（端站 81 / 82）')
+    expect(rows[1]!.text()).toContain('报告事件时间 UTC 2026-12-24T00:00:01.234567000Z · MAC 有效期 ID 31')
+    expect(rows[1]!.text()).not.toContain('事件位置未确认')
     expect(rows[2]!.text()).toContain('设备自报时间：未确认')
     expect(rows[2]!.text()).not.toContain('Dec 24 08:00:03')
+    expect(rows[3]!.text()).toContain('事件位置冲突')
+    expect(rows[3]!.find('[title="AP 的区间有效期重叠"]').exists()).toBe(true)
     const markers = wrapper.getComponent(HistoryV2TimeNavigator).props('events')
     expect(markers?.map(({ timestamp, time_semantic }) => [timestamp, time_semantic])).toEqual([
       ['2026-12-24T00:00:00.987Z', 'receive_time'],
       ['2026-12-24T00:00:01.987Z', 'receive_time'],
       ['2026-12-24T00:00:02.987Z', 'receive_time'],
+      ['2026-12-24T00:00:03.987Z', 'receive_time'],
     ])
   } finally { wrapper.unmount() }
 })

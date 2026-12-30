@@ -298,6 +298,57 @@ it.each([undefined, { ...exportRecord.selection, received_before: '2026-12-22T00
   } finally { wrapper.unmount() }
 })
 
+it('keeps verified report-time AP location distinct from receipt time across CW pages', async () => {
+  const range: [string, string] = ['2026-12-24T00:00:00.000Z', '2026-12-24T01:00:00.000Z']
+  const event = {
+    source: 'SYSLOG', timestamp_ns: '1798070400987654321', timestamp: '2026-12-24T00:00:00.987654321Z',
+    time_semantic: 'receive_time', event_type: 'ACTIVE_LINK_SWITCH', state: 'PARSED',
+    outcome: null, rtt_ms: null, observations: [], raw_reference: { task_id: '31' },
+  }
+  const position = {
+    status: 'MATCHED', reason: 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED', ap_device_id: '9007199254740993',
+    segment_id: 31, from_station_id: 41, to_station_id: 42, event_time_ns: '1798070400123456789',
+    mac_evidence: { period_id: '9007199254740995' },
+  }
+  api.request.mockImplementation(async (path: string) => {
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/vehicle-quality/cross-source')
+    const next = url.searchParams.has('after')
+    expect(url.searchParams.get('include_stats')).toBe(next ? 'false' : 'true')
+    return {
+      model: 'netconsole-v2-cross-source-vehicle-quality', schema_version: 1,
+      site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81',
+      received_from: range[0], received_before: range[1], sources: ['SYSLOG'],
+      source_status: { SYSLOG: { state: 'AVAILABLE', count: 3 } }, stats_complete: !next,
+      stats: next ? null : { SYSLOG: { count: 3, position_evidence: { matched: 1, ambiguous: 1, unknown: 1 } } },
+      events: next ? [{ ...event, event_id: 'syslog:3', details: { position_evidence: position } }] : [
+        { ...event, event_id: 'syslog:1', details: {} },
+        { ...event, event_id: 'syslog:2', details: { position_evidence: { ...position, status: 'AMBIGUOUS', reason: 'FIT_AP_RADIO_AMBIGUOUS' } } },
+      ],
+      has_more: !next, next_cursor: next ? null : 'cursor-2',
+    }
+  })
+  const wrapper = mountPage({ range })
+  try {
+    await flushPromises()
+    await wrapper.get('[aria-label="探测类型"]').setValue('CROSS_SOURCE')
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('nav[aria-label="跨来源车辆通信质量分页"] button').trigger('click')
+    await flushPromises()
+    const timeline = wrapper.get('[data-testid="vehicle-cross-source-quality-events"]')
+    const cells = (label: string) => timeline.findAll('[data-label="' + label + '"]').map(cell => cell.text())
+    expect(cells('位置状态')).toEqual(['UNKNOWN', 'AMBIGUOUS', 'MATCHED'])
+    expect(cells('位置证据说明').slice(1)).toEqual(['FIT_AP_RADIO_AMBIGUOUS', 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED'])
+    expect(cells('实际位置')).toEqual(['—', '—', 'AP 9007199254740993 · 区间 31（端站 41 / 42）'])
+    expect(cells('报告事件时间 UTC')).toEqual(['—', '—', '2026-12-24T00:00:00.123456789Z'])
+    expect(cells('事件时间 UTC')).toEqual(Array(3).fill('2026-12-24T00:00:00.987654321Z'))
+    expect(cells('MAC 有效期 ID')).toEqual(['—', '—', '9007199254740995'])
+    expect(wrapper.get('[data-label="位置证据（已核证/冲突/未知）"]').text()).toBe('1 / 1 / 1')
+  } finally { wrapper.unmount() }
+})
+
 it('keeps full-window statistics stable across cursor pagination', async () => {
   api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => query.cursor
     ? page(query, [probe(query, { taskId: '61', outcome: 'REPLY', rtt: 33 })])
