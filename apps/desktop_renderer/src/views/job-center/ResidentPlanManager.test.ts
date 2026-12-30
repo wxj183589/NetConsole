@@ -117,15 +117,25 @@ describe('Product Resident Plan management', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('confirms deletion and leaves prior execution history available', async () => {
-    saved.management = { ...saved.management!, state: 'PAUSED', can_pause: false, can_resume: true, can_delete: true }
+  it('allows deletion with a closed Quick Ping address and preserves exact execution evidence', async () => {
+    const token = 'f'.repeat(64)
+    saved.plan = { quick_ping_targets: [{ device_id: 4, address_id: 5, state: 'UNAVAILABLE',
+      device_name: 'former Quick Ping endpoint', role: 'BACKUP', address: '192.0.2.10', reason: 'ADDRESS_CLOSED' }],
+      heartbeat_targets: [], syslog: false, period_seconds: null }
+    saved.management = { state: 'PAUSED', action_token: token, plan_generation: generation,
+      can_pause: false, can_resume: false, can_delete: true }
+    execution = { ...execution, execution_key: '1/QUICK_PING/18', source: 'QUICK_PING',
+      tasks: [{ ...execution.tasks[0]!, operation: 'QUICK_PING' }] }
     planChanges.mockResolvedValue({ ...saved, revision: null, plan: null, management: {
       state: 'ABSENT', plan_generation: null, action_token: null, can_pause: false, can_resume: false, can_delete: false,
     } })
     mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
     const wrapper = view()
     try {
       await flushPromises()
+      expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('已暂停')
+      expect(wrapper.find('[data-testid="resident-plan-resume"]').exists()).toBe(false)
       await wrapper.get('[data-testid="resident-plan-delete"]').trigger('click')
       await flushPromises()
       expect(planChanges).not.toHaveBeenCalled()
@@ -133,11 +143,22 @@ describe('Product Resident Plan management', () => {
       await flushPromises()
       await wrapper.get('[data-testid="resident-plan-delete"]').trigger('click')
       await flushPromises()
-      expect(planChanges).toHaveBeenCalledExactlyOnceWith(planPath, expect.objectContaining({ method: 'DELETE', body: planBody('active-exact') }))
+      expect(planChanges).toHaveBeenCalledExactlyOnceWith(planPath, expect.objectContaining({ method: 'DELETE', body: planBody(token) }))
       expect(wrapper.get('[data-testid="resident-plan-state"]').text()).toBe('暂无计划')
       expect(wrapper.text()).toContain('部分成功')
       expect(wrapper.text()).toContain('ORIGINAL_OUTCOME')
       expect(executionReads.mock.calls.at(-1)?.[0].searchParams.has('plan_generation')).toBe(false)
+      await wrapper.get('[data-testid="resident-plan-task-detail"]').trigger('click')
+      await flushPromises()
+      expect(taskRead.mock.calls[0]?.[0].pathname).toBe('/api/v2/integer/tasks/' + taskId)
+      expect(taskRead.mock.calls[0]?.[0].searchParams.get('requested_launch_id')).toBe(launchId)
+      await wrapper.get('[data-testid="resident-plan-task-raw"]').trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/tasks/history/' + taskId + '/raw',
+        query: { site_id: siteId, requested_launch_id: launchId, session_id: sessionId, receipt_sha256: receipt },
+        suggestedName: 'NetConsole-V2-Task-' + taskId + '.raw',
+      })
     } finally { wrapper.unmount() }
   })
 
