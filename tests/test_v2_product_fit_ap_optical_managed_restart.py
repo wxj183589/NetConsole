@@ -440,6 +440,7 @@ def _assert_fixed_standalone_recovery(running, control, site, resources, recover
             "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": request_id,
             "site_id": str(site.site_id), "launch_id": event["launch_id"],
             "device_id": str(ap), "address_id": str(address),
+            "optical_selection": {"ac_id": str(ac), "assignment_period": "0", "role": "PRIMARY", "address": "192.0.2.12"},
         })
         assert prepared["status"] == "prepared", prepared
         credential = private(child, events, {
@@ -643,6 +644,7 @@ def _assert_fixed_resident_recovery(running, control, site, resources, *, tamper
             "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "6" * 32,
             "site_id": str(site.site_id), "launch_id": event["launch_id"],
             "device_id": str(ap), "address_id": str(address),
+            "optical_selection": {"ac_id": str(ac), "assignment_period": "0", "role": "PRIMARY", "address": "192.0.2.12"},
         }) + "\n")
         child.stdin.flush()
         rejected = events.get(timeout=5)

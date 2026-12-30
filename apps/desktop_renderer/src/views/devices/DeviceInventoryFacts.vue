@@ -6,7 +6,7 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { getRuntimeConfig } from '../../platform/runtime'
-import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import { canRequestV2NativeCollection, fitApOpticalSelection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -60,7 +60,8 @@ function resetFacts(resetOpticalCollection = false) {
   state.value = 'idle'
 }
 function resetScope() { selectedAddress.value = ''; resetFacts(true) }
-watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value, props.detail.device.retired], resetScope, { flush: 'sync' })
+watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value, props.detail.device.retired,
+  props.detail.controller_id, props.detail.controller_assignment_period], resetScope, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (rows, previous) => {
   const selected = rows.find(row => row[0] === selectedAddress.value)
   const before = previous.find(row => row[0] === selectedAddress.value)
@@ -114,10 +115,19 @@ async function collectOptical(): Promise<void> {
   const generation = opticalCollectionGeneration
   const deviceId = identity(props.detail.device.device_id)
   const addressId = selectedAddress.value
+  const address = addresses.value.find(row => identity(row.address_id) === addressId)
+  if (!address) return
+  const ordinary = getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap') === true
+  const selection = ordinary ? fitApOpticalSelection(props.detail.controller_id, props.detail.controller_assignment_period, address) : undefined
+  if (ordinary && !selection) {
+    opticalCollectionResult.value = 'failed'
+    return
+  }
   opticalCollecting.value = true
   opticalCollectionResult.value = undefined
   try {
-    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId,
+      ...(selection ? { opticalSelection: selection } : {}) })
     if (generation !== opticalCollectionGeneration || !current(props.siteId, props.launchId, deviceId, addressId)) return
     const status = result.status
     await readOptical()
@@ -189,6 +199,7 @@ async function readOptical(cursor?: string) {
       { after: cursor, signal: controller.signal })
     if (request !== controller || controller.signal.aborted) return
     if (!current(site, launch, device, address)) { state.value = 'error'; return }
+    if (response.items.some(row => String(row.ac_id) !== String(props.detail.controller_id))) throw new Error('FIT-AP 光衰归属已变化')
     optical.value = response
     opticalAddress.value = address
     opticalRetryCursor.value = undefined

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,14 +41,14 @@ def _read_current_fit_ap_address(site: _ReadOnlySite, request: IntegerFitApReque
     # A single statement observes the parent, both bindings and the address in
     # the same Static snapshot. A historical binding must not admit a new run.
     with site.transaction_guard(), closing(site._open("static")) as db, closing(db.execute(
-        """SELECT a.address
+        f"""SELECT a.address
            FROM fit_ap_ac AS relation
            JOIN devices AS ap ON ap.device_id=relation.fit_ap_id
            JOIN devices AS ac ON ac.device_id=relation.ac_id
            JOIN management_addresses AS a ON a.device_id=ap.device_id
            WHERE ap.device_id=? AND ap.kind='fit_ap' AND ap.retired=0
              AND ac.device_id=? AND ac.kind='ac' AND ac.retired=0
-             AND a.address_id=? AND a.role=?
+             AND a.address_id=? AND a.role=? {active_management_address_filter(db)}
              AND ?=(SELECT max(generation_id) FROM source_generations JOIN sources USING(source_id)
                     WHERE source_id=?)
              AND EXISTS (SELECT 1 FROM source_device_bindings

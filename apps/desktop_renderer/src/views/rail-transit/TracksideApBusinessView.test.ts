@@ -2503,6 +2503,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     nativeApi.getIntegerCatalogDevice.mockImplementation(async (siteId, id) => ({
       site_id: siteId, launch_id: platformMocks.runtimeBinding!.launchId,
       device: { device_id: id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 }, controller_id: 3,
+      controller_assignment_period: '0',
       addresses: { items: [{ address_id: '41', role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null },
       ports: { items: [], has_more: false, next_cursor: null },
     }))
@@ -2859,7 +2860,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       items: [row], next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: 0 })
     nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
-      controller_id: 3, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+      controller_id: 3, controller_assignment_period: '2', addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
     nativeApi.getFitApOpticalPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       fit_ap_id: row.fit_ap_id, address_id: address.address_id, next_cursor: null, items: [] })
     nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
@@ -2889,6 +2890,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
       operation: 'fit-ap', deviceId: row.fit_ap_id, addressId: address.address_id,
+      opticalSelection: { ac_id: '3', assignment_period: '2', role: 'PRIMARY', address: address.address },
     })
     expect(collect().attributes('disabled')).toBeDefined()
     expect(recover().attributes('disabled')).toBeUndefined()

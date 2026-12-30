@@ -549,7 +549,8 @@ test('FIT-AP preparation and cancellation timeouts require exact private drain p
     const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
       pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
     context.mock.timers.enable({ apis: ['setTimeout'] })
-    const prepare = bind => owned.prepareRuntimeCollection('fit-ap', '9', '6', undefined, bind)
+    const opticalSelection = { ac_id: '3', role: 'BACKUP', address: '192.0.2.1', assignment_period: '4' }
+    const prepare = bind => owned.prepareRuntimeCollection('fit-ap', '9', '6', undefined, bind, opticalSelection)
     let recover
     const preparing = prepare(prove => {
       assert.equal(commands.length, 1)
@@ -557,6 +558,7 @@ test('FIT-AP preparation and cancellation timeouts require exact private drain p
     })
     const original = commands.at(-1)
     assert.equal(original.command, 'prepare-runtime-collection')
+    assert.deepEqual(original.optical_selection, opticalSelection)
     assert.equal(typeof recover, 'function')
     context.mock.timers.tick(15000)
     assert.equal(await preparing, 'unconfirmed')
@@ -569,8 +571,9 @@ test('FIT-AP preparation and cancellation timeouts require exact private drain p
       const { request_id: probeId } = command
       assert.match(probeId, /^[a-f0-9]{32}$/)
       assert.notEqual(probeId, original.request_id)
-      assert.deepEqual(command, { ...original, command: 'recover-fit-ap-preparation',
-        request_id: probeId, dispatch_id: original.request_id })
+      assert.deepEqual(command, { command: 'recover-fit-ap-preparation', site_id: original.site_id,
+        launch_id: original.launch_id, operation: original.operation, device_id: original.device_id,
+        address_id: original.address_id, request_id: probeId, dispatch_id: original.request_id })
       return { pending, probeId }
     }
     const reply = (request_id, status) => emit({ event: 'fit-ap-preparation-recovery', request_id, status })
@@ -2011,8 +2014,10 @@ input.on('line',line=>{
     const uncertainAcResourceBatch=await owned.startAcResourceBatch([{ac_id:'4',address_id:'7',role:'PRIMARY',address:'192.0.2.2'}])
     assert.equal(uncertainAcResourceBatch.status,'unconfirmed');assert.match(uncertainAcResourceBatch.batchId,/^[0-9a-f]{32}$/)
 
-    assert.equal(await owned.prepareRuntimeCollection('fit-ap','999','6'),'failed')
-    const optical=await owned.prepareRuntimeCollection('fit-ap','9','6')
+    const opticalSelection = {ac_id:'3',role:'BACKUP',address:'192.0.2.1',assignment_period:'0'}
+    assert.equal(await owned.prepareRuntimeCollection('fit-ap','9','6'),'failed')
+    assert.equal(await owned.prepareRuntimeCollection('fit-ap','999','6',undefined,undefined,opticalSelection),'failed')
+    const optical=await owned.prepareRuntimeCollection('fit-ap','9','6',undefined,undefined,opticalSelection)
     assert.equal(await optical.recover(),false)
     assert.equal(await optical.provide({username:'fixture',password:'secret',port:22}),'accepted')
     assert.equal((await optical.collect()).status,'failed')

@@ -156,6 +156,7 @@ export interface IntegerCatalogDeviceDetail {
   site_id: IntegerWireId
   device: IntegerCatalogDevice
   controller_id: IntegerWireId | null
+  controller_assignment_period?: string
   addresses: IntegerCatalogRelatedPage<{ address_id: IntegerWireId; role: string; address: string }>
   ports: IntegerCatalogRelatedPage<{ port_id: IntegerWireId; name: string }>
 }
@@ -481,9 +482,10 @@ export function getIntegerQuickPingHistory(
 
 export function getIntegerCatalogDevice(
   siteId: string, deviceId: string,
-  options: { afterAddressId?: IntegerWireId; afterPortId?: IntegerWireId; signal?: AbortSignal } = {},
+  options: { afterAddressId?: IntegerWireId; afterPortId?: IntegerWireId; inventory?: true; signal?: AbortSignal } = {},
 ): Promise<IntegerCatalogDeviceDetail> {
   const params = new URLSearchParams({ site_id: siteId, limit: '100' })
+  if (options.inventory) params.set('inventory', 'true')
   if (options.afterAddressId !== undefined) params.set('after_address_id', String(options.afterAddressId))
   if (options.afterPortId !== undefined) params.set('after_port_id', String(options.afterPortId))
   return apiRequest<IntegerCatalogDeviceDetail>(
