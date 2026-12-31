@@ -1,0 +1,26 @@
+{
+  "task": "D24-20270101",
+  "state": "PARTIAL",
+  "started": "2026-12-31T19:42:21.517188+00:00",
+  "finished": "2026-12-31T19:43:15.858293+00:00",
+  "source_root": "<source-root>",
+  "source_sha": "09ed2b29bce626da5a249059bfe5f73dd9ff9c53",
+  "requested_model": "GPT-5.6 Luna XH (requested; runtime identity not independently verified)",
+  "requested_effort": "xhigh",
+  "counts": {
+    "files": 23458,
+    "bytes": 12243625186,
+    "hashed": 23455,
+    "hash_skipped_or_failed": 3,
+    "unstable": 0,
+    "sqlite_candidates": 310,
+    "sqlite_verified": 158,
+    "duplicate_hash_groups": 594,
+    "walk_errors": 0,
+    "reparse_dirs_skipped": 0,
+    "oldest_mtime_utc": "2026-07-24",
+    "newest_mtime_utc": "2026-12-28",
+    "site_groups": 4
+  },
+  "note": "Private manifest uses source-relative paths; sensitive-named files are not content-read or hashed."
+}
