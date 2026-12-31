@@ -2,7 +2,7 @@
 
 ## 1. 结论与范围
 
-- 审计/设计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+- 起始审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；完成前远端回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。增量提交未改变 Static DDL；结论适用于结束 SHA 的已核对结构。
 - 本文件是**新 V2 数据库的设计建议**，不是当前主线 Schema 的修改记录。
 - 状态：`PARTIAL`。当前产品已经有 FIT-AP 专用 Current/Facts/光衰表和 AC 资源 API，但 Static 身份仍混在 `devices` 表中；未满足“FIT-AP 是独立实体、不能用 `device_type=FIT_AP` 混用”的要求。
 - 本轮没有修改生产代码、Schema、数据库或 V1 数据。

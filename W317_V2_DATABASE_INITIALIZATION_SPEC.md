@@ -3,7 +3,7 @@
 ## 1. 适用范围和状态
 
 - 目标数据根：`D:\NetConsoleData-dev-v2`。
-- 基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+- 起始基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；结束回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。增量提交未改变初始化所依赖的四库核心 DDL。
 - 本文件是设计规范；本轮**未创建、删除、重建或打开**目标数据根。
 - 不迁移 V1 数据库，不把 V1 服务、Repository、UUID 或 Raw 目录作为初始化输入。
 - 状态：`PARTIAL`。现有 V2 有四库初始化和 manifest/完整性检查骨架；W314 要求的独立 FIT-AP 实体还未在主线 Schema 落地。

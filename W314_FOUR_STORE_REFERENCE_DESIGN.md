@@ -4,7 +4,7 @@
 
 本设计把 FIT-AP 独立身份传播到 Static、Dynamic、Tasks、History，并保留 `raw/` 证据目录。当前主线的四库启动和 Raw-first 机制作为基础复用；本文件不修改公共契约。
 
-基线：`9d2b3510358de1e63dd688dca97a763170a42bbb`。
+起始审计基线：`9d2b3510358de1e63dd688dca97a763170a42bbb`；完成前远端回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。增量代码增强了部分 FIT-AP/Syslog 证据处理，但未改变四库 DDL。
 
 ## 2. 四库职责
 

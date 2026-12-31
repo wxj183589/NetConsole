@@ -2,7 +2,7 @@
 
 ## 1. 基线和证据规则
 
-- 当前审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+- 当前结束审计基线：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`；起始审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。`9d2b..4e326` 增量已单独回读，以下结论绑定结束 SHA。
 - 任何历史报告中的 SHA、测试数字、Windows 结果只绑定其原始 SHA/环境；不能自动升级为当前主线证据。
 - 本文件汇总 W290–W304、W311–W313、仓库内 Gate 文档及可读取的 Dot D08–D16 设计资料。没有在当前工作区找到独立的 Dot D08–D16 “执行结果报告”；仓库内同名 D08–D16 文档只能作为设计/局部证据，不能写成现场验收。
 - `CODE`、`TEST`、`PRODUCT`、`WINDOWS`、`ELECTRON`、`GOLDEN`、`FIELD` 是互不替代的层级。
@@ -17,6 +17,13 @@
 ## 2. 十类业务主矩阵
 
 W313 在当前基线严格口径下将十类业务全部判为 `PARTIAL`，`FULL=0`；本矩阵沿用该结论，不把共享 Scheduler、路由或单元测试单独视为完整接管。
+
+### 增量回读（`9d2b..4e326`）
+
+- H3C Syslog：`4e326890e` 增加 RFC3164 H3C 四位年份/hostname 识别、Raw-proven historical Facts 保留及对应 parser/Product/history tests；这是重要的 CODE/TEST 增强，但未证明 9,693 条 Golden 全量、Electron 或 Windows Product 通过。
+- FIT-AP：`1db9395`、`8f9d4b7` 增加注册 MAC 身份核验和跨设备同 IP 历史回放测试；增强同 IP 隔离证据，但未改变当前 `devices.kind='fit_ap'` 的 Static 实体结构。
+- 轨旁/离线/车辆：`9e222cf`、`be6704d`、`38ce558` 增加地址代次、离线停止和角色窗口能力；不等于十类当前 Product 生命周期已完成。
+- 集成关系：`git cherry FETCH_HEAD` 显示 A187、A188、B214、C192、C193 的原分支提交均有 patch-equivalent；D194 还有 2 个分支提交、E211 还有 2 个、F200 还有 3 个 `+` 提交。原提交 SHA 不应写成 MERGED；F200 当前主线是“功能子集/等价修复已进入，完整分支未核定”。
 
 | 业务 | CODE | TEST | PRODUCT | WINDOWS | ELECTRON | GOLDEN | FIELD | 主要证据/缺口 |
 |---|---|---|---|---|---|---|---|---|

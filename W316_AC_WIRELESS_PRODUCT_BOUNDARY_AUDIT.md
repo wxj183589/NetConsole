@@ -2,7 +2,7 @@
 
 ## 1. 范围和状态
 
-- 基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+- 起始基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；结束回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。增量 FIT-AP identity/replay 改动已核对，但没有改变 Product API/Static DDL 边界。
 - 目标边界：普通设备管理只管理普通设备；AC 管理管理 AC；AC 无线管理管理 AC 下 FIT-AP；FIT-AP 详情展示 Radio/WLAN、光衰、在线状态和历史。
 - 结论：`PARTIAL`。Renderer/API 已有明显边界，但持久化实体仍混用，不能宣称边界完成。
 

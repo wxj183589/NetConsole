@@ -1,6 +1,6 @@
 # W318｜V2 剩余缺口与决策清单
 
-审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。以下是可直接拆分的缺口，不是生产代码修改。
+结束审计基线：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`；起始审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。以下是可直接拆分的缺口，不是生产代码修改。
 
 ## P0 / P1
 
@@ -12,7 +12,7 @@
 | P1-04 | 当前 SHA 未执行十类 Product 四库闭环 | W313 matrix、当前本轮未运行 | ROG 验收环境 | `NOT VERIFIED` |
 | P1-05 | Syslog TCP/UDP 长驻 owner 的双协议停止、异常退出和资源为零证据不足 | `v2_product_runtime_syslog.py` | ROG/Windows Product | `NOT VERIFIED` |
 | P1-06 | Gate C 同源 Electron/Windows/V1 保全/现场停用未闭合 | `V2-V1-Runtime-Isolation-Acceptance.md` | ROG/现场负责人 | `PARTIAL` |
-| P1-07 | F200 H3C 全量 9,693 报文复测和当前主线集成不能由 14/14 G0 替代 | W313 report；H3C parser paths | ROG/Golden data | `NOT VERIFIED` |
+| P1-07 | F200 H3C 当前代码已有年份/hostname/历史事实修复，但全量 9,693 报文复测和完整分支集成不能由 14/14 G0 替代 | `4e326890e` parser/history changes、H3C tests、W313 report | ROG/Golden data | `PARTIAL / NOT VERIFIED` |
 | P1-08 | 未集成 A188/B214/C192/C193/D194/E211/F200 需精确 SHA 复核 | W313 integration audit | ROG integration | `NOT VERIFIED` |
 
 ## P2
@@ -34,6 +34,10 @@
 6. **H3C Golden 重放**：按 parser 版本核对 9,693 报文，分离 G0 解析通过、G1 业务结果和 Product 入口证据。
 7. **新库初始化**：在隔离 `D:\NetConsoleData-dev-v2` 执行 W317 runbook，SQLite >=3.37，保存 manifest/quick/FK/identity 证据。
 8. **Gate A/B/C 复核**：以集成 SHA 为唯一产品证据，补 Windows/Electron/现场缺口。
+
+## 增量回读后的状态调整
+
+`4e326890e` 已使 H3C RFC3164 年份/hostname 和历史事实兼容从“旧主线明显缺陷”进入“当前代码有修复、全量 Golden/Product 未证”状态；它没有使 Gate A/B/C 自动变为 PASS，也没有闭合 W314 要求的独立 FIT-AP 数据实体。
 
 ## 不应重复开发
 

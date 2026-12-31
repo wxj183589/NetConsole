@@ -2,7 +2,7 @@
 
 ## 0. 运行边界
 
-本 Runbook 只允许在隔离开发环境执行，目标是 `D:\NetConsoleData-dev-v2`。本次审计没有执行下列命令，也没有触碰 `D:\NetConsoleData`、`D:\NetConsoleData-dev` 或任何用户数据。
+本 Runbook 只允许在隔离开发环境执行，目标是 `D:\NetConsoleData-dev-v2`。审计起始 SHA 为 `9d2b3510358de1e63dd688dca97a763170a42bbb`，完成前远端回读为 `4e326890e7ac56a7f28178f9f6d227afa01e189b`；本次审计没有执行下列命令，也没有触碰 `D:\NetConsoleData`、`D:\NetConsoleData-dev` 或任何用户数据。
 
 执行人必须先确认：
 

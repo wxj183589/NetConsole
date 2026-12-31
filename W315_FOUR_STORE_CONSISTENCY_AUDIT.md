@@ -2,7 +2,7 @@
 
 ## 1. 基线和判定口径
 
-- 审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+- 起始审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；完成前远端回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。对 `9d2b..4e326` 的 FIT-AP/Syslog/车辆/离线 MESH 增量已做影响复核。
 - 范围：Static、Dynamic、Tasks、History 及 `raw/` 的职责、身份传播、写入顺序、失败保护和删除语义。
 - 不重复 W313 的统一采集调用链审计；本文只抽取跨库一致性结论。
 - 本轮没有执行 Product、Electron、Windows、现场或真实 Golden 运行。
@@ -89,4 +89,8 @@ Task admission
 3. 设计跨库 `receipt -> Facts -> Current/History` 对账命令/测试。
 4. 为 parse failure、Raw failure、writer crash、冷启动恢复各建 Product 级回归。
 5. 在 `D:\NetConsoleData-dev-v2` 的隔离新库上执行，不触碰现有数据根。
+
+## 8. 增量回读结论
+
+`9d2b..4e326` 新增了 FIT-AP 跨设备地址回放测试、当前 MAC 身份核验、Syslog H3C 年份/hostname/历史事实保留、轨旁地址代次保护、离线 MESH 重试停止和车辆角色窗口代码。它们增强了 `CODE/TEST` 证据，但没有建立独立 `fit_aps` Static 实体，也没有提供当前 SHA 的 Product/Electron/Windows 四库执行证据；本审计的结构性缺口不变。
 

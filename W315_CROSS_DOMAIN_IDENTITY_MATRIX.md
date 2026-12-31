@@ -1,6 +1,6 @@
 # W315｜跨业务身份矩阵
 
-基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。矩阵描述当前代码和 W314 目标模型的差异。
+起始基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；结束回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。矩阵描述结束 SHA 的代码和 W314 目标模型差异。
 
 | 业务 | Static 主身份 | 观测/地址 | Tasks/Raw 绑定 | Facts/Current | History 要求 | 当前判断 |
 |---|---|---|---|---|---|---|
@@ -34,4 +34,6 @@
 ## 结论
 
 当前普通设备、AC、AP、MR、交换机都采用正整数 wire identity，执行证据绑定骨架存在；但 FIT-AP 仍和普通 devices 共享实体表，且部分 AC 资源事实以 address/JSON 作为主组织方式。W314 的独立 AP 实体和显式 AP identity 传播是后续公共 Schema 决策，不能在本审计中假定已完成。
+
+结束 SHA 的增量增加了 FIT-AP 跨设备地址回放和 MAC 身份核验测试；这些测试强化了“同 IP 不合并”的行为证据，但不改变 Static 实体边界结论。
 

@@ -1,6 +1,6 @@
 # W316｜API/Renderer 边界矩阵
 
-基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+起始基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`；结束回读：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`。Renderer/API 边界未因增量主线提交而结构性改变。
 
 | 层级 | 普通设备 | AC | FIT-AP | 风险/验收 |
 |---|---|---|---|---|

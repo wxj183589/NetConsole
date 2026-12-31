@@ -1,6 +1,6 @@
 # W318｜V2 Gate A/B/C 状态更新
 
-基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。
+结束审计基线：`nc-v2@4e326890e7ac56a7f28178f9f6d227afa01e189b`；起始审计基线：`nc-v2@9d2b3510358de1e63dd688dca97a763170a42bbb`。增量提交已回读。
 
 ## Gate A：统一采集与生命周期
 
@@ -41,6 +41,10 @@
 **当前结论：`PARTIAL`。**
 
 仓库 `docs/development/V2-V1-Runtime-Isolation-Acceptance.md` 明确记录：正式入口、受管调用、旧入口拒绝、构建隔离有定向证据，但同源正式制品、实际 Backend build identity、Windows GUI、V1 实物保全和现场停用未闭合。历史报告中的 `W247/W251` 只关闭了部分旧消费者切片，不能推导所有旧运行入口退役。
+
+## 结束 SHA 增量影响
+
+`4e326890e` 的 H3C parser/history 修复和 `8f9d4b7`/`1db9395` 的 FIT-AP 回放/身份测试增强了 Gate B 的局部 CODE/TEST 证据，但没有增加当前 SHA 的 Electron/Windows/Field 证据，也没有改变三门的总体状态。
 
 ## Gate 交叉依赖
 
