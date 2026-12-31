@@ -28,6 +28,7 @@ const props = withDefaults(defineProps<{
   persistedSwitchLldp?: boolean
   persistedAcResources?: boolean
   lockSwitchAddress?: boolean
+  switchAddressHistoryAcrossRoles?: boolean
   switchTask?: { taskId: string; sessionId: string; receipt?: string | null }
   autoLoad?: boolean
   fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
@@ -63,12 +64,17 @@ const persistedTarget = ref<TaskHistoryTarget>()
 const persistedPortHistory = computed(() => props.persistedSwitchPorts && props.operation === 'SWITCH_PORT_INVENTORY')
 const persistedLldpHistory = computed(() => props.persistedSwitchLldp && props.operation === 'SWITCH_LLDP')
 const persistedAcHistory = computed(() => props.persistedAcResources && props.operation === 'AC_FIT_AP_RESOURCES')
+const switchAddressAcrossRoles = computed(() => props.switchAddressHistoryAcrossRoles && !props.switchTask &&
+  (persistedPortHistory.value || persistedLldpHistory.value))
+const allowAllSwitchAddresses = computed(() => !props.lockSwitchAddress && !switchAddressAcrossRoles.value)
 const showingPersistedSwitchHistory = computed(() => (persistedPortHistory.value || persistedLldpHistory.value) && !imported.value)
 const showingPersistedAcHistory = computed(() => persistedAcHistory.value && !imported.value)
 const showingPersistedHistory = computed(() => showingPersistedSwitchHistory.value || showingPersistedAcHistory.value)
 const selectedHistoryAddress = computed(() => {
   const role = props.addressRole
-  if (!validIntegerId(String(props.addressId)) || (role !== 'PRIMARY' && role !== 'BACKUP')) return
+  if (!validIntegerId(String(props.addressId))) return
+  if (switchAddressAcrossRoles.value) return { addressId: props.addressId }
+  if (role !== 'PRIMARY' && role !== 'BACKUP') return
   return { addressId: props.addressId, role } as const
 })
 const nativeMrArchiveCursor = ref<MrArchiveCursor|null>(null)
@@ -197,7 +203,7 @@ async function exportOpticalHistory() {
     exporting.value = false
   }
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp,props.persistedAcResources,props.lockSwitchAddress,
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts,props.persistedSwitchLldp,props.persistedAcResources,props.lockSwitchAddress,props.switchAddressHistoryAcrossRoles,
   props.switchTask?.taskId,props.switchTask?.sessionId,props.switchTask?.receipt],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{
@@ -220,7 +226,7 @@ async function loadPersistedHistory(operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVE
   const address = selectedHistoryAddress.value
   const acResources = operation === 'AC_FIT_AP_RESOURCES'
   if (acResources && (!address || allAddresses || !validIntegerId(String(props.deviceId)))) return
-  if (props.lockSwitchAddress && (!address || allAddresses)) return
+  if (!allowAllSwitchAddresses.value && (!address || allAddresses)) return
   if (operation === 'SWITCH_LLDP' && !next && !allAddresses && !address) return
   const exactTask = acResources ? undefined : props.switchTask
   let cursor = next ? persistedCursor.value : null
@@ -811,7 +817,7 @@ async function saveSwitchHistory() {
     <template v-if="persistedPortHistory">
       <button v-if="selectedHistoryAddress" data-testid="switch-port-history-selected" type="button"
         :aria-pressed="persistedTarget?.addressId !== undefined" :disabled="state === 'loading'" @click="load()">读取所选地址历史</button>
-      <button v-if="!lockSwitchAddress" data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
+      <button v-if="allowAllSwitchAddresses" data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
         :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址历史</button>
       <button v-if="persistedCursor !== null" data-testid="switch-port-history-next" type="button"
         :disabled="state === 'loading'" @click="load(true)">下一页</button>
@@ -822,7 +828,7 @@ async function saveSwitchHistory() {
       :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
-    <button v-if="persistedLldpHistory && !lockSwitchAddress" data-testid="switch-lldp-history-all" type="button" :disabled="state === 'loading'"
+    <button v-if="persistedLldpHistory && allowAllSwitchAddresses" data-testid="switch-lldp-history-all" type="button" :disabled="state === 'loading'"
       :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址 LLDP 历史</button>
     <div v-if="!lockSwitchAddress && ((!persistedPortHistory && !persistedLldpHistory) || selectedHistoryAddress)" class="peer-history-controls">
       <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>

@@ -38,7 +38,7 @@ import { downloadBackendResource,getPlatformAdapter, getRuntimeConfig, onPlatfor
 import { canRequestV2NativeCollection, fitApOpticalSelection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogOrganizations, validIntegerId } from '../../api/v2IntegerCatalog'
-import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
@@ -1249,12 +1249,12 @@ const nativeRowKey = (row: NativeTracksideRow) => String(row.fit_ap_id)
 const nativeDetailVisible = ref(false)
 const nativeDetailRow = ref<NativeTracksideRow>()
 let nativeDetailGeneration = 0
-const nativeLldpHistoryTarget = ref<{ deviceId: string; addressId: string; name: string }>()
+const nativeLldpHistoryTarget = ref<{ deviceId: IntegerWireId; addressId: IntegerWireId; name: string }>()
 watch(nativeDetailRow, row => {
   if (!row) nativeLldpHistoryTarget.value = undefined
   else if (row.association_state === 'reported_ip_match' && row.switch_device_id != null && row.switch_address_id != null) {
-    nativeLldpHistoryTarget.value = { deviceId: tracksideApId(row.switch_device_id),
-      addressId: tracksideApId(row.switch_address_id), name: row.device_name || '' }
+    nativeLldpHistoryTarget.value = { deviceId: row.switch_device_id,
+      addressId: row.switch_address_id, name: row.device_name || '' }
   }
 }, { flush: 'sync' })
 const nativeDetail = ref<IntegerCatalogDeviceDetail>()
@@ -3705,6 +3705,7 @@ onBeforeUnmount(() => {
           v-if="nativeHistorySiteId && nativeLldpHistoryTarget"
           :key="`trackside-switch-port-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeSwitchPortHistoryRevision}-${nativeDetailRow.switch_port_observed_at_ns ?? ''}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
+          persisted-switch-ports switch-address-history-across-roles
           :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
         <NativeSwitchOpticalHistory v-if="nativeHistorySiteId && nativeDetailRow.association_state === 'reported_ip_match' && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && nativeDetailRow.interface_name"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :device-id="nativeDetailRow.switch_device_id"
@@ -3747,6 +3748,7 @@ onBeforeUnmount(() => {
           <V2CollectionHistoryPanel
             :key="`trackside-switch-lldp-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeLldpHistoryRevision}-${nativeDetailRow.lldp_observed_at_ns ?? ''}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
+            persisted-switch-lldp switch-address-history-across-roles
             :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
         </template>
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
