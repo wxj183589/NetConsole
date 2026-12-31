@@ -133,7 +133,8 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
 
 
 @pytest.mark.parametrize("outcome", ["CANCELLED", "FAILED"])
-def test_bound_subject_without_raw_can_terminalize_without_verified_history(tmp_path, outcome):
+@pytest.mark.parametrize("started", [False, True], ids=["admitted", "running"])
+def test_bound_subject_without_raw_can_terminalize_without_verified_history(tmp_path, outcome, started):
     folder = initialize_fit_ap_split_test_site(tmp_path, 1)
     with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
         db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
@@ -143,8 +144,9 @@ def test_bound_subject_without_raw_can_terminalize_without_verified_history(tmp_
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
                                      source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     bind_collection_fit_ap_subject(view, admission, FitApObservationSubject(1, 1, "INVENTORY", 1))
-    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    if started:
+        transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
     finish_collection_task(view, admission, outcome=outcome, error_code="BEFORE_RAW", observed_at_ns=100)
     finish_collection_task(view, admission, outcome=outcome, error_code="BEFORE_RAW", observed_at_ns=100)
     assert read_collection_history_task(view, admission.task_id).outcome == outcome

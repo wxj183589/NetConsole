@@ -310,6 +310,7 @@ class ProductAcResourceOwner:
                     if self._session is not None:
                         projection = capture_approved_ac_resources(
                             grant.slot, session=self._session, budget=self._budget, sample=self._sample, stop=self._stop,
+                            admission=admission,
                         )
                     else:
                         with open_native_ac_resource_ssh_session(
@@ -319,6 +320,7 @@ class ProductAcResourceOwner:
                             try:
                                 projection = capture_approved_ac_resources(
                                     grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
+                                    admission=admission,
                                 )
                             except AcResourceRawOnly as exc:
                                 retained = exc.witness
