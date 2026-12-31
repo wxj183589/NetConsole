@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。本轮从 GitHub 回读并核对 `nc-v2@95976b66c94da646d7a1d3e2f5600507cca83530` 的正式调用链。运行结果按实际测试 SHA 与环境计证。CW W210–W214 的 Ground 十类入口、D176 停采及 D191 恢复轮验证均保留原证据。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。本轮集成基线为 `nc-v2@63ca95669c97b2dde667b632754419c69593c21a`。运行结果按实际测试 SHA 与环境计证。CW W210–W214 的 Ground 十类入口、D176 停采及 D191 恢复轮验证均保留原证据。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 
@@ -31,6 +31,7 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 | 源码及环境 | 运行结果与验证范围 |
 | --- | --- |
 | `ceba9233feb8185bf49c17c29716c4925f122ec7`，Windows 隔离 fixture | **46 PASS，0 FAIL/SKIP**。公共 Scheduler/Engine、两对跨来源取消、轨旁读链及局点切换。证据 `J001-collection-engine-acceptance/ceba9233f-linear-junit.xml`。[Scheduler](../../tests/test_v2_collection_scheduler.py) · [Engine](../../tests/test_v2_collection_engine.py) · [跨源 AC/MR](../../tests/test_v2_product_ac_mr_ssh_budget.py) · [跨源端口/LLDP](../../tests/test_v2_product_cross_owner_ssh_budget.py) · [局点切换](../../tests/test_v2d_trackside_site_switch.py) |
+| 固定 Host grant 集成候选 `d6601cc5b`，Windows 本地隔离 SQLite/TestClient | **197 PASS、4 SKIP、0 FAIL**，一条 Starlette/httpx 弃用警告。固定授权 Quick Ping 通过公共 Scheduler 票据并绑定可信整数设备身份；缺少授权目标时 fail-closed。Heartbeat 子进程仅转发匹配 launch 的授权，错配拒绝。覆盖停止入口拒绝新任务和排空后的票据归零。此结果是自动化隔离测试，不代表真实设备混采或现场运行。命令为 `PYTHONPATH=src .venv\Scripts\python.exe -m pytest tests/test_v2_fixed_grant_scheduler.py tests/test_v2_collection_scheduler.py tests/test_v2_persistent_catalog.py tests/test_v2_persistent_heartbeat_routes.py tests/test_v2_product_runtime_heartbeat.py tests/test_v2_product_runtime_quick_ping_recovery.py -q`。[固定授权回归](../../tests/test_v2_fixed_grant_scheduler.py) |
 | `ceba9233feb8185bf49c17c29716c4925f122ec7`，Product TestClient、隔离 SQLite、回环 TCP/UDP | **18 PASS，0 FAIL/SKIP，107 deselected**。双协议两轮、半启动回收、单源计划精确停采、UDP 接收故障和 TCP accept 故障组合。证据 `J001-collection-engine-acceptance/ceba9233f-listener-junit.xml`。[Syslog 定向回归](../../tests/test_v2_product_runtime_syslog.py) |
 | H 跨来源 `340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6`，Windows 单进程 Product Catalog、隔离 SQLite、socketpair、合成 SSH | **8 PASS，0 FAIL/SKIP**。AC/FIT-AP 与 MR Mesh-Link，端口与 LLDP 各测取消持有者和等待者。每例 2 个已派发任务，模拟 SSH 峰值 1、等待 1、Raw 预留 8 MiB。取消返回 HTTP 202、`DRAIN_PENDING`，耗时 11.645–12.469 ms；持有者获准退出后归还槽位 1.398–2.039 ms；重复取消读回 `DRAINED` 为发起后 76.986–212.217 ms。结束后 socket、活跃票、等待票、保留票及 Raw 预留均为 0，原 Task/Session、History 和应有 Raw 对应。该组未测 OS 级线程、进程泄漏或现场时延。证据 `H-gate-a-cross-source-ssh/mainline-340d70a3-01/verified-result.json`。 |
 | D176 `f445abeb9588de450fc702b9080a7f586df97a59`，Windows 隔离 HTTP、SQLite、UDP 回环和模拟 SSH | 停止 Syslog 后关闭后续交换机准入。已提交端口/LLDP Task 以原身份派发一次并排空，Raw 与 History 按原 Task/Session 结算。未准入目标无任务记录，冷启无重复派发。定向 10 PASS，端口、LLDP 和常驻组合 202 PASS。Ground 扩展 77 PASS、1 FAIL，父提交复现启动瞬态 `WAITING`，后见 J004。证据 `G023-d176-*`。[D176 历史结果](V2-Takeover-Gaps.md) |
@@ -77,12 +78,12 @@ Syslog 重开规模探针使用 `0389f426ecbb2fe1b72bb1f2645852e4fa7c18b9`。每
 | 验收项 | 结果 | 剩余验证及退出条件 |
 | --- | --- | --- |
 | 所有正式 Owner 已盘点 | PASS | 覆盖上述十类核心来源、WMESH、MR 在线子操作和额外设备采集。 |
-| Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。Syslog/WMESH 有受管监听生命周期和独立入站限额。A、F 与 ROG 按监听和有限任务模型确认共同管理验收，验证监听、探测与 SSH 同时满载时的限额、隔离和排空。 |
+| Scheduler 统一 | PARTIAL | 有限生产采集共用同一 Catalog Scheduler。固定 Host grant 的 Quick Ping 现已纳入公共票据，Heartbeat 子进程按匹配 launch 使用同一调度器。Syslog/WMESH 有受管监听生命周期和独立入站限额。仍需完成跨来源混采和实际资源释放验收。 |
 | 准入和并发预算统一 | PARTIAL | J003 复验通过默认 16 SSH 租约满载下两张原票等待、非 SSH 探测继续派发及预算释放。四张等待票可占满 16 MiB Raw 预留，届时准入有界拒绝。仍待核验长期混合负载下派发锁内 Windows 文件/ACL 操作的延迟。 |
 | 连接及资源生命周期统一 | PARTIAL | J003/A181/H 的有限混合、取消、封账和跨进程预算证据通过，资源在每轮归零。真实 fping 已在本机回环验证 Quick Ping、Heartbeat。A184 已验证本机 TCP 的 Host 停机屏障。混合真实进程退出证据见 F197。真实设备、跨账户及长期资源增长曲线待验。 |
 | 取消、超时、重试正确 | PARTIAL | 已验证等待及在途取消、端口握手超时后的 LLDP 续跑、FIT-AP 中断后的原任务归档、光衰令牌重放拒绝及混合父批精确重试。实际设备断网和长时间接近预算上限条件下的表现待验。 |
 | 排空和异常恢复正确 | PARTIAL | A181 已复验 F189 的全监听未准入冷启动、重复停止、坏证拒绝和后继合法启动。D176 的交换机与 Syslog 已受理任务原位排空回归通过。跨进程资源与真实生产负载的剩余验收见下文。 |
-| 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；监听和专用工具边界见上表。A、F 以共存时总资源上限和同一宿主排空证明入站监听受统一管理。 |
+| 无未解释生产绕行路径 | PARTIAL | 所列原生有限路径未发现另开 Scheduler；固定 Host grant 的 Quick Ping 绕行已修复，Heartbeat 子进程 launch 绑定已有行为回归。监听和专用工具边界见上表。其余未验证来源和真实 Windows/Product 运行边界仍未关闭。 |
 | 跨来源资源释放通过 | PASS（隔离限额场景） | J003 六项受管场景和 H 四轮混采覆盖受控 SSH 的保留、取消、关闭和释放。默认容量、多进程运行、真实设备和现场条件见上列。 |
 
 ### 当前验证范围和退出条件
