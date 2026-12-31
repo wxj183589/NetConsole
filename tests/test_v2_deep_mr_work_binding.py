@@ -6,6 +6,7 @@ from contextlib import closing
 from netconsole.repositories.v2_integer_foundation import _STORES
 from netconsole.repositories.v2_deep_mr_work_binding import (
     bind_mr, bind_probe, create_binding_schema, read_work_binding, request_work_stop,
+    read_verified_work_binding,
 )
 
 WORK = "a" * 32
@@ -232,6 +233,87 @@ class DeepMrWorkBindingTests(unittest.TestCase):
             request_work_stop(self.db, work_unit_id=WORK, expected_revision=0, stop_id=STOP)
         self.assertEqual(read_work_binding(self.db, WORK), before)
         self.assertIsNone(before.stop_id)
+
+
+
+    def verified(self, **overrides):
+        scope = dict(online_session_id=1, launch_id=LAUNCH, device_id=1,
+                     address_id=1, role="PRIMARY", source_id=1, generation_id=1)
+        return read_verified_work_binding(self.db, WORK, **(scope | overrides))
+
+    def test_verified_read_is_read_only_including_terminal_children_and_stop(self):
+        self.probe_bind()
+        self.assertEqual(self.verified(), read_work_binding(self.db, WORK))
+        self.mr_bind()
+        request_work_stop(self.db, work_unit_id=WORK, expected_revision=1, stop_id=STOP)
+        self.db.execute("UPDATE tasks SET state='CANCELLED'")
+        self.db.execute("UPDATE mr_online_sessions SET state='STOPPED',closed_at_ns=2 WHERE online_session_id=1")
+        self.db.execute("PRAGMA query_only=ON")
+        before = self.db.total_changes
+        self.assertEqual(self.verified(), read_work_binding(self.db, WORK))
+        self.assertEqual(self.db.total_changes, before)
+        self.assertTrue(self.db.in_transaction)
+        self.db.execute("PRAGMA query_only=OFF")
+
+    def test_verified_read_rejects_upstream_admission_changes(self):
+        self.probe_bind()
+        self.mr_bind()
+        for task in (self.probe[0], self.mr[0]):
+            for field, value in (("operation", "HEARTBEAT"), ("device_id", 2),
+                                 ("address_id", 2), ("role", "BACKUP"),
+                                 ("source_id", 2), ("generation_id", 2)):
+                with self.subTest(task=task, field=field):
+                    self.db.execute("SAVEPOINT tamper")
+                    self.db.execute(f"UPDATE collection_admissions SET {field}=? WHERE task_id=?", (value, task))
+                    before = self.db.total_changes
+                    with self.assertRaises(ValueError):
+                        self.verified()
+                    self.assertEqual(self.db.total_changes, before)
+                    self.db.execute("ROLLBACK TO tamper")
+                    self.db.execute("RELEASE tamper")
+
+    def test_verified_read_rejects_coordinated_source_and_parent_changes(self):
+        self.probe_bind()
+        self.mr_bind()
+        self.db.execute("SAVEPOINT tamper")
+        self.db.execute("UPDATE sessions SET source_id=2,generation_id=2")
+        self.db.execute("UPDATE collection_admissions SET source_id=2,generation_id=2")
+        with self.assertRaisesRegex(ValueError, "source differs"):
+            self.verified()
+        self.db.execute("ROLLBACK TO tamper")
+        self.db.execute("RELEASE tamper")
+        self.db.execute("UPDATE mr_online_sessions SET role='BACKUP' WHERE online_session_id=1")
+        self.db.execute("UPDATE collection_admissions SET role='BACKUP'")
+        with self.assertRaisesRegex(ValueError, "scope differs"):
+            self.verified()
+
+    def test_verified_read_rejects_foreign_round_and_session_pair(self):
+        self.probe_bind()
+        self.mr_bind()
+        self.db.execute("UPDATE mr_online_session_rounds SET online_session_id=2 WHERE task_id=?", (self.mr[0],))
+        with self.assertRaisesRegex(ValueError, "round differs"):
+            self.verified()
+        self.db.execute("UPDATE mr_online_session_rounds SET online_session_id=1 WHERE task_id=?", (self.mr[0],))
+        other = self.child("QUICK_PING")
+        self.db.execute("DELETE FROM collection_admissions WHERE task_id=?", (other[0],))
+        self.db.execute("UPDATE collection_admissions SET session_id=? WHERE task_id=?", (other[1], self.probe[0]))
+        with self.assertRaises(ValueError):
+            self.verified()
+
+    def test_verified_read_requires_original_scope_transaction_and_capability(self):
+        self.probe_bind()
+        for field, value in (("online_session_id", 2), ("launch_id", "d" * 32),
+                             ("role", "BACKUP"), ("device_id", 2), ("address_id", 2),
+                             ("source_id", 2), ("generation_id", 2)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.verified(**{field: value})
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "read transaction"):
+            self.verified()
+        self.db.execute("BEGIN")
+        self.db.execute("DROP TRIGGER deep_mr_binding_insert")
+        with self.assertRaisesRegex(ValueError, "complete exact"):
+            self.verified()
 
 
 

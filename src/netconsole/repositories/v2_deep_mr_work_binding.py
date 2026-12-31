@@ -141,7 +141,7 @@ def _session(db, online_session_id, launch_id):
     return row[1:4]
 
 
-def _task(db, task_id, session_id, operation, target):
+def _task(db, task_id, session_id, operation, target, *, require_admitted=True):
     require_id(task_id)
     require_id(session_id)
     row = db.execute("SELECT a.operation,a.device_id,a.address_id,a.role,a.source_id,a.generation_id,"
@@ -150,7 +150,7 @@ def _task(db, task_id, session_id, operation, target):
                      "JOIN tasks t ON t.task_id=a.task_id WHERE a.task_id=? AND a.session_id=?",
                      (task_id, session_id)).fetchone()
     if (row is None or row[:4] != (operation, *target) or row[4:6] != row[6:8]
-            or row[8] != "ADMITTED"):
+            or (require_admitted and row[8] != "ADMITTED")):
         raise ValueError("exact undispatched child admission required")
     return row[4:6]
 
@@ -221,3 +221,44 @@ def request_work_stop(db, *, work_unit_id, expected_revision, stop_id):
                    "WHERE work_unit_id=? AND revision=? AND stop_id IS NULL",
                    (stop_id, work_unit_id, expected_revision))
         return read_work_binding(db, work_unit_id)
+
+
+def read_verified_work_binding(db, work_unit_id, *, online_session_id, launch_id,
+                               device_id, address_id, role, source_id, generation_id):
+    """Read exact upstream relationships in the caller's existing transaction.
+
+    Expected identities come from the caller's retained native scope, not from
+    this row or Renderer. Accepts running/terminal children and closed sessions;
+    verifies relationships only, never dispatch, sample, Raw or close success.
+    Failure must not prevent the owner's independent native safety stop.
+    No transaction, repair, commit or authority mutation is performed here.
+    """
+    if not db.in_transaction:
+        raise ValueError("caller-owned read transaction required")
+    for value in (online_session_id, device_id, address_id, source_id, generation_id):
+        require_id(value)
+    _token(launch_id)
+    if role not in ("PRIMARY", "BACKUP"):
+        raise ValueError("exact original role required")
+    _require_binding_capability(db)
+    bound = read_work_binding(db, work_unit_id)
+    if bound.online_session_id != online_session_id:
+        raise ValueError("original Online MR binding differs")
+    session = db.execute("SELECT launch_id,device_id,address_id,role FROM mr_online_sessions "
+                         "WHERE online_session_id=?", (online_session_id,)).fetchone()
+    target = (device_id, address_id, role)
+    if session != (launch_id, *target):
+        raise ValueError("original Online MR scope differs")
+    expected_source = (source_id, generation_id)
+    if _task(db, bound.probe_task_id, bound.probe_session_id, "QUICK_PING", target,
+             require_admitted=False) != expected_source:
+        raise ValueError("original probe source differs")
+    if bound.mr_task_id is not None:
+        if _task(db, bound.mr_task_id, bound.mr_session_id, "MR_MESH_LINK", target,
+                 require_admitted=False) != expected_source:
+            raise ValueError("original MR source differs")
+        if db.execute("SELECT 1 FROM mr_online_session_rounds WHERE online_session_id=? "
+                      "AND task_id=? AND session_id=?",
+                      (online_session_id, bound.mr_task_id, bound.mr_session_id)).fetchone() is None:
+            raise ValueError("original MR round differs")
+    return bound
