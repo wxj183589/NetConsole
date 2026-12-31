@@ -30,6 +30,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_history_task, read_collection_raw_evidence,
     validate_collection_history_tasks_binding, _read_completed_raw_binding, _require_raw_tasks_history_binding,
 )
+from netconsole.repositories.v2_persistent_management_address import management_address_role_at
 from netconsole.repositories.v2_persistent_switch_ports import (
     _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, read_switch_port_facts, _port_transaction_guard,
 )
@@ -365,8 +366,11 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
     if len(items)!=1:
         raise ValueError("switch port Current terminal History is not unique")
     item=items[0]
+    # A role swap preserves the endpoint ID and the original capture proof.
+    with closing(site._open("static")) as static:
+        captured_role=management_address_role_at(static,address_id,role,stamp)
     if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.fact_count)!=(
-        stamp,source,generation,role,"OBSERVED",len(current["items"])):
+        stamp,source,generation,captured_role,"OBSERVED",len(current["items"])):
         raise ValueError("switch port Current terminal History is unconfirmed")
     if (item.raw_locator or "").startswith("machine-transfer/"):
         from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
@@ -384,7 +388,7 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
     # The shared exact binding verifies all committed Tasks admission and
     # History columns including receipt identities and COMPLETED state.
     exact=_read_completed_raw_binding(site,operation=item.operation,locator=locator,source_id=source,
-        generation_id=generation,device_id=device_id,address_id=address_id,role=role,
+        generation_id=generation,device_id=device_id,address_id=address_id,role=captured_role,
         fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
     if exact!=item:
         raise ValueError("switch port Current terminal binding changed")
