@@ -1,3 +1,10 @@
+"""Bounded interval scheduling for the non-Product Online MR service.
+
+This helper is intentionally owned by the Online MR service boundary. It is
+not the V2 Product collection Scheduler and must not be used by Product
+capture owners.
+"""
+
 from __future__ import annotations
 
 import time
@@ -13,14 +20,18 @@ class ScheduledJob:
 
 
 @dataclass
-class MRClientScheduler:
+class OnlineMrIntervalScheduler:
     jobs: dict[str, ScheduledJob]
     clock: Callable[[], float] = time.monotonic
     loop_sleep_seconds: float = 0.2
     max_catch_up_ticks: int = 1
 
     @classmethod
-    def from_intervals(cls, intervals: dict[str, int], clock: Callable[[], float] | None = None) -> "MRClientScheduler":
+    def from_intervals(
+        cls,
+        intervals: dict[str, int],
+        clock: Callable[[], float] | None = None,
+    ) -> "OnlineMrIntervalScheduler":
         now_clock = clock or time.monotonic
         return cls(
             jobs={
@@ -56,3 +67,6 @@ class MRClientScheduler:
         current = self.clock() if now is None else now
         wait = min(job.next_due for job in self.jobs.values()) - current
         return max(0.0, min(self.loop_sleep_seconds, wait))
+
+
+__all__ = ["OnlineMrIntervalScheduler", "ScheduledJob"]

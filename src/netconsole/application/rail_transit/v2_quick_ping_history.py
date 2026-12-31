@@ -10,7 +10,7 @@ from netconsole.application.rail_transit.v2_quick_ping_context import _SELECTOR,
 from netconsole.application.rail_transit.v2_quick_ping_transfer import QuickPingOriginPin
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationEnvelope, TargetRole
 from netconsole.repositories.v2_shadow import FactKind, Shadow
-from netconsole.services.ground_unattended.application_service import GroundUnattendedError
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.ground_unattended.history_v2_quick_ping import PARSER, PublishedQuickPing
 from netconsole.storage.v2_single_transfer_adoption import inspect_single_published
 
