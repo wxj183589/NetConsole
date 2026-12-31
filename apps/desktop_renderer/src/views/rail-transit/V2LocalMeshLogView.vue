@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   analyzeLocalMeshLog, canRetryLocalMeshHistory, inspectLocalMeshLog, localMeshHistory, MAX_LOCAL_MESH_BYTES,
-  replayLocalMeshHistory, retryLocalMeshHistory,
+  replayLocalMeshHistory, retryLocalMeshHistory, canStopLocalMeshHistory, stopLocalMeshHistory,
   type LocalMeshAnalysisResult, type LocalMeshHistoryItem, type LocalMeshHistoryPage, type LocalMeshInspection,
 } from '../../api/v2LocalMeshLog'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -21,6 +21,8 @@ const searchEnd = shallowRef<LocalMeshInspection>()
 const analysis = shallowRef<LocalMeshAnalysisResult>()
 const historyPage = shallowRef<LocalMeshHistoryPage>()
 const saving = ref(false)
+const stopPending = shallowRef<LocalMeshHistoryItem>()
+const stopRequest = shallowRef<AbortController>()
 let request: AbortController | undefined
 
 type PreviewPosition = Pick<LocalMeshInspection, 'raw_sha256' | 'content_sha256' | 'next_preview_offset'>
@@ -181,10 +183,30 @@ const historyState: Record<LocalMeshHistoryItem['state'], string> = {
 }
 
 function historyStatus(item: LocalMeshHistoryItem) {
+  if (stopPending.value?.task_id === item.task_id && item.state === 'RAW_READY'
+    && (!item.stop_attempt_id || item.stop_attempt_id === stopPending.value?.stop_attempt_id)) return '已请求停止，等待任务退出'
   if (item.failure_code === 'PARSE_FAILED') return '解析失败，已保留原始日志'
   if (item.failure_code === 'REPORT_FAILED') return '报告生成失败，已保留原始日志'
   if (item.state === 'RAW_ONLY' && item.failure_code === 'INTERRUPTED') return '分析中断，已保留原始日志'
   return historyState[item.state]
+}
+
+async function stopHistory(item: LocalMeshHistoryItem) {
+  const binding = scope.value
+  if (!binding || readScope() !== binding || busy.value || saving.value || stopRequest.value || !historyPage.value?.items.includes(item)
+    || !canStopLocalMeshHistory(item) || stopPending.value?.stop_attempt_id === item.stop_attempt_id) return
+  const own = stopRequest.value = new AbortController()
+  error.value = ''
+  try {
+    await stopLocalMeshHistory(binding, item, own.signal)
+    if (!own.signal.aborted && readScope() === binding) stopPending.value = item
+  } catch (cause) {
+    if (!own.signal.aborted && readScope() === binding) {
+      error.value = cause instanceof Error ? cause.message : 'MESH 分析停止请求未确认。'
+    }
+  } finally {
+    if (stopRequest.value === own) stopRequest.value = undefined
+  }
 }
 
 async function readHistory(selection?: LocalMeshHistoryItem | string, retry = false) {
@@ -312,7 +334,15 @@ watch(scope, async (binding, _previous, onCleanup) => {
     }
   } catch { /* Preview remains usable without a durable checkpoint. */ }
 }, { immediate: true })
-onBeforeUnmount(resetInspection)
+watch(scope, () => {
+  stopRequest.value?.abort()
+  stopRequest.value = undefined
+  stopPending.value = undefined
+})
+onBeforeUnmount(() => {
+  stopRequest.value?.abort()
+  resetInspection()
+})
 </script>
 
 <template>
@@ -362,6 +392,9 @@ onBeforeUnmount(resetInspection)
                 @click="readHistory(item)">回放分析</button>
               <button v-if="canRetryLocalMeshHistory(item)" type="button" :disabled="busy || saving"
                 @click="readHistory(item, true)">使用已封存日志重新分析</button>
+              <button v-if="canStopLocalMeshHistory(item)" type="button"
+                :disabled="busy || saving || !!stopRequest || stopPending?.stop_attempt_id === item.stop_attempt_id"
+                @click="stopHistory(item)">停止此任务</button>
               <button v-if="item.state === 'COMPLETED' || item.state === 'RAW_ONLY'" type="button" :disabled="busy || saving"
                 @click="saveRaw(item)">保存原始日志</button>
             </td>

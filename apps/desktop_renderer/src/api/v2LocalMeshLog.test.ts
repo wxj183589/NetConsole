@@ -7,6 +7,7 @@ vi.mock('./client', () => ({ apiRequest: mocks.apiRequest }))
 
 import {
   analyzeLocalMeshLog, inspectLocalMeshLog, localMeshHistory, replayLocalMeshHistory, retryLocalMeshHistory,
+  stopLocalMeshHistory,
   type LocalMeshHistoryItem,
 } from './v2LocalMeshLog'
 
@@ -60,6 +61,29 @@ it('retries the original sealed history identity without uploading the file', as
   expect(options).toEqual({ method: 'POST', signal, redirect: 'error' })
   mocks.apiRequest.mockResolvedValueOnce({ ...report, session_id: '16' })
   await expect(retryLocalMeshHistory(scope, item, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+})
+
+it('requests stop only for an exact live attempt and verifies the pending receipt', async () => {
+  const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+  const signal = new AbortController().signal
+  const item: LocalMeshHistoryItem = { task_id: '9007199254740999', session_id: '15', source_name: 'mr.log',
+    origin_launch_id: 'd'.repeat(32), input_format: 'text', raw_size: 4, raw_sha256: 'e'.repeat(64),
+    state: 'RAW_READY', report_id: null, stop_attempt_id: 'f'.repeat(32) }
+  await expect(stopLocalMeshHistory(scope, { ...item, stop_attempt_id: undefined }, signal)).rejects.toThrow()
+  expect(mocks.apiRequest).not.toHaveBeenCalled()
+  const receipt = { site_id: scope.siteId, launch_id: scope.launchId, task_id: item.task_id,
+    session_id: item.session_id, attempt_id: item.stop_attempt_id, status: 'STOP_REQUESTED' }
+  mocks.apiRequest.mockResolvedValueOnce(receipt)
+  await expect(stopLocalMeshHistory(scope, item, signal)).resolves.toBeUndefined()
+  const [path, options] = mocks.apiRequest.mock.lastCall!
+  const url = new URL(path, 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/local-mesh-log/inspect/history/' + item.task_id + '/stop')
+  expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: scope.siteId, requested_launch_id: scope.launchId,
+    session_id: item.session_id, origin_launch_id: item.origin_launch_id, raw_sha256: item.raw_sha256,
+    attempt_id: item.stop_attempt_id })
+  expect(options).toEqual({ method: 'POST', signal, redirect: 'error' })
+  mocks.apiRequest.mockResolvedValueOnce({ ...receipt, attempt_id: '0'.repeat(32) })
+  await expect(stopLocalMeshHistory(scope, item, signal)).rejects.toThrow()
 })
 
 it('sends exactly the selected File bytes and validates the bound result and digest', async () => {

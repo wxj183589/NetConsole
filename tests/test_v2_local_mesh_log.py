@@ -295,8 +295,10 @@ def test_formal_local_mesh_retry_uses_only_the_original_sealed_raw(ordinary, mon
         ]
 
 
-def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monkeypatch, open_formal_mesh_client):  # noqa: F811
+@pytest.mark.parametrize("exact_stop", [False, True], ids=["shutdown", "task-stop"])
+def test_formal_local_mesh_retry_drains_original_task(ordinary, monkeypatch, open_formal_mesh_client, exact_stop):  # noqa: F811
     runtime = ordinary.runtime
+    original_analyze = mesh.LocalMeshLogInspection.analyze_report
     headers = _HEADERS | {"X-NetConsole-Session": "b" * 32}
     raw = _CLOCK + _ACTIVE
     history_url = LOCAL_MESH_INSPECT_PATH + "/history"
@@ -310,7 +312,7 @@ def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monk
         entered.set()
         assert release.wait(10)
         check_active()
-        pytest.fail("shutdown must interrupt the report")
+        raise OSError("retry was not interrupted")
 
     with open_formal_mesh_client(runtime) as (client, scope):
         with monkeypatch.context() as stopping:
@@ -328,13 +330,40 @@ def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monk
             try:
                 assert entered.wait(10)
                 assert client.post(retry_url, params=params, headers=headers).status_code == 409
-                client.app.state.request_local_mesh_shutdown()
-                assert not client.app.state.local_mesh_shutdown_drained()
-                assert client.post(retry_url, params=params, headers=headers).status_code == 503
+                if exact_stop:
+                    # Separate HTTP request, as made by a second task panel.
+                    running, = client.get(history_url, params=scope, headers=headers).json()["items"]
+                    assert (running["task_id"], running["state"]) == (item["task_id"], "RAW_READY")
+                    stop_url = f"{history_url}/{item['task_id']}/stop"
+                    stop_params = params | {"attempt_id": running["stop_attempt_id"]}
+                    for wrong in ({"session_id": str(int(item["session_id"]) + 1)}, {"raw_sha256": "0" * 64},
+                                  {"requested_launch_id": "1" * 32}, {"attempt_id": "0" * 32}):
+                        assert client.post(stop_url, params=stop_params | wrong, headers=headers).status_code == 409
+                    assert client.post(stop_url, params=stop_params, headers={"Content-Type": "application/octet-stream"}).status_code == 401
+                    stopped = client.post(stop_url, params=stop_params, headers=headers)
+                    assert stopped.json()["status"] == "STOP_REQUESTED"
+                    pending, = client.get(history_url, params=scope, headers=headers).json()["items"]
+                    assert pending["state"] == "RAW_READY" and "stop_attempt_id" not in pending
+                    assert client.post(retry_url, params=params, headers=headers).status_code == 409
+                else:
+                    client.app.state.request_local_mesh_shutdown()
+                    assert not client.app.state.local_mesh_shutdown_drained()
+                    assert client.post(retry_url, params=params, headers=headers).status_code == 503
             finally:
                 release.set()
-            assert request.result(timeout=10).status_code == 503
-        assert client.app.state.local_mesh_shutdown_drained()
+            finished = request.result(timeout=10)
+        if not exact_stop:
+            assert client.app.state.local_mesh_shutdown_drained()
+        else:
+            assert client.post(stop_url, params=stop_params, headers=headers).status_code == 409
+            retained, = client.get(history_url, params=scope, headers=headers).json()["items"]
+            assert (retained["task_id"], retained["state"], retained["failure_code"]) == (
+                item["task_id"], "RAW_ONLY", "INTERRUPTED",
+            )
+            assert client.get(f"{history_url}/{item['task_id']}/raw", params=params, headers=headers).content == raw
+    if exact_stop:
+        assert stopped.status_code == 202, stopped.text
+    assert finished.status_code == (408 if exact_stop else 503)
     with closing(ordinary.site._open("tasks")) as tasks, closing(ordinary.site._open("history")) as history:
         assert tasks.execute("SELECT t.task_id,s.session_id,t.state FROM tasks t JOIN sessions s USING(task_id)").fetchall() == [
             (int(item["task_id"]), int(item["session_id"]), "FAILED"),
@@ -342,12 +371,44 @@ def test_formal_local_mesh_retry_drains_original_task_at_shutdown(ordinary, monk
         assert history.execute("SELECT state,failure_code,report_id FROM local_mesh_analyses").fetchall() == [
             ("RAW_ONLY", "INTERRUPTED", None),
         ]
+    if exact_stop:
+        entered.clear()
+        release.clear()
+
+        transition = durable_mesh.LocalMeshLogHistory._transition
+
+        def hold_commit(site, row, state, **updates):
+            if state == "COMPLETED":
+                entered.set()
+                assert release.wait(10)
+            return transition(site, row, state, **updates)
+
+        with open_formal_mesh_client(runtime) as (client, _):
+            monkeypatch.setattr(mesh.LocalMeshLogInspection, "analyze_report", original_analyze)
+            monkeypatch.setattr(durable_mesh.LocalMeshLogHistory, "_transition", staticmethod(hold_commit))
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                request = executor.submit(client.post, retry_url, params=params, headers=headers)
+                try:
+                    assert entered.wait(10)
+                    current, = client.get(history_url, params=scope, headers=headers).json()["items"]
+                    assert current["stop_attempt_id"] != stop_params["attempt_id"]
+                    assert client.post(stop_url, params=stop_params, headers=headers).status_code == 409
+                    assert client.post(stop_url, params=stop_params | {
+                        "attempt_id": current["stop_attempt_id"],
+                    }, headers=headers).status_code == 202
+                finally:
+                    release.set()
+                assert request.result(timeout=10).status_code == 200
+            completed, = client.get(history_url, params=scope, headers=headers).json()["items"]
+            assert (completed["task_id"], completed["session_id"], completed["state"]) == (
+                item["task_id"], item["session_id"], "COMPLETED",
+            )
 
 
 @pytest.mark.parametrize("corrupt_verification", [False, True])
 def test_formal_local_mesh_retry_after_shutdown_during_raw_verification(
-    ordinary, monkeypatch, open_formal_mesh_client, corrupt_verification,
-):  # noqa: F811
+    ordinary, monkeypatch, open_formal_mesh_client, corrupt_verification,  # noqa: F811
+):
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
     site, runtime = ordinary.site, ordinary.runtime
