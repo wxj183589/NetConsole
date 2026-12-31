@@ -1,20 +1,19 @@
 """Read independent FIT-AP entities strictly within their selected AC."""
 
 from contextlib import closing
-import sqlite3
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION
-from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 
 
 def _open_static(site):
-    # The legacy mixed-entity reader deliberately rejects this fresh schema.
-    if not site.active() or "static" not in site.domains:
+    # Production supplies this view from the shared native four-store lease.
+    # Never bypass its root/site/version verification with a path-only reader.
+    if (type(site) is not _ReadOnlySite or not site.active() or "static" not in site.domains
+            or site.site_schema != FIT_AP_SPLIT_STATIC_VERSION):
         raise PermissionError("FIT-AP Static lease unavailable")
-    path = site.directory / "static.sqlite3"
-    _no_live_journals(path)
-    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    return site._open("static")
 
 
 def _require_scope(db, site_id, ac_id):

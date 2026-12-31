@@ -25,7 +25,7 @@ def catalog(tmp_path):
         db.executemany("INSERT INTO fit_ap_devices(fit_ap_id,ac_id,name,retired) VALUES (?,?,?,?)",
                        [(1, 1, "same name", 0), (2, 2, "same name", 0), (3, 1, "retired AP", 1),
                         (9007199254740993, 1, "large ID", 0)])
-    view = _ReadOnlySite(folder, 1, Event(), domains=("static",))
+    view = _ReadOnlySite(folder, 1, Event(), domains=("static",), site_schema=4)
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token="a" * 32)
     install_persistent_fit_ap_catalog_routes(app, view, "b" * 32)
@@ -57,7 +57,7 @@ def test_split_fit_ap_list_detail_paging_and_same_number_identity(catalog):
     empty = client.get(_BASE, params=_QUERY | {"after_fit_ap_id": "9007199254740993"}, headers=_HEADERS).json()
     assert empty["items"] == [] and empty["next_after_fit_ap_id"] is None
     assert all(path.read_bytes() == body for path, body in before.items())
-    cold = _ReadOnlySite(folder, 1, Event(), domains=("static",))
+    cold = _ReadOnlySite(folder, 1, Event(), domains=("static",), site_schema=4)
     assert read_fit_ap_catalog_detail(cold, ac_id=1, fit_ap_id=1) == row
 
 
