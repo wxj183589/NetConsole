@@ -1,0 +1,4506 @@
+{
+  "fixed_source_sha": "55bef44f6ae7ca1595de521d01aa6bae9e1d4d27",
+  "integrity": {
+    "runtime_sqlite": "3.50.4",
+    "archive": {
+      "sha256": "ddf8f0aca7fe3699f202f975322751b099152540644101d0f5e802ac52c7e49e",
+      "bytes": 126199,
+      "bad_crc_member": null
+    },
+    "live": {
+      "1/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 225280,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 55,
+          "physical_page_count": 55,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 18,
+          "version_valid_for": 18
+        },
+        "sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 55,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 800,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 683,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 200,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 38,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 1076,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+        "unchanged_after_audit": true
+      },
+      "1/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 6,
+          "version_valid_for": 6
+        },
+        "sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+        "unchanged_after_audit": true
+      },
+      "1/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 45056,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 11,
+          "physical_page_count": 11,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 19,
+          "application_id": 0,
+          "page_count": 11,
+          "freelist_count": 4,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "821230fed978020014b56de11c53120f780a1139a0a0eaa9da37fcf31316776b",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+        "unchanged_after_audit": true
+      },
+      "1/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 90112,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 22,
+          "physical_page_count": 22,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 11,
+          "version_valid_for": 11
+        },
+        "sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 26,
+          "application_id": 0,
+          "page_count": 22,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "83ee00a7059fb63f3a9913d255882e401ae558539649ec4535329b32b276cd3c",
+        "schema_features": {
+          "strict_tables": 8,
+          "generated_columns": 0,
+          "without_rowid": 2,
+          "indexes": 9,
+          "tables": 8
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "ac_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "device_clock",
+              "local_ap_name",
+              "peer_name",
+              "peer_mac",
+              "local_mac",
+              "reported_state",
+              "rssi",
+              "rx_packets",
+              "tx_packets",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "collection_history_index": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "mr_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "peer_name",
+              "peer_mac",
+              "bssid",
+              "interface",
+              "reported_link_state",
+              "reported_rssi",
+              "radio_mode",
+              "reported_online_time",
+              "receipt_sha256"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 0,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+        "unchanged_after_audit": true
+      },
+      "2/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 335872,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 82,
+          "physical_page_count": 82,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 18,
+          "version_valid_for": 18
+        },
+        "sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 82,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 1026,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 950,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 76,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 37,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 3264,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+        "unchanged_after_audit": true
+      },
+      "2/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 6,
+          "version_valid_for": 6
+        },
+        "sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+        "unchanged_after_audit": true
+      },
+      "2/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 45056,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 11,
+          "physical_page_count": 11,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 19,
+          "application_id": 0,
+          "page_count": 11,
+          "freelist_count": 4,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "821230fed978020014b56de11c53120f780a1139a0a0eaa9da37fcf31316776b",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+        "unchanged_after_audit": true
+      },
+      "2/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 90112,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 22,
+          "physical_page_count": 22,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 11,
+          "version_valid_for": 11
+        },
+        "sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 26,
+          "application_id": 0,
+          "page_count": 22,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "83ee00a7059fb63f3a9913d255882e401ae558539649ec4535329b32b276cd3c",
+        "schema_features": {
+          "strict_tables": 8,
+          "generated_columns": 0,
+          "without_rowid": 2,
+          "indexes": 9,
+          "tables": 8
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "ac_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "device_clock",
+              "local_ap_name",
+              "peer_name",
+              "peer_mac",
+              "local_mac",
+              "reported_state",
+              "rssi",
+              "rx_packets",
+              "tx_packets",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "collection_history_index": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "mr_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "peer_name",
+              "peer_mac",
+              "bssid",
+              "interface",
+              "reported_link_state",
+              "reported_rssi",
+              "radio_mode",
+              "reported_online_time",
+              "receipt_sha256"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 0,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+        "unchanged_after_audit": true
+      },
+      "9001/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 102400,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 25,
+          "physical_page_count": 25,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 23,
+          "version_valid_for": 23
+        },
+        "sha256": "ee6d10655b8c2334ae3c89e6f49b333824f21b9a68cd1d6e4975fc9154666ee2",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 25,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 1,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 1,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 0,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 0,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "ee6d10655b8c2334ae3c89e6f49b333824f21b9a68cd1d6e4975fc9154666ee2",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "ee6d10655b8c2334ae3c89e6f49b333824f21b9a68cd1d6e4975fc9154666ee2",
+        "unchanged_after_audit": true
+      },
+      "9001/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 5,
+          "version_valid_for": 5
+        },
+        "sha256": "38f1b535eb3654644574bfb6ec5f07683efc7e55ce8d63d2e789406527e2094e",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "38f1b535eb3654644574bfb6ec5f07683efc7e55ce8d63d2e789406527e2094e",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "38f1b535eb3654644574bfb6ec5f07683efc7e55ce8d63d2e789406527e2094e",
+        "unchanged_after_audit": true
+      },
+      "9001/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 45056,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 11,
+          "physical_page_count": 11,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 16,
+          "version_valid_for": 16
+        },
+        "sha256": "1fce13f491fafb4b2d939fe615aec42046f8f71dd46e9c1b59ee6d909994cd9c",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 16,
+          "application_id": 0,
+          "page_count": 11,
+          "freelist_count": 4,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "821230fed978020014b56de11c53120f780a1139a0a0eaa9da37fcf31316776b",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 2,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 2,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 2,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "1fce13f491fafb4b2d939fe615aec42046f8f71dd46e9c1b59ee6d909994cd9c",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "1fce13f491fafb4b2d939fe615aec42046f8f71dd46e9c1b59ee6d909994cd9c",
+        "unchanged_after_audit": true
+      },
+      "9001/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 90112,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 22,
+          "physical_page_count": 22,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 13,
+          "version_valid_for": 13
+        },
+        "sha256": "3fe136e263833d7efd983bf4e15c720160d97a8044eb56c7891f7f50fcf30173",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 22,
+          "application_id": 0,
+          "page_count": 22,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "83ee00a7059fb63f3a9913d255882e401ae558539649ec4535329b32b276cd3c",
+        "schema_features": {
+          "strict_tables": 8,
+          "generated_columns": 0,
+          "without_rowid": 2,
+          "indexes": 9,
+          "tables": 8
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "ac_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "device_clock",
+              "local_ap_name",
+              "peer_name",
+              "peer_mac",
+              "local_mac",
+              "reported_state",
+              "rssi",
+              "rx_packets",
+              "tx_packets",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "collection_history_index": {
+            "rows": 2,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "mr_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "peer_name",
+              "peer_mac",
+              "bssid",
+              "interface",
+              "reported_link_state",
+              "reported_rssi",
+              "radio_mode",
+              "reported_online_time",
+              "receipt_sha256"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 0,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "3fe136e263833d7efd983bf4e15c720160d97a8044eb56c7891f7f50fcf30173",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "3fe136e263833d7efd983bf4e15c720160d97a8044eb56c7891f7f50fcf30173",
+        "unchanged_after_audit": true
+      },
+      "999001/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 102400,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 25,
+          "physical_page_count": 25,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 23,
+          "version_valid_for": 23
+        },
+        "sha256": "4be0801b66c8b344f1e383e6ecceefd452f5e0d3948630bb70b54445d7fd5a6a",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 25,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 1,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 1,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 0,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 0,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 1,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "4be0801b66c8b344f1e383e6ecceefd452f5e0d3948630bb70b54445d7fd5a6a",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "4be0801b66c8b344f1e383e6ecceefd452f5e0d3948630bb70b54445d7fd5a6a",
+        "unchanged_after_audit": true
+      },
+      "999001/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 4,
+          "version_valid_for": 4
+        },
+        "sha256": "168d76bc0b09a9e637a8a2cb19d521e5c6bb393751fcba526393e66106373237",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 1,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "168d76bc0b09a9e637a8a2cb19d521e5c6bb393751fcba526393e66106373237",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "168d76bc0b09a9e637a8a2cb19d521e5c6bb393751fcba526393e66106373237",
+        "unchanged_after_audit": true
+      },
+      "999001/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 28672,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 7,
+          "physical_page_count": 7,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "adc9ec6e61c971dfae37fc175f4b5a9c74ab3d92b4b4ea2183e539d5a0a440dc",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 4,
+          "application_id": 0,
+          "page_count": 7,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "24fa817b753d1f782b2bcbdf1d42548f6d8ceaba6e4b959b7adf566a25f722cc",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 1,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 1,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 1,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        },
+        "source_sha256": "adc9ec6e61c971dfae37fc175f4b5a9c74ab3d92b4b4ea2183e539d5a0a440dc",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "adc9ec6e61c971dfae37fc175f4b5a9c74ab3d92b4b4ea2183e539d5a0a440dc",
+        "unchanged_after_audit": true
+      },
+      "999001/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 77824,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 19,
+          "physical_page_count": 19,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "7bffd24ff0510d378e4bd05cba85b0c1695509728934137d1fa85c9ad135381d",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 8,
+          "application_id": 0,
+          "page_count": 19,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "ccadbc766e89bdae89cb85fb4d2854bffe92fdbe0de69dd520a025e41a760c1d",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 9,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_history_index": {
+            "rows": 1,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 1,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        },
+        "source_sha256": "7bffd24ff0510d378e4bd05cba85b0c1695509728934137d1fa85c9ad135381d",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open",
+        "source_after_audit_sha256": "7bffd24ff0510d378e4bd05cba85b0c1695509728934137d1fa85c9ad135381d",
+        "unchanged_after_audit": true
+      }
+    },
+    "zip": {
+      "1/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 6,
+          "version_valid_for": 6
+        },
+        "sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        }
+      },
+      "1/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 90112,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 22,
+          "physical_page_count": 22,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 11,
+          "version_valid_for": 11
+        },
+        "sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 26,
+          "application_id": 0,
+          "page_count": 22,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "83ee00a7059fb63f3a9913d255882e401ae558539649ec4535329b32b276cd3c",
+        "schema_features": {
+          "strict_tables": 8,
+          "generated_columns": 0,
+          "without_rowid": 2,
+          "indexes": 9,
+          "tables": 8
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "ac_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "device_clock",
+              "local_ap_name",
+              "peer_name",
+              "peer_mac",
+              "local_mac",
+              "reported_state",
+              "rssi",
+              "rx_packets",
+              "tx_packets",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "collection_history_index": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "mr_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "peer_name",
+              "peer_mac",
+              "bssid",
+              "interface",
+              "reported_link_state",
+              "reported_rssi",
+              "radio_mode",
+              "reported_online_time",
+              "receipt_sha256"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 0,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        }
+      },
+      "1/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 225280,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 55,
+          "physical_page_count": 55,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 18,
+          "version_valid_for": 18
+        },
+        "sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 55,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 800,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 683,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 200,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 38,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 1076,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        }
+      },
+      "1/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 45056,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 11,
+          "physical_page_count": 11,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 19,
+          "application_id": 0,
+          "page_count": 11,
+          "freelist_count": 4,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "821230fed978020014b56de11c53120f780a1139a0a0eaa9da37fcf31316776b",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        }
+      },
+      "2/dynamic.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 49152,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 12,
+          "physical_page_count": 12,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 6,
+          "version_valid_for": 6
+        },
+        "sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 6,
+          "application_id": 0,
+          "page_count": 12,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "1ec23ec61abc9474c7f14f742c730d57945a8ed528318468474aa3560bc8b8e1",
+        "schema_features": {
+          "strict_tables": 6,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 4,
+          "tables": 6
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "device_state": {
+            "rows": 0,
+            "columns": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_optical_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_lldp_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "neighbors_json"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_current": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        }
+      },
+      "2/history.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 90112,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 22,
+          "physical_page_count": 22,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 11,
+          "version_valid_for": 11
+        },
+        "sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 26,
+          "application_id": 0,
+          "page_count": 22,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "83ee00a7059fb63f3a9913d255882e401ae558539649ec4535329b32b276cd3c",
+        "schema_features": {
+          "strict_tables": 8,
+          "generated_columns": 0,
+          "without_rowid": 2,
+          "indexes": 9,
+          "tables": 8
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "ac_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "device_clock",
+              "local_ap_name",
+              "peer_name",
+              "peer_mac",
+              "local_mac",
+              "reported_state",
+              "rssi",
+              "rx_packets",
+              "tx_packets",
+              "evidence"
+            ],
+            "fk_count": 0
+          },
+          "collection_history_index": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "fk_count": 0
+          },
+          "device_events": {
+            "rows": 0,
+            "columns": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fk_count": 0
+          },
+          "fit_ap_resource_facts": {
+            "rows": 0,
+            "columns": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ],
+            "fk_count": 0
+          },
+          "mr_mesh_link_observations": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "sequence",
+              "ordinal",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "received_ns",
+              "peer_name",
+              "peer_mac",
+              "bssid",
+              "interface",
+              "reported_link_state",
+              "reported_rssi",
+              "radio_mode",
+              "reported_online_time",
+              "receipt_sha256"
+            ],
+            "fk_count": 0
+          },
+          "quick_ping_test_samples_v1": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "receipt_sequence",
+              "task_id",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "receipt_digest",
+              "received_at",
+              "probe_sequence",
+              "reply",
+              "rtt_ms"
+            ],
+            "fk_count": 0
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "switch_port_facts": {
+            "rows": 0,
+            "columns": [
+              "fact_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "device_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "ports_json"
+            ],
+            "fk_count": 0
+          }
+        }
+      },
+      "2/static.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 335872,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 82,
+          "physical_page_count": 82,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 18,
+          "version_valid_for": 18
+        },
+        "sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 17,
+          "application_id": 0,
+          "page_count": 82,
+          "freelist_count": 0,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "76ddf78d5671ec77b92ec35815db8882bf2ba131ed196c60eb2b723e5f0a8cb5",
+        "schema_features": {
+          "strict_tables": 16,
+          "generated_columns": 0,
+          "without_rowid": 5,
+          "indexes": 5,
+          "tables": 16
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "devices": {
+            "rows": 1026,
+            "columns": [
+              "device_id",
+              "name",
+              "kind",
+              "org_id",
+              "retired"
+            ],
+            "fk_count": 1
+          },
+          "fit_ap_ac": {
+            "rows": 950,
+            "columns": [
+              "fit_ap_id",
+              "ac_id"
+            ],
+            "fk_count": 2
+          },
+          "fit_ap_segments": {
+            "rows": 0,
+            "columns": [
+              "fit_ap_id",
+              "segment_id"
+            ],
+            "fk_count": 2
+          },
+          "light_pack_devices": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "revision",
+              "name"
+            ],
+            "fk_count": 3
+          },
+          "light_pack_receipts": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "revision",
+              "digest"
+            ],
+            "fk_count": 2
+          },
+          "management_addresses": {
+            "rows": 76,
+            "columns": [
+              "address_id",
+              "device_id",
+              "role",
+              "address"
+            ],
+            "fk_count": 1
+          },
+          "organizations": {
+            "rows": 37,
+            "columns": [
+              "org_id",
+              "parent_org_id",
+              "kind",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "ports": {
+            "rows": 3264,
+            "columns": [
+              "port_id",
+              "device_id",
+              "name"
+            ],
+            "fk_count": 1
+          },
+          "rail_segments": {
+            "rows": 0,
+            "columns": [
+              "segment_id",
+              "from_org_id",
+              "to_org_id",
+              "direction"
+            ],
+            "fk_count": 2
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "site_profile": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "display_name",
+              "line_org_id"
+            ],
+            "fk_count": 1
+          },
+          "source_device_bindings": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id",
+              "local_device_id",
+              "device_id"
+            ],
+            "fk_count": 3
+          },
+          "source_generations": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "sources": {
+            "rows": 0,
+            "columns": [
+              "source_id",
+              "name"
+            ],
+            "fk_count": 0
+          },
+          "syslog_settings": {
+            "rows": 0,
+            "columns": [
+              "site_id",
+              "bind_address",
+              "port",
+              "tcp_enabled",
+              "udp_enabled"
+            ],
+            "fk_count": 0
+          },
+          "vehicles": {
+            "rows": 0,
+            "columns": [
+              "vehicle_id",
+              "fleet_code",
+              "home_org_id"
+            ],
+            "fk_count": 1
+          }
+        }
+      },
+      "2/tasks.sqlite3": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 45056,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 11,
+          "physical_page_count": 11,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 9,
+          "version_valid_for": 9
+        },
+        "sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "pragmas": {
+          "user_version": 0,
+          "schema_version": 19,
+          "application_id": 0,
+          "page_count": 11,
+          "freelist_count": 4,
+          "journal_mode": "delete",
+          "encoding": "UTF-8",
+          "foreign_keys": 0
+        },
+        "schema_sha256": "821230fed978020014b56de11c53120f780a1139a0a0eaa9da37fcf31316776b",
+        "schema_features": {
+          "strict_tables": 4,
+          "generated_columns": 0,
+          "without_rowid": 0,
+          "indexes": 1,
+          "tables": 4
+        },
+        "foreign_key_check_count": 0,
+        "tables": {
+          "collection_admissions": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "fk_count": 2
+          },
+          "sessions": {
+            "rows": 0,
+            "columns": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ],
+            "fk_count": 1
+          },
+          "site_meta": {
+            "rows": 1,
+            "columns": [
+              "site_id",
+              "domain",
+              "version"
+            ],
+            "fk_count": 0
+          },
+          "tasks": {
+            "rows": 0,
+            "columns": [
+              "task_id",
+              "parent_task_id",
+              "state"
+            ],
+            "fk_count": 1
+          }
+        }
+      }
+    },
+    "other_connections": {
+      "devices": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 97140736,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 23716,
+          "physical_page_count": 23716,
+          "write_version": 2,
+          "read_version": 2,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3050004,
+          "change_counter": 126,
+          "version_valid_for": 126
+        },
+        "sha256": "151f9763089dc2ee7c26a281d0213b9792a90f8be259aee05c57a29c71e38a28",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "source_sha256": "151f9763089dc2ee7c26a281d0213b9792a90f8be259aee05c57a29c71e38a28",
+        "sidecars": {
+          "-wal": {
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "-shm": {
+            "bytes": 32768,
+            "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+          }
+        },
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open"
+      },
+      "wg-easy": {
+        "header": {
+          "sqlite_header": true,
+          "bytes": 94208,
+          "page_size": 4096,
+          "aligned": true,
+          "header_page_count": 23,
+          "physical_page_count": 23,
+          "write_version": 1,
+          "read_version": 1,
+          "schema_format": 4,
+          "user_version_header": 0,
+          "application_id": 0,
+          "sqlite_writer_version": 3045001,
+          "change_counter": 88,
+          "version_valid_for": 88
+        },
+        "sha256": "3daebe5b60fdd0af39eb65f24dddc1f1c3c37d9f69d6474902e28881c61310a9",
+        "integrity_check": [
+          "ok"
+        ],
+        "quick_check": [
+          "ok"
+        ],
+        "source_sha256": "3daebe5b60fdd0af39eb65f24dddc1f1c3c37d9f69d6474902e28881c61310a9",
+        "sidecars": {},
+        "copy_consistency": "source size/mtime/SHA identical twice; sidecars copied as set; no source SQLite open"
+      }
+    },
+    "zip_vs_live": {
+      "1/dynamic.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "1/history.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "1/static.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "1/tasks.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "2/dynamic.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "2/history.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "2/static.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      },
+      "2/tasks.sqlite3": {
+        "byte_equal": true,
+        "schema_equal": true
+      }
+    }
+  },
+  "navicat_engine": {
+    "libversion": "3.35.5",
+    "dll_sha256": "14543abb93f48319ad178345612db7886f1908b2f7a25b08c2fddd51ee34e949",
+    "named_connections": {
+      "devices": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 0,
+          "rows": [
+            [
+              "477"
+            ]
+          ],
+          "error": null
+        },
+        "PRAGMA integrity_check": {
+          "rc": 0,
+          "rows": [
+            [
+              "ok"
+            ]
+          ],
+          "error": null
+        }
+      },
+      "dynamic": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "dynamic_1": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "static": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "static_1": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "tasks": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "wg-easy": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 0,
+          "rows": [
+            [
+              "18"
+            ]
+          ],
+          "error": null
+        },
+        "PRAGMA integrity_check": {
+          "rc": 0,
+          "rows": [
+            [
+              "ok"
+            ]
+          ],
+          "error": null
+        }
+      }
+    },
+    "fourdb": {
+      "1/dynamic.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "1/history.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "1/static.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "1/tasks.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "2/dynamic.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "2/history.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "2/static.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "2/tasks.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "9001/dynamic.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "9001/history.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "9001/static.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "9001/tasks.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "999001/dynamic.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "999001/history.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "999001/static.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      },
+      "999001/tasks.sqlite3": {
+        "open_rc": 0,
+        "SELECT count(*) FROM sqlite_master": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        },
+        "PRAGMA integrity_check": {
+          "rc": 11,
+          "rows": [],
+          "error": "malformed database schema (site_meta) - near \"STRICT\": syntax error"
+        }
+      }
+    }
+  },
+  "identity_relations": {
+    "1": {
+      "devices_by_kind": {
+        "ac": {
+          "total": 3,
+          "retired": 0
+        },
+        "fit_ap": {
+          "total": 683,
+          "retired": 0
+        },
+        "other": {
+          "total": 82,
+          "retired": 0
+        },
+        "switch": {
+          "total": 32,
+          "retired": 0
+        }
+      },
+      "fit_ap_relation": {
+        "ap_rows": 683,
+        "relation_rows": 683,
+        "missing_controller": 0,
+        "bad_child_kind_or_missing": 0,
+        "bad_parent_kind_or_missing": 0,
+        "active_child_retired_ac": 0,
+        "multiple_parents": 0,
+        "fit_ap_management_addresses": 0,
+        "ordinary_missing_address": 0
+      },
+      "schema_extensions": {
+        "fit_ap_assignment_periods": false,
+        "fit_ap_controller_history": false,
+        "fit_ap_controller_periods": false,
+        "fit_ap_mac_periods": false,
+        "management_address_periods": false,
+        "device_replacements": false,
+        "fit_ap_point_metadata": false,
+        "fit_ap_controller_transitions": false,
+        "fit_ap_segment_assignment_periods": false
+      },
+      "same_address_multiple_id_groups": 0,
+      "invalid_integer_id": 0,
+      "site_meta": {
+        "static": [
+          [
+            1,
+            "static",
+            3
+          ]
+        ],
+        "dynamic": [
+          [
+            1,
+            "dynamic",
+            3
+          ]
+        ],
+        "tasks": [
+          [
+            1,
+            "tasks",
+            3
+          ]
+        ],
+        "history": [
+          [
+            1,
+            "history",
+            3
+          ]
+        ]
+      },
+      "pinned_inventory_default": {
+        "counts": {
+          "fit_ap": 683,
+          "switch": 32,
+          "other": 82,
+          "ac": 3
+        },
+        "pages": 8
+      },
+      "fit_ap_explicit_inventory_first_page": 100,
+      "cross_domain_checks": {
+        "history_task_missing": 0,
+        "history_session_missing_or_mismatch": 0,
+        "history_static_device_missing": 0,
+        "history_static_address_missing_or_mismatch": 0,
+        "admissions_missing_task": 0,
+        "admissions_missing_session": 0,
+        "history_admission_missing": 0
+      }
+    },
+    "2": {
+      "devices_by_kind": {
+        "ac": {
+          "total": 3,
+          "retired": 0
+        },
+        "fit_ap": {
+          "total": 950,
+          "retired": 0
+        },
+        "mr": {
+          "total": 42,
+          "retired": 0
+        },
+        "switch": {
+          "total": 31,
+          "retired": 0
+        }
+      },
+      "fit_ap_relation": {
+        "ap_rows": 950,
+        "relation_rows": 950,
+        "missing_controller": 0,
+        "bad_child_kind_or_missing": 0,
+        "bad_parent_kind_or_missing": 0,
+        "active_child_retired_ac": 0,
+        "multiple_parents": 0,
+        "fit_ap_management_addresses": 0,
+        "ordinary_missing_address": 0
+      },
+      "schema_extensions": {
+        "fit_ap_assignment_periods": false,
+        "fit_ap_controller_history": false,
+        "fit_ap_controller_periods": false,
+        "fit_ap_mac_periods": false,
+        "management_address_periods": false,
+        "device_replacements": false,
+        "fit_ap_point_metadata": false,
+        "fit_ap_controller_transitions": false,
+        "fit_ap_segment_assignment_periods": false
+      },
+      "same_address_multiple_id_groups": 0,
+      "invalid_integer_id": 0,
+      "site_meta": {
+        "static": [
+          [
+            2,
+            "static",
+            3
+          ]
+        ],
+        "dynamic": [
+          [
+            2,
+            "dynamic",
+            3
+          ]
+        ],
+        "tasks": [
+          [
+            2,
+            "tasks",
+            3
+          ]
+        ],
+        "history": [
+          [
+            2,
+            "history",
+            3
+          ]
+        ]
+      },
+      "pinned_inventory_default": {
+        "counts": {
+          "fit_ap": 950,
+          "mr": 42,
+          "switch": 31,
+          "ac": 3
+        },
+        "pages": 11
+      },
+      "fit_ap_explicit_inventory_first_page": 100,
+      "cross_domain_checks": {
+        "history_task_missing": 0,
+        "history_session_missing_or_mismatch": 0,
+        "history_static_device_missing": 0,
+        "history_static_address_missing_or_mismatch": 0,
+        "admissions_missing_task": 0,
+        "admissions_missing_session": 0,
+        "history_admission_missing": 0
+      }
+    },
+    "9001": {
+      "devices_by_kind": {
+        "fit_ap": {
+          "total": 1,
+          "retired": 0
+        }
+      },
+      "fit_ap_relation": {
+        "ap_rows": 1,
+        "relation_rows": 0,
+        "missing_controller": 1,
+        "bad_child_kind_or_missing": 0,
+        "bad_parent_kind_or_missing": 0,
+        "active_child_retired_ac": 0,
+        "multiple_parents": 0,
+        "fit_ap_management_addresses": 1,
+        "ordinary_missing_address": 0
+      },
+      "schema_extensions": {
+        "fit_ap_assignment_periods": false,
+        "fit_ap_controller_history": false,
+        "fit_ap_controller_periods": false,
+        "fit_ap_mac_periods": false,
+        "management_address_periods": false,
+        "device_replacements": false,
+        "fit_ap_point_metadata": false,
+        "fit_ap_controller_transitions": false,
+        "fit_ap_segment_assignment_periods": false
+      },
+      "same_address_multiple_id_groups": 0,
+      "invalid_integer_id": 0,
+      "site_meta": {
+        "static": [
+          [
+            9001,
+            "static",
+            3
+          ]
+        ],
+        "dynamic": [
+          [
+            9001,
+            "dynamic",
+            3
+          ]
+        ],
+        "tasks": [
+          [
+            9001,
+            "tasks",
+            3
+          ]
+        ],
+        "history": [
+          [
+            9001,
+            "history",
+            3
+          ]
+        ]
+      },
+      "pinned_inventory_default": {
+        "counts": {
+          "fit_ap": 1
+        },
+        "pages": 1
+      },
+      "fit_ap_explicit_inventory_first_page": 1,
+      "cross_domain_checks": {
+        "history_task_missing": 0,
+        "history_session_missing_or_mismatch": 1,
+        "history_static_device_missing": 1,
+        "history_static_address_missing_or_mismatch": 1,
+        "admissions_missing_task": 0,
+        "admissions_missing_session": 0,
+        "history_admission_missing": 0
+      }
+    },
+    "999001": {
+      "devices_by_kind": {
+        "switch": {
+          "total": 1,
+          "retired": 0
+        }
+      },
+      "fit_ap_relation": {
+        "ap_rows": 0,
+        "relation_rows": 0,
+        "missing_controller": 0,
+        "bad_child_kind_or_missing": 0,
+        "bad_parent_kind_or_missing": 0,
+        "active_child_retired_ac": 0,
+        "multiple_parents": 0,
+        "fit_ap_management_addresses": 0,
+        "ordinary_missing_address": 0
+      },
+      "schema_extensions": {
+        "fit_ap_assignment_periods": false,
+        "fit_ap_controller_history": false,
+        "fit_ap_controller_periods": false,
+        "fit_ap_mac_periods": false,
+        "management_address_periods": false,
+        "device_replacements": false,
+        "fit_ap_point_metadata": false,
+        "fit_ap_controller_transitions": false,
+        "fit_ap_segment_assignment_periods": false
+      },
+      "same_address_multiple_id_groups": 0,
+      "invalid_integer_id": 0,
+      "site_meta": {
+        "static": [
+          [
+            999001,
+            "static",
+            3
+          ]
+        ],
+        "dynamic": [
+          [
+            999001,
+            "dynamic",
+            3
+          ]
+        ],
+        "tasks": [
+          [
+            999001,
+            "tasks",
+            3
+          ]
+        ],
+        "history": [
+          [
+            999001,
+            "history",
+            3
+          ]
+        ]
+      },
+      "pinned_inventory_default": {
+        "counts": {
+          "switch": 1
+        },
+        "pages": 1
+      },
+      "fit_ap_explicit_inventory_first_page": 0,
+      "cross_domain_checks": {
+        "history_task_missing": 0,
+        "history_session_missing_or_mismatch": 0,
+        "history_static_device_missing": 0,
+        "history_static_address_missing_or_mismatch": 0,
+        "admissions_missing_task": 0,
+        "admissions_missing_session": 0,
+        "history_admission_missing": 0
+      }
+    }
+  },
+  "retire_repository_copy_probe": {
+    "single": {
+      "called_repository_method": true,
+      "retired": true,
+      "identity_preserved": true,
+      "controller_preserved": true,
+      "fk_count": 0,
+      "returned_success": true
+    },
+    "batch": {
+      "called_repository_method": true,
+      "retired": true,
+      "identity_preserved": true,
+      "controller_preserved": true,
+      "fk_count": 0,
+      "returned_success": true
+    }
+  },
+  "target_resolution_copy_probe": {
+    "target_resolution": {
+      "preview": {
+        "accepted": true,
+        "kind": "fit_ap",
+        "no_network_or_admission": true
+      },
+      "resolve": {
+        "accepted": true,
+        "kind": "fit_ap",
+        "no_network_or_admission": true
+      }
+    },
+    "site9001_history_breakdown": [
+      {
+        "operation": "FIT_AP_OPTICAL",
+        "outcome": "OBSERVED",
+        "rows": 1,
+        "session_source_mismatch": 0,
+        "device_missing": 0,
+        "address_missing_or_mismatch": 0,
+        "admission_field_mismatch": 0
+      },
+      {
+        "operation": "SYSLOG",
+        "outcome": "RAW_ONLY",
+        "rows": 1,
+        "session_source_mismatch": 1,
+        "device_missing": 1,
+        "address_missing_or_mismatch": 1,
+        "admission_field_mismatch": 0
+      }
+    ]
+  },
+  "source_unchanged": true,
+  "local_zip_attachment_equivalence": "NOT_VERIFIED: attachment materialization failed; local named ZIP checked"
+}
