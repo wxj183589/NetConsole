@@ -22,18 +22,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
-from netconsole.repositories.ground_unattended_repository import (
-    GroundUnattendedRepository,
-)
 from netconsole.core.storage_io import StorageIOProfile
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.interprocess_lock import interprocess_file_lock
-from netconsole.services.ap_identity import ApIdentityMapService
 from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
 )
@@ -60,6 +56,11 @@ from netconsole.services.local_network_services.protocols import (
     SyslogTcpHandler,
     TcpServer,
 )
+
+if TYPE_CHECKING:
+    from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+    from netconsole.services.ap_identity import ApIdentityMapService
+
 
 RAW_SEGMENT_BYTES = 20 * 1024 * 1024
 RAW_GZIP_LEVEL = 3

@@ -92,21 +92,57 @@ raise SystemExit(status)
     assert not active.exists()
 
 
-def test_replay_route_modules_do_not_load_ordinary_backend_startup():
+def test_replay_route_modules_do_not_load_legacy_backend(tmp_path):
+    active = tmp_path / "fresh-active"
     code = """
 import sys
-from netconsole.backend import electron_loopback_syslog, electron_runtime, electron_terminal_receipt
-from netconsole.backend.api import v2_product_repository_router
+from pathlib import Path
+from uuid import UUID
 
-legacy_startup_modules = {"netconsole.backend.api.main", "netconsole.core.legacy_startup_environment"}
-loaded = legacy_startup_modules.intersection(sys.modules)
-assert not loaded, f"isolated replay routes loaded ordinary startup modules: {sorted(loaded)}"
+from fastapi import FastAPI
+from netconsole.backend import electron_runtime, electron_terminal_receipt
+from netconsole.backend.api import v2_product_repository_router
+from netconsole.backend.electron_loopback_syslog import register_synthetic_syslog
+
+active = Path(sys.argv[1])
+app = FastAPI()
+register_synthetic_syslog(app, active=active, authority_site=str(UUID(int=1)))
+api = "/api/rail-transit/ground-unattended"
+paths = app.openapi()["paths"]
+assert set(paths) == {f"{api}/start", f"{api}/execution-runs/{{run_id}}", f"{api}/execution-runs/{{run_id}}/stop"}
+assert "post" in paths[f"{api}/start"]
+assert "get" in paths[f"{api}/execution-runs/{{run_id}}"]
+assert "post" in paths[f"{api}/execution-runs/{{run_id}}/stop"]
+assert not active.exists()
+assert not (active.parent / "ground-run-ledger").exists()
+assert not (active.parent / "v2-capture").exists()
+
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.ground_unattended_repository",
+    "netconsole.repositories.task_repository",
+    "netconsole.services.ap_identity.query_service",
+    "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.job_center.local_process_adapter",
+    "netconsole.services.job_center.task_application_service",
+}
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"isolated replay routes loaded legacy modules: {sorted(loaded)}"
 """
     result = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, str(active)],
         text=True, capture_output=True, timeout=20, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_ground_v2_ports_and_error_remain_available_from_ordinary_backend():
+    from netconsole.services.ground_unattended import application_service, errors, v2_mode_ports
+
+    assert application_service.GroundV2ModePorts is v2_mode_ports.GroundV2ModePorts
+    assert application_service.GroundUnattendedError is errors.GroundUnattendedError
 
 
 def test_terminal_receipt_replays_sealed_ledger_without_legacy_modules(tmp_path, monkeypatch):

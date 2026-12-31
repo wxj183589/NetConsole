@@ -37,15 +37,16 @@ from netconsole.models.api.ground_unattended import (
     GroundReplayPreflightDTO, GroundReplaySource, GroundActionResponseDTO, GroundMeasuredModeResponseDTO, GroundModeProgressDTO, GroundModeResourceDTO,
 )
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.ground_unattended.history_v2_heartbeat import HeartbeatHistoryReader
 from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader
+from netconsole.services.ground_unattended.v2_mode_ports import GroundV2ModePorts
 from netconsole.services.v2_collection_resource_probe import IsolatedResourceProbe
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.services.v2_h3c_optical_replay import H3COpticalReplay
 from netconsole.services.v2_syslog_history_replay import SyslogHistoryReplay, SyslogReplayPin
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_sealed_transfer import SealedTransferPin, export_sealed_transfer
-from netconsole.services.ground_unattended.application_service import GroundUnattendedError, GroundV2ModePorts
 
 
 @dataclass(frozen=True, slots=True)

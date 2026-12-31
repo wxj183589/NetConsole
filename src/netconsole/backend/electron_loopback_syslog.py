@@ -36,9 +36,7 @@ from netconsole.models.api.ground_unattended import (
     GroundManagedRunRequestDTO,
     GroundModeRunStatusDTO,
 )
-from netconsole.services.ground_unattended.application_service import (
-    GroundUnattendedError,
-)
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.ground_unattended.syslog_runtime import SyslogUdpReceiver
 from netconsole.services.ground_unattended.syslog_v2 import (
     SyslogCaptureScope,

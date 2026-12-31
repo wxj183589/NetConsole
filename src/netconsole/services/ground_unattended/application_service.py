@@ -10,7 +10,6 @@ import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -157,8 +156,8 @@ from netconsole.services.ground_unattended.quick_ping import (
     QuickPingTarget,
 )
 from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError, GroundHistoryQueryService
-from netconsole.services.ground_unattended.history_v2_heartbeat import HeartbeatHistoryReader, query_pinned_heartbeat
-from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, QuickPingHistoryReader, query_pinned_quick_ping
+from netconsole.services.ground_unattended.history_v2_heartbeat import query_pinned_heartbeat
+from netconsole.services.ground_unattended.history_v2_quick_ping import QuickPingBatchReader, query_pinned_quick_ping
 from netconsole.services.ground_unattended.history_v2_syslog import query_pinned_syslog
 from netconsole.services.ground_unattended.timeline_projection import (
     merge_timeline_rows,
@@ -166,7 +165,7 @@ from netconsole.services.ground_unattended.timeline_projection import (
     quick_ping_timeline_rows,
     source_for_event,
 )
-from netconsole.services.v2_syslog_history_replay import PublishedSyslogEvent
+from netconsole.services.ground_unattended.v2_mode_ports import GroundV2ModePorts
 from netconsole.services.ground_unattended.syslog_runtime import (
     WmeshRealtimeParser,
 )
@@ -245,27 +244,6 @@ def _syslog_position_projection(
         ),
         "last_link_switch_at": str(position.get("last_switch_time") or ""),
     }
-
-
-@dataclass(frozen=True, slots=True)
-class GroundV2ModePorts:
-    """Site-bound finite task entries; the replay port has no capture capability."""
-
-    collect_only: Callable[[str], GroundActionResponseDTO] | None = None
-    offline_replay: Callable[[str], GroundActionResponseDTO] | None = None
-    offline_replay_source: Callable[[str, GroundReplaySource], GroundActionResponseDTO] | None = None
-    replay_sources: tuple[GroundReplaySource, ...] = ()
-    replay_scope_valid: Callable[[], bool] | None = None
-    replay_preflight: Callable[[str, GroundReplaySource], GroundReplayPreflightDTO] | None = None
-    status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
-    stop: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
-    terminal_status: Callable[[str, CollectionMode, str], GroundModeRunStatusDTO] | None = None
-    terminal_status_mode: CollectionMode | None = None
-    resources: Callable[[str], GroundModeResourceDTO] | None = None
-    isolated_standard: Callable[[str], GroundActionResponseDTO] | None = None
-    syslog_history: Callable[[], PublishedSyslogEvent] | None = None
-    quick_ping_history: QuickPingHistoryReader | None = None
-    heartbeat_history: HeartbeatHistoryReader | None = None
 
 
 class GroundUnattendedApplicationService:
