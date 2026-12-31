@@ -254,7 +254,16 @@ def parse_syslog_record(payload: bytes) -> dict[str, object]:
         if rfc3164:
             format_name = "rfc3164"
             timestamp, hostname, body = rfc3164.groups()
-            if ":" in body:
+            # A bare four-digit token is also a valid RFC3164 hostname.
+            # Extend only the evidenced H3C header, not arbitrary year-like text.
+            h3c = re.fullmatch(
+                r"([0-9]{4})\s+([^\s:]+)\s+(%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*):\s+(\S.*)",
+                hostname + " " + body,
+            )
+            if h3c:
+                year, hostname, app_name, body = h3c.groups()
+                timestamp += " " + year
+            if h3c is None and ":" in body:
                 app_name, body = (part.strip() for part in body.split(":", 1))
         else:
             hostname, _, body = message.partition(" ")
