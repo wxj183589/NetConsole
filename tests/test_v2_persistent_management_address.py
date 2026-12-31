@@ -690,6 +690,22 @@ def test_fit_ap_address_generations_reuse_historical_ip_only_with_verified_obser
         with pytest.raises(DeviceEditConflict, match="supported kind"):
             session.mutate(partial(addresses.change_management_address, **common), management_address_periods=True)
     assert _static_state(admitted) == original
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.post(
+            f"/api/v2/integer/catalog/devices/{device}/change-primary-address",
+            params={"site_id": "8", "requested_launch_id": owner.launch_id},
+            headers={"x-netconsole-session": "a" * 32},
+            json={
+                "expected_primary_address_id": str(first_id),
+                "expected_primary_address": first_ip,
+                "replacement_primary_address": middle_ip,
+            },
+        )
+        assert response.status_code == 409, response.text
+    assert _static_state(admitted) == original
 
     stamps = iter((1_800_000_000_000_000_001, 1_800_000_000_000_000_002))
     monkeypatch.setattr(addresses, "time_ns", lambda: next(stamps))
