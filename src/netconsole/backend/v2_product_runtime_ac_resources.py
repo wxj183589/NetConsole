@@ -416,11 +416,16 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             return {**before, "drain": "DRAINED"}
         grouped = self.batch is not None and self.batch.cancel_exact_owner(owner, item.request_id, item.device_id)
         key = catalog_collection_job_id(self.operation, self._admission.enrollment.site_id, item.device_id)
+        recovered = True
         if not grouped:
             owner.request_shutdown()
             scheduler.cancel_owned(key, owner)
+            if owner.ordinary_preparation and owner.unattended_state == "DRAIN_UNCONFIRMED":
+                # Retry the original close/index proof, not collection. An
+                # ordinary HTTP owner is not recovered by the batch stop path.
+                recovered = self.recover_parked_owner(owner, scheduler, item.device_id) is not None
         after = self._control_status(item, scheduler)
-        drained = owner.shutdown_drained and not after["individual_cancel_available"] and after["state"] in {
+        drained = recovered and owner.shutdown_drained and not after["individual_cancel_available"] and after["state"] in {
             "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED",
         }
         return {**after, "drain": "DRAINED" if drained else "DRAIN_PENDING"}
