@@ -71,6 +71,8 @@ def _serve(operator, renderer, resources, boundary):
         body = {"resp": {"host": options["target"], "seq": 1, "rtt": 4.25}}
         options["persist_timed_output"](json.dumps(body).encode(), _STAMP, options["timeout_ms"])
         (gate / "heartbeat-running").touch()
+        if boundary in {"probe-pause-stage", "probe-pause-cold"}:
+            return iter(())
         assert options["stop_event"].wait(30)
         return iter(())
 
@@ -113,6 +115,11 @@ def _serve(operator, renderer, resources, boundary):
             _park_until_exit(gate / "before-retirement-publication")
         return rename_no_replace(stage, final)
 
+    def pause_probe_revocation(stage, final):
+        if stage.name.startswith("unattended-resident-plan-") and json.loads(stage.read_bytes())["action"] == "REVOKED":
+            _park_until_exit(gate / "probe-revocation-staged")
+        return rename_no_replace(stage, final)
+
     def pause_before_admission(cycle, operation, device_id, address_id, expected_target, origin):
         if boundary == "no-admissions" or (boundary == "single-admission" and origin.position == 2):
             _park_until_exit(gate / "switch-boundary")
@@ -131,7 +138,11 @@ def _serve(operator, renderer, resources, boundary):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(quick_ping, "_spawn_desktop", lambda host, *_: Probe(host))
         patch.setattr(heartbeat, "run_fping_v5_json", fping)
-        if boundary == "zero-rounds":
+        if boundary == "probe-pause-stage":
+            patch.setattr(resident_plan, "_rename_no_replace", pause_probe_revocation)
+        elif boundary == "probe-pause-cold":
+            pass
+        elif boundary == "zero-rounds":
             patch.setattr(SwitchCollectionCycle, "run_round", pause_before_first_round)
         elif boundary == "before-revoke-stage":
             patch.setattr(resident_plan, "_create_file", pause_before_revoke_stage)
@@ -148,7 +159,7 @@ def _serve(operator, renderer, resources, boundary):
         elif boundary:
             patch.setattr(SwitchCollectionCycle, "_dispatch", pause_after_admission)
         first = boundary not in {None, "before-revoke-stage", "before-revoke-publication", "before-retirement-publication",
-                                 "before-bind-revoke-publication"}
+                                 "before-bind-revoke-publication", "probe-pause-cold"}
         return _serve_fixed_trackside(operator, renderer, resources, first=first, switch_kind=_LLDP)
 
 
