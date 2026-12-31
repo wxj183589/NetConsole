@@ -9,6 +9,7 @@ from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
     DeepMrQualificationState,
     qualify_deep_mr,
 )
+
 from netconsole.repositories.v2_product_runtime_targets import RuntimeCollectionTarget
 
 
