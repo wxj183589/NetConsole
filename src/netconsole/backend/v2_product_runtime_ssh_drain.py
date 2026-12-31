@@ -411,6 +411,11 @@ class RuntimeFiniteSshDrainCoordinator:
         key=catalog_collection_job_id(self.operation,admission.site_id,item.device_id)
         active=scheduler.owns_job(key,owner)
         cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}
+        if task.operation in {"SWITCH_LLDP", "SWITCH_PORT_INVENTORY"} and scheduler.owns_parked_device(
+            f"{admission.site_id}:{item.device_id}", owner,
+        ):
+            # Terminal Tasks may be visible before the original native fence is released.
+            cancelable = True
         if task.operation == "CONFIG_SAVE_FORCE" and owner.unattended_state == "DRAIN_UNCONFIRMED":
             cancelable = True
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
