@@ -6,14 +6,14 @@
 
 ## P0 十源业务接管矩阵
 
-本轮研发接续核对的 GitHub `nc-v2` 为 `0c156cadd661ab7279a05c20bc59a4870fc81fd6`。MR 射频聚合验收继续绑定 `7d49e996b662218cdd9552f4c7cc5417b38019ef`，以下隔离与现场证据各按实际运行 SHA 记录。
+本轮接管矩阵从 GitHub `nc-v2@95976b66c94da646d7a1d3e2f5600507cca83530` 更新，补入 F197 主线 `8448cc55bc6c268e68cbbdce730347bc2a76524c` 和 D193 主线 `376ba5ea27e868d241899b35765895616e0724f3` 的回读证据。MR 射频聚合验收继续绑定 `7d49e996b662218cdd9552f4c7cc5417b38019ef`，以下结果按实际运行 SHA 和环境计证。
 
 | 本轮接管证据 | 进度与退出条件 |
 | --- | --- |
-| 统一引擎和无人值守 | J003 已合入，默认 16 SSH 租约占满时，两张端口/LLDP 原票保留，Quick Ping、Heartbeat 与独立 Syslog 可以运行或封账。四票占满 Raw 预算时仍有界拒绝，待核对混合长时间负载下锁内预算 I/O 的准入和取消延迟。A181 已合入，全部监听未准入且有完备证明的计划可冷启结清，旧 Run 不重新派发。46 项受管启停和冷启通过。[Gate A](V2-Collection-Engine-Acceptance.md) |
+| 统一引擎和无人值守 | J003 已核验默认 16 SSH 租约满载时的原票等待与非 SSH 继续执行，A181 已核验全部监听未准入的冷启安全结清。NC-LowIO 源码 Backend 已通过 F197 受管写者强退与 A184 本机 TCP 停机短测。Gate A 仍为 **PARTIAL**，正式 GUI、双账户、现场及长稳均待验。[Gate A](V2-Collection-Engine-Acceptance.md) |
 | 四库和基础设备 | D188、B200/B201、F193/B202、C187、D189 已进入主线。主备互换和换回、旧令牌拒绝、时点角色回放及导出均通过。独立 Syslog Backend 验证 Raw 收据写入失败时准确结算，保护原有效数据且冷启零重复。八类场景 PASS，公共 Gate B 关闭。D189 以 262 项机器转移及直接消费者回归修复已完成终态恢复，不改变公共四库契约。[Gate B](V2-Four-Store-Acceptance.md) |
 | 常驻计划和任务中心 | F192 `140f4d57b` 与 C186 `aa820ec14` 已合入。最新已完成执行使用原 Task 持久化的结束时间和可核证证据，前端仍按后端运行快照显示当前状态及下次可执行时间。组合候选隔离后端 61 PASS、Renderer 206 PASS、类型检查 PASS。历史分页、计划删除后的原代次回读继续复用正式接口。[生命周期契约](V2-Resident-Plan-Lifecycle.md) |
-| V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。F194/F195 的 Product 构建已排除四个旧页分块，主线 Renderer 定向 65 PASS。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
+| V1 隔离和制品 | CW 六项及独立 Backend Build ID 已在主线。F194/F195 的 Product 构建已排除四个旧页分块，主线 Renderer 定向 65 PASS。J012 `a66edf1a6` 已将 TEST 回放与旧地面历史查询隔离。Windows 原生 GUI、当前 SHA Portable/NSIS、真实设备与长稳待验。V1 现场停用、末次采写、最终归档恢复和少量原始日志载体继续单列。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md) · [CW 集成](V2-CW-Integration-Acceptance.md) |
 
 各行均为**部分接管**。表中“接通”和“通过”只适用于列出的生产链路及隔离场景。四库列记录每源适用范围。Windows 受管 Backend 用例独立计证。十源的当前主线 Electron 窗口、真实设备、生产数据及长稳均待验。隔离 Windows 客体已核对固定 Windows Known Folder 的独立合成登记、DATA 与 CONTROL，以及交互桌面。现存 H019 安装绑定 `b830db370bbf6322e353cdca72de074e5fc0adec`，继承该 SHA 的正式窗口、合成局点回读、正常退出与冷重开证据。缺少绑定当前主线的 GUI 候选，十源窗口仍为 BLOCKED。
 
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 统一采集引擎 | J003 修复 J002 复现的默认 SSH 预算满载阻塞。端口和 LLDP 等待租约时保留原票，Quick Ping、Heartbeat 和 Syslog 可独立继续。F185、F186 验证容量 1 下实际 Owner 竞争、局部停采和槽位释放。H037 验证同一 Windows 操作员和受保护固定根的多 Backend 共用默认 16 槽 | 跨账户验证、真实设备、正式 Electron 跨局点和混合负载长稳仍待验 |
 | 四库一致性 | Gate B 八类代表场景已关闭。包括同一对主备地址角色互换、原地址 Quick Ping 回放、跨启动 SQLite 锁、坏证拒绝、独立 Syslog Backend 异常排空和冷启去重 | 现场设备和真实数据按业务线验收。三例 POSIX AC Mesh 故障回归保留平台条件 |
-| 基础设备及核心业务 | 正式 Static 维护、AC/FIT-AP、轨旁 AP、端口、LLDP 和三类地面探测已有生产入口。B191 接通单个 FIT-AP 核证登记。D188 已验证同一对管理地址主备互换和冷启 | 各设备类别改址到实际采集及历史的现场验证 |
+| 基础设备及核心业务 | 正式 Static 维护、AC/FIT-AP、轨旁 AP、端口、LLDP 和三类地面探测已有生产入口。B191 接通 FIT-AP 核证登记，B210 接通异址物理替换并继承原点位。D188 已验证同一对管理地址主备互换和冷启，D192 验证互换前轨旁交换机证据的消费 | 同一 FIT-AP 设备 DHCP 换址的身份连续性、准入和回放，以及各设备类别改址的现场验证 |
 | MESH／MR | 原生在线、离线封存与历史，Radio 单采、在线周期、原轮次终态核证及正式归档中的原任务回放 | E203 已交付独立射频计划冷启续采，E205 已通过跨源车辆聚合的集成验证。现场协议待验 |
 | AC／FIT-AP 接入事件 | 原生连接记录和主链路切换保存原事件、Task/Session、Raw 和原地址。C174 按同次 Raw 原 MAC 恢复核证整数 AP。已核证的事件时点可补位置 | 更多设备与地址代际下的事件关联，真实数据覆盖率和缺证时的现场表现 |
 | 全来源无人值守 | A172/D179 已验五源停采排空、Raw 封账及冷启。D184/F182 已验认领后的连续强退。A181 修复 F189 的监听全部未准入后冷启结清。Resident Plan 管理及历史接口、F192/C186 后端权威执行时间已交付 | E203 已验 MR Radio 正式计划持久续跑。真实多源切换和长稳待验 |
@@ -44,6 +44,20 @@
 | 车辆质量 | E205 将通过核证的 MR 射频轮次接入正式多源历史、统计、时间轴与同窗 XLSX。E198 核验同址换车后的观测时点旧车辆与原证据 | 实际覆盖率、完整现场样本及长窗口性能 |
 
 ### 本轮交付与待验证事项
+
+- **G043 存储登记。** `8898aed8 → 62d995a5e`。登记常驻执行历史使用既有 History 终态索引的读路径，以及 Heartbeat 冷启按原槽封存证据和前任退出凭证进行 Facts 补写的访问边界。主线守卫 27 PASS，Windows 隔离 SQLite 41 PASS。完整存储检查仍 FAIL，18 项、0 豁免。证据 `ROG-G043-integration/62d995a5e`。[存储清单](../../config/storage_registry.yaml)
+
+- **D192 轨旁交换机历史连续性。** `0d59ff709 → 6e45ab0f9`。主备互换保持地址 ID 时，端口与 LLDP 用采样时点的地址角色核验原 Current、History 和 Raw 收据。冷启后轨旁仍可读原观测。关闭旧地址后，原 History 和 Raw 可回放，新地址 Current 保持空态直到重新观测。Windows 隔离组合 184 PASS。证据 `ROG-D192-integration/6e45ab0f9/sqlite.xml`。[轨旁回归](../../tests/test_v2_persistent_trackside_ap.py)
+
+- **D193 轨旁冷启后的端口和 LLDP 回放。** `509d432d9 → 376ba5ea2`。轨旁和设备历史消费者按精确原设备及原地址读取这两项操作的历史，可跨采集角色回放原端口和 LLDP，列表保留采集时的角色。原 Task/Session、Raw、Facts 和收据仍由精确证据绑定。主线隔离 SQLite 212 PASS、Renderer 314 PASS，Renderer 保留夹具 RouterLink 警告。证据 `ROG-D193-integration/376ba5ea2/sqlite.xml` 和 `renderer.json`。[正式历史客户端](../../apps/desktop_renderer/src/api/v2PersistentTaskHistory.ts) · [轨旁回归](../../tests/test_v2_persistent_trackside_ap.py)
+
+- **C189 AC 主备往返切换。** `2c99137a5 → 3c4695b59`。FIT-AP 事件和 CAPWAP 建链时间比较同一地址角色代次的快照，保留跨代次边界及原事件证据。首次回归 74 PASS、2 FAIL、1 SKIP，两个强退子进程与父测试共用运行目录触发 WinError 183。使用独立子进程运行目录的复验 76 PASS、1 子进程辅助项 SKIP。证据 `ROG-C189-integration/3c4695b59/sqlite-independent-child-runs.xml`。[事件回归](../../tests/test_v2_product_ac_event_assignment_history.py)
+
+- **A184 本机 TCP 诊断退出。** `a2081c4fd → c2ffda323`。红测复现宿主过早确认关闭及新请求重新拨号，来源候选 145 PASS、4 SKIP，主线隔离回归 170 PASS、4 条 native CONTROL 条件 SKIP。停机关闭新准入并等待活动 socket 释放。红绿原件及停机边界见 [Gate A](V2-Collection-Engine-Acceptance.md)。
+
+- **E209 MR 射频历史回放。** `963e5036e → 36c785c65`。Renderer 按操作接受已核证 Radio 计数的 `DEVICE_REPORTED_RADIO_COUNTERS`，保留其他观测操作和 `RAW_ONLY_UNPARSED` 的核证语义。源 Task/Session、Raw 和收据校验继续生效。主线 Renderer 237 PASS。证据 `ROG-E209-integration/36c785c65/renderer.json`。[历史客户端回归](../../apps/desktop_renderer/src/api/v2NativeMrHistory.test.ts)
+
+- **B210 FIT-AP 异址物理替换。** `edadd0d22 → 95976b66c`。正式 AC 资源页确认唯一可核证的退役前任，登记独立后继设备和新地址，继承原点位，保留旧设备、地址与原 Task/Session、Raw、History 的关联。隔离 SQLite 51 PASS、Renderer 55 PASS，含精确共同基线的轻量包增量。仍需验证同一设备 DHCP 换址时保留设备 ID、关闭旧绑定、改用有效地址及冷启回放原证据。证据 `ROG-B210-integration/95976b66c`。[核证登记回归](../../tests/test_v2_product_fit_ap_discovery.py) · [轻量包回归](../../tests/test_v2_static_catalog_selected.py)
 
 - **轻量包追加 FIT-AP 核证换机。** B208 `d69a833a0 → 0c156cadd`。在两端持有精确共同 Static 基线且前序已经退役、关联证据已经关闭时，正式选择文件入口可追加一个核证后继。保留接收方既有 Task、Raw、History 和本机来源绑定。源机 Task/Session 编号仅保留为来源证据，接收端不按数字查领本机证据。预览及事务拒绝独立 Static 资料冲突、活动前序、耗用的本机序列及身份错配。主线六个 Python 消费者 158 PASS、4 SKIP，Electron Launcher 68 PASS、13 SKIP，IPC/Preload 45 PASS。验证覆盖受保护提交中断后的冷读和去重。真实机间 GUI、B208 专项真实强退及异构 Static 基线待验。证据 `B208/mainline-0c156cadd`。[选文件入口](../../src/netconsole/application/rail_transit/v2_static_catalog_selected.py) · [增量契约](../../src/netconsole/application/rail_transit/v2_static_catalog_upgrade.py)
 
@@ -163,7 +177,7 @@
 
 | 范围 | 具体缺口及业务影响 | 公共依赖 | 责任 | 可验退出条件 |
 | --- | --- | --- | --- | --- |
-| 基础资料与设备管理 | 组织、线路、局点、站区、车辆、设备及地址已有正式 Static 入口。各设备类别的导入、主备变更、移站、替换、退役和采集联动仍需逐类验证。B191 已接通本机 AC 盘点中的单个核证 FIT-AP 登记 | Static、角色和归属期、原任务与地址门禁 | B 与 CW 核验身份和设备业务，C／D 按 AC、FIT-AP、交换机及端口补消费者，ROG 协调涉及公共任务的变更 | 用隔离正式入口证明合法更新在冷启后按当前整数 ID 和角色采集，拒绝冲突和中途失败原子回滚。旧设备或旧地址的 Task/Session、Raw 和 History 仍可回放。活动或未确认排空占用仍阻止变更，核证终态释放后可重试。再由现场验证真实设备和 GUI |
+| 基础资料与设备管理 | 各设备类别的导入、主备变更、移站、替换、退役和采集联动仍需逐类验证。B210 已补 FIT-AP 异址物理替换，同一设备 DHCP IP 变化仍为独立缺口 | Static、地址和归属期、原任务与地址准入 | B 与 CW 核验身份和设备业务，C／D 核验采集及历史消费者，ROG 协调公共任务与集成 | 正式入口以隔离 SQLite 验证原设备 ID 保持、旧地址关闭、当前地址接管、新采使用有效角色、原 Task/Session、Raw 和 History 冷启后可回放。冲突拒绝、失败回滚、活动或排空未确认任务保持原绑定，核证终态释放后可重试。现场和 GUI 另按获准环境核验 |
 | 跨源车辆时点位置、质量、报告与时间线 | `05f43a0e0` 等已核证正式 Syslog、整数 AP 与车辆有效期、原 Raw、时间线及同窗 XLSX。覆盖范围限于具备事件时点和精确证据的源记录。缺 Radio/BSSID、有界归属期或可信时点时保留 `UNKNOWN`／`AMBIGUOUS`。E205 已接入 MR 射频统计的核证轮次，生产样本覆盖率和长窗口性能待验 | MESH、MR、WMESH 与各探测源的核证数据及统一时间窗 | CW 负责车辆质量、报告和时间线；E/C 提供原任务、AP 身份及有效期证据 | 正式回放按可核验证据的事件时点别名关联车辆、AP 与站区，缺证返回 `UNKNOWN`；同一时间窗查询和导出，按原任务和授权 Artifact 保存，取消不发布半成品 |
 | 公共统一引擎 | 各来源已接入范围见引擎列。`v2_collection_engine`、`v2_collection_scheduler`、持久准入与各 Product Owner 仍需核验共用连接预算、超时/重试和跨来源资源释放的完整覆盖 | 各来源现有 Owner、Tasks 和正式入口 | A 管公共调度，D177 管出站 SSH；C／D／E／F 按来源接线，G 独立核证 | 十源逐一证明正式入口的准入、并发限制、连接与 lease、取消、超时、重试和资源释放由共用生产链控制；重试无重复派发和写入 |
 | 公共原生数据一致性 | `v2_persistent_collection_tasks`、持久 Catalog 和正式历史消费者的跨域校验需覆盖替换、换址、改派、错误回执与部分提交。未核实的旧结果影响当前态和回放可信度 | 整数身份、地址与归属有效期，Raw/回执契约 | ROG 管公共四库事务、启动证明和恢复。B／CW 核验 Static 身份和业务连续性。E／CW 核验 History、Raw 和回放消费者 | 真实调用链用同一局点、整数设备/地址、原 Task/Session、来源和代次贯通 Raw、Facts、Current 与 History；异常、过期、未执行和离线分开，失败保留有效 Current；正式回放及适用导出可读原证据 |
@@ -181,7 +195,7 @@ AC、轨旁 AP、Syslog、Quick Ping、Heartbeat 的上述正式主功能已有�
 
 - **C176 空局点配置快照冷启动。** 正式 `5adf49dc1d46b13b0888457b188ce343a2df43db` 在空局点没有本机来源且没有待恢复任务时跳过配置快照恢复。存在原任务但缺来源时保留告警及原证据。隔离 SQLite 配置及消费者 138 PASS，包含原告警断言。Windows 受管 Backend `[fresh]` 1 PASS，核验 `ready`、`closed` 和四库不变，控制台未见恢复告警。该受管用例的断言范围为生命周期和数据库。证据 `C176-integrated-regression/46892ee1681c460f856138e5612b7fa7/result.json` 和 `C176-native-managed-first-run/f8c1c0c24a814384be978221bc7943ed/result.json`。[配置快照恢复回归](../../tests/test_v2_config_snapshot_cold_recovery.py) [受管首启回归](../../tests/test_v2_native_launch_lifecycle_child.py)
 
-- **当前主线 Electron GUI BLOCKED。** NC-LowIO 的交互桌面及受保护 Known Folder 中的独立合成 DATA/CONTROL 已核实。现有 H019 安装的窗口、合成局点回读、正常退出和冷重开证据绑定旧 SHA `b830db37`。当前候选清单缺同源制品。VirtualBox 控制台会话已核实为 Active，受查目录没有可直接启动的同源源码环境。安装、真实设备、现场数据和长稳按相应正式候选核验。[Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
+- **NC-LowIO 源码 Backend 短测 PASS。** F197 主线 `8448cc55bc6c268e68cbbdce730347bc2a76524c` 的受管写者强退、回环连接释放与冷启对账 1 PASS，A184 精确 TCP 停机 1 PASS。证据 `F197-VM`。现有 H019 安装的窗口、合成局点回读、正常退出和冷重开证据绑定旧 SHA `b830db37`。当前主线 Electron GUI、安装、双账户、现场设备及长稳均为 NOT VERIFIED。[Gate A 验证范围](V2-Collection-Engine-Acceptance.md#当前验证范围和退出条件) · [Windows 产品验收条件](../testing/v2-native-ground-windows-product-acceptance.md)
 
 - `cd7858e1c` [受管写恢复](../../src/netconsole/backend/v2_product_abrupt_writer_recovery.py)已在 Windows 实际 Backend 进程验证。受管会话两次 Static 正式写入后强退，凭连续凭证重新开放站点写入并轮换启动身份。存活旧写者、损坏凭证、不可证实的 Static 谱系和异常 SQLite 旁车均被拦截。[受管启动回归](../../tests/test_v2_native_launch_lifecycle_child.py)
 - `0b2482f65` 修复[有限采集 SQLite 头部校验](../../src/netconsole/backend/v2_product_finite_collection_readback.py)。Windows 实际 Backend 的 AC/FIT-AP 资源采集曾因使用完整文件读取规则校验 100 字节文件头而被拒绝。修复从已固定句柄取首个有界块并复核文件大小。实验证据覆盖 Windows NTFS、Tasks/History 文件身份、整段 Raw 和固定 Product 中普通 AC 的 Raw、History、Current。[Windows 句柄回归](../../tests/test_v2_windows_capture_probe.py)
@@ -409,6 +423,6 @@ E203 已在 `ea3bfd101985fdd5d4e58d02e677a90e4194cb88` 接通正式 Ground 独�
 
 G038 在 `b12c8acf10072134ad131e25abfb5c8259df2266` 将 `mr_radio_statistics_resident_cycles` 精确登记为 Tasks 的原周期绑定及已准入轮数。主线 MR 与存储清单定向 **21 PASS**。静态差分确认新增生产存储项已处理，剩余 40 项存储报告来自基线，新增五条直接 SQLite 调用属于隔离测试。完整架构门仍为 **FAIL**。核验证据 `E203/G-static-audit-0c16e195-ea3bfd101`、`G038-e203-mr-resident-storage/mainline-result.json`。[存储清单](../../config/storage_registry.yaml)
 
-1. 核心业务接管。E203 完成 MR Radio 正式 Ground 保存、逐轮派发和隔离冷启验证，E205 完成核证射频历史的车辆质量分页和同窗导出。E 线继续核验现场协议与长窗口负载。D189 机器转移及直接消费者 262 项通过，四库公共 Gate 已关闭。
-2. 统一采集引擎。真实 Windows Product Backend 双局点四库隔离、Syslog 封账、端口释放和旧身份拒绝已通过隔离验证。ROG 继续收集真实 GUI、跨账户、真实设备资源释放及正式混合负载长稳证据。
-3. V1 运行隔离。J005 已接入正式 prepared-dir 的 Backend 归档检查。J006 `fdb6e4f83ea372a85a1cc37079e14af7188d233c` 已将 C00 TEST 只读检查迁出旧 Backend 启动入口。后续迁出普通 Backend 夹具和候选维护工具的旧依赖。ROG 在同源制品核对实际运行身份、Windows GUI/DPI、Portable/NSIS 及现场保全回执，H019 的制品证据保留原 SHA。
+1. 统一引擎及无人值守。F197 和 A184 已在 NC-LowIO 完成隔离源码短测，原身份、复启幂等及宿主资源释放按独立证据计证。ROG 继续核对未覆盖的全来源故障恢复和混合预算窗口。正式 GUI、双账户、真实设备和长稳仍按各自获准环境验收。[Gate A](V2-Collection-Engine-Acceptance.md)
+2. 基础设备与四库业务连续性。B/CW 核验同一 FIT-AP 设备 DHCP 换址，C/D 核验正式采集及历史消费者。需验证旧地址证据、有效 Current、新地址准入和冷启去重。E209 的 Radio 回放、E205 的聚合和导出继续按各自证据计证。
+3. V1 运行隔离。继续清理普通 Backend 夹具及候选维护工具的旧依赖。ROG 在后续获准的同源产品环境核对实际运行身份、Windows GUI/DPI、Portable/NSIS 和现场保全回执。H019 证据保留原 SHA。
