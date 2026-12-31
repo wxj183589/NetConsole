@@ -6,8 +6,9 @@ DTOs. No production source, authorization, history or READY is provided here.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sqlite3 import DatabaseError
+from threading import Lock
 from typing import Protocol
 
 from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
@@ -101,3 +102,46 @@ def read_deep_mr_ground_eligibility(
         latest_sequence=high_water, now_ns=now_ns, max_observations=context.max_observations,
         max_age_ns=context.max_age_ns, max_gap_ns=context.max_gap_ns, long_stay_ns=context.long_stay_ns,
     )
+
+
+class DeepMrGroundEvidenceConsumer:
+    """One shared replay cursor for an exact live scope, using the existing Owner lock.
+
+    Call from outside that non-reentrant lock. The owner must use the same
+    instance for every contender in this scope and retain the cursor for its
+    lifetime; creating a second cursor or resetting its floor is not safe.
+    The bounded snapshot source must not reenter the owner, wait for a worker,
+    or perform unbounded I/O while the owner lock is held. This primitive does
+    not install a source or transition the dispatch gate.
+    """
+
+    def __init__(
+        self, context: DeepMrGroundReadContext, *, owner_lock: Lock,
+        monotonic_ns: Callable[[], int], read_snapshot: DeepMrGroundSnapshotReader | None,
+    ) -> None:
+        if type(context) is not DeepMrGroundReadContext or type(owner_lock) is not Lock:
+            raise TypeError("exact Core context and existing non-reentrant Owner lock required")
+        self._context = context
+        self._owner_lock = owner_lock
+        self._monotonic_ns = monotonic_ns
+        self._read_snapshot = read_snapshot
+        self._last_clock_ns = -1
+
+    def _checked_clock(self) -> int:
+        now_ns = self._monotonic_ns()
+        if type(now_ns) is not int or now_ns < self._last_clock_ns or now_ns < 0:
+            raise ValueError("Deep MR owner monotonic clock regressed or is invalid")
+        self._last_clock_ns = now_ns
+        return now_ns
+
+    def consume(self, scope: DeepMrGroundScope) -> DeepMrQualification:
+        with self._owner_lock:
+            if type(scope) is not DeepMrGroundScope or scope != self._context.scope:
+                return DeepMrQualification(DeepMrQualificationState.UNKNOWN)
+            result = read_deep_mr_ground_eligibility(
+                self._context, read_snapshot=self._read_snapshot, monotonic_ns=self._checked_clock,
+            )
+            if result.state is DeepMrQualificationState.ELIGIBLE:
+                assert result.evidence is not None
+                self._context = replace(self._context, last_consumed_sequence=result.evidence.sequence)
+            return result

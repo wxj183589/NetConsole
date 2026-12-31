@@ -1,20 +1,22 @@
 """Synthetic Core adapter tests with no production reader registered."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from sqlite3 import OperationalError
+from threading import Barrier, Event, Lock
 from unittest import TestCase
 from unittest.mock import Mock, patch
-
-from netconsole.application.rail_transit.v2_deep_mr_ground_evidence import (
-    DeepMrGroundReadContext,
-    DeepMrGroundSnapshot,
-    read_deep_mr_ground_eligibility,
-)
 
 from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
     DeepMrGroundObservation,
     DeepMrGroundScope,
     DeepMrQualificationState,
+)
+from netconsole.application.rail_transit.v2_deep_mr_ground_evidence import (
+    DeepMrGroundEvidenceConsumer,
+    DeepMrGroundReadContext,
+    DeepMrGroundSnapshot,
+    read_deep_mr_ground_eligibility,
 )
 from netconsole.repositories.v2_product_runtime_targets import RuntimeCollectionTarget
 
@@ -111,3 +113,62 @@ class TestDeepMrGroundEvidence(TestCase):
                              ("last_consumed_sequence", False), ("last_consumed_sequence", -1)):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 replace(self.context, **{field: value})
+
+    def test_owner_lock_serializes_concurrent_consumption_once(self):
+        owner_lock = Lock()
+        ready = Barrier(3)
+        entered, release = Event(), Event()
+
+        def snapshot(scope, *, limit):
+            self.assertTrue(owner_lock.locked())
+            self.assertEqual((scope, limit), (self.context.scope, 6))
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return self.snapshot
+
+        consumer = DeepMrGroundEvidenceConsumer(
+            self.context, owner_lock=owner_lock, monotonic_ns=lambda: 42, read_snapshot=snapshot,
+        )
+
+        def consume():
+            ready.wait(timeout=5)
+            return consumer.consume(self.context.scope).state
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(consume) for _ in range(2)]
+            try:
+                ready.wait(timeout=5)
+                self.assertTrue(entered.wait(5))
+            finally:
+                release.set()
+            self.assertCountEqual([attempt.result(timeout=5) for attempt in attempts], (
+                DeepMrQualificationState.ELIGIBLE, DeepMrQualificationState.UNKNOWN,
+            ))
+
+    def test_consumption_rejects_changed_scope_ttl_and_clock_rollback(self):
+        reader = Mock(return_value=self.snapshot)
+        consumer = DeepMrGroundEvidenceConsumer(
+            self.context, owner_lock=Lock(), monotonic_ns=Mock(side_effect=(50, 50, 42)), read_snapshot=reader,
+        )
+        changed = replace(self.context.scope, role_revision=11)
+        self.assertIs(consumer.consume(changed).state, DeepMrQualificationState.UNKNOWN)
+        reader.assert_not_called()
+        reader.return_value = replace(self.snapshot, captured_ns=50)
+        self.assertIs(consumer.consume(self.context.scope).state, DeepMrQualificationState.UNKNOWN)
+        self.assertIs(consumer.consume(self.context.scope).state, DeepMrQualificationState.UNKNOWN)
+        reader.assert_called_once()
+
+    def test_later_sequence_can_advance_and_failed_scope_read_does_not_consume(self):
+        rows = self.snapshot.observations
+        later = replace(self.snapshot, high_water_sequence=6, observations=(
+            *rows[1:], replace(rows[-1], sequence=6, evidence_id=60, observed_ns=41),
+        ))
+        wrong_scope = replace(later, current_scope=replace(self.context.scope, assignment_id=11))
+        reader = Mock(side_effect=(self.snapshot, wrong_scope, later, later, self.snapshot))
+        consumer = DeepMrGroundEvidenceConsumer(
+            self.context, owner_lock=Lock(), monotonic_ns=lambda: 42, read_snapshot=reader,
+        )
+        self.assertEqual([consumer.consume(self.context.scope).state for _ in range(5)], [
+            DeepMrQualificationState.ELIGIBLE, DeepMrQualificationState.UNKNOWN,
+            DeepMrQualificationState.ELIGIBLE, DeepMrQualificationState.UNKNOWN, DeepMrQualificationState.UNKNOWN,
+        ])
