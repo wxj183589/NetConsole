@@ -596,7 +596,8 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
     ).fetchone():
         from netconsole.repositories.v2_persistent_fit_ap_subjects import copy_subjects_to_history, verify_subject_receipt
 
-        verify_subject_receipt(db, site, admission, raw_locator=raw_locator, raw_receipt_sha256=raw_receipt_sha256)
+        verify_subject_receipt(db, site, admission, raw_locator=raw_locator,
+                              raw_receipt_sha256=raw_receipt_sha256, completed=completed)
         copy_subjects_to_history(db, admission, raw_receipt_sha256=raw_receipt_sha256)
     if not advance_task_state:
         return
