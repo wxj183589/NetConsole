@@ -298,6 +298,13 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         assert current_run["run_id"] != prior_run["run_id"]
         active = restarted.read_resident_plan_intent()
         assert active.action == "ACTIVE" and active.launch_id == restarted.launch_id
+        active_plan = client.get(plan_path, params=restarted_scope, headers=headers)
+        assert active_plan.status_code == 200 and active_plan.json()["management"]["state"] == "ACTIVE"
+        save_during_active_syslog = client.put(plan_path, params=restarted_scope, headers=headers, json={
+            "plan": start_plan, "expected_revision": active_plan.json()["revision"],
+            "syslog_revision": revision,
+        })
+        assert save_during_active_syslog.status_code == 409, save_during_active_syslog.text
         if initial_activation.startswith("archived"):
             assert active.sequence == prior.sequence + 2
             for task_id, locator in original_tasks:

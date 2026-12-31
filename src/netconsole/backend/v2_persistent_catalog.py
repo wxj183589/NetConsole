@@ -6005,6 +6005,7 @@ def open_v2_persistent_catalog(
                              "switch_targets", OPTICAL_PLAN_FIELD, AC_MESH_WIRE_FIELD, MR_RADIO_WIRE_FIELD)
             with quick_ping_scope_lock:
                 if (quick_ping_stopping.is_set() or aggregate_start_lock.locked() or unattended_cycles.reserved
+                        or resident_syslog_only_scope is not None
                         or (collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count))
                         or not runtime_plan_write.acquire(blocking=False)):
                     raise HTTPException(409,"stop current unattended capture before saving its configuration",headers=_NO_STORE)
