@@ -55,13 +55,13 @@ message=ready
 
 ## GitHub 同步边界
 
-当前远端名称为 `github`，地址为 `git@github.com:wxj183589/NetConsole.git`。本轮安全尝试：
+当前远端名称为 `github`，地址为 `git@github.com:wxj183589/NetConsole.git`。本轮推送命令已成功创建 `dot/w313-convergence-20261231`；随后安全尝试 SSH 独立回读：
 
 ```text
 git ls-remote github refs/heads/dot/w313-convergence-20261231 refs/heads/nc-v2 refs/heads/main refs/heads/nc-v1
 ```
 
-结果：**BLOCKED**。本机 OpenSSH 在受限环境中无法读取/验证 `known_hosts`，返回 `Host key verification failed`；提权重试也未获批准。没有使用关闭主机校验的方式绕过。因而本报告不把本地 tracking ref 当作当前 GitHub 远端实况，也不宣称 push 成功。
+结果：**BLOCKED**。本机 OpenSSH 在受限环境中无法读取/验证 `known_hosts`，返回 `Host key verification failed`；没有使用关闭主机校验的方式绕过。只读 GitHub API 随后确认分支存在，并确认远端提交 `e7379cefcbbb13acb25373aab037779be77b617f` 的提交内容与本地一致。因此：push **PASS**，SSH `git ls-remote` **BLOCKED**，API 回读 **PASS**；本地 tracking ref 仍不当作远端实况。
 
 ## 验证边界
 
