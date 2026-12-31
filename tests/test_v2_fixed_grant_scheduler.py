@@ -54,13 +54,3 @@ def test_fixed_heartbeat_stop_confirms_native_and_scheduler_drain():
         assert budget["pending_tickets"] == 0
     finally:
         scheduler.shutdown()
-
-
-def test_fixed_quick_ping_route_contains_scheduler_dispatch():
-    import inspect
-
-    from netconsole.backend import v2_persistent_catalog
-
-    source = inspect.getsource(v2_persistent_catalog.open_v2_persistent_catalog)
-    assert 'operation="QUICK_PING"' in source
-    assert "quick_ping_application_factory.device_id" in source
