@@ -303,6 +303,62 @@ def test_fixed_child_exact_stop_cancels_running_lldp_and_preserves_raw(protected
     view.closed.set()
 
 
+def test_fixed_child_dispatch_releases_completed_owners_and_keeps_bounded_readback(protected_switch, monkeypatch):
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from netconsole.backend import v2_catalog_switch_collection_service as child_module
+
+    f = protected_switch
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+    child_service = CatalogSwitchCollectionService(view, f.scheduler)
+    references = []
+
+    class FixedOwner:
+        def __init__(self, device_id, address_id, session_id, task_id):
+            self.request = SimpleNamespace(site_id=f.site.site_id, device_id=device_id, address_id=address_id)
+            self._grant = SimpleNamespace(slot=SimpleNamespace(session_id=session_id))
+            self.last_task_id = task_id
+            self._readback = SimpleNamespace(
+                admission=SimpleNamespace(task_id=task_id, session_id=session_id, operation="SWITCH_LLDP",
+                                          device_id=device_id, address_id=address_id),
+                outcome="OBSERVED", count=0, receipt_sha256="a" * 64,
+            )
+
+        def read_collection_evidence(self, task_id):
+            return SimpleNamespace(item=SimpleNamespace(
+                task_id=task_id, session_id=self._grant.slot.session_id, operation="SWITCH_LLDP",
+                device_id=self.request.device_id, address_id=self.request.address_id, outcome="OBSERVED",
+                fact_count=0, raw_receipt_sha256="a" * 64,
+            ))
+
+    monkeypatch.setattr(child_module, "run_native_finite_ssh_collection", lambda *_args, **_kwargs: None)
+    for index in range(child_module._FIXED_TERMINAL_LIMIT + 2):
+        device_id = f.slot.request.device_id + index
+        address_id = f.slot.request.address_id + index
+        session_id = f.slot.session_id + index
+        task_id = 7000 + index
+        dispatch = f"{index + 1:032x}"
+        owner = FixedOwner(device_id, address_id, session_id, task_id)
+        reference = weakref.ref(owner)
+        child_service.run_fixed("SWITCH_LLDP", owner, dispatch)
+        assert child_service._fixed_dispatches == {}
+        assert child_service.cancel_fixed("SWITCH_LLDP", device_id, address_id, dispatch) == {
+            "state": "COMPLETED", "outcome": "OBSERVED", "task_id": task_id,
+            "session_id": session_id, "fact_count": 0, "raw_receipt_sha256": "a" * 64,
+            "drain": "DRAINED",
+        }
+        references.append(reference)
+        del owner
+    gc.collect()
+    assert all(reference() is None for reference in references)
+    assert len(child_service._fixed_terminal) == child_module._FIXED_TERMINAL_LIMIT
+    with pytest.raises(PermissionError):
+        child_service.cancel_fixed("SWITCH_LLDP", f.slot.request.device_id, f.slot.request.address_id, f"{1:032x}")
+    view.closed.set()
+
+
 @pytest.mark.parametrize("postcommit", [False, True])
 def test_lldp_terminal_failure_keeps_durable_current_and_raw(protected_switch, monkeypatch, postcommit):
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
