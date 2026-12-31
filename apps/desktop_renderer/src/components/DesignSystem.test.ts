@@ -27,6 +27,23 @@ describe('NetConsole design system foundations', () => {
     expect(wrapper.find('.nc-status-tag__dot').exists()).toBe(true)
   })
 
+  it.each([
+    ['AVAILABLE', '可用', 'success'],
+    ['UNAVAILABLE', '不可用', 'danger'],
+    ['MATCHED', '已核证', 'success'],
+    ['AMBIGUOUS', '有冲突', 'warning'],
+    ['RAW_ONLY', '仅原始数据', 'warning'],
+    ['DRAIN_UNCONFIRMED', '排空未确认', 'warning'],
+    ['UNASSIGNED', '未归属', 'warning'],
+    ['NO_REPLY', '未回复', 'danger'],
+  ] as const)('maps V2 business status %s to %s without exposing the raw enum', (status, label, type) => {
+    const wrapper = mount(NcStatusTag, { props: { status } })
+    const tag = wrapper.findComponent({ name: 'ElTag' })
+    expect(wrapper.text()).toContain(label)
+    expect(wrapper.text()).not.toBe(status)
+    expect(tag.props('type')).toBe(type)
+  })
+
   it('keeps a missing backend status from crashing the page', () => {
     const wrapper = mount(NcStatusTag)
     expect(wrapper.text()).toContain('未知')

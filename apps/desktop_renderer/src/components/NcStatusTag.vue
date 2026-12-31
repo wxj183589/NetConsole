@@ -17,6 +17,11 @@ const labels: Record<string, string> = {
   CREATED: '已创建', CONNECTING: '连接中', INITIALIZING: '初始化', COLLECTING: '采集中', RECONNECTING: '重连中',
   STOPPED: '已停止', FORCED_STOPPED: '已强停', ABORTED: '已中止',
   STOPPED_WITH_WARNINGS: '已停止，有告警',
+  AVAILABLE: '可用', UNAVAILABLE: '不可用', MATCHED: '已核证', AMBIGUOUS: '有冲突',
+  UNLOCATED: '未定位', UNASSIGNED: '未归属', OBSERVED: '已观测', RAW_ONLY: '仅原始数据',
+  DRAIN_UNCONFIRMED: '排空未确认', UNCONFIRMED: '未确认', PARTIAL: '部分完成',
+  READY: '待启动', NO_REPLY: '未回复', REPLY: '已回复', PARSED: '已解析',
+  NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中', BUSY: '处理中',
 }
 const types: Record<string, 'success' | 'warning' | 'danger' | 'info' | 'primary'> = {
   ONLINE: 'success', COMPLETED: 'success', RUNNING: 'primary', STARTING: 'primary',
@@ -25,6 +30,11 @@ const types: Record<string, 'success' | 'warning' | 'danger' | 'info' | 'primary
   CREATED: 'info', CONNECTING: 'primary', INITIALIZING: 'primary', COLLECTING: 'primary', RECONNECTING: 'warning',
   STOPPED: 'success', FORCED_STOPPED: 'warning', ABORTED: 'info',
   STOPPED_WITH_WARNINGS: 'warning',
+  AVAILABLE: 'success', UNAVAILABLE: 'danger', MATCHED: 'success', AMBIGUOUS: 'warning',
+  UNLOCATED: 'warning', UNASSIGNED: 'warning', OBSERVED: 'success', RAW_ONLY: 'warning',
+  DRAIN_UNCONFIRMED: 'warning', UNCONFIRMED: 'warning', PARTIAL: 'warning', READY: 'info',
+  NO_REPLY: 'danger', REPLY: 'success', PARSED: 'success', NOT_CONFIGURED: 'info',
+  NOT_STARTED: 'info', ATTEMPTED: 'info', OWNED: 'primary', BUSY: 'primary',
 }
 const key = computed(() => (props.status || '').trim().toUpperCase())
 const displayLabel = computed(() => props.label || labels[key.value] || props.status || '未知')
