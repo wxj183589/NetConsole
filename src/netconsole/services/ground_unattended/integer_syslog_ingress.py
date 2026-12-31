@@ -753,7 +753,7 @@ class IntegerSyslogIngress:
     def _retry_unstarted_listener_close(self, listeners: BoundSyslogListeners) -> tuple[Thread, ...] | None:
         try:
             handlers = self._close_listeners(listeners)
-        except OSError as cleanup:
+        except (OSError, RuntimeError) as cleanup:
             reason = f"Syslog startup listener close unconfirmed: {type(cleanup).__name__}: {cleanup}"
             with self._lock:
                 failure = self._rollback_failure
