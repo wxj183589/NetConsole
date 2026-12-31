@@ -97,6 +97,18 @@ def _require_collection_domains(site: _ReadOnlySite, *domains: str) -> None:
         # A live Static Catalog intentionally owns only Static. Never fall
         # through to opening another domain directly by its filesystem path.
         raise ValueError("persistent collection domain is not admitted by the active lease")
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    if site.site_schema not in (_SCHEMA_VERSION, FIT_AP_SPLIT_SITE_VERSION):
+        raise ValueError("unsupported admitted collection site version")
+    if site.site_schema == FIT_AP_SPLIT_SITE_VERSION:
+        # Consume only the version carried by the already admitted lease; never
+        # discover/upgrade a version from one file or relax a mixed-store site.
+        for domain in ("static", "dynamic", "tasks", "history"):
+            if domain not in site.domains:
+                raise ValueError("split collection requires all four admitted domains")
+            with closing(site._open(domain)):
+                pass
 
 
 def _require_collection_read_domains(site, *domains: str) -> None:
@@ -173,7 +185,7 @@ def _tasks_transaction(site: _ReadOnlySite, *, wait_for_readers: bool = False) -
             if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                 raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "tasks", _SCHEMA_VERSION),
+                (site.site_id, "tasks", site.site_schema),
             ]:
                 raise ValueError("persistent collection Tasks identity mismatch")
             db.execute("BEGIN IMMEDIATE")
@@ -209,7 +221,7 @@ def _tasks_history_transaction(
             if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                 raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "tasks", _SCHEMA_VERSION),
+                (site.site_id, "tasks", site.site_schema),
             ]:
                 raise ValueError("persistent collection Tasks identity mismatch")
             db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
@@ -217,7 +229,7 @@ def _tasks_history_transaction(
                 if db.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",):
                     raise ValueError("persistent collection History requires DELETE rollback journal mode")
                 if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
-                    (site.site_id, "history", _SCHEMA_VERSION),
+                    (site.site_id, "history", site.site_schema),
                 ]:
                     raise ValueError("persistent collection History identity changed before commit")
                 _verify_collection_schema(db, "history", schema="history_db")
@@ -227,6 +239,10 @@ def _tasks_history_transaction(
                     db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
                     if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
                         raise ValueError("persistent collection Dynamic requires DELETE rollback journal mode")
+                    if db.execute("SELECT site_id,domain,version FROM dynamic_db.site_meta LIMIT 2").fetchall() != [
+                        (site.site_id, "dynamic", site.site_schema),
+                    ]:
+                        raise ValueError("persistent collection Dynamic identity changed before commit")
                     db.execute("PRAGMA history_db.synchronous=FULL")
                     db.execute("PRAGMA dynamic_db.synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
