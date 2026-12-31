@@ -1,5 +1,5 @@
 """Cold admission must account for every owner in a saved mixed plan."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 import json
 import socket
@@ -486,6 +486,108 @@ def test_complete_mixed_probe_history_allows_cold_revoke(mixed_probe_site):
     assert tuple(fixture.dispatched) == fixture.initial_dispatch
     assert fixture.probe_tasks() == fixture.initial_tasks
     fixture.verify_raw_and_facts()
+
+
+@pytest.mark.parametrize("stage_writer", ["owner", "successor"])
+@pytest.mark.parametrize("fault", [None, "QUICK_PING", "HEARTBEAT", "syslog-raw", "unknown-writer",
+                                        "duplicate-stage", "truncated-stage", "not-pause"])
+def test_staged_mixed_pause_recovers_only_verified_original_evidence(mixed_probe_site, monkeypatch, stage_writer, fault):
+    from netconsole.backend import v2_product_launch_rotation as rotation
+
+    @contextmanager
+    def rename_fixture_stage(control, path):
+        # This fixture's pinned driver models file identity, not Win32 handles.
+        with ExitStack() as held:
+            _, file_id = resident_plan._pin_raw_object(control, path, held)
+            yield path, file_id
+
+    monkeypatch.setattr(rotation, "_rename_ticket", rename_fixture_stage)
+    monkeypatch.setattr(rotation, "_move_ticket", lambda path, final: path.rename(final))
+    fixture = mixed_probe_site
+    original, active = fixture.original, fixture.active
+    _write_closed_launch_fixture(original, original.launch_id)
+    publisher = (original if stage_writer == "owner" else
+                 ProductRuntimeAdmission(original._selection, original._receipt, "e" * 32))
+    stopped = publisher.append_resident_plan_event(
+        "STOP_REQUESTED", plan=active.plan, syslog_revision=active.syslog_revision,
+        source_id=active.source_id, generation_id=active.generation_id, prior=active,
+        stop_reason=None if fault == "not-pause" else "PAUSE",
+    )
+    rename = resident_plan._rename_no_replace
+    staged = []
+
+    def interrupt_publication(stage, final):
+        if json.loads(stage.read_bytes())["action"] == "REVOKED":
+            staged.append((stage, final, stage.read_bytes()))
+            raise OSError("fixture interruption after durable revocation stage")
+        return rename(stage, final)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(resident_plan, "_rename_no_replace", interrupt_publication)
+        with pytest.raises(OSError, match="after durable revocation stage"):
+            publisher.append_resident_plan_event(
+                "REVOKED", plan=stopped.plan, syslog_revision=stopped.syslog_revision,
+                source_id=stopped.source_id, generation_id=stopped.generation_id, prior=stopped,
+            )
+    stage, final, body = staged[0]
+    assert not final.exists()
+    if publisher is not original:
+        _write_closed_launch_fixture(publisher, publisher.launch_id)
+    if fault in {"QUICK_PING", "HEARTBEAT"}:
+        fixture.remove_index(fault)
+    elif fault == "syslog-raw":
+        directory = original.enrollment.root / str(original.enrollment.site_id) / "raw" / "syslog"
+        raw_file = next(directory.glob("*/*.raw"))
+        raw_file.write_bytes(raw_file.read_bytes() + b"corrupt")
+    elif fault == "duplicate-stage":
+        duplicate = stage.with_name(resident_plan._stage_prefix(original.enrollment.site_id) + "0" * 24 + ".json")
+        duplicate.write_bytes(body)
+    elif fault == "truncated-stage":
+        stage.write_bytes(body[:len(body) // 2])
+    snapshots = {path: path.read_bytes() for path in stage.parent.glob("unattended-resident-plan-*.json")}
+    raw_root = original.enrollment.root / str(original.enrollment.site_id) / "raw"
+    raw_snapshot = {path: sha256(path.read_bytes()).hexdigest() for path in raw_root.rglob("*") if path.is_file()}
+
+    for launch in ("f" * 32, "9" * 32):
+        recovery = {} if fault == "unknown-writer" else {"recovered_writer_launch_id": publisher.launch_id}
+        cold = ProductRuntimeAdmission(original._selection, original._receipt, launch, **recovery)
+        with fixture.open_product(cold) as (app, call):
+            response = call("GET", "unattended/plan")
+            assert response.status_code == 200, response.text
+            management = response.json()["management"]
+            assert tuple(fixture.dispatched) == fixture.initial_dispatch
+            assert fixture.probe_tasks() == fixture.initial_tasks
+            assert {path: sha256(path.read_bytes()).hexdigest() for path in raw_root.rglob("*") if path.is_file()} == raw_snapshot
+            if fault != "syslog-raw":
+                fixture.verify_raw_and_facts()
+            if fault is None:
+                assert management["state"] == "PAUSED", management
+                assert management["can_resume"] and management["action_token"]
+                assert not stage.exists() and final.read_bytes() == body
+                assert cold.read_resident_plan_intent(include_revoked=True).stop_reason == "PAUSE"
+                fixture.verify_raw_and_facts()
+            else:
+                assert management["state"] == "BLOCKED", management
+                assert not any(management[key] for key in ("can_pause", "can_resume", "can_delete"))
+                assert not final.exists()
+                assert all(path.read_bytes() == raw for path, raw in snapshots.items())
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    if fault is None:
+        cold = ProductRuntimeAdmission(original._selection, original._receipt, "8" * 32)
+        with fixture.open_product(cold) as (app, call):
+            view = call("GET", "unattended/plan").json()
+            resumed = call("POST", "unattended/plan/resume", json={
+                "expected_revision": view["revision"], "action_token": view["management"]["action_token"],
+                "syslog_revision": active.syslog_revision,
+            })
+            assert resumed.status_code == 202, resumed.text
+            _wait(lambda: call("GET", "unattended/status").json()["cycle"],
+                  lambda cycle: cycle["rounds_completed"] == 1)
+            assert len(fixture.dispatched) == len(fixture.initial_dispatch) * 2
+            assert len(fixture.probe_tasks()) == len(fixture.initial_tasks) * 2
+            fixture.verify_raw_and_facts(renewed=True)
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
 
 
 @pytest.mark.parametrize("operation", ["QUICK_PING", "HEARTBEAT"])

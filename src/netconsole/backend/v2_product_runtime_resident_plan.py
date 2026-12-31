@@ -711,8 +711,34 @@ def _recover_staged_switch_syslog_retirement(runtime, site, root, data_held, con
         raise PermissionError("resident Switch and Syslog recovered retirement readback differs")
 
 
+def _is_staged_mixed_probe_pause(owner, stop):
+    plan = owner["plan"]
+    return (owner["action"] == "ACTIVE" and stop.get(_STOP_REASON) == "PAUSE"
+            and _is_mixed_syslog_probe_plan(plan) and bool(plan["quick_ping"] and plan["heartbeat"])
+            and not plan.get(SWITCH_PLAN_FIELD) and not any(plan.get(field) for field, _ in _DEDICATED_CYCLES))
+
+
+def _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, held, records):
+    """Recheck original evidence only; a staged event cannot settle or dispatch work."""
+    from netconsole.backend.v2_product_runtime_syslog_history import (
+        require_resident_syslog_archive, require_resident_syslog_closed,
+    )
+
+    pending, owner, _stop = records[-3:]
+    run_id = _owned_syslog_run(runtime, control, held, owner, pending)
+    if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
+        raise PermissionError("staged mixed pause lacks its original listener binding")
+    bound = {**owner, _SWITCH_SYSLOG_RUN_ID: run_id}
+    interrupted = require_resident_syslog_archive(
+        runtime, site, root, data_held, control, held, bound, admitted_from_ns=pending["created_at_ns"],
+    )
+    if not interrupted:
+        require_resident_syslog_closed(runtime, site, root, data_held, control, held, bound, verify_archive=True)
+    _require_retired_mixed_syslog_probes(runtime, site, root, data_held, control, held, records, len(records) - 2)
+
+
 def recover_staged_switch_syslog_revocation(runtime) -> None:
-    """Recover exact retired Switch and Syslog stop evidence after an interrupted rename."""
+    """Recover exact retired stop evidence, including a fully drained three-source pause."""
     from netconsole.backend.v2_product_launch_rotation import _move_ticket, _rename_ticket
 
     location = runtime._selection.location
@@ -740,7 +766,8 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
         ):
             raise PermissionError("resident plan staged revocation lacks its exact stopped owner")
         owner, stop = records[-2:]
-        if not _is_switch_syslog_retirement_plan(owner["plan"]):
+        mixed_pause = _is_staged_mixed_probe_pause(owner, stop)
+        if not mixed_pause and not _is_switch_syslog_retirement_plan(owner["plan"]):
             raise PermissionError("resident plan staged revocation is outside Switch and Syslog recovery")
         with _rename_ticket(control, stage) as (handle, staged_id):
             if staged_id in _claim_syslog_forbidden(runtime, control):
@@ -749,14 +776,17 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
             event = _parse_event(raw, _site_metadata(runtime), sequence=stop["sequence"] + 1,
                                  previous_sha256=sha256(_canonical(stop)).hexdigest())
             if (event["action"] != "REVOKED" or event["created_at_ns"] < stop["created_at_ns"]
-                    or event["launch_id"] in {runtime.launch_id, owner["launch_id"]}
+                    or event["launch_id"] == runtime.launch_id
+                    or not mixed_pause and event["launch_id"] == owner["launch_id"]
                     or not runtime.is_recovered_writer(event["launch_id"])):
                 raise PermissionError("resident plan staged revocation lacks its exact retired writer")
             _verify_transitions([*records, event])
             with runtime.hold_local_source(site) as source:
                 if (source.source_id, source.generation_id) != (stop["source_id"], stop["generation_id"]):
                     raise PermissionError("resident plan local source generation changed")
-                if failed_bind:
+                if mixed_pause:
+                    _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, held, records)
+                elif failed_bind:
                     if not _settle_retired_switch_syslog_bind_failure(
                         runtime, site, root, data_held, control, held, owner, sealed=True,
                     ):
