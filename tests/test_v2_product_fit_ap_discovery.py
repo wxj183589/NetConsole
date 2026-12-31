@@ -212,10 +212,20 @@ def test_registered_fit_ap_dhcp_change_requires_current_ac_evidence_and_reads_ba
         "expected_address": _AP_IP, "replacement_address": "192.0.2.42",
     }
     path = _AC_RESOURCES + "/change-address"
+    before_mismatch = _stores(f.site)
+    mismatch = f.client.post(path, params=f.query, headers=_HEADERS,
+                             json=scope | {"replacement_address": "192.0.2.43"})
+    assert mismatch.status_code == 400, mismatch.text
+    assert _stores(f.site) == before_mismatch
     changed = f.client.post(path, params=f.query, headers=_HEADERS, json=scope)
     assert changed.status_code == 200, changed.text
     successor_id = int(changed.json()["address_id"])
     assert successor_id > old_address_id
+    after_change = _stores(f.site)
+    receipt_after_change = f.owner.static_receipt
+    repeated = f.client.post(path, params=f.query, headers=_HEADERS, json=scope)
+    assert repeated.status_code == 200 and repeated.json() == changed.json(), repeated.text
+    assert _stores(f.site) == after_change and f.owner.static_receipt == receipt_after_change
 
     for invalid in (
         scope | {"expected_address_id": str(f.address_id)},

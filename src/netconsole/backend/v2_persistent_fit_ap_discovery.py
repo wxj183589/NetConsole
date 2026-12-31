@@ -1,7 +1,7 @@
 """Authenticated, single-target registration from locally captured H3C evidence."""
 
 from base64 import urlsafe_b64encode
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
 import re
@@ -30,7 +30,7 @@ from netconsole.repositories.v2_persistent_fit_ap_discovery import (
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from netconsole.repositories.v2_persistent_management_address import (
-    change_management_address, read_current_management_address_successor,
+    change_management_address, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
@@ -47,6 +47,36 @@ _ADDRESS_CHANGE_FIELDS = {
 def _registration_result(status, registered):
     device, address = registered
     return {"status": status, "device_id": encode_id(device), "address_id": encode_id(address)}
+
+
+def _read_fit_ap_address_successor(site, device_id, *, role, expected_address_id, expected_address, replacement_address):
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        if not management_address_period_schema_present(db):
+            return None
+        rows = db.execute(
+            """SELECT successor.address_id
+               FROM management_address_periods previous
+               JOIN management_addresses old ON old.address_id=previous.address_id
+               JOIN management_addresses successor ON successor.address_id=previous.successor_address_id
+               JOIN management_address_periods current ON current.address_id=successor.address_id
+               JOIN devices device ON device.device_id=successor.device_id
+               WHERE device.device_id=? AND device.kind='fit_ap' AND device.retired=0
+                 AND old.device_id=device.device_id AND old.address_id=? AND old.role=? AND old.address=?
+                 AND successor.device_id=device.device_id AND successor.role=old.role
+                 AND successor.address=? AND previous.closed_at_ns=current.opened_at_ns
+                 AND current.closed_at_ns IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM management_addresses other
+                     LEFT JOIN management_address_periods period ON period.address_id=other.address_id
+                     WHERE other.device_id=device.device_id AND other.role=successor.role
+                       AND other.address_id<>successor.address_id AND period.closed_at_ns IS NULL
+                 )
+               LIMIT 2""",
+            (device_id, expected_address_id, role, expected_address, replacement_address),
+        ).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
 
 
 def _require_unique_h3c_identity(outputs, name, ip, mac, serial):
@@ -162,7 +192,8 @@ def _change_fit_ap_address(runtime, selection):
     serial = fit_ap_serial_identity_key(selection["serial_number"])
     if (role not in ("PRIMARY", "BACKUP") or not serial or not ip
             or _management_address(expected_address) != expected_address
-            or _management_address(replacement_address) != replacement_address):
+            or _management_address(replacement_address) != replacement_address
+            or replacement_address != ip):
         raise ValueError("FIT-AP address change requires a current AC observation and canonical addresses")
 
     with runtime.metadata_writer().open(runtime=runtime) as writer, ExitStack() as held:
@@ -218,7 +249,8 @@ def _change_fit_ap_address(runtime, selection):
             "role": role, "expected_address_id": expected_address_id,
             "expected_address": expected_address, "replacement_address": replacement_address,
         }
-        successor = read_current_management_address_successor(site, fit_ap_id, **arguments)
+        successor = _read_fit_ap_address_successor(site, fit_ap_id, **arguments)
+        changed = successor
         if successor is None:
             changed = writer.mutate(
                 lambda current_site, **options: change_management_address(
@@ -226,10 +258,10 @@ def _change_fit_ap_address(runtime, selection):
                 ),
                 management_address_periods=True,
             )
-            with runtime.hold_site() as (current_site, _, __):
-                successor = read_current_management_address_successor(current_site, fit_ap_id, **arguments)
-            if successor != changed:
-                raise BatchScopeChanged("FIT-AP address successor readback differs; refresh before retrying")
+    with runtime.hold_site() as (current_site, _, __):
+        successor = _read_fit_ap_address_successor(current_site, fit_ap_id, **arguments)
+    if successor != changed:
+        raise BatchScopeChanged("FIT-AP address successor readback differs; refresh before retrying")
     return {
         "status": "address_changed", "fit_ap_id": encode_id(fit_ap_id),
         "old_address_id": encode_id(expected_address_id), "address_id": encode_id(successor),
