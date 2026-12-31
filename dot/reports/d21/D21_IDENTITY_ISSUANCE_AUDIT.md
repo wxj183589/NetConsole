@@ -110,3 +110,7 @@ D18 的未知历史联系、D19 G0/G1 不是生成新的 confirmed 身份授权�
 | Dot d86cf8040734bf9f3c228eec638491f8c60eccb3:dot/reports/fifth-phase/d17/D17-DATA-OWNERSHIP-VERIFICATION.md | 71759a7ef6de47fd7d74d015ac22d514b49cedddc6af22d7bdaf88488ce3ee0b | E |
 
 **最终裁决：** A 仍成立；B215/B216 设计方向 PASS，权威/恢复合同未冻结、P0 不得跳过。目前 `resource_identities` 只是一项逻辑设计，不存在可运行发号权限；落地后应唯一 Static registry，CONTROL 才是唯一签发者，不要保留另一个有 ID 序列的 entity_registry。B216 的外部触发边界合理但不等于防住所有 CTRL/anchor 回滚；旧 DATA 部分回滚和普通设备 intent 等缺口须 ROG 冻结。新模型 Product 不具备当前验收前提，Windows Native 故障点、双根拒写、旧写者门禁及四库证据恢复仍 NOT VERIFIED。D21 不重建、不改生产、不宣布 G2。
+
+## 最新远端增量提示（收口时复核）
+
+实际 nc-v2 更新至 `4bde678191d2451ed9ec055d6448d7e710719b84`；相比本报告固定源码 `3ace2693f1a05231feac9c35976a32c3235f1d89` 仅 B216 合同新增首期同根设计（+62/-6，最新 blob SHA-256 `5c4e823c2e010f01e808decee75da6c238b910234f874a6ff3324e150e969b5f`）。生产源码与测试资产不变。本报告中此前的跨根 REBIND 合法写入和 S2 后可重试 S3 为旧宽范围候选，首期以后者第7节为准：**跨根拒写，S1 完整 U 即不可撤回，S2 头锚一致才允许原活 writer 用号；恢复时未有 Static 提交且精确前态只 ABORTED_BURNED，不自动重做 S3；RESERVE/RESULT/EPOCH U 必须在头推进后分别核证业务状态。** 具体增量及首期 F01–F05 详见 [总裁决](D21_EXECUTIVE_SUMMARY.md) 与 [ROG 阻塞](D21_ROG_BLOCKERS.md)。仍为设计候选、无运行证据。

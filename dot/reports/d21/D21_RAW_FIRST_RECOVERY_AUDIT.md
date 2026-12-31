@@ -81,3 +81,7 @@
 | `tests/test_v2_machine_transfer_optical_current_recovery.py` | `b30c5d3380380e1b2c137c96ffef8a14231566c243804fa9cab7baaa9e45f2a0` |
 | `tests/test_v2_product_trackside_optical_recovery.py` | `3641c986c32485fb48e4befce1eb02beceb0ce9889bfbef519d6b8812eb95252` |
 | `tests/test_v2_product_close_failure.py` | `cb56655d6fdb7414fb5764673bf6ac500e4c31138db3fa992d538ccae9116f17` |
+
+## 最新远端增量提示（收口时复核）
+
+实际 nc-v2 更新至 `4bde678191d2451ed9ec055d6448d7e710719b84`；相比本报告固定源码 `3ace2693f1a05231feac9c35976a32c3235f1d89` 仅 B216 合同新增首期同根设计（+62/-6，最新 blob SHA-256 `5c4e823c2e010f01e808decee75da6c238b910234f874a6ff3324e150e969b5f`）。生产源码与测试资产不变。本报告中此前的跨根 REBIND 合法写入和 S2 后可重试 S3 为旧宽范围候选，首期以后者第7节为准：**跨根拒写，S1 完整 U 即不可撤回，S2 头锚一致才允许原活 writer 用号；恢复时未有 Static 提交且精确前态只 ABORTED_BURNED，不自动重做 S3；RESERVE/RESULT/EPOCH U 必须在头推进后分别核证业务状态。** 具体增量及首期 F01–F05 详见 [总裁决](D21_EXECUTIVE_SUMMARY.md) 与 [ROG 阻塞](D21_ROG_BLOCKERS.md)。仍为设计候选、无运行证据。

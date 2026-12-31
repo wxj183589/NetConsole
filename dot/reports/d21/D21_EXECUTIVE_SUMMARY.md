@@ -80,3 +80,21 @@ D18 244343 杭10 unresolved 空原因、1349 杭9 ambiguous、917630 matched 历
 - [SHA256SUMS](SHA256SUMS.txt)
 
 当前独立裁决已完成；**D21 Product / G2 = NOT VERIFIED，待 ROG**。独立证据分支从 D20-PRE 交付派生，只增报告。不修改 V1/V2 生产代码、正式 Schema、原始数据库或 CONTROL；不调度研发、不执行采集和故障注入、不重建数据根、不研究 DHCP、不重复原始数据扫描和 D13。
+
+## 收口时远端增量复核：B217/B218（优先于正文此前宽范围候选）
+
+推送前后独立远端回读发现 nc-v2 已由指定 `3ace2693f1a05231feac9c35976a32c3235f1d89` 推进至实际 `4bde678191d2451ed9ec055d6448d7e710719b84`。新增两提交：
+- `0522779941a99032ec3f4b8218125269c7de8ed4` docs: narrow first FIT-AP issuance to same-root recovery。
+- `4bde678191d2451ed9ec055d6448d7e710719b84` docs: separate head advancement from issuance recovery completion。
+
+git diff --name-status/--stat 证实仅修改 `docs/architecture/netconsole-v2/FIT-AP-ISSUANCE-RECOVERY-CONTRACT.md`（+62/-6）；实际 HEAD 下该 blob SHA-256 `5c4e823c2e010f01e808decee75da6c238b910234f874a6ff3324e150e969b5f`。**生产 code / fixture / data 证据均未变化**，无需重新执行 D13 或其他数据任务。固定源码行号以指定 SHA 为证，最新合同第7节（L95–147）优先于本报告此前 B216 宽范围设计描述。
+
+| 最新设计变更 | D21 裁决与验收调整 |
+|---|---|
+| 首期仅同根单写，跨根 REBIND 不支持写入（L4,L65,L82,L95–105,L146） | 接受范围收敛。首期不要求完成合法转根写入，H09/H10/F05 证明任何转根、复制根、同路径替换先拒写，binding_revision、claim 与库不变；未来 REBIND 独立审批。 |
+| 完整 U 持久核证（S1）成为区间不可撤回点；HEAD→anchor，S2 才允许原活写者用号（L43–49,L100–105） | 修正此前只写 S2 烧号的表述。完整 U 后必须向前烧入或拒写，未证之前不得外发/写实体；完整 RESERVE 缺 U、残缺/反向序列拒写。 |
+| HEAD/anchor 对齐不等于业务恢复完成（L107–128） | RESERVE-U、RESULT-U、EPOCH-U 必须分别核证原 intent/终态/claim；同一 U 幂等推进，不得第二次预留或将旧 claim 重新激活。 |
+| S2 完成却无 Static 见证、且核证精确前态时，恢复者只可 ABORTED_BURNED；禁止自动重做 S3（L120–125,L130–136） | 接受安全收敛。原稳定观察锚保留中止决定；同观察换摘要/投影/receipt 不能重发号；首期不提供另行重核证能力。确有 S3 后态只能补 S4/S5；存在未知/矛盾证据拒写。 |
+| 明确双锁和 authority gate→site transaction gate→DB txn 顺序，覆盖 commit+读回（L97–105）；F01–F05（L138–146） | 设计上补齐锁序和头推进分流，测试仍 NOT RUN，实际 Windows 原生原语、死锁、旧 epoch、断电与强退证据缺失。 |
+
+仍未解决的冻结/实现项：普通 DEVICE 非 AC Task 签发的 durable operation-specific stable anchor；同根 DATA 部分内容回滚/执行身份核证；Static witness 前/后摘要规范非循环定义；类型化四库消费者、Raw 未封存窗口与实机 Product 证据。整体 CONTROL+anchor 原位自洽回滚无可信外部触发的威胁范围不变。最新 B217/B218 仍为 **PROPOSED/NOT RUN**，不是实际签发实现。唯一推荐不变：CONTROL 单权威发号、resource_identities 单 Static ledger，普通与 FIT-AP 独立业务表，entity_registry 至多只读同号视图。

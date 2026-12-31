@@ -31,3 +31,13 @@ B216 L7–12 与 H13（L84）明确：若 CONTROL 及其独立 anchor 在原位�
 先冻结 D21-P0-01 至 05 公共契约与威胁模型，明确普通与 AP 签发所有入口；独立实现 SQLite DDL 和 CONTROL/anchor/单 authority，验证 H01–H13；随后 typed target/Repo/GUI/Owner 接线和 Raw/History/Current 原子边界，先运行纯合成负例与 D19 真实脱敏 G0/G1；真实 Product 只在隔离 VLAB，后做 Windows 原生强退和冷读、正式实际 AC/Radio/WLAN 采集、逐项 G2 授权。可并行准备现有测试资产，但不得把 G2 或正式根切换提前。
 
 依据：固定 B215 ADR、B216 contract、源码路径和 SHA 索引详见 [EXECUTIVE SUMMARY](D21_EXECUTIVE_SUMMARY.md)；专项矩阵提供具体验收断言。Dot 只读审核，生产与正式数据不修改。本清单未运行任何真实故障注入。
+
+## 最新远端设计收敛后的实施口径（覆盖上表旧 B216 范围）
+
+实际收口 nc-v2 `4bde678191d2451ed9ec055d6448d7e710719b84` 仅更新 B216 设计文档（提交 `0522779941a99032ec3f4b8218125269c7de8ed4`、`4bde678191d2451ed9ec055d6448d7e710719b84`，最新 blob SHA-256 `5c4e823c2e010f01e808decee75da6c238b910234f874a6ff3324e150e969b5f`）。第7节优先：
+- P0-03 首期不实施 REBIND；跨根/复制/同路径替换在任何写入前拒绝（H09/H10/F05），同根 epoch 原生 fencing 仍必须验。
+- S1 完整 U 持久核证即不可撤回，HEAD→anchor，S2 才放行使用。首期恢复在无 Static 提交且精确前态时只 ABORTED_BURNED，不自动重做 S3；同观察锚中止后不能换摘要重新发号。存在不明状态拒写。
+- RESERVE-U、RESULT-U、EPOCH-U 在头推进后分别业务核证，保持结果互斥；F01–F05 作为首期验收，仍 NOT RUN。
+- P0-02 普通签发锚、P0-04 局部 DATA 回滚及执行锚、Static witness 非循环摘要、实际新 schema 与四库/原生恢复落地等原阻塞项仍成立。不要把首期无需支持的转根写入当作强制实现前置条件。
+
+详细对照见 [总裁决最新增量](D21_EXECUTIVE_SUMMARY.md#收口时远端增量复核b217b218优先于正文此前宽范围候选)。本增量只核证 Git blob diff，无生产修改或故障注入。
