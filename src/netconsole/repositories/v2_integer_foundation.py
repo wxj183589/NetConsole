@@ -3048,10 +3048,17 @@ def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
     # Each database contains exactly one site. Use the original same-store
     # parent pair, not two independent foreign keys for task and session.
     parent = {"tasks": "collection_admissions", "history": "collection_history_index"}[domain]
-    session_fk = ", FOREIGN KEY(task_id, session_id) REFERENCES sessions(task_id, session_id)" if domain == "tasks" else ""
+    binding = "task_id, session_id"
+    receipt_column = ""
+    session_fk = ""
     if domain == "tasks":
         db.execute("CREATE UNIQUE INDEX sessions_task_session ON sessions(task_id, session_id)")
-    db.execute(f"CREATE UNIQUE INDEX {parent}_task_session ON {parent}(task_id, session_id)")
+        session_fk = ", FOREIGN KEY(task_id, session_id) REFERENCES sessions(task_id, session_id)"
+    else:
+        binding += ", raw_receipt_sha256"
+        receipt_column = """raw_receipt_sha256 TEXT NOT NULL CHECK(length(raw_receipt_sha256) = 64
+            AND raw_receipt_sha256 NOT GLOB '*[^0-9a-f]*'),"""
+    db.execute(f"CREATE UNIQUE INDEX {parent}_fit_ap_subject_binding ON {parent}({binding})")
     db.execute(f"""CREATE TABLE {FIT_AP_SUBJECTS_TABLE} (
         task_id INTEGER NOT NULL CHECK(task_id > 0),
         session_id INTEGER NOT NULL CHECK(session_id > 0),
@@ -3060,8 +3067,9 @@ def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
         entity_kind TEXT NOT NULL CHECK(entity_kind = 'FIT_AP'),
         fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
         ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+        {receipt_column}
         PRIMARY KEY(task_id, observation_kind, observation_ordinal),
-        FOREIGN KEY(task_id, session_id) REFERENCES {parent}(task_id, session_id){session_fk}
+        FOREIGN KEY({binding}) REFERENCES {parent}({binding}){session_fk}
     ) STRICT, WITHOUT ROWID""")
     db.execute(f"CREATE INDEX {FIT_AP_SUBJECTS_TABLE}_by_ap ON {FIT_AP_SUBJECTS_TABLE}(ac_id, fit_ap_id, task_id)")
 
