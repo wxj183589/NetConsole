@@ -286,7 +286,7 @@ class IntegerSyslogIngress:
         self._rejected_before_admission = 0
         self._listeners: BoundSyslogListeners | None = None
         self._rollback_listeners: BoundSyslogListeners | None = None
-        self._rollback_failure: IntegerSyslogIngressUnavailable | None = None
+        self._rollback_failure: BaseException | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
         self._tcp_thread: Thread | None = None
@@ -562,76 +562,72 @@ class IntegerSyslogIngress:
                 if listeners is not None:
                     self._rollback_unstarted_listeners(listeners, failure)
                 raise failure from exc
-            udp_thread = (
-                Thread(
-                    target=self._receive,
-                    args=(listeners.udp,),
-                    name="ground-integer-syslog-udp",
-                    daemon=True,
-                )
-                if listeners.udp is not None
-                else None
-            )
-            tcp_thread = (
-                Thread(
-                    target=self._serve_tcp,
-                    args=(listeners.tcp,),
-                    name="ground-integer-syslog-tcp",
-                    daemon=True,
-                )
-                if listeners.tcp is not None
-                else None
-            )
-            workers = [thread for thread in (udp_thread, tcp_thread) if thread is not None]
-            partial_error = self._partial_listener_reason(listeners)
-            with self._lock:
-                self._listeners = listeners
-                self._receive_errors.clear()
-                self._admission = admission
-                self._native_receive_scope = admission
-                self._socket = listeners.udp
-                self._workers = workers
-                self._thread = udp_thread
-                self._tcp_thread = tcp_thread
-                self._retired_tcp_workers = ()
-                self._state = (
-                    IntegerSyslogIngressState.PARTIAL
-                    if listeners.availability == "partial"
-                    else IntegerSyslogIngressState.RUNNING
-                )
-                self._last_error = partial_error
-                self._failure_code = None
+            ready = Event()
+
+            def receive_after_start(target, listener):
+                ready.wait()
+                if not self._stop.is_set():
+                    target(listener)
+
+            workers: list[Thread] = []
             try:
+                udp_thread = (
+                    Thread(target=receive_after_start, args=(self._receive, listeners.udp),
+                           name="ground-integer-syslog-udp", daemon=True)
+                    if listeners.udp is not None else None
+                )
+                tcp_thread = (
+                    Thread(target=receive_after_start, args=(self._serve_tcp, listeners.tcp),
+                           name="ground-integer-syslog-tcp", daemon=True)
+                    if listeners.tcp is not None else None
+                )
+                workers = [thread for thread in (udp_thread, tcp_thread) if thread is not None]
+                with self._lock:
+                    # Keep exact ownership before invoking Thread.start(),
+                    # but no worker may read before startup is committed.
+                    self._listeners = listeners
+                    self._workers = workers
                 for worker in workers:
                     worker.start()
+                if self._shutdown_requested.is_set():
+                    raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
+                partial_error = self._partial_listener_reason(listeners)
+                with self._lock:
+                    self._receive_errors.clear()
+                    self._admission = admission
+                    self._native_receive_scope = admission
+                    self._socket = listeners.udp
+                    self._thread = udp_thread
+                    self._tcp_thread = tcp_thread
+                    self._retired_tcp_workers = ()
+                    self._state = (
+                        IntegerSyslogIngressState.PARTIAL
+                        if listeners.availability == "partial"
+                        else IntegerSyslogIngressState.RUNNING
+                    )
+                    self._last_error = partial_error
+                    self._failure_code = None
             except BaseException as exc:
-                # Thread startup is part of listener startup. If one worker
-                # cannot start, release both sockets and drain the workers
-                # that already started before reporting the owner unavailable.
-                self._stop.set()
+                self._fail_closed(f"INTEGER_SYSLOG_LISTENER_START_FAILED: {type(exc).__name__}: {exc}")
                 with self._lock:
                     self._admission = None
-                handler_threads = self._close_listeners(listeners)
-                drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
-                deadline = monotonic() + 2.0
-                for worker in drain_threads:
-                    if worker.ident is not None:
-                        worker.join(timeout=max(0.0, deadline - monotonic()))
-                with self._lock:
-                    if self._listeners is listeners:
-                        self._listeners = None
-                        self._socket = None
-                    self._workers = [worker for worker in drain_threads if worker.is_alive()]
-                    self._thread = self._workers[0] if self._workers else None
-                    if not self._workers:
-                        self._native_receive_scope = None
-                        self._tcp_thread = None
-                        self._retired_tcp_workers = ()
-                listeners = None
-                self._fail_closed(
-                    f"INTEGER_SYSLOG_LISTENER_START_FAILED: {exc.__class__.__name__}: {exc}"
-                )
+                    self._native_receive_scope = None
+                    self._listeners = None
+                    self._socket = None
+                    self._rollback_listeners = listeners
+                    self._rollback_failure = exc
+                # The gate is released below even when rollback raises. The
+                # stop flag ensures an already-started worker never reads.
+                handlers = self._retry_unstarted_listener_close(listeners)
+                if handlers is not None:
+                    ready.set()
+                    deadline = monotonic() + 2.0
+                    for worker in dict.fromkeys(workers + list(handlers)):
+                        if worker.ident is not None:
+                            worker.join(timeout=max(0.0, deadline - monotonic()))
                 raise
+            finally:
+                ready.set()
             address = self.address
             if address is None:
                 self.stop(timeout=0)

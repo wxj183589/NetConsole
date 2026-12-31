@@ -1078,6 +1078,107 @@ def test_native_start_rollback_retains_listener_until_close_really_succeeds(monk
     assert owner.shutdown_resources_released
 
 
+@pytest.mark.parametrize("phase,index", [("factory", 1), ("factory", 2), ("start", 1), ("start", 2)])
+def test_native_worker_start_failure_fences_reads_and_retains_listener(monkeypatch, phase, index):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+
+    failure = RuntimeError(f"original {phase} {index}")
+    workers = []
+    closed = []
+    finished = []
+    reads = []
+    attempts = 0
+
+    class Udp:
+        def close(self):
+            closed.append(self)
+            if len(closed) <= 2:
+                raise OSError("fixture close still pending")
+
+    class Tcp:
+        def close_for_ingress(self):
+            return ()
+
+    class Worker:
+        ident = None
+        active = False
+
+        def __init__(self, number, target, args):
+            self.number, self.target, self.args = number, target, args
+
+        def start(self):
+            if phase == "start" and self.number == index:
+                raise failure
+            self.ident = self.number
+            self.active = True
+
+        def join(self, **_):
+            assert self.ident is not None, "unstarted worker joined"
+
+        def is_alive(self):
+            return self.active
+
+        def resume(self):
+            self.target(*self.args)
+            self.active = False
+
+    def thread_factory(*, target, args, **_):
+        nonlocal attempts
+        attempts += 1
+        if phase == "factory" and attempts == index:
+            raise failure
+        worker = Worker(attempts, target, args)
+        workers.append(worker)
+        return worker
+
+    class Raw(MemoryIntegerRaw):
+        used = True
+        stop_failed = False
+        release_uncertain = False
+
+        def begin(self):
+            self.writer = object()
+
+        def finish(self, *, clean):
+            finished.append(clean)
+            self.writer = None
+
+    udp = Udp()
+    listeners = listener_binding.BoundSyslogListeners(tcp=Tcp(), udp=udp)
+    monkeypatch.setattr(ingress_module, "bind_syslog_listeners", lambda *_, **__: listeners)
+    monkeypatch.setattr(ingress_module, "Thread", thread_factory)
+    native = Raw()
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=native, publish=lambda *_: None)
+    monkeypatch.setattr(ingress, "_receive", lambda *_: reads.append("UDP"))
+    monkeypatch.setattr(ingress, "_serve_tcp", lambda *_: reads.append("TCP"))
+    owner = IntegerSyslogDesktopRuntime.__new__(IntegerSyslogDesktopRuntime)
+    owner._native = native
+    owner._ingress = ingress
+    owner._lock = RLock()
+    owner._approval = SimpleNamespace(saved_listener=listener_binding.SyslogListenerConfig("127.0.0.1", 5514, True, True))
+
+    with pytest.raises(RuntimeError, match="original") as raised:
+        owner.start()
+    assert raised.value is failure
+    assert any("fixture close still pending" in note for note in failure.__notes__)
+    assert closed == [udp, udp]
+    assert ingress._rollback_listeners is listeners
+    assert ingress._admission is None
+    assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+    assert not owner.shutdown_resources_released and not finished
+    assert not reads
+    assert owner.stop(timeout=0) is False
+    assert closed == [udp, udp, udp]
+    active = [worker for worker in workers if worker.is_alive()]
+    if active:
+        assert active == workers[:1] and ingress._workers == active
+        assert not owner.shutdown_resources_released and not finished
+        active[0].resume()
+        assert not reads, "a worker released after failed startup must not read"
+        assert owner.stop(timeout=0) is False
+    assert owner.shutdown_resources_released and finished == [False]
+
+
 def test_normal_stop_does_not_convert_runtime_error_to_startup_rollback():
     failure = RuntimeError("fixture steady-state close error")
 
