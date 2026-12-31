@@ -287,6 +287,7 @@ class IntegerSyslogIngress:
         self._listeners: BoundSyslogListeners | None = None
         self._rollback_listeners: BoundSyslogListeners | None = None
         self._rollback_failure: BaseException | None = None
+        self._startup_pending: Thread | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
         self._tcp_thread: Thread | None = None
@@ -518,7 +519,7 @@ class IntegerSyslogIngress:
     def _start_listeners(self, config: SyslogListenerConfig | None) -> tuple[str, int]:
         with self._lifecycle_lock:
             with self._lock:
-                if self._rollback_listeners is not None:
+                if self._rollback_listeners is not None or self._startup_pending is not None:
                     raise IntegerSyslogIngressUnavailable("Syslog startup listener drain is unconfirmed")
                 if any(worker.is_alive() for worker in self._workers):
                     raise RuntimeError("integer Syslog ingress is already running")
@@ -563,10 +564,13 @@ class IntegerSyslogIngress:
                     self._rollback_unstarted_listeners(listeners, failure)
                 raise failure from exc
             ready = Event()
+            committed = False
 
             def receive_after_start(target, listener):
                 ready.wait()
-                if not self._stop.is_set():
+                # A later generation clearing the shared stop event grants
+                # no permission to this aborted worker.
+                if committed and not self._stop.is_set():
                     target(listener)
 
             workers: list[Thread] = []
@@ -588,7 +592,17 @@ class IntegerSyslogIngress:
                     self._listeners = listeners
                     self._workers = workers
                 for worker in workers:
-                    worker.start()
+                    self._startup_pending = worker
+                    try:
+                        worker.start()
+                    except RuntimeError as error:
+                        # CPython reports rejected native thread creation
+                        # this way; anything ambiguous (including async
+                        # interruption) keeps ownership of the bootstrap.
+                        if worker.ident is None and str(error) == "can't start new thread":
+                            self._startup_pending = None
+                        raise
+                    self._startup_pending = None
                 if self._shutdown_requested.is_set():
                     raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
                 partial_error = self._partial_listener_reason(listeners)
@@ -623,9 +637,11 @@ class IntegerSyslogIngress:
                     ready.set()
                     deadline = monotonic() + 2.0
                     for worker in dict.fromkeys(workers + list(handlers)):
-                        if worker.ident is not None:
+                        if worker is not self._startup_pending and worker.ident is not None:
                             worker.join(timeout=max(0.0, deadline - monotonic()))
                 raise
+            else:
+                committed = True
             finally:
                 ready.set()
             address = self.address
@@ -648,6 +664,7 @@ class IntegerSyslogIngress:
             with self._lock:
                 listeners = self._listeners
                 rollback = self._rollback_listeners
+                pending_start = self._startup_pending
                 workers = list(self._workers)
                 self._admission = None
             handler_threads: tuple[Thread, ...] = ()
@@ -659,17 +676,30 @@ class IntegerSyslogIngress:
             elif listeners is not None:
                 handler_threads = self._close_listeners(listeners)
             drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
+            pending_joined = False
             for worker in drain_threads:
-                # A partial startup can leave a registered worker whose
-                # Thread.start() failed. It has no execution to drain.
-                if worker.ident is not None:
+                if worker.ident is None:
+                    continue
+                if worker is pending_start:
+                    try:
+                        worker.join(timeout=max(0.0, deadline - monotonic()))
+                    except RuntimeError:
+                        # ident can become visible before the startup latch.
+                        # A fenced receive path is not a physical exit proof.
+                        continue
+                    pending_joined = True
+                else:
                     worker.join(timeout=max(0.0, deadline - monotonic()))
-            stopped = all(not worker.is_alive() for worker in drain_threads)
+            stopped = all(not worker.is_alive() for worker in drain_threads) and (
+                pending_start is None or pending_joined
+            )
             with self._lock:
+                if pending_joined and not pending_start.is_alive():
+                    self._startup_pending = None
                 if self._listeners is listeners:
                     self._listeners = None
                     self._socket = None
-                self._workers = [worker for worker in drain_threads if worker.is_alive()]
+                self._workers = [worker for worker in drain_threads if worker.is_alive() or worker is self._startup_pending]
                 self._thread = self._workers[0] if self._workers else None
                 if stopped:
                     self._native_receive_scope = None

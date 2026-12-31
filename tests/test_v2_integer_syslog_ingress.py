@@ -1082,7 +1082,8 @@ def test_native_start_rollback_retains_listener_until_close_really_succeeds(monk
 def test_native_worker_start_failure_fences_reads_and_retains_listener(monkeypatch, phase, index):
     from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
 
-    failure = RuntimeError(f"original {phase} {index}")
+    message = "can't start new thread" if phase == "start" else f"original {phase} {index}"
+    failure = RuntimeError(message)
     workers = []
     closed = []
     finished = []
@@ -1157,7 +1158,7 @@ def test_native_worker_start_failure_fences_reads_and_retains_listener(monkeypat
     owner._lock = RLock()
     owner._approval = SimpleNamespace(saved_listener=listener_binding.SyslogListenerConfig("127.0.0.1", 5514, True, True))
 
-    with pytest.raises(RuntimeError, match="original") as raised:
+    with pytest.raises(RuntimeError, match=message) as raised:
         owner.start()
     assert raised.value is failure
     assert any("fixture close still pending" in note for note in failure.__notes__)
@@ -1177,6 +1178,85 @@ def test_native_worker_start_failure_fences_reads_and_retains_listener(monkeypat
         assert not reads, "a worker released after failed startup must not read"
         assert owner.stop(timeout=0) is False
     assert owner.shutdown_resources_released and finished == [False]
+
+
+def test_interrupted_worker_bootstrap_has_a_per_generation_io_fence_and_pending_exit(monkeypatch):
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+
+    failure = KeyboardInterrupt("native bootstrap interrupted")
+    workers = []
+    reads = []
+    sockets = []
+
+    class Udp:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+        def getsockname(self):
+            return "127.0.0.1", 5514
+
+    def bind(*_, **__):
+        udp = Udp()
+        sockets.append(udp)
+        return listener_binding.BoundSyslogListeners(udp=udp)
+
+    class Worker:
+        ident = None
+        active = False
+        bootstrapped = False
+
+        def __init__(self, *, target, args, **_):
+            self.target, self.args = target, args
+            workers.append(self)
+
+        def start(self):
+            if self is workers[0]:
+                raise failure  # synthetic kernel start happened; ident is not visible yet
+            self.ident = 2
+            self.bootstrapped = True
+            self.active = True
+
+        def join(self, **_):
+            assert self.ident is not None, "joined before ident became visible"
+            if not self.bootstrapped:
+                raise RuntimeError("cannot join before bootstrap is ready")
+
+        def is_alive(self):
+            return self.active
+
+        def dispatch_target(self):
+            self.target(*self.args)
+            self.active = False
+
+    monkeypatch.setattr(ingress_module, "bind_syslog_listeners", bind)
+    monkeypatch.setattr(ingress_module, "Thread", Worker)
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=MemoryIntegerRaw(), publish=lambda *_: None)
+    monkeypatch.setattr(ingress, "_receive", reads.append)
+    config = listener_binding.SyslogListenerConfig("127.0.0.1", 5514, False, True)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        ingress._start_listeners(config)
+    assert raised.value is failure
+    old, = workers
+    assert sockets[0].closed
+    assert ingress.stop(timeout=0) is False, "aborting I/O does not prove that the thread exited"
+    with pytest.raises(IntegerSyslogIngressUnavailable, match="drain is unconfirmed"):
+        ingress._start_listeners(config)
+    assert len(sockets) == 1
+    old.ident = 1
+    assert ingress.stop(timeout=0) is False  # ident visible, join readiness still unknown
+    old.bootstrapped = old.active = True
+    old.dispatch_target()
+    assert not reads
+    assert ingress.stop(timeout=0) is True
+    assert ingress._start_listeners(config) == ("127.0.0.1", 5514)
+    # Model delayed delivery of the old callback after the new owner has
+    # cleared the shared stop flag; the old commit decision stays aborted.
+    old.target(*old.args)
+    workers[1].dispatch_target()
+    assert reads == [sockets[1]]
+    assert ingress.stop(timeout=0) is True
 
 
 def test_normal_stop_does_not_convert_runtime_error_to_startup_rollback():
