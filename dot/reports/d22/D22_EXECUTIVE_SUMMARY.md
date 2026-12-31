@@ -71,3 +71,7 @@ P0 实施工作：按独立域 DDL 整理旧消费者；明确类型化目标与
 - [完整 SHA-256](SHA256SUMS.txt)
 
 独立分支 dot/v2-d22-fit-ap-data-validation 从 D21 报告工作区派生；不合 nc-v2。不上传原始/新 SQLite、现场日志或实际 Raw，仅提交报告及 SHA-256。未执行生产采集、重建正式数据根或修改源资产。
+
+## 六、交付收口时的主线增量复核
+
+推送后再次读回 GitHub，实际 nc-v2 变为 b79cd3d007f6d615e7b3121d18fc2a1e10bfac16。相较首次 4bde678191d2451ed9ec055d6448d7e710719b84，只新增该一提交（test: cover concurrent exact AC stop and recovery），仅修改 tests/test_v2_product_runtime_ac_resources.py（+68/-10）；Git blob SHA-256 e65a0a327c0c9ae89bc8e553ec0c13cb7cdb6505cf5667b76212aff18daa0654。已核对并发 exact stop 与 close index recovery 的测试资产；本轮未执行业务测试，生产代码、正式 Schema、真实数据适配前提均无变化，前述隔离验证结论原样成立。
