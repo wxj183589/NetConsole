@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION
+from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION, read_fit_ap_static_assignment
 from netconsole.repositories.v2_integer_foundation import IntegerSite, initialize_fit_ap_split_test_site
 
 
@@ -31,6 +31,8 @@ def test_fit_ap_split_initializes_independent_same_number_entities(tmp_path):
         ac = db.execute("INSERT INTO devices(name,kind) VALUES ('controller','ac')").lastrowid
         ap = db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (?,'access point')", (ac,)).lastrowid
         assert ac == ap == 1
+        assert read_fit_ap_static_assignment(db, fit_ap_id=ap, ac_id=ac) == (ap, ac, "access point", False)
+        assert read_fit_ap_static_assignment(db, fit_ap_id=ap, ac_id=ac + 1) is None
         assert db.execute("SELECT device_id, kind FROM devices").fetchall() == [(ac, "ac")]
         assert db.execute("SELECT fit_ap_id, ac_id FROM fit_ap_devices").fetchall() == [(ap, ac)]
         assert db.execute("SELECT name FROM sqlite_schema WHERE name='fit_ap_ac'").fetchone() is None
@@ -77,3 +79,54 @@ def test_fit_ap_split_initializer_never_adopts_an_existing_site(tmp_path):
         initialize_fit_ap_split_test_site(tmp_path, 1)
     assert list(folder.iterdir()) == [marker]
     assert marker.read_bytes() == b"preserve"
+
+
+@pytest.mark.parametrize("domain", ["tasks", "history"])
+def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_path, domain):
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    uri = (folder / f"{domain}.sqlite3").as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for task, session in ((1, 11), (2, 22)):
+            if domain == "tasks":
+                db.execute("INSERT INTO tasks(task_id,state) VALUES (?,'ADMITTED')", (task,))
+                db.execute("INSERT INTO sessions(session_id,task_id) VALUES (?,?)", (session, task))
+                db.execute("""INSERT INTO collection_admissions
+                    (task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns)
+                    VALUES (?,?,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1)""", (task, session))
+            else:
+                db.execute("""INSERT INTO collection_history_index
+                    (task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,observed_at_ns,outcome)
+                    VALUES (?,?,1,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1,'OBSERVED')""", (task, session))
+
+        insert = "INSERT INTO collection_fit_ap_subjects VALUES (?,?,?,?,?,?,?)"
+        db.execute(insert, (1, 11, "inventory", 1, "FIT_AP", 7, 7))
+        db.execute(insert, (1, 11, "inventory", 2, "FIT_AP", 8, 7))
+        for wrong in (
+            (1, 22, "inventory", 3, "FIT_AP", 7, 7),
+            (1, 11, "inventory", 3, "DEVICE", 7, 7),
+            (1, 11, "inventory", 3, "FIT_AP", 0, 7),
+            (1, 11, "inventory", 1, "FIT_AP", 8, 7),
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(insert, wrong)
+        if domain == "tasks":
+            # Independent references allow this legacy admission to exist,
+            # but the subject must also match the true Sessions pairing.
+            db.execute("INSERT INTO tasks(task_id,state) VALUES (3,'ADMITTED')")
+            db.execute("INSERT INTO sessions(session_id,task_id) VALUES (33,2)")
+            db.execute("""INSERT INTO collection_admissions
+                (task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns)
+                VALUES (3,33,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1)""")
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(insert, (3, 33, "inventory", 1, "FIT_AP", 7, 7))
+    # The original AC is not inferred from the currently assigned AC on read.
+    with closing(_connect(folder)) as db, db:
+        db.executemany("INSERT INTO devices(device_id,name,kind) VALUES (?,'controller','ac')", [(7,), (9,)])
+        db.execute("INSERT INTO fit_ap_devices(fit_ap_id,ac_id,name) VALUES (7,7,'access point')")
+        db.execute("UPDATE fit_ap_devices SET ac_id=9 WHERE fit_ap_id=7")
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        assert db.execute("SELECT entity_kind,fit_ap_id,ac_id FROM collection_fit_ap_subjects ORDER BY observation_ordinal").fetchall() == [
+            ("FIT_AP", 7, 7), ("FIT_AP", 8, 7),
+        ]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
