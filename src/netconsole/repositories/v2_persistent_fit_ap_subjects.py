@@ -4,6 +4,7 @@ DDL is owned by foundation initialization, not created or repaired here.
 """
 
 from contextlib import closing
+from hashlib import sha256
 import json
 import sqlite3
 
@@ -15,6 +16,41 @@ from netconsole.core.v2_integer_identity import require_id
 
 _COLUMNS = "task_id,session_id,observation_kind,observation_ordinal,entity_kind,fit_ap_id,ac_id"
 _MAX_SUBJECTS = 5000
+
+
+def _bounded_rows(db, schema, task_id, *, receipt=False):
+    columns = _COLUMNS + (",raw_receipt_sha256" if receipt else "")
+    rows = db.execute(
+        f"SELECT {columns} FROM {schema}collection_fit_ap_subjects WHERE task_id=? "
+        "ORDER BY observation_kind,observation_ordinal LIMIT 5001", (task_id,),
+    ).fetchall()
+    if len(rows) > _MAX_SUBJECTS:
+        raise ValueError("AP observation subjects exceed bound")
+    return rows
+
+
+def verify_ac_subject_raw(item, payload, receipt, rows):
+    """One strict contract for initial terminal commit and subsequent cold reads."""
+    metadata = json.loads(receipt)
+    expected_capture = {"site_id": item.site_id, "source_id": item.source_id,
+                        "generation_id": item.generation_id, "ac_id": item.device_id,
+                        "address_id": item.address_id, "role": item.role}
+    expected = [{"entity_kind": row[4], "fit_ap_id": row[5], "ac_id": row[6],
+                 "observation_kind": row[2], "observation_ordinal": row[3]} for row in rows]
+    if (type(metadata) is not dict or metadata.get("kind") != "ac-fit-ap-resources"
+            or type(metadata.get("schema")) is not int or metadata["schema"] != 1
+            or type(metadata.get("task_id")) is not int or metadata["task_id"] != item.task_id
+            or type(metadata.get("session_id")) is not int or metadata["session_id"] != item.session_id
+            or type(metadata.get("observed_at_ns")) is not int or metadata["observed_at_ns"] != item.observed_at_ns
+            or type(metadata.get("size")) is not int or metadata["size"] != len(payload)
+            or metadata.get("raw_sha256") != sha256(payload).hexdigest()
+            or item.raw_locator != f"ac_fit_ap_resources/session-{item.session_id}/1.raw"
+            or type(metadata.get("capture")) is not dict
+            or any(type(metadata["capture"].get(key)) is not type(value)
+                   or metadata["capture"][key] != value for key, value in expected_capture.items())
+            or metadata.get("fit_ap_subjects") != expected
+            or any(row[0:2] != (item.task_id, item.session_id) or row[6] != item.device_id for row in rows)):
+        raise ValueError("AP subjects differ from complete original AC Raw receipt")
 
 
 def require_current_subject(site, admission, subject):
@@ -65,19 +101,21 @@ def bind_subject_in_transaction(db, site, admission, subject):
     if old is not None and old != expected:
         raise ValueError("original AP observation subject conflicts")
     if old is None:
+        rows = _bounded_rows(db, "", admission.task_id)
+        if len(rows) >= _MAX_SUBJECTS:
+            raise ValueError("AP observation subjects exceed bound")
         db.execute(f"INSERT INTO collection_fit_ap_subjects({_COLUMNS}) VALUES (?,?,?,?,?,?,?)", expected)
 
 
 def copy_subjects_to_history(db, admission, *, raw_receipt_sha256):
     """Called in the same terminal transaction as the original History index."""
-    rows = db.execute(
-        f"SELECT {_COLUMNS} FROM collection_fit_ap_subjects WHERE task_id=? ORDER BY observation_kind,observation_ordinal LIMIT 5001",
-        (admission.task_id,),
-    ).fetchall()
-    history = db.execute(
-        f"SELECT {_COLUMNS},raw_receipt_sha256 FROM history_db.collection_fit_ap_subjects "
-        "WHERE task_id=? ORDER BY observation_kind,observation_ordinal", (admission.task_id,),
-    ).fetchall()
+    rows = _bounded_rows(db, "", admission.task_id)
+    history = _bounded_rows(db, "history_db.", admission.task_id, receipt=True)
+    # Admission subjects are not verified observations until Raw is available.
+    if raw_receipt_sha256 is None:
+        if history:
+            raise ValueError("unbacked AP terminal conflicts with verified History")
+        return
     expected = [(*row, raw_receipt_sha256) for row in rows]
     if len(rows) > _MAX_SUBJECTS or len(history) > _MAX_SUBJECTS:
         raise ValueError("AP observation subjects exceed bound")
@@ -94,23 +132,23 @@ def copy_subjects_to_history(db, admission, *, raw_receipt_sha256):
         )
 
 
-def verify_subject_receipt(db, site, admission, *, raw_locator, raw_receipt_sha256):
+def verify_subject_receipt(db, site, admission, *, raw_locator, raw_receipt_sha256, completed):
     """An original receipt must freeze subjects, never today's AP assignment."""
     from netconsole.repositories.v2_persistent_collection_tasks import _read_committed_collection_raw_pair
 
-    rows = db.execute(
-        f"SELECT {_COLUMNS} FROM collection_fit_ap_subjects WHERE task_id=? ORDER BY observation_kind,observation_ordinal",
-        (admission.task_id,),
-    ).fetchall()
+    rows = _bounded_rows(db, "", admission.task_id)
     if not rows:
         return
-    _, receipt = _read_committed_collection_raw_pair(site, raw_locator, raw_receipt_sha256)
-    metadata = json.loads(receipt)
-    expected = [{"entity_kind": row[4], "fit_ap_id": row[5], "ac_id": row[6],
-                 "observation_kind": row[2], "observation_ordinal": row[3]} for row in rows]
-    if (metadata.get("task_id") != admission.task_id or metadata.get("session_id") != admission.session_id
-            or metadata.get("fit_ap_subjects") != expected):
-        raise ValueError("AP subjects differ from original Raw receipt")
+    if raw_receipt_sha256 is None:
+        return
+    from types import SimpleNamespace
+
+    payload, receipt = _read_committed_collection_raw_pair(site, raw_locator, raw_receipt_sha256)
+    item = SimpleNamespace(site_id=admission.site_id, task_id=admission.task_id, session_id=admission.session_id,
+                           source_id=admission.source_id, generation_id=admission.generation_id,
+                           device_id=admission.device_id, address_id=admission.address_id, role=admission.role,
+                           observed_at_ns=completed, raw_locator=raw_locator)
+    verify_ac_subject_raw(item, payload, receipt, rows)
 
 
 def read_history_subjects(site, *, task_id, session_id):
@@ -124,30 +162,19 @@ def read_history_subjects(site, *, task_id, session_id):
         ).fetchone()
         if terminal is None or terminal[0] != session_id:
             raise ValueError("original task/session pair not found")
-        rows = db.execute(
-            f"SELECT {_COLUMNS},raw_receipt_sha256 FROM collection_fit_ap_subjects "
-            "WHERE task_id=? ORDER BY observation_kind,observation_ordinal LIMIT 5001", (task_id,),
-        ).fetchall()
-    if len(rows) > _MAX_SUBJECTS:
-        raise ValueError("AP History subjects exceed bound")
+        rows = _bounded_rows(db, "", task_id, receipt=True)
     if any(row[1] != session_id or row[6] != terminal[2] or row[7] != terminal[3]
            or row[4] != "FIT_AP" or terminal[1] != "AC_FIT_AP_RESOURCES" for row in rows):
         raise ValueError("AP History subject does not match original execution and receipt")
     with closing(site._open("tasks")) as db:
-        original = db.execute(
-            f"SELECT {_COLUMNS} FROM collection_fit_ap_subjects WHERE task_id=? "
-            "ORDER BY observation_kind,observation_ordinal", (task_id,),
-        ).fetchall()
+        original = _bounded_rows(db, "", task_id)
+    if not rows and terminal[3] is None:
+        return ()
     if original != [row[:7] for row in rows]:
         raise ValueError("AP History subjects differ from original Tasks subjects")
     if rows:
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
 
-        item, _, receipt = read_collection_raw_evidence(site, task_id)
-        metadata = json.loads(receipt)
-        expected = [{"entity_kind": row[4], "fit_ap_id": row[5], "ac_id": row[6],
-                     "observation_kind": row[2], "observation_ordinal": row[3]} for row in rows]
-        if (item.session_id != session_id or metadata.get("task_id") != task_id
-                or metadata.get("fit_ap_subjects") != expected):
-            raise ValueError("AP History subjects differ from original Raw receipt")
+        item, payload, receipt = read_collection_raw_evidence(site, task_id)
+        verify_ac_subject_raw(item, payload, receipt, [row[:7] for row in rows])
     return tuple(FitApObservationSubject(row[5], row[6], row[2], row[3], row[4]) for row in rows)
