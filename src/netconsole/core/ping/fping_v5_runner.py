@@ -111,6 +111,49 @@ class FpingProcessExitUnconfirmed(RuntimeError):
         super().__init__(message)
         self.stop_watcher = stop_watcher
 
+
+class FpingLaunchScope:
+    """One host run's stop/claim linearization; no OS work under this lock.
+
+    If stop wins before claim, the runner never calls Popen. After claim the
+    launch is pending, even before Popen is entered. An exception without an
+    original child is not a no-spawn proof.
+    """
+
+    def __init__(self) -> None:
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._claimed = False
+        self._child: subprocess.Popen[str] | None = None
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
+
+    def request_stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+
+    def try_claim(self) -> bool:
+        with self._lock:
+            if self._claimed:
+                raise RuntimeError("fping launch scope is one-use")
+            if self._stop_event.is_set():
+                return False
+            self._claimed = True
+            return True
+
+    def record_child(self, child: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if not self._claimed or self._child is not None:
+                raise RuntimeError("fping launch scope has no pending handoff")
+            self._child = child
+
+    def launch_observation(self) -> tuple[bool, subprocess.Popen[str] | None]:
+        with self._lock:
+            return self._claimed, self._child
+
+
 def run_fping_v5_json(
     target: str = "",
     period_ms: int = 100,
@@ -130,7 +173,13 @@ def run_fping_v5_json(
     persist_output: Callable[[bytes], None] | None = None,
     parse_output: bool = True,
     persist_timed_output: Callable[[bytes, str, int], None] | None = None,
+    *,
+    launch_scope: FpingLaunchScope | None = None,
 ) -> Iterator[FpingV5Sample]:
+    if launch_scope is not None and (
+        type(launch_scope) is not FpingLaunchScope or stop_event is not launch_scope.stop_event
+    ):
+        raise ValueError("fping launch scope must own the exact stop event")
     if persist_output is not None and persist_timed_output is not None:
         raise ValueError("choose one fping output capture contract")
     binary = persist_output is not None or persist_timed_output is not None
@@ -158,6 +207,7 @@ def run_fping_v5_json(
         with _owned_fping_v5_process(
             args, cwd=paths.fping_path.parent, binary=binary, native_timestamps=native_timestamps,
             stop_event=stop_event, process_started_event=process_started_event, process_observer=process_observer,
+            launch_scope=launch_scope,
         ) as process:
             if process is None:
                 return
@@ -223,6 +273,7 @@ def run_fping_v5_json(
 def _owned_fping_v5_process(
     args: list[str], *, cwd: Path, binary: bool, native_timestamps: bool, stop_event: threading.Event,
     process_started_event: threading.Event | None, process_observer: Callable[[subprocess.Popen[str]], None] | None,
+    launch_scope: FpingLaunchScope | None,
 ) -> Iterator[subprocess.Popen[str] | None]:
     """Keep the original child through registration, output use and native drain.
 
@@ -235,9 +286,10 @@ def _owned_fping_v5_process(
     process_done = threading.Event()
     stop_watcher: threading.Thread | None = None
     try:
-        # Cancellation observed during setup prevents launch. This check is
-        # cooperative, not atomic with Popen or an OS launch deadline.
-        if stop_event.is_set():
+        # Only the opted-in owner orders stop with the launch claim. Popen
+        # always runs outside the claim lock and carries no OS deadline proof.
+        admitted = launch_scope.try_claim() if launch_scope is not None else not stop_event.is_set()
+        if not admitted:
             yield None
             return
         process = subprocess.Popen(
@@ -251,6 +303,8 @@ def _owned_fping_v5_process(
                if not binary else {"text": False, "bufsize": -1}),
             creationflags=creationflags,
         )
+        if launch_scope is not None:
+            launch_scope.record_child(process)
         if process_started_event is not None:
             process_started_event.set()
         shutdown_manager.register_process(process, "fping", kind="internal_tool", shutdown_policy="terminate")

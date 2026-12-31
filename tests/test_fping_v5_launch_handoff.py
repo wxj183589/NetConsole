@@ -7,7 +7,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from netconsole.application.rail_transit import v2_integer_heartbeat_desktop as desktop
+from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as native
 from netconsole.core.ping import fping_v5_runner as runner
+from netconsole.core.runtime_mode import RuntimeMode
 
 
 class _Stream(io.BytesIO):
@@ -146,3 +149,122 @@ class TestFpingLaunchHandoff(TestCase):
         self.assertEqual(self.events, ["spawn", "register", "observe", "read", "terminate"])
         self.assertTrue(self.process.stdout.closed)
         self.assertFalse(self.process.exited)
+
+class TestProductionHeartbeatFpingStopGate(TestCase):
+    def setUp(self):
+        self.stop_at_boundary = Event()
+        self.release_boundary = Event()
+        self.addCleanup(self.release_boundary.set)
+        self.pins_closed = Event()
+        self.durable_closed = Event()
+        self.durable = native.NativeHeartbeatDurable.__new__(native.NativeHeartbeatDurable)
+        self.durable.approval = SimpleNamespace(window_ms=30_000)
+        self.durable.admit = lambda *_: None
+        self.durable.persist_raw_fact = lambda *_: None
+        self.durable.close_after_confirmed_exit = self.durable_closed.set
+        for mock in (
+            patch.object(desktop, "runtime_mode", return_value=RuntimeMode.DESKTOP),
+            patch.object(runner.shutdown_manager, "register_process"),
+            patch.object(runner.shutdown_manager, "unregister_process"),
+            patch.object(native, "_pin_tools", side_effect=self.pin_tools),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def pin_tools(self, held):
+        held.callback(self.pins_closed.set)
+        return Path("fixture.exe")
+
+    def make_owner(self, wrapped):
+        approval = desktop.TrustedIntegerHeartbeatDesktopApproval(1, 2, "192.0.2.1", 100, 100, self.durable)
+        owner = desktop.IntegerHeartbeatDesktopRuntime(approval, runner=wrapped, process_budget=desktop.ProcessBudget(1))
+        self.addCleanup(self.cleanup_owner, owner)
+        return owner
+
+    def cleanup_owner(self, owner):
+        self.release_boundary.set()
+        owner.stop(timeout=2)
+
+    def wait_boundary(self):
+        self.stop_at_boundary.set()
+        if not self.release_boundary.wait(2):
+            raise TimeoutError("fixture did not release native boundary")
+
+    def test_stop_first_forecloses_the_claim_without_calling_popen(self):
+        owner = self.make_owner(desktop.LaunchScopedHeartbeatRunner(native._bounded_runner))
+
+        def resolve(*_):
+            self.wait_boundary()
+            return SimpleNamespace(fping_path=Path("fixture.exe"))
+
+        with (
+            patch.object(runner, "resolve_fping_v5_paths", side_effect=resolve),
+            patch.object(runner.subprocess, "Popen", side_effect=AssertionError("post-stop launch")) as spawn,
+        ):
+            owner.start()
+            try:
+                self.assertTrue(self.stop_at_boundary.wait(2))
+                self.assertFalse(owner.stop(timeout=0))
+                self.assertEqual(owner._launch_scope.launch_observation(), (False, None))
+            finally:
+                self.release_boundary.set()
+            self.assertTrue(owner.stop(timeout=2))
+            spawn.assert_not_called()
+        self.assertTrue(self.pins_closed.is_set())
+        self.assertTrue(self.durable_closed.is_set())
+
+    def test_claim_first_stays_pending_and_then_drains_original_child(self):
+        owner = self.make_owner(desktop.LaunchScopedHeartbeatRunner(native._bounded_runner))
+        child = _Process([])
+
+        def spawn(*_, **__):
+            self.wait_boundary()
+            return child
+
+        with (
+            patch.object(runner, "resolve_fping_v5_paths", return_value=SimpleNamespace(fping_path=Path("fixture.exe"))),
+            patch.object(runner.subprocess, "Popen", side_effect=spawn),
+        ):
+            owner.start()
+            try:
+                self.assertTrue(self.stop_at_boundary.wait(2))
+                self.assertFalse(owner.stop(timeout=0))
+                self.assertFalse(owner.release_after_confirmed_exit())
+                self.assertEqual(owner._launch_scope.launch_observation(), (True, None))
+                self.assertFalse(self.pins_closed.is_set())
+                self.assertFalse(self.durable_closed.is_set())
+            finally:
+                self.release_boundary.set()
+            self.assertTrue(owner.stop(timeout=2))
+        self.assertEqual(owner._launch_scope.launch_observation(), (True, child))
+        self.assertTrue(child.exited)
+        self.assertTrue(self.pins_closed.is_set())
+        self.assertTrue(self.durable_closed.is_set())
+
+    def test_popen_exception_after_claim_is_not_no_spawn(self):
+        owner = self.make_owner(desktop.LaunchScopedHeartbeatRunner(native._bounded_runner))
+        failure = OSError("native launch outcome unknown")
+        with (
+            patch.object(runner, "resolve_fping_v5_paths", return_value=SimpleNamespace(fping_path=Path("fixture.exe"))),
+            patch.object(runner.subprocess, "Popen", side_effect=failure) as spawn,
+        ):
+            owner.start()
+            owner._thread.join(2)
+            spawn.assert_called_once()
+        self.assertFalse(owner.stop(timeout=2))
+        self.assertIs(owner._error, failure)
+        self.assertEqual(owner._launch_scope.launch_observation(), (True, None))
+        self.assertFalse(self.pins_closed.is_set())
+        self.assertFalse(self.durable_closed.is_set())
+
+    def test_custom_four_argument_runner_keeps_exact_event_and_original_contract(self):
+        seen = []
+
+        def custom(approval, stop, observe, persist):
+            seen.append((approval.run_id, type(stop), callable(observe), callable(persist)))
+
+        owner = self.make_owner(custom)
+        owner.start()
+        self.assertTrue(owner.stop(timeout=2))
+        self.assertEqual(seen, [(2, Event, True, True)])
+        self.assertIsNone(owner._launch_scope)

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from threading import Event, Lock, Thread
 
-from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import FpingLaunchScope, run_fping_v5_json
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
@@ -34,6 +34,13 @@ class HeartbeatDurableRawFacts:
 
 
 HeartbeatRunner = Callable[..., None]
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchScopedHeartbeatRunner:
+    """Explicit host-only opt-in for runners consuming an exact launch scope."""
+
+    run: HeartbeatRunner
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,14 +102,17 @@ class IntegerHeartbeatDesktopRuntime:
         self,
         approval: TrustedIntegerHeartbeatDesktopApproval,
         *,
-        runner: HeartbeatRunner | None = None,
+        runner: HeartbeatRunner | LaunchScopedHeartbeatRunner | None = None,
         process_budget: ProcessBudget | None = None,
     ) -> None:
         if runtime_mode() is not RuntimeMode.DESKTOP:
             raise PermissionError("formal integer Heartbeat requires RuntimeMode.DESKTOP")
         if type(approval) is not TrustedIntegerHeartbeatDesktopApproval:
             raise TypeError("formal integer Heartbeat host approval is required")
-        if runner is not None and not callable(runner):
+        if type(runner) is LaunchScopedHeartbeatRunner:
+            if not callable(runner.run):
+                raise TypeError("scoped Heartbeat Desktop runner must be callable")
+        elif runner is not None and not callable(runner):
             raise TypeError("Heartbeat Desktop runner must be callable")
         if process_budget is not None and type(process_budget) is not ProcessBudget:
             raise TypeError("Heartbeat Desktop process budget must be ProcessBudget")
@@ -110,7 +120,8 @@ class IntegerHeartbeatDesktopRuntime:
         self._runner = runner or _run_fping_v5
         self._budget = process_budget or default_process_budget()
         self._lock = Lock()
-        self._stop = Event()
+        self._launch_scope = FpingLaunchScope() if type(runner) is LaunchScopedHeartbeatRunner else None
+        self._stop = self._launch_scope.stop_event if self._launch_scope is not None else Event()
         self._thread: Thread | None = None
         self._child: object | None = None
         self._runner_finished = False
@@ -160,10 +171,13 @@ class IntegerHeartbeatDesktopRuntime:
                 raise
 
     def request_shutdown(self) -> None:
-        self._stop.set()
+        if self._launch_scope is not None:
+            self._launch_scope.request_stop()
+        else:
+            self._stop.set()
 
     def stop(self, *, timeout: float = 2.0) -> bool:
-        self._stop.set()
+        self.request_shutdown()
         with self._lock:
             thread = self._thread
         if thread is not None:
@@ -230,7 +244,10 @@ class IntegerHeartbeatDesktopRuntime:
     def _run(self) -> None:
         error: BaseException | None = None
         try:
-            self._runner(self._approval, self._stop, self._observe_child, self._persist)
+            if type(self._runner) is LaunchScopedHeartbeatRunner:
+                self._runner.run(self._approval, self._stop, self._observe_child, self._persist, self._launch_scope)
+            else:
+                self._runner(self._approval, self._stop, self._observe_child, self._persist)
         except BaseException as caught:
             error = caught
         with self._lock:

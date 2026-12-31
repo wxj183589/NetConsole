@@ -12,11 +12,11 @@ from functools import partial
 from threading import Lock, Timer
 
 from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
-    HeartbeatDurableRawFacts, TrustedIntegerHeartbeatDesktopApproval,
+    HeartbeatDurableRawFacts, LaunchScopedHeartbeatRunner, TrustedIntegerHeartbeatDesktopApproval,
 )
 from netconsole.application.rail_transit import v2_persistent_heartbeat as native
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import _pin_tools
-from netconsole.core.ping.fping_v5_runner import FpingProcessExitUnconfirmed, run_fping_v5_json
+from netconsole.core.ping.fping_v5_runner import FpingLaunchScope, FpingProcessExitUnconfirmed, run_fping_v5_json
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.shutdown_manager import shutdown_manager
@@ -290,8 +290,9 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
 class _PinnedHeartbeatChild:
     """Hold tool pins before Popen until native runner outcome and exit are known."""
 
-    def __init__(self, tools):
+    def __init__(self, tools, launch_scope: FpingLaunchScope):
         self.tools = tools
+        self.launch_scope = launch_scope
         self.child = None
         self.finished = False
         self.no_spawn = False
@@ -303,18 +304,22 @@ class _PinnedHeartbeatChild:
         if self.no_spawn:
             self.tools.close()
             return 0
-        if self.child is None:
+        _, launch_child = self.launch_scope.launch_observation()
+        child = self.child if launch_child is None else launch_child
+        if child is None:
             # Unknown Popen/observer boundary; never infer that nobody started.
             return None
-        status = self.child.poll()
+        status = child.poll()
         if type(status) is int:
-            shutdown_manager.unregister_process(self.child)
+            shutdown_manager.unregister_process(child)
             self.tools.close()
             return status
         return None
 
 
-def _bounded_runner(approval, stop, observe, persist):
+def _bounded_runner(approval, stop, observe, persist, launch_scope):
+    if type(launch_scope) is not FpingLaunchScope or stop is not launch_scope.stop_event:
+        raise PermissionError("native Heartbeat requires its owner launch scope")
     durable = approval.durable
     if type(durable) is not NativeHeartbeatDurable:
         raise PermissionError("native Heartbeat requires the bounded durable run adapter")
@@ -324,18 +329,18 @@ def _bounded_runner(approval, stop, observe, persist):
     except BaseException:
         tools.close()  # prelaunch rejection, no process attempted
         raise
-    holder = _PinnedHeartbeatChild(tools)
+    holder = _PinnedHeartbeatChild(tools, launch_scope)
     observe(holder)
     timer = None
 
     def on_output(payload, stamp, timeout):
         persist(payload, stamp, timeout)
         if durable.capacity_exhausted:
-            stop.set()
+            launch_scope.request_stop()
 
     try:
         try:
-            timer = Timer(durable.approval.window_ms / 1000, stop.set)
+            timer = Timer(durable.approval.window_ms / 1000, launch_scope.request_stop)
             timer.daemon = True
             timer.start()
         except BaseException:
@@ -346,9 +351,11 @@ def _bounded_runner(approval, stop, observe, persist):
             target=approval.target, period_ms=approval.period_ms, timeout_ms=approval.timeout_ms,
             fping_path=executable, count_json=None, stop_event=stop, parse_output=False,
             process_observer=lambda child: setattr(holder, "child", child), persist_timed_output=on_output,
+            launch_scope=launch_scope,
         ):
             pass
-        if holder.child is None:
+        claimed, _ = launch_scope.launch_observation()
+        if not claimed and holder.child is None:
             holder.no_spawn = True  # normal early cancellation before the runner's Popen
     except FpingProcessExitUnconfirmed as exc:
         # On a later stop, check that the original watcher and child both exited.
@@ -372,5 +379,5 @@ def make_native_heartbeat_desktop(approval: TrustedHeartbeatNativeRun):
             first.reservation.enrollment.site_id, first.run_id, first.target,
             approval.period_ms, approval.timeout_ms, NativeHeartbeatDurable(approval),
         ),
-        _bounded_runner,
+        LaunchScopedHeartbeatRunner(_bounded_runner),
     )
