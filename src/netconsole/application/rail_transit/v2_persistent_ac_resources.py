@@ -262,7 +262,7 @@ def capture_approved_ac_resources(
             binding_error = None
             try:
                 fields = {} if admission is None else capture_subject_receipt_fields(site, admission, payload)
-            except (ValueError, LookupError, sqlite3.DatabaseError) as exc:
+            except (OSError, RuntimeError, ValueError, LookupError, sqlite3.DatabaseError) as exc:
                 # Invalid/expired subject evidence must not prevent Raw-first
                 # retention of the command responses already received.
                 fields, binding_error = {}, exc
