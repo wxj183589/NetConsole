@@ -2,9 +2,10 @@
 
 from netconsole.core.v2_integer_identity import require_id
 
-# Kept separate until the other stores and Product snapshot consumers use the
-# typed target contract. The legacy reader must not open this Static schema.
-FIT_AP_SPLIT_STATIC_VERSION = 4
+# One candidate version for all four stores. The previous constant name is
+# retained for the pending Static readers; it does not describe a mixed site.
+FIT_AP_SPLIT_SITE_VERSION = 4
+FIT_AP_SPLIT_STATIC_VERSION = FIT_AP_SPLIT_SITE_VERSION
 
 FIT_AP_DEVICES_DDL = """
 CREATE UNIQUE INDEX devices_identity_kind ON devices(device_id, kind);
