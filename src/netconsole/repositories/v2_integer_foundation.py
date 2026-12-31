@@ -3041,6 +3041,31 @@ def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes)
     return _create_new_site(IntegerSite(root, requested_id), snapshot=snapshot)
 
 
+FIT_AP_SUBJECTS_TABLE = "collection_fit_ap_subjects"
+
+
+def _create_fit_ap_subjects_schema(db: sqlite3.Connection, domain: str) -> None:
+    # Each database contains exactly one site. Use the original same-store
+    # parent pair, not two independent foreign keys for task and session.
+    parent = {"tasks": "collection_admissions", "history": "collection_history_index"}[domain]
+    session_fk = ", FOREIGN KEY(task_id, session_id) REFERENCES sessions(task_id, session_id)" if domain == "tasks" else ""
+    if domain == "tasks":
+        db.execute("CREATE UNIQUE INDEX sessions_task_session ON sessions(task_id, session_id)")
+    db.execute(f"CREATE UNIQUE INDEX {parent}_task_session ON {parent}(task_id, session_id)")
+    db.execute(f"""CREATE TABLE {FIT_AP_SUBJECTS_TABLE} (
+        task_id INTEGER NOT NULL CHECK(task_id > 0),
+        session_id INTEGER NOT NULL CHECK(session_id > 0),
+        observation_kind TEXT NOT NULL CHECK(length(observation_kind) BETWEEN 1 AND 64),
+        observation_ordinal INTEGER NOT NULL CHECK(observation_ordinal > 0),
+        entity_kind TEXT NOT NULL CHECK(entity_kind = 'FIT_AP'),
+        fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
+        ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+        PRIMARY KEY(task_id, observation_kind, observation_ordinal),
+        FOREIGN KEY(task_id, session_id) REFERENCES {parent}(task_id, session_id){session_fk}
+    ) STRICT, WITHOUT ROWID""")
+    db.execute(f"CREATE INDEX {FIT_AP_SUBJECTS_TABLE}_by_ap ON {FIT_AP_SUBJECTS_TABLE}(ac_id, fit_ap_id, task_id)")
+
+
 def initialize_fit_ap_split_test_site(root: Path, site_id: int) -> Path:
     """Build a fresh isolated site for Static/typed-store integration only."""
     site_id = require_id(site_id)
@@ -3114,6 +3139,8 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, version))
+            if split_fit_ap_static and domain in {"tasks", "history"}:
+                _create_fit_ap_subjects_schema(connection, domain)
             if domain == "tasks" and not include_heartbeat_test_history:
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 _check_product_export_tasks_schema(connection, create=True)
