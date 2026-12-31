@@ -2408,7 +2408,9 @@ def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id
     from netconsole.backend.v2_product_first_run import verify_first_run_completion
     from netconsole.core.v2_integer_identity import encode_id
     from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, open_pinned_catalog_scope
-    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware, _install_catalog_ordinary_device_reads
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from fastapi import HTTPException, Request, Response
 
     verify_first_run_completion(operator, receipt)
     enrollment = TrustedV2CatalogEnrollment(
@@ -2418,7 +2420,25 @@ def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id
     )
     with open_pinned_catalog_scope(enrollment) as site, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+
+        @app.middleware("http")
+        async def require_split_device_session(request: Request, call_next):
+            if request.url.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/device-archive/export"}:
+                if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                    return JSONResponse({"detail": "desktop session required"}, status_code=401,
+                                        headers={"Cache-Control": "no-store"})
+            return await call_next(request)
+
         app.add_middleware(DesktopSessionMiddleware, token=token)
+
+        def ordinary_scope(site_id, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            if site_id != str(site.site_id) or not site.active():
+                raise HTTPException(409, "ordinary device scope changed", headers={"Cache-Control": "no-store"})
+            return IntegerCatalog(site)
+
+        _install_catalog_ordinary_device_reads(app, ordinary_scope,
+                                              {"site_id": encode_id(site.site_id), "launch_id": launch_id})
 
         try:
             from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes

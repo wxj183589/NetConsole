@@ -10,6 +10,7 @@ import pytest
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes
+from netconsole.backend.v2_persistent_catalog import _install_catalog_ordinary_device_reads
 from netconsole.repositories.v2_integer_foundation import initialize_fit_ap_split_test_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_fit_ap_catalog import read_fit_ap_catalog_detail
@@ -100,3 +101,11 @@ def test_ac_read_slice_has_no_registration_authority_or_ap_address(catalog):
         response = client.post(path, params=_QUERY, headers=_HEADERS, json={"entity_id": 1, "ip": "192.0.2.1"})
         assert response.status_code in (404, 405), response.text
     assert all(path.read_bytes() == body for path, body in before.items())
+
+
+def test_split_ordinary_installer_mounts_only_list_and_archive():
+    app = FastAPI()
+    _install_catalog_ordinary_device_reads(app, lambda *_: None, {"site_id": 1, "launch_id": "b" * 32})
+    assert {route.path for route in app.routes if route.path.startswith("/api/")} == {
+        "/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/device-archive/export",
+    }
