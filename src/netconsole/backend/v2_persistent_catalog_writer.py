@@ -920,7 +920,8 @@ def _parse_marker(
         or ("catalog_generation" in value and (
             type(value["catalog_generation"]) is not int or not 1 <= value["catalog_generation"] <= (1 << 63) - 1
         ))
-        or value.get("state") != "READY" or value.get("site_schema") != _SCHEMA_VERSION
+        or value.get("state") != "READY" or type(value.get("site_schema")) is not int
+        or value.get("site_schema") != enrollment.site_schema
         or decode_id(value.get("site_id")) != enrollment.site_id
         or value.get("root_volume_id") != volume or value.get("root_file_id") != root_id
         or value.get("static_snapshot_sha256") != (

@@ -52,6 +52,7 @@ def enrollment_for_receipt(receipt, *, verified_primary_anchor=None):
         approved_primary_current_marker_sha256=(
             verified_primary_anchor.current_marker_sha256 if verified_primary_anchor is not None else None
         ),
+        site_schema=receipt.site_schema,
     )
 
 

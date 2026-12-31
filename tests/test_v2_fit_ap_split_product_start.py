@@ -18,10 +18,11 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows Product CONTROL")
-@pytest.mark.parametrize("scenario", ["start", "stage-rejected", "fit-ap-read"])
+@pytest.mark.parametrize("scenario", ["start", "stage-rejected", "fit-ap-read", "registration-publication"])
 def test_split_product_first_run_and_managed_open(control_temp, scenario):  # noqa: F811
     fail_before_publish = scenario == "stage-rejected"
     read_fit_ap = scenario == "fit-ap-read"
+    registration = scenario == "registration-publication"
     if read_fit_ap and find_spec("netconsole.backend.v2_persistent_fit_ap_catalog") is None:
         pytest.skip("requires the C194 read API in the combination tree")
     _acl(control_temp)
@@ -46,7 +47,7 @@ def test_split_product_first_run_and_managed_open(control_temp, scenario):  # no
         "def reject(*args, **kwargs):\n    raise ValueError('synthetic verification failure before publication')\n"
         "bootstrap._verify_built_site = reject\n"
     ) if fail_before_publish else "\n"
-    if read_fit_ap:
+    if read_fit_ap or registration:
         # Seed authenticated fixture facts before the genuine publisher writes
         # its marker and receipt. Never rewrite published fixture bytes/pins.
         failure = """
@@ -65,6 +66,9 @@ def fixture_preview(*args, **kwargs):
         yield offer, selected, raw, op, data, target
 first.first_empty_preview = fixture_preview
 """
+        if registration:
+            failure = failure.replace("raw = first._canonical(value)",
+                                      "value['records']['fit_ap_devices'] = []\n        raw = first._canonical(value)")
     first = setup + failure + "raise SystemExit(first.main())"
     steps = [{"command": "preview-first-empty-fit-ap-split", "display_name": "Synthetic split site", "data_parent": str(business)},
              {"command": "confirm-first-import", "preview_id": "a" * 32}]
@@ -154,6 +158,78 @@ raise SystemExit(managed.serve_from_parent(""")
                     child.kill()
                     child.wait(timeout=10)
                 reader.join(timeout=2)
+
+    if registration:
+        from netconsole.backend.v2_product_static_publication import FIT_AP_SPLIT_REGISTRATION, pending_publication_path
+
+        registration_source = """
+import os, sys
+from pathlib import Path
+from netconsole.backend import v2_fit_ap_registration_publication as publication
+from netconsole.backend.v2_product_static_publication import recover_pending_publication
+from netconsole.repositories.v2_fit_ap_static_registration import FitApRegistrationObservation
+from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection
+operator = Path(sys.argv[1])
+mode = sys.argv[2]
+if mode == 'recover':
+    recover_pending_publication(operator, read_fixed_catalog_selection(operator))
+else:
+    if mode == 'crash':
+        publication._write_marker_handle = lambda *_: os._exit(73)
+    item = FitApRegistrationObservation(1, 2, 3, 4, 5, 1, 'inventory', 1, 100,
+        'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64, 'Fixture AP', 'h3c', 'fixture serial', '024200000001')
+    def verify(reader, row, fresh):
+        with __import__('contextlib').closing(reader._open('tasks')) as db:
+            assert db.execute('SELECT version FROM site_meta').fetchone() == (4,)
+        return row
+    print(publication.publish_fit_ap_registration(operator, launch_id='e' * 32, observation=item,
+                                                   verify_observation=verify).fit_ap_id)
+"""
+
+        def invoke(mode):
+            return subprocess.run([sys.executable, "-B", "-c", registration_source, str(operator), mode],
+                                  env=env, text=True, encoding="utf-8", capture_output=True, timeout=20)
+
+        denied = invoke("publish")
+        assert denied.returncode != 0 and not denied.stdout.strip()
+        assert all(path.read_bytes() == raw for path, raw in files.items())
+        grant = selection.location.directory / "product-catalog-write-approval.json"
+        grant.write_bytes(json.dumps({"kind": "netconsole-v2-product-catalog-write-approval", "schema": 1,
+                                    "site_id": "1", "root_volume_id": receipt.root_volume_id,
+                                    "root_file_id": receipt.root_file_id, "ready_marker_sha256": receipt.ready_marker_sha256},
+                                     sort_keys=True, separators=(",", ":")).encode())
+        _acl(grant)
+        crashed = invoke("crash")
+        assert crashed.returncode == 73 and not crashed.stdout.strip(), crashed.stderr
+        witness = pending_publication_path(selection.location.directory, FIT_AP_SPLIT_REGISTRATION)
+        assert witness.is_file()
+        assert read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=4) == receipt
+        snapshot = {path: path.read_bytes() for path in files}
+        blocked = invoke("publish")
+        assert blocked.returncode != 0 and not blocked.stdout.strip()
+        assert all(path.read_bytes() == raw for path, raw in snapshot.items())
+        recovered = invoke("recover")
+        assert recovered.returncode == 0 and not witness.exists(), recovered.stderr
+        published = read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=4)
+        assert published.static_snapshot_sha256 != receipt.static_snapshot_sha256
+        run(permitted=True)
+        # Existing one-generation approval does not float to a successor.
+        stale = invoke("publish")
+        assert stale.returncode != 0 and not stale.stdout.strip()
+        old_grant = json.loads(grant.read_bytes())
+        grant.write_bytes(json.dumps(old_grant | {"ready_marker_sha256": published.ready_marker_sha256},
+                                     sort_keys=True, separators=(",", ":")).encode())
+        replay = invoke("publish")
+        assert replay.returncode == 0 and replay.stdout.strip() == "1", replay.stderr
+        assert all(path.read_bytes() == raw for path, raw in snapshot.items())
+        next_item = registration_source.replace("(1, 2, 3, 4, 5, 1, 'inventory'", "(1, 12, 13, 4, 5, 1, 'inventory'")
+        normal = subprocess.run([sys.executable, "-B", "-c", next_item, str(operator), "publish"],
+                                env=env, text=True, encoding="utf-8", capture_output=True, timeout=20)
+        assert normal.returncode == 0 and normal.stdout.strip() == "1", normal.stderr
+        final_receipt = read_approved_catalog_receipt(selection.location, expected_site_id=1, expected_site_schema=4)
+        assert final_receipt.static_snapshot_sha256 != published.static_snapshot_sha256 and not witness.exists()
+        run(permitted=True, launch_id="d" * 32)
+        return
 
     run(permitted=True)
     if read_fit_ap:

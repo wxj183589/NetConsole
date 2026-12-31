@@ -1,10 +1,11 @@
 """Recover an authorized Static publication after its native writer exits."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from os import getpid
+import sqlite3
 from uuid import uuid4
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
@@ -26,8 +27,10 @@ from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_ro
 DEVICE_REPLACEMENT = "device-replacement"
 FIT_AP_MAC_PERIOD = "fit-ap-mac-period"
 FIT_AP_ADDRESS_CHANGE = "fit-ap-address-change"
+FIT_AP_SPLIT_REGISTRATION = "fit-ap-split-registration"
 MANAGEMENT_ADDRESS_ROLE_SWAP = "management-address-role-swap"
-_OPERATIONS = (DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD, FIT_AP_ADDRESS_CHANGE, MANAGEMENT_ADDRESS_ROLE_SWAP)
+_OPERATIONS = (DEVICE_REPLACEMENT, FIT_AP_MAC_PERIOD, FIT_AP_ADDRESS_CHANGE, MANAGEMENT_ADDRESS_ROLE_SWAP,
+               FIT_AP_SPLIT_REGISTRATION)
 _LIMIT = 24 * 1024
 _DOMAINS = ("static", "dynamic", "tasks", "history")
 _NATIVE_DATA = {"directory", "marker", "guard", "raw", *_DOMAINS}
@@ -108,7 +111,8 @@ def require_no_pending_publication(directory):
 def stage_pending_publication(session, marker_raw, receipt_raw, digest, operation):
     """Issue exact successor authority from the still-open SQLite transaction."""
     pins = session.runtime_pins
-    if pins is None or session.grant_id is not None or digest == session.receipt.static_snapshot_sha256:
+    if (pins is None or session.grant_id is not None and operation != FIT_AP_SPLIT_REGISTRATION
+            or digest == session.receipt.static_snapshot_sha256):
         raise PermissionError("Static publication requires the selected native runtime and a new snapshot")
     pid = getpid()
     stamp = process_identity(pid)
@@ -169,8 +173,13 @@ def _parse_pending(selection, raw, operation):
         raise PermissionError("pending Static publication proof is invalid")
     old_marker, old_raw = value["previous_marker"].encode(), value["previous_receipt"].encode()
     new_marker, new_raw = value["next_marker"].encode(), value["next_receipt"].encode()
-    old = _parse(old_raw, selection.location, selection.site_id, _SCHEMA_VERSION, additive=selection.additive)
-    new = _parse(new_raw, selection.location, selection.site_id, _SCHEMA_VERSION, additive=selection.additive)
+    from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+    version = FIT_AP_SPLIT_SITE_VERSION if operation == FIT_AP_SPLIT_REGISTRATION else _SCHEMA_VERSION
+    if operation == FIT_AP_SPLIT_REGISTRATION and selection.additive:
+        raise PermissionError("split registration publication requires the primary site")
+    old = _parse(old_raw, selection.location, selection.site_id, version, additive=selection.additive)
+    new = _parse(new_raw, selection.location, selection.site_id, version, additive=selection.additive)
     old_value = _parse_marker(old_marker, enrollment_for_receipt(old), old.root_volume_id, old.root_file_id)
     _parse_marker(new_marker, enrollment_for_receipt(new), old.root_volume_id, old.root_file_id)
     if (sha256(old_marker).hexdigest() != old.ready_marker_sha256
@@ -195,7 +204,7 @@ def _blocked_marker(raw):
 def recover_pending_publication(operator, selection):
     """Recover the selected Catalog generation without replaying its business write."""
     from netconsole.backend.v2_persistent_catalog_writer import _ADDITIVE_MARKER, _MARKER, _MAX_MARKER, _RECEIPT
-    from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
+    from netconsole.backend.v2_persistent_catalog_writer import _require_no_additive_successor, hold_additive_writer_anchor
     from netconsole.backend.v2_product_first_run import verify_first_run_completion
     from netconsole.backend.v2_product_primary_anchor import (
         enrollment_for_receipt, hold_primary_dependents, publish_site_static_successor, verify_primary_anchor_successor,
@@ -259,8 +268,19 @@ def recover_pending_publication(operator, selection):
             length = root.api.snapshot_length(handle, 1 << 50)
             _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
             _no_live_journals(path)
-        site.verify_ready()
-        digest = sha256(site._export_complete_static_snapshot()).hexdigest()
+        if operation == FIT_AP_SPLIT_REGISTRATION:
+            from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _verify_built_site
+            from netconsole.repositories.v2_integer_foundation import _split_static_bytes, _verify_split_static_ddl
+
+            _require_no_additive_successor(root.canonical_root, site.site_id)
+            _verify_built_site(site.directory, site.site_id, require_collector_guard=True,
+                               site_schema=previous.site_schema)
+            with closing(sqlite3.connect((site.directory / "static.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                _verify_split_static_ddl(db)
+                digest = sha256(_split_static_bytes(db, site.site_id)).hexdigest()
+        else:
+            site.verify_ready()
+            digest = sha256(site._export_complete_static_snapshot()).hexdigest()
         selected_marker = site.directory / _ADDITIVE_MARKER if selection.additive else root.canonical_root / _MARKER
         old_marker, old_receipt = record["previous_marker"].encode(), record["previous_receipt"].encode()
         new_marker, new_receipt = record["next_marker"].encode(), record["next_receipt"].encode()
@@ -279,7 +299,7 @@ def recover_pending_publication(operator, selection):
                     raise PermissionError("committed Static publication differs from the authorized write")
             else:
                 raise PermissionError("Static database matches neither authorized publication generation")
-            if not selection.additive:
+            if not selection.additive and operation != FIT_AP_SPLIT_REGISTRATION:
                 dependencies.enter_context(hold_primary_dependents(
                     selection, previous, pending_replacement_marker=(marker_id, old_marker),
                 ))
@@ -292,5 +312,6 @@ def recover_pending_publication(operator, selection):
                     raise OSError("Static publication recovery could not verify readback")
                 _ready_marker(enrollment_for_receipt(successor), new_marker, root.volume_id, root.file_id)
                 writing.close()
-                publish_site_static_successor(selection, previous, successor, atomic=True)
+                if operation != FIT_AP_SPLIT_REGISTRATION:
+                    publish_site_static_successor(selection, previous, successor, atomic=True)
         retire_pending_publication(control, PendingStaticPublication(operation, payload, pending_id))
