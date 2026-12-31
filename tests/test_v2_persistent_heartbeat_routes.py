@@ -184,6 +184,8 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    launch_results = iter((_LAUNCH, None, None))
+    monkeypatch.setattr(child, "consume_product_native_launch", lambda *_a, **_k: next(launch_results))
     seen = []
 
     @contextmanager
@@ -194,7 +196,7 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
 
     wire = {
         "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
-        "operator_directory": str(f.control.parent), "launch_id": "b" * 32,
+        "operator_directory": str(f.control.parent), "launch_id": _LAUNCH,
     }
     output = StringIO()
     assert child.serve_from_parent(
@@ -219,8 +221,9 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     # Reopening cannot select that consumed launch, even if caller knows it.
     seen.clear()
     output = StringIO()
+    renewed_wire = {**wire, "launch_id": "b" * 32}
     assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
+        StringIO(json.dumps(renewed_wire) + "\n"), output, app_owner=inert_owner,
         product_approval_provider=host.ProductCollectorApprovalProvider(),
     ) == 1
     assert "heartbeat_application_factory" not in seen[0][1]
@@ -229,7 +232,7 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     seen.clear()
     output = StringIO()
     assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
+        StringIO(json.dumps(renewed_wire) + "\n"), output, app_owner=inert_owner,
         product_approval_provider=host.ProductCollectorApprovalProvider(),
     ) == 1
     assert "heartbeat_application_factory" not in seen[0][1]

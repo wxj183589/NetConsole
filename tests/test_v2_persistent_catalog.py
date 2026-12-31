@@ -426,6 +426,7 @@ def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_
         assert not args
         calls.append("factory")
         return ApprovedApplication()
+    factory.device_id = _SITE
 
     with _open(enrollment, quick_ping_application_factory=factory) as app, TestClient(app) as client:
         wrong_launch = client.post(
@@ -440,6 +441,38 @@ def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_
         assert calls == ["factory", "run", "release"]
 
 
+def test_fixed_quick_ping_route_submits_catalog_scheduler_ticket(enrolled, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog as backend_catalog
+
+    _, issue = enrolled
+    calls = []
+    original_run = backend_catalog.run_catalog_collection
+
+    def observe(scheduler, **kwargs):
+        calls.append((kwargs["operation"], kwargs["device_id"]))
+        return original_run(scheduler, **kwargs)
+
+    class Application:
+        def run(self):
+            return 1
+
+        def release_after_confirmed_exit(self):
+            return True
+
+    def factory():
+        return Application()
+
+    factory.device_id = 23
+    monkeypatch.setattr(backend_catalog, "run_catalog_collection", observe)
+    with _open(issue(), quick_ping_application_factory=factory) as app, TestClient(app) as client:
+        response = client.post(
+            "/api/v2/integer/quick-ping/start",
+            params={"site_id": str(_SITE), "launch_id": _LAUNCH}, headers=_HEADERS,
+        )
+    assert response.status_code == 200
+    assert calls == [("QUICK_PING", 23)]
+
+
 def test_quick_ping_stop_signals_the_real_owner_and_keeps_partial_raw_count(enrolled):
     _, issue = enrolled
     params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
@@ -448,6 +481,7 @@ def test_quick_ping_stop_signals_the_real_owner_and_keeps_partial_raw_count(enro
     calls = []
 
     class ApprovedApplication:
+        device_id = _SITE
         raw_records = 2
 
         def run(self):
@@ -492,6 +526,7 @@ def test_quick_ping_unconfirmed_owner_is_retained_through_product_close(enrolled
     released_on_close = False
 
     class ApprovedApplication:
+        device_id = _SITE
         def run(self):
             calls.append("run")
             raise RuntimeError("synthetic incomplete native owner")
@@ -503,6 +538,7 @@ def test_quick_ping_unconfirmed_owner_is_retained_through_product_close(enrolled
     def factory():
         calls.append("factory")
         return ApprovedApplication()
+    factory.device_id = _SITE
 
     def operate():
         nonlocal released_on_close
@@ -532,6 +568,7 @@ def test_managed_quick_ping_probes_preserve_owner_until_exact_confirmation(enrol
     confirmed = False
 
     class ApprovedApplication:
+        device_id = _SITE
         def run(self):
             calls.append("run")
             raise RuntimeError("synthetic incomplete run")
@@ -562,6 +599,7 @@ def test_quick_ping_product_rejects_new_start_after_one_shot_or_shutdown(enrolle
     def factory():
         calls.append("factory")
         return application
+    factory.device_id = _SITE
 
     path = "/api/v2/integer/quick-ping/start"
     with _open(issue(), quick_ping_application_factory=factory) as app, TestClient(app) as client:
@@ -1749,6 +1787,7 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     def quick_ping_factory():
         calls.append("factory")
         return ApprovedApplication()
+    quick_ping_factory.device_id = _SITE
 
     class ApprovedSyslog:
         state = SimpleNamespace(value="READY")
@@ -2211,6 +2250,7 @@ def test_unattended_product_retains_pending_quick_ping_and_drains_actual_owner(e
     confirmed = False
     attempts = []
     class Owner:
+        device_id = _SITE
         def run(self):
             raise RuntimeError("synthetic run failure")
         def release_after_confirmed_exit(self):

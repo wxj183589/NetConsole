@@ -2258,6 +2258,8 @@ def open_v2_persistent_catalog(
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_stopping.is_set():
+                raise HTTPException(503, "Quick Ping product host is stopping", headers=_NO_STORE)
             if runtime_admission is not None:
                 if type(payload) is not dict or set(payload) != {"device_id", "address_id"} or not all(
                     type(payload[key]) is str for key in payload
@@ -2285,13 +2287,13 @@ def open_v2_persistent_catalog(
                     runtime_quick_ping_request.release()
             if payload is not None:
                 raise HTTPException(403, "native runtime admission unavailable", headers=_NO_STORE)
+            if quick_ping_application_factory is None:
+                raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
             if collection_scheduler is None:
                 raise HTTPException(503, "Quick Ping scheduler unavailable", headers=_NO_STORE)
-            device_id = (
-                quick_ping_history.approval.start.scope.approved_request.device_id
-                if quick_ping_history is not None
-                else quick_ping_application_factory.device_id
-            )
+            device_id = getattr(quick_ping_application_factory, "device_id", None)
+            if type(device_id) is not int or device_id < 1:
+                raise HTTPException(503, "Quick Ping approved target unavailable", headers=_NO_STORE)
             return run_catalog_collection(
                 collection_scheduler, operation="QUICK_PING", site_id=site.site_id,
                 device_id=device_id,
