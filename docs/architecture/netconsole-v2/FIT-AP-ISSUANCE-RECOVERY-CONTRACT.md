@@ -9,7 +9,7 @@
 1. 唯一 CONTROL authority 在同一受信局点谱系中签发 DEVICE/FIT_AP 资源 ID 与 writer epoch；业务库不能自己创造 ID，历史/导入包不能授予签发权。
 2. CONTROL 不是任意可复制的 JSON。使用既有 Native 私有目录/句柄/ACL核证思路，固定 CONTROL、DATA 根及各文件的原生 volume/file identity；拒绝别名、替换、链接和越界。摘要只证明内容，不是签名或写授权。
 3. 原 writer 的 PID+creation stamp、后代退出证明与独占原生 guard 均须核证；超时、心跳缺失、PID不存在的未经核证推测不能代替退出证明。当前 [退出核证](../../../src/netconsole/backend/v2_product_abrupt_writer_recovery.py#L15)是复用起点，不是新合同已经实现。
-4. 防护范围为正常受管进程、意外强退、旧 DATA 副本/快照和未经重新授权的复制 CONTROL。若攻击者/管理员可把整个受信 CONTROL 及其独立最新锚同时回滚，单靠本地文件链无法检测。该情形**不承诺自动可写恢复**，必须撤销旧授权、独立确认最新锚及重新授权；不能把未实现的外部单调硬件计数器说成已有保证。
+4. 防护范围为正常受管进程、意外强退、旧 DATA 副本/快照和未经重新授权的复制 CONTROL。若整个受信 CONTROL 及其独立最新锚在原位置同时回滚为内部自洽的旧状态，且没有外部信号，单靠本地文件链无法区分合法旧时刻，属于**本地自动防护范围之外**；不承诺自动检测、自动拒写或自动进入恢复。只有收到操作者报告、可信外部证据或授权撤销后，才要求拒写并进入显式信任恢复，撤销旧授权、独立确认最新锚及重新授权；不能把未实现的外部单调硬件计数器说成已有保证。
 
 ## 2. 记录字段与相互核证
 
@@ -56,7 +56,7 @@ enrollment 固定的独立 anchor 保存最新 `(head_sequence, head_digest, epo
 
 `READ_ONLY → CLAIM_PENDING → ACTIVE → RESERVE_PENDING → RESERVED → STATIC_COMMITTED → PUBLISHED → FINALIZED`
 
-任一步异常进入 `RECOVERY_REQUIRED`；坏证/分裂权威进入 `QUARANTINED_READ_ONLY`。原写者合法仍在时只允许它继续原意图；其他进程不得以恢复名义接管。`ABORTED_BURNED` 只结束原预留，不降低高水位。
+任一步可观测异常进入 `RECOVERY_REQUIRED`；可核证坏证/分裂权威进入 `QUARANTINED_READ_ONLY`。这不包含第 1 节所述无外部信号且本地不可区分的整体回滚。原写者合法仍在时只允许它继续原意图；其他进程不得以恢复名义接管。`ABORTED_BURNED` 只结束原预留，不降低高水位。
 
 - 正常停止：停止新接纳、排空、完成/保留不明意图、持久关闭证明，再释放根guard及authority lock。关闭证明不自动给另一根授权。
 - 同根接管：独占两把锁，核证旧进程及子进程退出、锚/头一致和原根身份后，以受保护更新推进epoch并发布新claim；重启不能复用旧claim。
@@ -81,7 +81,7 @@ enrollment 固定的独立 anchor 保存最新 `(head_sequence, head_digest, epo
 | H10 | REBIND中每次flush/发布点强退，旧writer尝试提交 | 至多一根可写；结果不明两根只读；旧epoch所有提交受gate拒绝 |
 | H11 | 同根新claim后回放旧合法任务；随后改派/退役/新Current | 原目标History可核证保留；旧claim不再写当前，较新Current零覆盖 |
 | H12 | anchor/HEAD/journal缺失、截断、未知kind、分叉、同sequence异hash | 失败关闭，保留故障对象；不清理/重建/猜最大值 |
-| H13 | 非受管方式整体回滚CONTROL及anchor | 不声明本地自动可检测；进入显式信任恢复流程，未获独立授权不得可写 |
+| H13 | 原位置整体回滚CONTROL及anchor为自洽旧状态；分别无外部信号及收到操作者报告/可信外部证据/授权撤销 | 无信号情形在本地自动防护范围外，不验收自动检测/拒写/进入恢复；收到上述外部触发后须拒写并显式恢复，未获独立重新授权不得可写 |
 
 每例对账：CONTROL头/锚/预留/epoch、Static类别及实体/映射/发布见证、Tasks/Session、History、Dynamic Current和Raw/receipt原字节摘要。除非输入本身要求新采集，恢复期间连接数必须为零；重复恢复的ID/事实/终态计数保持不变。验证独占句柄释放和普通设备/其他局点不受影响，不只断言返回码。
 
