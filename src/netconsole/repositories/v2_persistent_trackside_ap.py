@@ -431,9 +431,13 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
         current = {address for address, _, closed in periods if closed is None}
         observed = {address for address, opened, closed in periods
                     if (opened is None or opened <= row[4]) and (closed is None or row[4] < closed)}
-        if (len(current) != 1 or len(observed) > 1
+        if (len(current) > 1 or len(observed) > 1
                 or len(periods) > 1 and any(opened is None and closed is None for _, opened, closed in periods)):
             ambiguous.add(ap)
+            continue
+        # A completely closed former IP (the middle B in A -> B -> A)
+        # is obsolete, not a competing current relation for this AP.
+        if not current:
             continue
         if observed != current:
             continue
