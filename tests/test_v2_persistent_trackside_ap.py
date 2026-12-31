@@ -277,6 +277,86 @@ def inventory(isolated):  # noqa: F811
     return site, scope, ap, missing, missing_addr, ac, source, peer, lldp, optics
 
 
+@pytest.mark.parametrize("stamp,expected_match", [(100, False), (199, False), (200, False), (299, False), (300, True), (301, True)])
+@pytest.mark.parametrize("period_evidence", ["complete", "missing", "overlap", "multiple_current"])
+def test_trackside_dhcp_round_trip_requires_current_address_period(inventory, monkeypatch, stamp, expected_match, period_evidence):
+    from netconsole.repositories import v2_persistent_management_address as addresses
+
+    site, scope, ap, _, _, _, _, peer, lldp, _ = inventory
+    site.register_site_profile("D194 fixture", site.register_organization("D194 line", "line"))
+    site.set_syslog_settings(bind_address="127.0.0.1", tcp_enabled=False, udp_enabled=True)
+    with closing(site._open("static")) as db:
+        original = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ap,)).fetchone()[0]
+    monkeypatch.setattr(addresses, "time_ns", lambda: 200)
+    middle = addresses.change_management_address(
+        site, ap, role="PRIMARY", expected_address_id=original, expected_address=peer["neighbor_ip"],
+        replacement_address="192.0.2.23", allow_period_schema=True, verified_fit_ap_observation=True,
+    )
+    monkeypatch.setattr(addresses, "time_ns", lambda: 300)
+    current = addresses.change_management_address(
+        site, ap, role="PRIMARY", expected_address_id=middle, expected_address="192.0.2.23",
+        replacement_address=peer["neighbor_ip"], verified_fit_ap_observation=True,
+    )
+    assert original < middle < current
+    if period_evidence != "complete":
+        with closing(site._open("static", writable=True)) as db, db:
+            if period_evidence == "missing":
+                db.execute("DELETE FROM management_address_periods WHERE address_id=?", (current,))
+            elif period_evidence == "overlap":
+                db.execute("UPDATE management_address_periods SET closed_at_ns=400 WHERE address_id=?", (original,))
+            else:
+                db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (?,'PRIMARY',?)", (ap, peer["neighbor_ip"]))
+        expected_match = False
+    lldp([peer], stamp=stamp)
+    before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    # Both the ordinary page and filtered/windowed projection must fence the
+    # same prior generation, including the exclusive close/inclusive open edge.
+    for filters in ({}, {"query": "unplanned"}):
+        row = next(row for row in read_trackside_ap_business(scope, **filters)["items"] if row["fit_ap_id"] == ap)
+        ambiguous = period_evidence in {"missing", "multiple_current"} or period_evidence == "overlap" and stamp >= 300
+        assert row["association_state"] == ("reported_ip_match" if expected_match else "ambiguous" if ambiguous else "not_observed")
+        assert (row["switch_device_id"] is not None) is expected_match
+        assert (row["switch_address_id"] is not None) is expected_match
+        assert row["lldp_observed_at_ns"] == (str(stamp) if expected_match else None)
+    assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+@pytest.mark.parametrize("with_current", [False, True])
+def test_trackside_closed_middle_address_does_not_poison_current_association(inventory, monkeypatch, with_current):
+    from netconsole.repositories import v2_persistent_management_address as addresses
+
+    site, scope, ap, _, _, _, source, peer, lldp, _ = inventory
+    site.register_site_profile("D194 fixture", site.register_organization("D194 line", "line"))
+    site.set_syslog_settings(bind_address="127.0.0.1", tcp_enabled=False, udp_enabled=True)
+    with closing(site._open("static")) as db:
+        original = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (ap,)).fetchone()[0]
+    monkeypatch.setattr(addresses, "time_ns", lambda: 200)
+    middle = addresses.change_management_address(
+        site, ap, role="PRIMARY", expected_address_id=original, expected_address=peer["neighbor_ip"],
+        replacement_address="192.0.2.23", allow_period_schema=True, verified_fit_ap_observation=True,
+    )
+    monkeypatch.setattr(addresses, "time_ns", lambda: 300)
+    addresses.change_management_address(
+        site, ap, role="PRIMARY", expected_address_id=middle, expected_address="192.0.2.23",
+        replacement_address=peer["neighbor_ip"], verified_fit_ap_observation=True,
+    )
+    old_switch = site.register_device("D194 old B switch", kind="switch")
+    old_address = site.register_management_address(old_switch, "PRIMARY", "192.0.2.24")
+    site.bind_source_device(SourceDeviceKey(source, 1, 99), old_switch)
+    old_peer = peer | {"neighbor_ip": "192.0.2.23", "local_interface": "GE1/0/9"}
+    _publish_verified_switch_lldp(scope, (old_switch, old_address, source, 1, 250, "d" * 64, json.dumps([old_peer])))
+    lldp([peer] if with_current else [], stamp=301)
+    before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    for filters in ({}, {"query": "unplanned"}):
+        row = next(row for row in read_trackside_ap_business(scope, **filters)["items"] if row["fit_ap_id"] == ap)
+        assert row["association_state"] == ("reported_ip_match" if with_current else "not_observed")
+        assert row["lldp_observed_at_ns"] == ("301" if with_current else None)
+        assert row["interface_name"] == ("GE1/0/1" if with_current else None)
+        assert row["switch_device_id"] != old_switch
+        assert row["switch_address_id"] != old_address
+    assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
 def test_trackside_reused_address_keeps_old_observation_out_of_successor_consumers(inventory):
     from io import BytesIO
 
