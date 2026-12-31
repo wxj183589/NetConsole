@@ -1,6 +1,6 @@
 # 统一采集引擎最终验收报告
 
-Gate A 状态为 **PARTIAL**。本轮集成基线为 `nc-v2@63ca95669c97b2dde667b632754419c69593c21a`。运行结果按实际测试 SHA 与环境计证。CW W210–W214 的 Ground 十类入口、D176 停采及 D191 恢复轮验证均保留原证据。[接管矩阵](V2-Takeover-Gaps.md)
+Gate A 状态为 **PARTIAL**。本轮集成基线为 `nc-v2@3c18854cd8e35c8c4844b30170b78524640833ff`。运行结果按实际测试 SHA 与环境计证。CW W210–W214 的 Ground 十类入口、D176 停采及 D191 恢复轮验证均保留原证据。[接管矩阵](V2-Takeover-Gaps.md)
 
 ## 正式生产 Owner
 
@@ -32,6 +32,9 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 | --- | --- |
 | `ceba9233feb8185bf49c17c29716c4925f122ec7`，Windows 隔离 fixture | **46 PASS，0 FAIL/SKIP**。公共 Scheduler/Engine、两对跨来源取消、轨旁读链及局点切换。证据 `J001-collection-engine-acceptance/ceba9233f-linear-junit.xml`。[Scheduler](../../tests/test_v2_collection_scheduler.py) · [Engine](../../tests/test_v2_collection_engine.py) · [跨源 AC/MR](../../tests/test_v2_product_ac_mr_ssh_budget.py) · [跨源端口/LLDP](../../tests/test_v2_product_cross_owner_ssh_budget.py) · [局点切换](../../tests/test_v2d_trackside_site_switch.py) |
 | 固定 Host grant 集成候选 `d6601cc5b`，Windows 本地隔离 SQLite/TestClient | **197 PASS、4 SKIP、0 FAIL**，一条 Starlette/httpx 弃用警告。固定授权 Quick Ping 通过公共 Scheduler 票据并绑定可信整数设备身份；缺少授权目标时 fail-closed。Heartbeat 子进程仅转发匹配 launch 的授权，错配拒绝。覆盖停止入口拒绝新任务和排空后的票据归零。此结果是自动化隔离测试，不代表真实设备混采或现场运行。命令为 `PYTHONPATH=src .venv\Scripts\python.exe -m pytest tests/test_v2_fixed_grant_scheduler.py tests/test_v2_collection_scheduler.py tests/test_v2_persistent_catalog.py tests/test_v2_persistent_heartbeat_routes.py tests/test_v2_product_runtime_heartbeat.py tests/test_v2_product_runtime_quick_ping_recovery.py -q`。[固定授权回归](../../tests/test_v2_fixed_grant_scheduler.py) |
+| B212 地址代次回放，主线 `3c18854cd8e35c8c4844b30170b78524640833ff` | 管理地址代次定向集成测试 **204 passed、1 skipped**。覆盖地址身份代次映射及精确历史回放，结果只绑定此主线 SHA 与该定向范围。FIT-AP 地址代次完整闭环仍进行中。 |
+| F165 中断采集历史与 Raw 下载 | 专项 **28 passed**。验证范围为中断采集原任务证据的核验和下载，保留原 Task/Session 关联。该证据不代表全来源 Gate A、产品冷启动门、Windows GUI、真实设备或长稳通过。 |
+| A186 Ground 混合暂停及冷启动恢复 | 本轮定向 **19 passed**。结果记录本轮混合暂停恢复用例，不将产品冷启动验收门标记为 PASS；Gate A 仍为 **PARTIAL**，且 Windows GUI、真实设备和长稳尚未验证。 |
 | `ceba9233feb8185bf49c17c29716c4925f122ec7`，Product TestClient、隔离 SQLite、回环 TCP/UDP | **18 PASS，0 FAIL/SKIP，107 deselected**。双协议两轮、半启动回收、单源计划精确停采、UDP 接收故障和 TCP accept 故障组合。证据 `J001-collection-engine-acceptance/ceba9233f-listener-junit.xml`。[Syslog 定向回归](../../tests/test_v2_product_runtime_syslog.py) |
 | H 跨来源 `340d70a30b96ceecdc1112e418a8f7e5f0c1a4d6`，Windows 单进程 Product Catalog、隔离 SQLite、socketpair、合成 SSH | **8 PASS，0 FAIL/SKIP**。AC/FIT-AP 与 MR Mesh-Link，端口与 LLDP 各测取消持有者和等待者。每例 2 个已派发任务，模拟 SSH 峰值 1、等待 1、Raw 预留 8 MiB。取消返回 HTTP 202、`DRAIN_PENDING`，耗时 11.645–12.469 ms；持有者获准退出后归还槽位 1.398–2.039 ms；重复取消读回 `DRAINED` 为发起后 76.986–212.217 ms。结束后 socket、活跃票、等待票、保留票及 Raw 预留均为 0，原 Task/Session、History 和应有 Raw 对应。该组未测 OS 级线程、进程泄漏或现场时延。证据 `H-gate-a-cross-source-ssh/mainline-340d70a3-01/verified-result.json`。 |
 | D176 `f445abeb9588de450fc702b9080a7f586df97a59`，Windows 隔离 HTTP、SQLite、UDP 回环和模拟 SSH | 停止 Syslog 后关闭后续交换机准入。已提交端口/LLDP Task 以原身份派发一次并排空，Raw 与 History 按原 Task/Session 结算。未准入目标无任务记录，冷启无重复派发。定向 10 PASS，端口、LLDP 和常驻组合 202 PASS。Ground 扩展 77 PASS、1 FAIL，父提交复现启动瞬态 `WAITING`，后见 J004。证据 `G023-d176-*`。[D176 历史结果](V2-Takeover-Gaps.md) |
