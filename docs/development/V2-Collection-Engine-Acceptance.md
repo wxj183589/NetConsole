@@ -41,6 +41,8 @@ SSH 实际连接由共用传输层在拨号前拿槽。固定 Windows Product �
 
 J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog 和 16 个真实预算租约，复现 2 个等待 SSH 的端口及 LLDP Owner 占住全部有限槽。独立 Quick Ping 和 Heartbeat 入队后，计数为 2 活跃、2 等待、16 MiB Raw 预留。两个探测分别在 5,004 ms 和 5,008 ms 返回 HTTP 503，均未启动 fping。精确取消原端口 Task/Session 用时 44 ms，预算仍满时两项探测均可恢复。释放一个 SSH 槽后，原 LLDP 成功，连接关闭。原 Syslog Run/Session 可独立排空、封账并回读 TCP/UDP 历史。最终票据、Raw 预留及保护占用归零，16 个 SSH 槽均可重新取得。探针 2 PASS 表示成功复现和恢复，当时默认预算隔离为 PARTIAL，后续 J003 集成与复验见下节。证据 `J002/d8f33cbd-saturation/junit.xml`、`j002_two_waiting_finite_owners.json` 和 `j002_non_ssh_progress.json`。
 
+H 在 `9b65787cff5c4ce21053ab64dbe57c9d6f8e91bf` 使用独立 Windows 进程持有全部 16 个真实 SSH 租约，再通过隔离 Catalog 触发端口及 LLDP 等待，**1 PASS**。实际预算文件打开和 ACL 核验各取 8 个样本，最大分别为 0.838 ms 和 0.317 ms。在一次真实 ACL 核验后注入 210.29 ms 返回延迟，Quick Ping 调度提交耗时 208.92 ms，端口精确取消的调度作用域耗时 222.82 ms。解除延迟后，SSH 租约仍全满时 Quick Ping 已结算原 Task/Session，3 项 Facts 和原 Raw 可复核。端口原任务取消，LLDP 保持原票，租约释放一槽后完成原任务、1 项 Fact 和 Raw 收据，对端收到 EOF。最终任务、票、Raw 预留均归零，16 个租约可重取。该夹具证明调度锁会传递预算 I/O 延迟，实际样本的长尾仍待在 T18 量取。证据 `_evidence/H-GateA-ACL/9b65787c-acl-overlap-03/summary.json`。
+
 ## Gate A 逐项裁定
 
 在 `761c85871c87f4d85303d49a39b16f0e101bcad5` 上，Electron Product 局点切换合同 **30 PASS**，Backend Manager 生命周期定向 **10 PASS**。Electron Main 在 A→B 时先确认旧 owned window 和 Catalog child 关闭，再以新 launch 和 token 启动后继 child。验证覆盖旧 child 未确认时禁止新 owner、11 个合成 Owner 排空、监听器和 SQLite 关闭后的冷读、重复 token 拒绝。[切换调用链](../../apps/desktop_electron/scripts/persistent-catalog-switch.mjs) · [切换回归](../../apps/desktop_electron/scripts/persistent-catalog-switch.test.mjs) · [Backend Manager 回归](../../apps/desktop_electron/tests/backend-manager.test.ts)
