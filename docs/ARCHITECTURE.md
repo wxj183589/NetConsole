@@ -2,7 +2,7 @@
 
 NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
 
-从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 `legacy` 分派和 `/api/v1` 仍有源码消费者，不能由协议版本推断产品代际。
+从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog(..., 'product')`，再由受管 `--v2-product-child` 进入 `v2_product_entrypoint.py`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。旧 `legacy` 分派和 `/api/v1` 源码消费者只属于开发诊断、兼容测试或迁移资产；正式 Product 不以它们为运行入口，详见 [V2 原生 Product 运行规范](./architecture/NETCONSOLE_V2_NATIVE_PRODUCT.md)。
 
 ## 产品边界
 
@@ -10,14 +10,14 @@ NetConsole 当前正式桌面产品只有 Electron。Electron Main/Preload 承�
 
 Qt/PySide6/QFluentWidgets 源码、入口、运行依赖和发布链已经删除。历史行为只通过 Git 与[冻结迁移矩阵](./archive/migrations/qt-to-electron/MIGRATION_MATRIX.md)追踪，不能恢复 Qt 入口规避未完成业务。
 
-旧接口的局点与数据存储遵循 `Vue -> /api/v1 -> Site/DataRoot Application Service -> PathResolver/Repository`。复制、SQLite、压缩和完整性校验只在 Python Worker 中执行；Electron Main 只维护 `bootstrap.json`、原生选择器和 Backend 生命周期。详见 [局点与数据存储](./storage/README.md)。
+正式 Product 的局点与数据存储遵循 `Vue -> /api/v2/integer/* -> persistent Catalog/原生 owner -> 四库与 Raw`。旧 `/api/v1` 链路仅用于非 Product 的开发诊断、兼容测试和离线迁移；它不能作为 V2 Product 的回退入口。复制、SQLite、压缩和完整性校验只在 Python Worker 中执行；Electron Main 只维护 `bootstrap.json`、原生选择器和 Backend 生命周期。详见 [局点与数据存储](./storage/README.md) 及 [V2 原生 Product 运行规范](./architecture/NETCONSOLE_V2_NATIVE_PRODUCT.md)。
 
 所有 SQLite、raw/Artifact、derived、cache、staging 与 backup owner 还必须登记到机器可读
 Storage Registry，并遵循 [全局存储架构](./storage/STORAGE_ARCHITECTURE.md)：authority 不能按文件名
 猜测，`UNKNOWN = PROTECT`，任何瘦身都必须保持功能、查询、恢复和原始测量精度，并通过
 No-Reinflation replay。该契约不授权生产 DELETE/DROP/VACUUM、数据库替换或数据根迁移。
 
-## 其他源码启动链与诊断
+## 开发诊断启动链（非正式 Product）
 
 ```mermaid
 flowchart LR
@@ -33,8 +33,8 @@ flowchart LR
     R --> DB["SQLite / 受控文件"]
 ```
 
-- 无参数 `main.py` 与 `apps/desktop_electron` 的 `pnpm dev` 进入同一开发编排链。
-- 打包态由 Electron 以内部 `--electron-backend` 启动冻结 Backend。
+- 无参数 `main.py` 与 `apps/desktop_electron` 的 `pnpm dev` 是开发/诊断编排链，不是正式 Product 入口。
+- 正式打包态由 Electron 通过 `--v2-product-child` 启动冻结 V2 Backend；旧 `--electron-backend` 仅保留在非 Product 兼容/测试路径中。
 - Backend 只监听随机 loopback 端口，桌面会话令牌每次启动重新生成，不写 URL、日志或 SQLite。
 - `main.py --mode server` 只用于显式本机开发诊断。
 
@@ -53,7 +53,7 @@ Vue 标准业务表格通过 `apps/desktop_renderer/src/components/table/NcDataT
 
 ## 后台任务与导出
 
-预计超过 300ms 的网络、磁盘、解析、批量和 CPU 工作进入 Job Center。`TaskApplicationService/TaskRuntime` 维护七状态、JSONL 事件、协作取消和 `tasks.db`；`LocalProcessAdapter` 负责 Worker 进程和 Windows 进程树回收。所有正式导出进入独立 Export Process，先写临时文件，成功后原子替换。
+正式 Product 的长任务进入 V2 Catalog/原生 owner 链路，并将任务、会话、Raw 回执和 History 证据绑定到四库。`job_events`、`process_budget` 和 `windows_process_tree` 是 V2 仍需保留的共享工具；旧 `TaskApplicationService/TaskRuntime/LocalProcessAdapter` 及旧 `/api/v1` Job Center 只属于非 Product 兼容/开发消费者，迁移完成前不得打入 V2 Product。所有正式导出进入独立 Export Process，先写临时文件，成功后原子替换。
 
 原始业务数据的破坏性生命周期操作遵循
 `Vue -> API -> ApplicationService -> Raw Data Lifecycle Service -> Repository/File Adapter`。
@@ -97,7 +97,7 @@ flowchart LR
 ## 演进约束
 
 - 补齐尚未验证的模块时沿现有 Application Service、FastAPI、Vue 和 Electron 白名单能力建设，不恢复 Qt 或独立 Browser 产品。
-- `legacy_tasks.py` 中仍有生产消费者的实现按领域逐步下沉到明确 Service/handler，不能通过复制状态机制造第二套任务契约。
+- 非 Product 旧任务消费者按领域逐步迁移到明确的 V2 Service/owner；不能通过复制状态机制造第二套正式任务契约。
 - 生产设备命令进入版本化 Command Profile；无可信厂商、角色、平台、版本或样本证据时失败关闭。
 - Electron 托盘、签名、升级和安装包能力不得扩大 Native Bridge 的任意命令、路径或 URL 权限。
 - 自动化、Electron 人工、真实设备/局点和正式制品是独立证据维度；只有对应证据完成后才能提升状态。
