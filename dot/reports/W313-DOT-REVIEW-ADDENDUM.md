@@ -1,0 +1,7 @@
+# W313 Dot independent review addendum (2026-12-31)
+
+- W313 original candidate independently verified on remote dot/w313-convergence-20261231 at 071c81dc50df8aef723c5c1bfb3805603832a46c; local worktree was clean. W313 report is a historical checkpoint; do not interpret its pending D13 status as current.
+- F200 local candidate e8378e66566abdcaca2de1d9ecd2c4fd8a14e774 and formal nc-v2 commit 4e326890e7ac56a7f28178f9f6d227afa01e189b have exactly identical Git trees (e8970c95a62a6f8c9dabed66aa099be05da7b5e3); no duplicate merge required.
+- D13 separately completed on the exact formal source: 9,693/9,693 real messages header and WMESH compatibility PASS; two reconstructed legacy Fact layouts 19,386/19,386 pass, Raw hashes unchanged. Reference: https://github.com/wxj183589/NetConsole/commit/97bfdbe006ca88761f0152bad69cf3d432ebd5d1. Actual Product persistence/restart and device/GUI acceptance remain NOT VERIFIED.
+- FIT-AP ordinary list/retirement candidate 3b2570f5b6d508eedb94e5f3d76b8d687a0d686b is not mainline merged and does not satisfy subsequent physical entity separation requirement. ROG retains design and integration decision.
+- Prior W313 report checksums matched local CRLF files, but did not match remote LF Git blobs. Verified every difference was CRLF/LF only and corrected the manifest to exact committed Git bytes without altering report semantics. Only the checksum manifest and this addendum are newly committed. Mainline and all formal data remain untouched.
