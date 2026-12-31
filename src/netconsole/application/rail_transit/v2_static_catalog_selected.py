@@ -142,12 +142,13 @@ class SelectedStaticUpgrade:
     counts: tuple[tuple[str,int],...]
     review: tuple[tuple[str,str,str],...] = ()
     new_site_label: str | None = None
+    replaces_fit_ap: bool = False
 
 
 @contextmanager
 def _read_selected_upgrade(path,*,operator,runtime,capture):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import (
-        FIT_AP_CONTROLLER_REASSIGNMENTS,MAX_UPGRADE_BYTES,read_static_upgrade,compare_static_upgrade,
+        FIT_AP_CONTROLLER_REASSIGNMENTS,MAX_UPGRADE_BYTES,read_static_upgrade,compare_static_upgrade,static_upgrade_counts,
     )
     with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (parent,filename),ExitStack() as held:
         handle,identity=parent.api.open_checked(parent.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
@@ -252,7 +253,9 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                 if len(json.dumps([*review,item],ensure_ascii=False))<=3000:
                     review.append(item)
         preview=SelectedStaticUpgrade(path,parent.volume_id,parent.file_id,bytes(identity.file_id).hex(),
-            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)),tuple(review),delta["site_renames"][0]["display_name"] if delta.get("site_renames") else None)
+            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted(static_upgrade_counts(delta).items())),
+            tuple(review),delta["site_renames"][0]["display_name"] if delta.get("site_renames") else None,
+            replaces_fit_ap=bool(delta.get("fit_ap_mac_periods")))
         yield preview,raw
 
 
@@ -279,12 +282,15 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
             return session.mutate(lambda site, **options:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
                 site_label_guard=site_label_guard, **options),managed_transfer=True,
                 unattended_plan=plan_changed,
-                **({"fit_ap_controller_history": True} if reassigns_fit_ap else {}),
+                fit_ap_controller_history=reassigns_fit_ap or preview.replaces_fit_ap,
+                fit_ap_mac_periods=preview.replaces_fit_ap,
+                device_metadata=preview.replaces_fit_ap,
+                fit_ap_discovery_replacement=preview.replaces_fit_ap,
                 **({"unattended_ac_plan": True} if plan_changed and "unattended_plan_ac_targets" in records else {}),
                 **({"unattended_switch_plan": True} if plan_changed and "unattended_plan_switch_targets" in records else {}),
                 **({"unattended_dedicated_plan": True} if plan_changed and DEDICATED_PLAN_TABLE in records else {}),
                 **({"unattended_radio_plan": True} if plan_changed and MR_RADIO_PLAN_TABLE in records else {}),
-                device_replacement=any(key == "device_replacements" for key, _ in preview.counts))
+                device_replacement=not preview.replaces_fit_ap and any(key == "device_replacements" for key, _ in preview.counts))
 
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):

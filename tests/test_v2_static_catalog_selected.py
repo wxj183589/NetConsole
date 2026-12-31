@@ -21,6 +21,7 @@ from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite,
 from netconsole.repositories.v2_persistent_fit_ap_mac_periods import add_fit_ap_mac_period
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
+from test_v2_product_fit_ap_discovery import discovered  # noqa:F401
 from test_v2_static_catalog_native_roundtrip import _add_schema9_vehicle_assignment
 
 
@@ -488,6 +489,214 @@ def test_selected_upgrade_reassigns_witnessed_fit_ap_and_keeps_local_evidence(
     with cold.hold_site() as (held_site, _, __):
         assert read_collection_raw_evidence(held_site, old_task) == local_evidence
         assert json.loads(read_collection_raw_evidence(held_site, new_task)[2])["assignment_period"] == expected_period
+
+
+@pytest.mark.parametrize("peer_state", ["exact", "local-archive", "consumed-mac-id", "interrupted-publication"])
+def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
+    request, admitted, tmp_path, monkeypatch, peer_state,  # noqa: F811
+):
+    from base64 import urlsafe_b64encode
+    from dataclasses import replace
+    from time import time_ns
+
+    from netconsole.application.rail_transit import v2_static_catalog_upgrade as upgrade
+    from netconsole.backend import v2_product_first_run as first_run
+    from netconsole.backend import v2_product_runtime_admission as admission_module
+    from netconsole.backend import v2_product_static_publication as publication
+    from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteSession, _static_snapshot
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_fit_ap_discovery import (
+        read_fit_ap_discovery_replacement, register_discovered_fit_ap,
+    )
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    from test_v2_product_fit_ap_discovery import _stores
+
+    fixture = request.getfixturevalue("discovered")
+    peer, owner = fixture.site, fixture.owner
+    old_task, observed = fixture.collect("b" * 32)
+    registration = fixture.register(observed)
+    assert registration.status_code == 200, registration.text
+    predecessor = int(registration.json()["device_id"])
+    source_id = peer.register_source("Peer-owned fixture source")
+    generation = peer.enroll_source_generation(source_id)
+    source_key = SourceDeviceKey(source_id, generation, 901)
+    peer.bind_source_device(source_key, predecessor)
+    with owner.hold_site() as (site, _, __):
+        original = read_collection_raw_evidence(site, old_task)
+
+    def bindings(site):
+        with closing(site._open("static")) as db:
+            return db.execute("SELECT * FROM source_device_bindings ORDER BY source_id,generation_id,local_device_id").fetchall()
+
+    peer_bindings = bindings(peer)
+    assert (source_id, generation, 901, predecessor) in peer_bindings
+    folder = tmp_path / "Selected"
+    folder.mkdir()
+    base_path = folder / "FIT-AP-base.json"
+
+    @contextmanager
+    def pin(path):
+        assert path == folder
+        yield SimpleNamespace(canonical_root=folder, volume_id=owner.static_receipt.root_volume_id,
+                              file_id=folder.stat().st_ino.to_bytes(16, "little").hex(),
+                              api=admitted.Native(), acl=admitted.Acl())
+
+    def rename_without_replacing(source, target):
+        os.link(source, target)
+        source.unlink()
+
+    monkeypatch.setattr(selected, "pin_selected_windows_directory", pin)
+    monkeypatch.setattr(publisher, "_rename_no_replace", rename_without_replacing)
+    operator = admitted.control.parent
+
+    def command(actions, name, **fields):
+        output = StringIO()
+        assert actions.command({"command": name, "request_id": "e" * 32, "site_id": peer.site_id,
+                                "launch_id": owner.launch_id, **fields}, site_id=peer.site_id,
+                               launch_id=owner.launch_id, output=output)
+        return json.loads(output.getvalue())
+
+    expected_links = []
+    for number, mac in enumerate(("001122334466", "001122334477"), 2):
+        active_base = _static_snapshot(peer)
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            assert writer.mutate(lambda site: site.retire_device(predecessor))
+        base = _static_snapshot(peer)
+        base_path.write_bytes(base)
+        host_root = tmp_path / f"origin-{number}"
+        host_root.mkdir()
+        origin = initialize_integer_site_from_snapshot(host_root, peer.site_id, base)
+        assert not bindings(origin)
+        evidence = {"ac_id": fixture.ac_id, "name": observed["ap_name"], "ip": observed["ap_ip"],
+                    "mac": mac, "serial": f"SN-ORIGIN-{number}", "observed_at_ns": time_ns()}
+        retired = read_fit_ap_discovery_replacement(origin, **evidence)
+        assert retired.device_id == predecessor
+        retired_identity = json.dumps((retired.mac, retired.serial)).encode("ascii")
+        proof = urlsafe_b64encode(sha256(retired_identity).digest()).decode("ascii").rstrip("=")
+        # Reuse the peer's numeric Task/Session IDs with an unrelated receipt
+        # digest to exercise independent evidence namespaces across machines.
+        reference = (f"AC_FIT_AP_RESOURCES task={old_task} session={original[0].session_id} receipt={'b' * 64}"
+                     f" replaces={retired.device_id}/{retired.address_id}/{proof}")
+        successor = register_discovered_fit_ap(origin, **evidence, replacement=retired,
+            evidence_reference=reference,
+            allow_history_schema=False, allow_mac_period_schema=False, before_commit=None)
+        target = _static_snapshot(origin)
+        with pytest.raises(ValueError, match="already-retired installation"):
+            upgrade.create_static_upgrade(active_base, target, site_id=peer.site_id)
+
+        prior = owner.static_receipt
+        origin_receipt = replace(prior, root=host_root, static_snapshot_sha256=sha256(target).hexdigest())
+        origin_runtime = SimpleNamespace(enrollment=origin_receipt, static_receipt=origin_receipt)
+        origin_actions = _SelectedStaticActions(operator=operator, receipt=origin_receipt,
+            capture=lambda: _static_snapshot(origin), verify_owner=lambda: True, runtime=origin_runtime)
+        peer_actions = _SelectedStaticActions(operator=operator, receipt=prior,
+            capture=lambda: _static_snapshot(peer), verify_owner=lambda: True, runtime=owner)
+        path = folder / f"FIT-AP-replacement-{number}.json"
+        with monkeypatch.context() as patch:
+            patch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+            exported = command(origin_actions, "export-selected-static-upgrade", base_path=str(base_path), path=str(path))
+        assert exported["status"] == "saved", exported
+        package = path.read_bytes()
+
+        def preview():
+            return command(peer_actions, "preview-selected-static-upgrade", path=str(path))
+
+        def apply(review):
+            return command(peer_actions, "apply-selected-static-upgrade", preview_id=review["preview_id"])
+
+        before = _stores(peer)
+        if peer_state == "local-archive":
+            with owner.metadata_writer().open(runtime=owner) as writer:
+                writer.mutate(lambda site: write_device_metadata(site, fixture.other_ac, vendor="H3C", model="Local",
+                    serial="PEER-ONLY", expected_updated_at_ns=None), device_metadata=True)
+            before = _stores(peer)
+            local_receipt = owner.static_receipt
+            assert preview()["status"] == "failed"
+            assert _stores(peer) == before and owner.static_receipt == local_receipt
+            break
+        if peer_state == "consumed-mac-id":
+            with closing(peer._open("static", writable=True)) as db, db:
+                db.execute("UPDATE sqlite_sequence SET seq=seq+1 WHERE name='fit_ap_mac_periods'")
+            before = _stores(peer)
+            review = preview()
+            assert review["status"] == "preview"
+            assert apply(review)["status"] == "failed"
+            assert _stores(peer) == before and owner.static_receipt == prior
+            break
+
+        review = preview()
+        assert review["status"] == "preview", review
+        assert review["preview"]["counts"] == {"device_replacements": 1, "devices": 1, "management_addresses": 1,
+                                               "fit_ap_ac": 1, "device_metadata": 1}
+        assert review["preview"]["review"] == [["device_replacements", str(predecessor), str(successor)]]
+        if peer_state == "interrupted-publication":
+            marker_bytes = admitted.marker.read_bytes()
+            receipt_bytes = admitted.receipt_path.read_bytes()
+
+            def stop_after_commit(*_):
+                raise OSError("synthetic interruption after Static commit")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PersistentCatalogWriteSession, "_publish_generation", stop_after_commit)
+                assert apply(review)["status"] == "unconfirmed"
+            assert _static_snapshot(peer) == target
+            pending = publication.pending_publication_path(admitted.control, publication.FIT_AP_MAC_PERIOD)
+            pending_bytes = pending.read_bytes()
+            publication_proof = json.loads(pending_bytes)
+            assert publication_proof["previous_marker"].encode() == marker_bytes
+            assert publication_proof["previous_receipt"].encode() == receipt_bytes
+            assert json.loads(publication_proof["next_receipt"])["static_snapshot_sha256"] == sha256(target).hexdigest()
+
+            monkeypatch.setattr(publication, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+            monkeypatch.setattr(publication, "_protected_profile", controls._protected_profile)
+            monkeypatch.setattr(controls, "read_fixed_catalog_selection", lambda _: admitted.selection)
+            monkeypatch.setattr(first_run, "verify_first_run_completion", lambda *_: None)
+            monkeypatch.setattr(publication, "_require_writer_exited", lambda *_: None)
+            monkeypatch.setattr(publication, "_require_no_writer_children", lambda *_: None)
+            publication.recover_pending_publication(operator, admitted.selection)
+            publication.recover_pending_publication(operator, admitted.selection)
+            assert not pending.exists()
+            archive = admitted.control / f"fit-ap-mac-period-publication-{publication_proof['publication_id']}.json"
+            assert archive.read_bytes() == pending_bytes
+            owner = admitted.admission()
+            peer_actions = _SelectedStaticActions(operator=operator, receipt=owner.static_receipt,
+                capture=lambda: _static_snapshot(peer), verify_owner=lambda: True, runtime=owner)
+            assert preview()["status"] == "unchanged"
+            assert bindings(peer) == peer_bindings
+            after = _stores(peer)
+            assert all(after[domain] == before[domain] for domain in ("dynamic", "tasks", "history"))
+            expected_links.append((predecessor, successor))
+            break
+        invalid = json.loads(package)
+        next_archive = invalid["target"]["records"]["device_metadata"][-1]
+        next_archive["serial"] = observed["serial_number"]
+        invalid["target_snapshot_sha256"] = sha256(upgrade._canonical(invalid["target"])).hexdigest()
+        path.write_bytes(upgrade._canonical(invalid))
+        assert apply(review)["status"] == "failed"
+        assert preview()["status"] == "failed"
+        assert _stores(peer) == before and owner.static_receipt == prior
+        path.write_bytes(package)
+        review = preview()
+        assert review["status"] == "preview"
+        assert apply(review)["status"] == "imported"
+        assert preview()["status"] == "unchanged"
+        assert _static_snapshot(peer) == target and bindings(peer) == peer_bindings
+        after = _stores(peer)
+        assert all(after[domain] == before[domain] for domain in ("dynamic", "tasks", "history"))
+        expected_links.append((predecessor, successor))
+        predecessor = successor
+
+    cold = admitted.admission()
+    with cold.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert read_collection_raw_evidence(site, old_task) == original
+        assert bindings(site) == peer_bindings
+        if expected_links:
+            assert db.execute("SELECT old_device_id,new_device_id FROM device_replacements ORDER BY old_device_id").fetchall() == expected_links
+    assert len(expected_links) == {"exact": 2, "interrupted-publication": 1}.get(peer_state, 0)
+    assert cold.static_receipt == owner.static_receipt
 
 
 def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(session):
