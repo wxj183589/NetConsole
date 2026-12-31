@@ -667,6 +667,76 @@ def _static_state(admitted):
         return writer._static_snapshot(PersistentIntegerSite(owner.enrollment.root, owner.enrollment.site_id))
 
 
+def test_fit_ap_address_generations_reuse_historical_ip_only_with_verified_observation(admitted, monkeypatch):
+    owner = admitted.owner
+    first_ip, middle_ip = "192.0.2.30", "192.0.2.31"
+
+    def register(site):
+        device = site.register_device("FIT-AP address generation", kind="fit_ap")
+        address_id = site.register_management_address(device, "PRIMARY", first_ip)
+        return device, address_id
+
+    with owner.metadata_writer().open(runtime=owner) as session:
+        device, first_id = session.mutate(register)
+    original = _static_state(admitted)
+    common = {
+        "device_id": device,
+        "role": "PRIMARY",
+        "expected_address_id": first_id,
+        "expected_address": first_ip,
+        "replacement_address": middle_ip,
+    }
+    with owner.metadata_writer().open(runtime=owner) as session:
+        with pytest.raises(DeviceEditConflict, match="supported kind"):
+            session.mutate(partial(addresses.change_management_address, **common), management_address_periods=True)
+    assert _static_state(admitted) == original
+
+    stamps = iter((1_800_000_000_000_000_001, 1_800_000_000_000_000_002))
+    monkeypatch.setattr(addresses, "time_ns", lambda: next(stamps))
+    with owner.metadata_writer().open(runtime=owner) as session:
+        middle_id = session.mutate(
+            partial(addresses.change_management_address, **common, verified_fit_ap_observation=True),
+            management_address_periods=True,
+        )
+        last_id = session.mutate(
+            partial(
+                addresses.change_management_address, device_id=device, role="PRIMARY",
+                expected_address_id=middle_id, expected_address=middle_ip, replacement_address=first_ip,
+                verified_fit_ap_observation=True,
+            ),
+            management_address_periods=True,
+        )
+
+    cold = admitted.admission()
+    with cold.hold_site() as (site, _, _), closing(site._open("static")) as db:
+        assert first_id < middle_id < last_id
+        assert db.execute(
+            "SELECT address_id,device_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+            (device,),
+        ).fetchall() == [
+            (first_id, device, "PRIMARY", first_ip),
+            (middle_id, device, "PRIMARY", middle_ip),
+            (last_id, device, "PRIMARY", first_ip),
+        ]
+        assert db.execute(
+            "SELECT address_id,opened_at_ns,closed_at_ns,successor_address_id FROM management_address_periods ORDER BY address_id"
+        ).fetchall() == [
+            (first_id, None, 1_800_000_000_000_000_001, middle_id),
+            (middle_id, 1_800_000_000_000_000_001, 1_800_000_000_000_000_002, last_id),
+            (last_id, 1_800_000_000_000_000_002, None, None),
+        ]
+        active = db.execute(
+            "SELECT a.address_id,a.address FROM management_addresses a WHERE a.device_id=?"
+            + addresses.active_management_address_filter(db),
+            (device,),
+        ).fetchall()
+        assert active == [(last_id, first_ip)]
+        assert addresses.management_address_id_at(db, device, "PRIMARY", first_ip, 1_800_000_000_000_000_000) == first_id
+        assert addresses.management_address_id_at(db, device, "PRIMARY", middle_ip, 1_800_000_000_000_000_001) == middle_id
+        assert addresses.management_address_id_at(db, device, "PRIMARY", first_ip, 1_800_000_000_000_000_002) == last_id
+        assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='management_addresses'").fetchone()[0] >= last_id
+
+
 def test_first_change_is_backed_up_before_publication_and_keeps_old_identity(admitted, monkeypatch):
     owner = admitted.owner
     old_snapshot = _static_state(admitted)
