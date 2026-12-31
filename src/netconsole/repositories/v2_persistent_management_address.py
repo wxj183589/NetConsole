@@ -468,9 +468,13 @@ def swap_management_address_roles(site, device_id, *, expected: ManagementAddres
 
 def change_management_address(
     site: "IntegerSite", device_id: int, *, role: str, expected_address_id: int, expected_address: str,
-    replacement_address: str, allow_period_schema: bool = False,
+    replacement_address: str, allow_period_schema: bool = False, verified_fit_ap_observation: bool = False,
 ) -> int:
-    """Write the Static change under the caller's exclusive Native Catalog guard."""
+    """Write one exact address generation under the Native Catalog writer guard.
+
+    FIT-AP identity updates require the dedicated caller to assert that its Raw,
+    receipt, and enrolled assignment evidence has already been verified.
+    """
     from netconsole.repositories.v2_integer_foundation import (
         DeviceEditConflict, _management_address, _validate_managed_device_addresses,
     )
@@ -500,7 +504,11 @@ def change_management_address(
             db.execute("PRAGMA legacy_alter_table=ON")
         db.execute("BEGIN IMMEDIATE")
         device = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone()
-        if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS or device[1]:
+        supported_kind = device is not None and (
+            device[0] in MANAGEMENT_ADDRESS_CHANGE_KINDS
+            or device[0] == "fit_ap" and verified_fit_ap_observation is True
+        )
+        if not supported_kind or device[1]:
             raise DeviceEditConflict("management address change requires an active device with a supported kind")
         active_filter = active_management_address_filter(db)
         addresses = ("SELECT address_id,address FROM management_addresses a WHERE device_id=? AND role=?"
