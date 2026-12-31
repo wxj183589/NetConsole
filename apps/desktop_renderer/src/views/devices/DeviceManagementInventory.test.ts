@@ -146,6 +146,48 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  // Known current-product gaps, not acceptance PASS. Keep these as explicit
+  // expected failures until the coordinated typed backend replaces the feed.
+  it.fails('FIT-AP split gap: ordinary list must reject a mixed AP entity feed', async () => {
+    const ap = { ...device, device_id: '9007199254740994', name: 'AP must stay wireless', kind: 'fit_ap' }
+    m.list.mockResolvedValue(page([device, ap], null))
+    const wrapper = open(); await flushPromises()
+    const leaked = wrapper.text().includes(ap.name)
+    wrapper.unmount()
+    expect(leaked).toBe(false)
+  })
+
+  it.fails('FIT-AP split gap: ordinary current-page count must not count AP rows', async () => {
+    m.list.mockResolvedValue(page([device, { ...device, device_id: '9007199254740994', kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    const count = wrapper.find('.inventory-pagination').text()
+    wrapper.unmount()
+    expect(count).not.toContain('当前 2 台')
+  })
+
+  it.fails('FIT-AP split gap: ordinary batch selection must not select AP entities', async () => {
+    m.list.mockResolvedValue(page([device, { ...device, device_id: '9007199254740994', kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid=select-current-page]').trigger('click'); await flushPromises()
+    const selected = wrapper.text()
+    wrapper.unmount()
+    expect(selected).not.toContain('已选 2 台')
+  })
+
+  it('FIT-AP split evidence: full export is a backend-wide request, not proof from the visible ordinary page', async () => {
+    m.list.mockResolvedValue(page([device], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '导出 CSV'); await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/catalog/device-archive/export',
+      query: { site_id: '8', requested_launch_id: launch },
+    }))
+    expect(m.list).toHaveBeenCalledTimes(1)
+    // The native-save stub supplies no file bytes or typed row contract.
+    // Backend full CSV/XLSX exclusion therefore remains NOT VERIFIED here.
+    wrapper.unmount()
+  })
+
   it('keeps the last verified device page and detail when the next page fails', async () => {
     const wrapper = open()
     await flushPromises()
