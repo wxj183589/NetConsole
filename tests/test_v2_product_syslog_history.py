@@ -37,7 +37,8 @@ def _app(enrollment, active, reader, *, middleware=True):
 
 
 @pytest.mark.parametrize("pre_year_facts", [False, True])
-def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(monkeypatch, tmp_path, pre_year_facts):
+@pytest.mark.parametrize("header_shape", ["plain", "trailing", "old-app-limit"])
+def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(monkeypatch, tmp_path, pre_year_facts, header_shape):
     raw, native, run, _ = _fixture(monkeypatch, tmp_path, with_history=True)
     enrollment = raw.reservation.enrollment
     control = tmp_path / "synthetic-operator-control"
@@ -87,8 +88,12 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         # The H3C marker is omitted from the generic RFC3164 message but
         # survives in independently verified Raw, required for radio events.
         radio = (b"<189>Jul 26 05:25:35 2026 TEST-MR %%10WMESH/5/MESH_LINKUP: "
-                 b"Mesh Link on the interface WLAN-MeshLink1 is up: peer MAC = 0200-0000-0001, "
-                 b"peer radio mode = 3, RSSI = 25")
+                  b"Mesh Link on the interface WLAN-MeshLink1 is up: peer MAC = 0200-0000-0001, "
+                  b"peer radio mode = 3, RSSI = 25")
+        if header_shape == "trailing":
+            radio += b"   "
+        elif header_shape == "old-app-limit":
+            radio = radio.replace(b"TEST-MR", b"H" * 105)
         producer.retain(writer.persist_batch((_env(1, radio), _env(2))))
         producer.retain(writer.persist_batch((_env(3),)))
         producer.retain_close(writer.close(), static_id, history_id)

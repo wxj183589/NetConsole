@@ -47,17 +47,17 @@ def matches_verified_syslog_fact(stored: tuple, projected: tuple, *, verified_pa
     if stored == projected:
         return True
     if verified_payload is not None and len(stored) == len(projected) and len(projected) in (21, 22):
-        fields = _payload_fields(verified_payload)
-        stamp = fields["reported_time_text"]
+        parsed = parse_syslog_record(verified_payload)
+        stamp = parsed["timestamp"]
         # Prove the *entire* old row, including length, digest, parser/mapping
         # and absent timezone. Never accept a suffix-only timestamp heuristic.
-        if (fields["format"] == "rfc3164" and fields["reported_app_name"] is not None
-                and re.fullmatch(r"%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*", fields["reported_app_name"])
+        if (parsed["format"] == "rfc3164"
+                and re.fullmatch(r"%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*", parsed["app_name"])
                 and stamp is not None and re.fullmatch(r"[A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d [0-9]{4}", stamp)
                 and projected[9:11] == (len(verified_payload), sha256(verified_payload).hexdigest())
-                and projected[-9:-3] == ("PARSED", "rfc3164", fields["priority"], fields["message"], stamp, None)
+                and projected[-9:-3] == _verified_parser_projection(verified_payload)
                 and (len(projected) != 22 or projected[12] == PARSER)):
-            return stored == (*projected[:-5], stamp.rsplit(" ", 1)[0], None, *projected[-3:])
+            return stored == (*projected[:-9], *_verified_parser_projection(verified_payload, pre_year=True), *projected[-3:])
     # The three identity fields follow device_time_with_offset in both Fact row layouts.
     return (
         stored[:-4] == projected[:-4] and stored[-3:] == projected[-3:]
@@ -67,7 +67,17 @@ def matches_verified_syslog_fact(stored: tuple, projected: tuple, *, verified_pa
     )
 
 
-def _payload_fields(payload: bytes) -> dict:
+def _verified_parser_projection(payload, *, pre_year=False):
+    try:
+        fields = _payload_fields(payload, _pre_h3c_year=True) if pre_year else _payload_fields(payload)
+    except ValueError:
+        return ("UNINTERPRETED", None, None, None, None, None)
+    stamp = fields["reported_time_text"]
+    return ("PARSED", fields["format"], fields["priority"], fields["message"], stamp,
+            reported_device_time_with_offset(stamp))
+
+
+def _payload_fields(payload: bytes, *, _pre_h3c_year=False) -> dict:
     # The product's existing pure parser removes these terminal bytes and
     # contains defensive limits/defaults. Keep Raw untouched; decline an
     # interpretation that would silently exceed its length cap.
@@ -79,7 +89,7 @@ def _payload_fields(payload: bytes) -> dict:
     priority = int(match.group(1)) if match is not None else None
     if (trimmed.startswith(b"<") and priority is None) or (priority is not None and priority > 191):
         raise ValueError("invalid reported Syslog priority")
-    parsed = parse_syslog_record(payload)
+    parsed = parse_syslog_record(payload, _pre_h3c_year=True) if _pre_h3c_year else parse_syslog_record(payload)
     if parsed["raw"] != literal or parsed["format"] not in ("rfc5424", "rfc3164", "unstructured"):
         raise ValueError("unsupported or rewritten Syslog parser input")
     structured = parsed["format"] != "unstructured"

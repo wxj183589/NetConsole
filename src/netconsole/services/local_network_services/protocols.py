@@ -234,7 +234,7 @@ class SyslogTcpHandler(socketserver.StreamRequestHandler):
         return frame.rstrip(b"\r\n")
 
 
-def parse_syslog_record(payload: bytes) -> dict[str, object]:
+def parse_syslog_record(payload: bytes, *, _pre_h3c_year=False) -> dict[str, object]:
     data = payload.rstrip(b"\x00\r\n")[:2048]
     raw = data.decode("utf-8", errors="replace")
     priority = 13
@@ -260,6 +260,8 @@ def parse_syslog_record(payload: bytes) -> dict[str, object]:
                 r"([0-9]{4})\s+([^\s:]+)\s+(%%[0-9]{2}[A-Z][A-Z0-9_]*/[0-7]/[A-Z][A-Z0-9_]*):\s+(\S.*)",
                 hostname + " " + body,
             )
+            if _pre_h3c_year:
+                h3c = None
             if h3c:
                 year, hostname, app_name, body = h3c.groups()
                 timestamp += " " + year
