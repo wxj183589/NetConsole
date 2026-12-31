@@ -419,6 +419,18 @@ def finish_collection_task(
         _commit_collection_finish(db, site, admission, **prepared)
 
 
+def bind_collection_fit_ap_subject(site, admission, subject) -> None:
+    """Bind one exact observed AP without replacing the AC execution endpoint."""
+    from netconsole.repositories.v2_persistent_fit_ap_subjects import bind_subject_in_transaction
+
+    _require_admission_identity(site, admission)
+    with site.transaction_guard(), _tasks_transaction(site) as db:
+        state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+        if state is None or state[0] not in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING"}:
+            raise ValueError("AP subjects must be frozen before collection terminalization")
+        bind_subject_in_transaction(db, site, admission, subject)
+
+
 def _prepare_collection_finish(
     site: _ReadOnlySite, admission: CollectionAdmission, *, outcome: str, fact_count: int | None = None,
     raw_receipt_sha256: str | None = None, raw_file_id: str | None = None,
@@ -579,6 +591,13 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
         (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, resolved_error_code, admission.task_id),
     ).rowcount != 1:
         raise ValueError("collection admission disappeared before completion")
+    if admission.operation == "AC_FIT_AP_RESOURCES" and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='collection_fit_ap_subjects' AND type='table'"
+    ).fetchone():
+        from netconsole.repositories.v2_persistent_fit_ap_subjects import copy_subjects_to_history, verify_subject_receipt
+
+        verify_subject_receipt(db, site, admission, raw_locator=raw_locator, raw_receipt_sha256=raw_receipt_sha256)
+        copy_subjects_to_history(db, admission, raw_receipt_sha256=raw_receipt_sha256)
     if not advance_task_state:
         return
     current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
