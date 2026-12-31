@@ -1,0 +1,27 @@
+{
+  "children": [
+    {
+      "alias": "FIT-AP-A",
+      "mac_alias": "MAC-A",
+      "ordinary_devices_membership": false,
+      "parent_alias": "AC-A",
+      "serial_alias": "SERIAL-A"
+    },
+    {
+      "alias": "FIT-AP-B",
+      "mac_alias": "MAC-B",
+      "ordinary_devices_membership": false,
+      "parent_alias": "AC-A",
+      "serial_alias": "SERIAL-B"
+    }
+  ],
+  "parent": {
+    "alias": "AC-A",
+    "source_relation": "devices.device_uuid",
+    "type": "AC"
+  },
+  "source_record_refs": [
+    "5543b42fa6b8832bdab095ecd46a83b7095e06684026732960e27694d87e9dc6",
+    "0fa7139caf4a2682fea73fdfcb4e22bbf018c0bcfeddd36174609f65102acb84"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "local_alias": "LOCAL-A",
+  "observations": {
+    "actual_event_time_relationship": "UNKNOWN",
+    "local_current_alias_cardinality": 1,
+    "matched_ap_present": false,
+    "matched_radio_present": false,
+    "peer_current_alias_cardinality": 0,
+    "stored_reason": "exact_alias_not_found",
+    "stored_status": "unresolved"
+  },
+  "peer_alias": "PEER-A",
+  "snapshot_ref": "58c64a18320588b1d8f253dc684547f4d823a922b9c9c4fc7f6d0422793a99fb",
+  "source_record_ref": "360bd4d81958cc2c59f03fe09b3ac9d3c02c254cbcbb2aabe39950f248d22d5f"
+}

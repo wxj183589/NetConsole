@@ -1,0 +1,15 @@
+{
+  "observations": {
+    "actual_event_time_relationship": "UNKNOWN",
+    "current_alias_cardinality": 2,
+    "matched_radio_present": false,
+    "raw_byte_slice_sha256": "2ce51f736598a7b018964c6783ad71c675710207ee80893d1b7730a6a1153751",
+    "reason_presence": "PRESENT",
+    "section_present": false,
+    "site_present": false,
+    "stored_reason": "duplicate_exact_alias",
+    "stored_status": "ambiguous"
+  },
+  "peer_alias": "PEER-A",
+  "source_ref": "58d25562d22f36aaebc7d986a55e0a860ebd1128a176b2915998f3e731c887ac"
+}

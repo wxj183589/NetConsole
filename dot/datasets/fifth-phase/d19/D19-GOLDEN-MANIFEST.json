@@ -1,0 +1,1851 @@
+{
+  "D18_cross_reference": {
+    "E09-archive": {
+      "additional_raw_anchored_G1": 2,
+      "exact_raw_slice_rechecked": 3,
+      "matching_D19_rows": 1
+    },
+    "E10-archive": {
+      "additional_raw_anchored_G1": 1,
+      "exact_raw_slice_rechecked": 2,
+      "matching_D19_rows": 2
+    },
+    "source_hashes_rechecked_unchanged": 9,
+    "source_metadata_sha256": "5c977495c625d16e2129a591b8bf9610378e3e81b2ea6e2bfcf66e247cb4c8dd"
+  },
+  "counts": {
+    "G0_total": 19,
+    "G1_total": 21,
+    "G2": 0,
+    "existing_G0": 14,
+    "existing_G1": 6,
+    "new_G0": 5,
+    "new_G1": 15
+  },
+  "d13_reference": {
+    "commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+    "production_sha": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+    "total": 9693
+  },
+  "limitations": [
+    "No G2: no Product launch, four-DB writes/restart, or ROG authorization.",
+    "No genuine RFC5424 selected source available in verified scope. No fabricated specimen graded as real.",
+    "G1 observed relations do not assert physical identity or historical topology. Existing DHCP/address-related G1 are frozen historical assets, not a development priority.",
+    "Targeted old copies only; no original source/production code or schema modification.",
+    "New local-admin MAC aliases map only within each sample; not a cross-record identity assertion."
+  ],
+  "new_samples": [
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G0-D19-MESH-09-ZERO",
+      "expected": "LinkCnt=0 excluded from valid links, recoverable zero observation only",
+      "grade": "G0",
+      "limitations": "contiguous two-line excerpt; peer MAC pseudonym only; no topology inference; synthetic source label; isolated parser replay not full snapshot consistency beyond two lines.",
+      "original_fragment_sha256": "b1ab48805f81043cd05cff1e9eff6b5e01083885b493357e69162ff3beeeddb4",
+      "original_header_decompressed_offset": 316,
+      "original_header_line_number": 3,
+      "original_header_sha256": "7e56bb5dcc4fafc430b4f7c2ed49f80ab4cade3a4581c535af9d5e8e22270c12",
+      "original_record_byte_length": 156,
+      "original_record_decompressed_offset": 345,
+      "original_record_line_number": 4,
+      "original_record_sha256": "29b1759a16ab87a8d5d68d007cda47ec196b9d4f7238ca44501edd27424c3a89",
+      "parent_content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+      "parent_raw_file_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+      "parser": "mesh_log_parser.parse_mesh_log_file + MeshLogParser.iter_zero_observations",
+      "record_ref": "bd26d6e412d19e8823d42b63c756eaf3ec9ac88a01f7a7f6c6d674231e43abfb",
+      "sample_path": "samples/G0-D19-MESH-09-ZERO.log",
+      "sanitized_copy_sha256": "d88e8e190f7dbad7544769248be6be1906c57734f1282cbfb95b0489906069bb",
+      "source": "E09-archive",
+      "source_archive_sha256": "aa51c7849228bcac757856b3c22089bf4d958f3f2f21e8338360e00158d6571d",
+      "source_parsed_db_sha256": [
+        "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47"
+      ],
+      "unknown_fields": [
+        "actual MR/AP identity",
+        "actual peer topology",
+        "actual timezone",
+        "sampling interval continuity",
+        "Product persistence"
+      ],
+      "verification": "PASS original and sanitized two-line fixture parser parity incl metric fields and issue severity",
+      "verified_fields": {
+        "duration_deviation_seconds": 0,
+        "duration_seconds": 42732,
+        "establish_time_text": "2026-12-14T13:48:50",
+        "expected_duration_seconds": 42732,
+        "issue_severities": [
+          "INFO"
+        ],
+        "link_count": 0,
+        "link_state": "ACTIVE",
+        "link_state_raw": "Active",
+        "local_noise_dbm": null,
+        "local_signal_dbm": null,
+        "metrics": {
+          "local_cpu_percent": 0,
+          "local_err": 0,
+          "local_mem_percent": 0,
+          "local_noise_raw": 0,
+          "local_rate_raw": 0,
+          "local_retry": 0,
+          "local_rssi_db": 0,
+          "local_rx": 0,
+          "local_rx_busy": 0,
+          "local_tx": 0,
+          "local_tx_busy": 0,
+          "local_tx_des_free_cnt": 0,
+          "local_tx_garp": 0,
+          "local_tx_mul_join": 0,
+          "peer_cpu_percent": 0,
+          "peer_err": 0,
+          "peer_mem_percent": 0,
+          "peer_noise_raw": 0,
+          "peer_rate_raw": 0,
+          "peer_retry": 0,
+          "peer_rssi_db": 0,
+          "peer_rx": 0,
+          "peer_rx_busy": 0,
+          "peer_rx_garp": 0,
+          "peer_rx_mul_join": 0,
+          "peer_tx": 0,
+          "peer_tx_busy": 0,
+          "peer_tx_des_free_cnt": 0
+        },
+        "peer_noise_dbm": null,
+        "peer_signal_dbm": null,
+        "radio": 1,
+        "sample_time_text": "2026-12-15T01:41:02.036000",
+        "sanitized_peer_mac": "02:00:00:00:00:01",
+        "valid_link_record_count": 0,
+        "zero_observation_count": 1
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G0-D19-MESH-09-STANDBY",
+      "expected": "One observed valid link, local and peer metrics kept distinct",
+      "grade": "G0",
+      "limitations": "header and record separately selected; fragment intentionally excludes intervening lines; peer MAC pseudonym only; no topology inference; synthetic source label; isolated parser replay not full snapshot consistency beyond two lines.",
+      "original_fragment_sha256": "52142fefef1bf50457b0bc6343c29ab57dc46cd25e57185c3bb5365c2edfac77",
+      "original_header_decompressed_offset": 3299906,
+      "original_header_line_number": 52917,
+      "original_header_sha256": "26c7869cee9e803b74f342ef51c598dae6bcaad99d1ae3eed078ee16bc9c3f71",
+      "original_record_byte_length": 157,
+      "original_record_decompressed_offset": 3300091,
+      "original_record_line_number": 52919,
+      "original_record_sha256": "eefe1a5d55a4f7c28dff3fecbe539ab8d875d09178e7d17b67a539e50213381f",
+      "parent_content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+      "parent_raw_file_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+      "parser": "mesh_log_parser.parse_mesh_log_file + MeshLogParser.iter_zero_observations",
+      "record_ref": "38da841b1426d49f77ff53c41d0eed96421ca4cbbb36ff7ac7279999ec054a4d",
+      "sample_path": "samples/G0-D19-MESH-09-STANDBY.log",
+      "sanitized_copy_sha256": "840f72823768ff533013b4a23e7989e3cfe99cdd55ea31c50c139834f10b1759",
+      "source": "E09-archive",
+      "source_archive_sha256": "aa51c7849228bcac757856b3c22089bf4d958f3f2f21e8338360e00158d6571d",
+      "source_parsed_db_sha256": [
+        "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47"
+      ],
+      "unknown_fields": [
+        "actual MR/AP identity",
+        "actual peer topology",
+        "actual timezone",
+        "sampling interval continuity",
+        "Product persistence"
+      ],
+      "verification": "PASS original and sanitized two-line fixture parser parity incl metric fields and issue severity",
+      "verified_fields": {
+        "duration_deviation_seconds": 0,
+        "duration_seconds": 1,
+        "establish_time_text": "2026-12-15T06:34:50",
+        "expected_duration_seconds": 1,
+        "issue_severities": [],
+        "link_count": 1,
+        "link_state": "STANDBY",
+        "link_state_raw": "Standy",
+        "local_noise_dbm": -100,
+        "local_signal_dbm": -74,
+        "metrics": {
+          "local_cpu_percent": 1,
+          "local_err": 0,
+          "local_mem_percent": 71,
+          "local_noise_raw": 100,
+          "local_rate_raw": 0,
+          "local_retry": 0,
+          "local_rssi_db": 26,
+          "local_rx": 0,
+          "local_rx_busy": 1,
+          "local_tx": 0,
+          "local_tx_busy": 2,
+          "local_tx_des_free_cnt": 0,
+          "local_tx_garp": 0,
+          "local_tx_mul_join": 0,
+          "peer_cpu_percent": 7,
+          "peer_err": 0,
+          "peer_mem_percent": 37,
+          "peer_noise_raw": 93,
+          "peer_rate_raw": 0,
+          "peer_retry": 0,
+          "peer_rssi_db": 35,
+          "peer_rx": 0,
+          "peer_rx_busy": 6,
+          "peer_rx_garp": 0,
+          "peer_rx_mul_join": 0,
+          "peer_tx": 0,
+          "peer_tx_busy": 2,
+          "peer_tx_des_free_cnt": 5000
+        },
+        "peer_noise_dbm": -93,
+        "peer_signal_dbm": -58,
+        "radio": 1,
+        "sample_time_text": "2026-12-15T06:34:51.023000",
+        "sanitized_peer_mac": "02:00:00:00:00:01",
+        "valid_link_record_count": 1,
+        "zero_observation_count": 0
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G0-D19-MESH-09-ACTIVE",
+      "expected": "One observed valid link, local and peer metrics kept distinct",
+      "grade": "G0",
+      "limitations": "header and record separately selected; fragment intentionally excludes intervening lines; peer MAC pseudonym only; no topology inference; synthetic source label; isolated parser replay not full snapshot consistency beyond two lines.",
+      "original_fragment_sha256": "ee9fe85e3e52f866f2277aa0c8e87ccd797b9c4f5696a7d2a5fa7a4288bb329d",
+      "original_header_decompressed_offset": 3369140,
+      "original_header_line_number": 53621,
+      "original_header_sha256": "4aa15367c4d51a30a3cd22a5874f4762c6782fc381d44c28c7050ac11bf5881a",
+      "original_record_byte_length": 157,
+      "original_record_decompressed_offset": 3369329,
+      "original_record_line_number": 53623,
+      "original_record_sha256": "34b1697aabadd483ccb2665bb05b77ac858265303c72bb56cad38db698b0eea4",
+      "parent_content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+      "parent_raw_file_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+      "parser": "mesh_log_parser.parse_mesh_log_file + MeshLogParser.iter_zero_observations",
+      "record_ref": "1dae2ce70043b2e9502bbbfa78d209d985f08dadceb5cb5769dcc23813cf70e7",
+      "sample_path": "samples/G0-D19-MESH-09-ACTIVE.log",
+      "sanitized_copy_sha256": "5b54075a66b39145f952c157fa7aa234d1a4c2b518f47a1660e759700431a47c",
+      "source": "E09-archive",
+      "source_archive_sha256": "aa51c7849228bcac757856b3c22089bf4d958f3f2f21e8338360e00158d6571d",
+      "source_parsed_db_sha256": [
+        "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47"
+      ],
+      "unknown_fields": [
+        "actual MR/AP identity",
+        "actual peer topology",
+        "actual timezone",
+        "sampling interval continuity",
+        "Product persistence"
+      ],
+      "verification": "PASS original and sanitized two-line fixture parser parity incl metric fields and issue severity",
+      "verified_fields": {
+        "duration_deviation_seconds": 0,
+        "duration_seconds": 3,
+        "establish_time_text": "2026-12-15T06:37:04",
+        "expected_duration_seconds": 3,
+        "issue_severities": [],
+        "link_count": 1,
+        "link_state": "ACTIVE",
+        "link_state_raw": "Active",
+        "local_noise_dbm": -100,
+        "local_signal_dbm": -61,
+        "metrics": {
+          "local_cpu_percent": 3,
+          "local_err": 0,
+          "local_mem_percent": 71,
+          "local_noise_raw": 100,
+          "local_rate_raw": 60,
+          "local_retry": 0,
+          "local_rssi_db": 39,
+          "local_rx": 7,
+          "local_rx_busy": 4,
+          "local_tx": 2,
+          "local_tx_busy": 3,
+          "local_tx_des_free_cnt": 0,
+          "local_tx_garp": 0,
+          "local_tx_mul_join": 0,
+          "peer_cpu_percent": 5,
+          "peer_err": 0,
+          "peer_mem_percent": 37,
+          "peer_noise_raw": 94,
+          "peer_rate_raw": 2064,
+          "peer_retry": 2,
+          "peer_rssi_db": 46,
+          "peer_rx": 0,
+          "peer_rx_busy": 22,
+          "peer_rx_garp": 0,
+          "peer_rx_mul_join": 0,
+          "peer_tx": 0,
+          "peer_tx_busy": 2,
+          "peer_tx_des_free_cnt": 4989
+        },
+        "peer_noise_dbm": -94,
+        "peer_signal_dbm": -48,
+        "radio": 1,
+        "sample_time_text": "2026-12-15T06:37:07.335000",
+        "sanitized_peer_mac": "02:00:00:00:00:01",
+        "valid_link_record_count": 1,
+        "zero_observation_count": 0
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-AC-09-TWO-FITAP",
+      "expected": {
+        "ac_type": "AC",
+        "distinct_fit_ap_count": 2,
+        "ordinary_device_rows_for_children": 0,
+        "resource_entity_mac_serial_parent_agree": true,
+        "same_ac_parent": true
+      },
+      "grade": "G1",
+      "limitations": "Direct read-only SQL relationship projection (not raw protocol bytes). Identifiers replaced with event-local aliases; physical table model proposal is not testing implemented schema. No device credentials queried.",
+      "original_row_canonical_sha256": [
+        "a5ffd7b5ea0bdb760b7314994990e69c7080f7b75fc194e1c5dab67ff26ae7e6",
+        "fe5752507819b0dc248b8a76c2e4b498a3e526b401a09425d3cf560ba2a28de3"
+      ],
+      "parser": "none; V2 AC child resource acceptance / independent entity schema",
+      "record_refs": [
+        "5543b42fa6b8832bdab095ecd46a83b7095e06684026732960e27694d87e9dc6",
+        "0fa7139caf4a2682fea73fdfcb4e22bbf018c0bcfeddd36174609f65102acb84"
+      ],
+      "sample_path": "samples/G1-D19-AC-09-TWO-FITAP.json",
+      "sanitized_copy_sha256": "6f2a280e6b0423215c3329e5d0f4136c58408bfb13d9b512d19545c648cb4036",
+      "source": "E09-archive",
+      "source_archive_sha256": "aa51c7849228bcac757856b3c22089bf4d958f3f2f21e8338360e00158d6571d",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "unknown_fields": [
+        "V2 generated integer IDs",
+        "lifecycle/retirement history",
+        "cross-AC move",
+        "event-time topology",
+        "DHCP, address period, not in scope"
+      ],
+      "verification": "PASS actual source joined devices/ac_fit_ap_resources/ap_entities; two distinct APs absent ordinary devices",
+      "verified_fields": {
+        "ac_type": "AC",
+        "distinct_fit_ap_count": 2,
+        "ordinary_device_rows_for_children": 0,
+        "resource_entity_mac_serial_parent_agree": true,
+        "same_ac_parent": true
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-AC-10-TWO-FITAP",
+      "expected": {
+        "ac_type": "AC",
+        "distinct_fit_ap_count": 2,
+        "ordinary_device_rows_for_children": 0,
+        "resource_entity_mac_serial_parent_agree": true,
+        "same_ac_parent": true
+      },
+      "grade": "G1",
+      "limitations": "Direct read-only SQL relationship projection (not raw protocol bytes). Identifiers replaced with event-local aliases; physical table model proposal is not testing implemented schema. No device credentials queried.",
+      "original_row_canonical_sha256": [
+        "bf773c8b249d5065a535ac06f77aaa23376b6e6a0f4f6deb65100449b49ad29b",
+        "0b341ccc29a6a43ff83a6289790cb0ac41ffc6d17dd2b461b8f5d577253627db"
+      ],
+      "parser": "none; V2 AC child resource acceptance / independent entity schema",
+      "record_refs": [
+        "c4c4d13a1177516b973740d2a63a4fa395b0893858f9035bc3c5ac1893def7b4",
+        "b64ace5a43007a67b97d3cbfe96d9e5b3e0fdde45d745a1e33252d4aa89b10c6"
+      ],
+      "sample_path": "samples/G1-D19-AC-10-TWO-FITAP.json",
+      "sanitized_copy_sha256": "313eddf724934c9b02882d5df0e3c1de4d2d61cee112673b145fd7bf6f9c5d7c",
+      "source": "E10-archive",
+      "source_archive_sha256": "2770395f98f0d882808cfd9f39d7c1a683bb751cbddc134ad4bc453cda07c475",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "unknown_fields": [
+        "V2 generated integer IDs",
+        "lifecycle/retirement history",
+        "cross-AC move",
+        "event-time topology",
+        "DHCP, address period, not in scope"
+      ],
+      "verification": "PASS actual source joined devices/ac_fit_ap_resources/ap_entities; two distinct APs absent ordinary devices",
+      "verified_fields": {
+        "ac_type": "AC",
+        "distinct_fit_ap_count": 2,
+        "ordinary_device_rows_for_children": 0,
+        "resource_entity_mac_serial_parent_agree": true,
+        "same_ac_parent": true
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-ONLINE-09-LOCAL1",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Source SQLite projection only; alias snapshot membership is not historical validity or proof of actual association. Never substitute local for peer.",
+      "original_row_canonical_sha256": "6e93cc723a0e964566946802006fa52d4c30ff417a69d24536d04187b042e0cd",
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "360bd4d81958cc2c59f03fe09b3ac9d3c02c254cbcbb2aabe39950f248d22d5f",
+      "sample_path": "samples/G1-D19-ONLINE-09-LOCAL1.json",
+      "sanitized_copy_sha256": "627da184cd155f9fb7768fbb3c01ae214e354e446888c34c6830a3ccd8a90cad",
+      "source": "E09-archive",
+      "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+      "unknown_fields": [
+        "actual peer identity",
+        "local identity at event time",
+        "topology and vehicle position",
+        "historical alias validity",
+        "Raw online protocol bytes absent"
+      ],
+      "verification": "PASS source row and exact current alias cardinalities re-read",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-ONLINE-09-LOCAL2",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 2,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Source SQLite projection only; alias snapshot membership is not historical validity or proof of actual association. Never substitute local for peer.",
+      "original_row_canonical_sha256": "e1430681be6de909d1a77544fee7ee2045f597ef675956a24080d23b8b1d34b1",
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "ca8c04abd2f07454297b98cf3c19ebde7e90f7142ce9d059bb3c429e5c2a7370",
+      "sample_path": "samples/G1-D19-ONLINE-09-LOCAL2.json",
+      "sanitized_copy_sha256": "354956f8a50d432ef04a9f01c8bc537fb40d4f92afaa5c54dab825f687e0ba87",
+      "source": "E09-archive",
+      "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+      "unknown_fields": [
+        "actual peer identity",
+        "local identity at event time",
+        "topology and vehicle position",
+        "historical alias validity",
+        "Raw online protocol bytes absent"
+      ],
+      "verification": "PASS source row and exact current alias cardinalities re-read",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 2,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-ONLINE-09-LOCAL0",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 0,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Source SQLite projection only; alias snapshot membership is not historical validity or proof of actual association. Never substitute local for peer.",
+      "original_row_canonical_sha256": "b11d1f277247e52f9ff0a8dc6b39dc14c704415e742158ad4045c295497dfb0d",
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "b69db7e750f73a6848bac3386ba477b0ac42f5458b9260f8913b0f0d92745e77",
+      "sample_path": "samples/G1-D19-ONLINE-09-LOCAL0.json",
+      "sanitized_copy_sha256": "23935a79a96537913629469abd98e1ae8b49069ae994e60bceac1fc2ea079d93",
+      "source": "E09-archive",
+      "source_db_sha256": "df419d7a07d3d2735312f4401b6f2e6220dd860daf7a3892347c10f4d7c65d43",
+      "unknown_fields": [
+        "actual peer identity",
+        "local identity at event time",
+        "topology and vehicle position",
+        "historical alias validity",
+        "Raw online protocol bytes absent"
+      ],
+      "verification": "PASS source row and exact current alias cardinalities re-read",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 0,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "line_number": 53623,
+        "raw_container_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+        "raw_logical_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+        "raw_offset_end": 3369486,
+        "raw_offset_start": 3369329,
+        "raw_slice_sha256": "34b1697aabadd483ccb2665bb05b77ac858265303c72bb56cad38db698b0eea4",
+        "raw_status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE",
+        "sample_id": "D18-OFFLINE-09-01",
+        "source_row_ref": "95162d451a98968abc3b172987d757311acf681fe8045549dd136262f24c71a6",
+        "source_row_sha256": "f84d2ae1e3e3a926d61345099cb0a1f7b16b4bbe1a93dcf8c9b5cb0df2997d6b",
+        "verification": "PASS independently rehashed byte slice and line offset"
+      },
+      "dataset_id": "G1-D19-OFFLINE-09-MATCHED-SWITCH-STATION-MISSING",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "switch_station_missing",
+        "stored_status": "matched"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 3369486,
+      "original_raw_offset_start_recorded_in_db": 3369329,
+      "original_row_canonical_sha256": "957fb70bed00ea2b277e1bf98d5b48505d7def3e2bd587beef87a99e35e52593",
+      "original_source_line_number": 53623,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "cfbd11709d9c2826ea57f047e170865072418137cd7894f4b6a043bd53916cd6",
+      "sample_path": "samples/G1-D19-OFFLINE-09-MATCHED-SWITCH-STATION-MISSING.json",
+      "sanitized_copy_sha256": "9b7742e648b569e3f408e6dc219b9c87b690aa5ecfc7cea58bc2e8edc76eb524",
+      "source": "E09-archive",
+      "source_db_sha256": "8983e518911f77d4716e5a7eeb44c804b80866354a602c8914fe41a3074a5f47",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "4449c74ec35ae240575e80a6f17aa4394423eae224bcd64688b65e4923f96720",
+        "raw_sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3",
+        "sha256": "c453269e4737c27af13c0b9decd87395bd41a94d49d72d8ab27b99c5195513f3"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "switch_station_missing",
+        "stored_status": "matched"
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-OFFLINE-09-UNRESOLVED-EXACT-ALIAS-NOT-FOUND",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 0,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 1601241,
+      "original_raw_offset_start_recorded_in_db": 1601084,
+      "original_row_canonical_sha256": "3947f357c772ce62a96a22f6c2008ab5dff94001f0d4059b396aa10a1385b14d",
+      "original_source_line_number": 14710,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "c729d742ffbc5aa5abeaea7122b5c275bad2d28a4d2574c9c3a50a251f60cdb3",
+      "sample_path": "samples/G1-D19-OFFLINE-09-UNRESOLVED-EXACT-ALIAS-NOT-FOUND.json",
+      "sanitized_copy_sha256": "9c54e554119c4414c44b04041e8596c0aab6c26d8976bcfddcf54828a3755258",
+      "source": "E09-archive",
+      "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "28d1dc0afdb5b9756f31df225751b8ce1b1dffec049ce1769c18c8c63555fe2c",
+        "raw_sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+        "sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 0,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "alias_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-OFFLINE-09-AMBIGUOUS-DUPLICATE-EXACT-ALIAS",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 2,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "duplicate_exact_alias",
+        "stored_status": "ambiguous"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 5530868,
+      "original_raw_offset_start_recorded_in_db": 5530711,
+      "original_row_canonical_sha256": "ef89961ee0eb769dfb28f394b3be4c171b27ff0b3b1f02a4fe80a045fda26119",
+      "original_source_line_number": 51072,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "4a7453d3d9ac63dba25f6432cca1158bd460b7d680e9f92e532dcaa81fc06c4e",
+      "sample_path": "samples/G1-D19-OFFLINE-09-AMBIGUOUS-DUPLICATE-EXACT-ALIAS.json",
+      "sanitized_copy_sha256": "1e7af6cb1a40f3a448ccafb151f92be2d3e10134607ed94ea075c7127b98266b",
+      "source": "E09-archive",
+      "source_db_sha256": "3c00c106836530add8bd01092e39148fa8d633c90a21375d674891ce4ddf9a33",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "28d1dc0afdb5b9756f31df225751b8ce1b1dffec049ce1769c18c8c63555fe2c",
+        "raw_sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef",
+        "sha256": "4800d02ec0d961d866057730551ea53b7659338eab0c608a45bf16163cd814ef"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 2,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "duplicate_exact_alias",
+        "stored_status": "ambiguous"
+      }
+    },
+    {
+      "alias_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-ONLINE-10-LOCAL1",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Source SQLite projection only; alias snapshot membership is not historical validity or proof of actual association. Never substitute local for peer.",
+      "original_row_canonical_sha256": "e913fb7e9ac871cfbe156637741340db4c0ba6e5de15c58e91d0edcae474fbd1",
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "15b6d2addcb9421fb4323ee4daa34046e7adb21b762ea019575dc858bf59aefb",
+      "sample_path": "samples/G1-D19-ONLINE-10-LOCAL1.json",
+      "sanitized_copy_sha256": "0193cb44f492a08e647562a0fe29a6dfb668b6d381ae10aa07bb7f9681c605ad",
+      "source": "E10-archive",
+      "source_db_sha256": "26fc0b3d596c6564595eef4e4c96fa264522305aa8aeadff53d4ef9010a5d3f7",
+      "unknown_fields": [
+        "actual peer identity",
+        "local identity at event time",
+        "topology and vehicle position",
+        "historical alias validity",
+        "Raw online protocol bytes absent"
+      ],
+      "verification": "PASS source row and exact current alias cardinalities re-read",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "local_current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "peer_current_alias_cardinality": 0,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "alias_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "line_number": 4,
+        "raw_container_sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+        "raw_logical_sha256": "8e2efa6bbc6b5f697faa88198f64420ed154116e2da92f8c4ad3e9811ca4ccb7",
+        "raw_offset_end": 515,
+        "raw_offset_start": 345,
+        "raw_slice_sha256": "21f45247960f3c79c2d56965744b955f922d079180ff5221b6b17e242ddf02fb",
+        "raw_status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE",
+        "sample_id": "D18-OFFLINE-10-01",
+        "source_row_ref": "afe03dba28aed163b37d9652d48e11f6a702591d70862c8c88776c7b4007c2de",
+        "source_row_sha256": "464fde9fdf2ed73cac597d860d88bf6feb107b104e0c3332f4ce49eae95ede55",
+        "verification": "PASS independently rehashed byte slice and line offset"
+      },
+      "dataset_id": "G1-D19-OFFLINE-10-MATCHED-SWITCH-STATION-MISSING",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "switch_station_missing",
+        "stored_status": "matched"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 515,
+      "original_raw_offset_start_recorded_in_db": 345,
+      "original_row_canonical_sha256": "88e288e55df1642a5c367c973f94619f762d3a5c04798684c8e5e7e2f32a212a",
+      "original_source_line_number": 4,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "00b9123c7ea2a886249f6c8975752b57ac95d30583a7a56fb013dd6036c9b282",
+      "sample_path": "samples/G1-D19-OFFLINE-10-MATCHED-SWITCH-STATION-MISSING.json",
+      "sanitized_copy_sha256": "45a25565ea130633b73d3e2eb124cdbb5a72eaea9700a61932e57dd56184e308",
+      "source": "E10-archive",
+      "source_db_sha256": "75c84123640ed4885a57413c0968ddb2ce3f84e3a9ff97d0bdf33f149cbf819b",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "8e2efa6bbc6b5f697faa88198f64420ed154116e2da92f8c4ad3e9811ca4ccb7",
+        "raw_sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377",
+        "sha256": "def185f8983b98bc0f32ef39302a21df28602c2cf5daaa951cbb4fd76dc76377"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "switch_station_missing",
+        "stored_status": "matched"
+      }
+    },
+    {
+      "alias_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "raw_status": "ISOLATED_RAW_NOT_AVAILABLE",
+        "sample_id": "D18-OFFLINE-10-02",
+        "source_row_ref": "c10d33e60115c9ef18838de777e9f29dbb76d675f3359d557345d0ae45502803",
+        "source_row_sha256": "5bb8cafe79994deaf8f453190132b562b471742b2ce97b517908c5d567595f3c"
+      },
+      "dataset_id": "G1-D19-OFFLINE-10-MATCHED-STATION-TOPOLOGY-MISSING",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "station_topology_missing",
+        "stored_status": "matched"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 14629117,
+      "original_raw_offset_start_recorded_in_db": 14628957,
+      "original_row_canonical_sha256": "56dc76f8cb06f0d690da83d95feafa3f2845e55da3edd856fe4e265ce7cd3e36",
+      "original_source_line_number": 132862,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "fd54f0f14ad6bda4826e58681f0820323e11ecaf5d8ecaae963e0a69b3afcad5",
+      "sample_path": "samples/G1-D19-OFFLINE-10-MATCHED-STATION-TOPOLOGY-MISSING.json",
+      "sanitized_copy_sha256": "5e8031bd3b3d9dde8ed7cca55dc8eccff107f116155b1a7f240fd91b9dbb885d",
+      "source": "E10-archive",
+      "source_db_sha256": "5bd8898c3f702c27115d9937a6d578d40a6f2e82c5500239115ab8f304730e67",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "82b07650faaf28f9d9192aa3304f94cdb6ebd9f984bebfd6c4bfb3fbb13c466c",
+        "raw_sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50",
+        "sha256": "947c69628434e85291c498900870fa32b02ff8f57f3e67e72ff5fc54dbf64f50"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": true,
+        "matched_radio_present": true,
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "station_topology_missing",
+        "stored_status": "matched"
+      }
+    },
+    {
+      "alias_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G1-D19-OFFLINE-10-UNRESOLVED-EMPTY",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "EMPTY",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": null,
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Observed historical DB projection; source offsets and hashes stored in database are anchors, not independent proof of raw bytes for this particular row. Ambiguous stays ambiguous; missing reason is not fabricated.",
+      "original_raw_offset_end_recorded_in_db": 515,
+      "original_raw_offset_start_recorded_in_db": 345,
+      "original_row_canonical_sha256": "20038fc5028169e06ba02f33177de09197a3d8932031717836b25ef04b298d24",
+      "original_source_line_number": 4,
+      "parser": "none; proposed Product association/replay contract",
+      "record_ref": "d0ca776655943fcaa6936614b763dfb719c6496d4b7baf1c8e48ba4fd070cec9",
+      "sample_path": "samples/G1-D19-OFFLINE-10-UNRESOLVED-EMPTY.json",
+      "sanitized_copy_sha256": "b491b59331fe49437d8bbb810de883aa23bf72870e59bcc75fc70f2610cca47e",
+      "source": "E10-archive",
+      "source_db_sha256": "bca980294bf4b564ca6c142147da9c8c1d520689049537c56a0ea8774e35d3a0",
+      "source_hashes_recorded_in_db": {
+        "content_sha256": "4776f15e1ac36823e2f081c039f2dc5139885eda95d9d1a34c8498e59c626558",
+        "raw_sha256": "10bb7b2baa6a5d2b76edb29df4aa80d85c68898b2cccd33c56fc4753e8353f93",
+        "sha256": "10bb7b2baa6a5d2b76edb29df4aa80d85c68898b2cccd33c56fc4753e8353f93"
+      },
+      "unknown_fields": [
+        "event-time peer/AP identity",
+        "actual station/section",
+        "physical raw content unless separately replayed from exact file hash",
+        "historical alias validity"
+      ],
+      "verification": "PASS direct SQLite re-read and current alias cardinality, no inferred identity",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_ap_present": false,
+        "matched_radio_present": false,
+        "reason_presence": "EMPTY",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": null,
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G0-D19-WMESH-09-PARTIAL-MISSING-NEW-PEER",
+      "expected": "PARTIAL with new peer missing and previous peer observed, old_active_link_missing remains False; no fake new endpoint.",
+      "grade": "G0",
+      "limitations": "Host and previous opaque peer name/MAC masked; known NA_0000-0000-0000(0) protocol sentinel preserved verbatim, not an AP. Original numeric RSSI suffix and body syntax preserved, specialized field parity verified. No BSSID arithmetic/identity claim. Parser-only.",
+      "logical_ndjson_sha256": "7dfcb1b88fb7e30001a953b39de3167792f2c66c43d8ec35cd19a1df6090ed40",
+      "original_payload_sha256": "697121455425a61015d4b00058fe5d734297f71b9a03e7837cc59a8659bf8e9b",
+      "parent_container_sha256": "1c4881c84a75f83dff7fb1778530f4a253325dd499efea339b0834509e0f92f7",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "raw_line_number": 206,
+      "raw_line_sha256_without_terminator": "0d9c38c98b24366fddfc04dc9d6a6bf68a664a82817ce443dab0a72380a1d03b",
+      "record_ref": "3b24b3364d49c0b31b191e71d802c7adb3f2afbdd332d85373ca63ab4f88e726",
+      "sample_path": "samples/G0-D19-WMESH-09-PARTIAL-MISSING-NEW-PEER.syslog",
+      "sanitized_copy_sha256": "837c40b803acbf94e42a15e509f26996baa9ea3c9408f956f9685a8df1b4ba34",
+      "source": "E09-archive",
+      "source_archive_sha256": "aa51c7849228bcac757856b3c22089bf4d958f3f2f21e8338360e00158d6571d",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "unknown_fields": [
+        "actual previous peer identity",
+        "actual new peer identity",
+        "whether link is disconnected",
+        "actual timezone",
+        "event-time topology",
+        "Product persisted state"
+      ],
+      "verification": "PASS actual raw vs sanitized specialized fields, header and pseudonym equality",
+      "verified_fields": {
+        "event_type": "MESH_ACTIVELINK_SWITCH",
+        "family": "WMESH",
+        "header": {
+          "device_time_with_offset": null,
+          "reported_hostname": "DOT-HOST",
+          "reported_time_text": "Dec 21 17:28:55 2026"
+        },
+        "missing_new_peer_mac": true,
+        "old_active_link_missing": false,
+        "physical_state": null,
+        "previous_peer_mac_present": true,
+        "previous_reported_rssi": 27,
+        "reason_code": null,
+        "reported_link_quantity": 2,
+        "reported_peer_quantity": 3,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": null,
+        "state": "PARTIAL",
+        "switch_reason_code": 4
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "dataset_id": "G0-D19-WMESH-10-PARTIAL-MISSING-NEW-PEER",
+      "expected": "PARTIAL with new peer missing and previous peer observed, old_active_link_missing remains False; no fake new endpoint.",
+      "grade": "G0",
+      "limitations": "Host and previous opaque peer name/MAC masked; known NA_0000-0000-0000(0) protocol sentinel preserved verbatim, not an AP. Original numeric RSSI suffix and body syntax preserved, specialized field parity verified. No BSSID arithmetic/identity claim. Parser-only.",
+      "logical_ndjson_sha256": "98b952df48e6acef55a16092d79a39945769a32c4e94fa2ec7aa3a855884055d",
+      "original_payload_sha256": "c2c235ee96257b850580fdc54bd68a75bd9cc8ccfbfb529d6d0ae342a40e0fb2",
+      "parent_container_sha256": "98b952df48e6acef55a16092d79a39945769a32c4e94fa2ec7aa3a855884055d",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "raw_line_number": 90,
+      "raw_line_sha256_without_terminator": "8d333508ab6e3d14b190685bb6649bfb084578f16e8dd273f8169a0bdf2b7b01",
+      "record_ref": "97457763c4235ef90bbb72ffdb57ef244be833326d463093a57fca0bdb1b864e",
+      "sample_path": "samples/G0-D19-WMESH-10-PARTIAL-MISSING-NEW-PEER.syslog",
+      "sanitized_copy_sha256": "ec08ac82b9be5bfac6902956d47824a39e61bc661602c82f700c617eea59c6f6",
+      "source": "E10-archive",
+      "source_archive_sha256": "2770395f98f0d882808cfd9f39d7c1a683bb751cbddc134ad4bc453cda07c475",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "unknown_fields": [
+        "actual previous peer identity",
+        "actual new peer identity",
+        "whether link is disconnected",
+        "actual timezone",
+        "event-time topology",
+        "Product persisted state"
+      ],
+      "verification": "PASS actual raw vs sanitized specialized fields, header and pseudonym equality",
+      "verified_fields": {
+        "event_type": "MESH_ACTIVELINK_SWITCH",
+        "family": "WMESH",
+        "header": {
+          "device_time_with_offset": null,
+          "reported_hostname": "DOT-HOST",
+          "reported_time_text": "Dec 17 19:12:38 2026"
+        },
+        "missing_new_peer_mac": true,
+        "old_active_link_missing": false,
+        "physical_state": null,
+        "previous_peer_mac_present": true,
+        "previous_reported_rssi": 15,
+        "reason_code": null,
+        "reported_link_quantity": 1,
+        "reported_peer_quantity": 2,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": null,
+        "state": "PARTIAL",
+        "switch_reason_code": 4
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "line_number": 62076,
+        "raw_container_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+        "raw_logical_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+        "raw_offset_end": 6567277,
+        "raw_offset_start": 6567120,
+        "raw_slice_sha256": "32008797a9b0292a5e11492b7a17505565a4b072c4b3f9ea525e078bbce373c1",
+        "raw_status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE",
+        "sample_id": "D18-OFFLINE-09-02",
+        "source_row_ref": "ee1ab5bd0cff36ea88f9aa260f1bcf9e6510ae90d5511313fc205ab7cf55f4ad",
+        "source_row_sha256": "d3ef7f674735d7693d9e2bcb44e4a0fc11ede77ca8c15e7eb81fdc5168da53c2",
+        "verification": "PASS independently rehashed byte slice and line offset"
+      },
+      "dataset_id": "G1-D19-D18-OFFLINE-09-02-RAW-ANCHOR",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 0,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "32008797a9b0292a5e11492b7a17505565a4b072c4b3f9ea525e078bbce373c1",
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Direct DB row verification and D18 alias candidate contract; raw byte slice independently rehashed. The slice proves raw evidence source only, not event-time identity or location.",
+      "original_row_canonical_sha256": "41c83722bffff84cc017b856c2b4223106d8631df017b0b3a760902c4b4d1673",
+      "parser": "none; G1 association/replay contract",
+      "record_ref": "ee1ab5bd0cff36ea88f9aa260f1bcf9e6510ae90d5511313fc205ab7cf55f4ad",
+      "sample_path": "samples/G1-D19-D18-OFFLINE-09-02-RAW-ANCHOR.json",
+      "sanitized_copy_sha256": "cbfaae97541e651d9bd4269d2bb72d08a109a4dc5b6a2a4aff7f7c42511b4b66",
+      "source": "E09-archive",
+      "source_db_sha256": "08746ee7562bf3bf73bae060e5ca8e2b141ddc1a003ed69a5625396c61ab2810",
+      "unknown_fields": [
+        "actual event-time AP/Radio identity",
+        "actual station/section",
+        "historical alias validity"
+      ],
+      "verification": "PASS own SQL row and Raw hash/offset, D18 relation evidence",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 0,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "32008797a9b0292a5e11492b7a17505565a4b072c4b3f9ea525e078bbce373c1",
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "exact_alias_not_found",
+        "stored_status": "unresolved"
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "line_number": 50343,
+        "raw_container_sha256": "65f4b78957d28df502ce0171d98bd9b71da78a8f0bf098efce332b53415d28a3",
+        "raw_logical_sha256": "af25bbc3f4babd3369f59dae01fd2be5161cb92e5aaeb4b8a63a7e6e66771e14",
+        "raw_offset_end": 5290925,
+        "raw_offset_start": 5290768,
+        "raw_slice_sha256": "2ce51f736598a7b018964c6783ad71c675710207ee80893d1b7730a6a1153751",
+        "raw_status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE",
+        "sample_id": "D18-OFFLINE-09-03",
+        "source_row_ref": "58d25562d22f36aaebc7d986a55e0a860ebd1128a176b2915998f3e731c887ac",
+        "source_row_sha256": "d7a6e6985afd02fa53691e265a8dd70009defe44c0ec0dc5799805e2d335fb5b",
+        "verification": "PASS independently rehashed byte slice and line offset"
+      },
+      "dataset_id": "G1-D19-D18-OFFLINE-09-03-RAW-ANCHOR",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 2,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "2ce51f736598a7b018964c6783ad71c675710207ee80893d1b7730a6a1153751",
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "duplicate_exact_alias",
+        "stored_status": "ambiguous"
+      },
+      "grade": "G1",
+      "limitations": "Direct DB row verification and D18 alias candidate contract; raw byte slice independently rehashed. The slice proves raw evidence source only, not event-time identity or location.",
+      "original_row_canonical_sha256": "44d9b17f485dcf0a216bf03dd976290fb9451ca411f5df5750ce9a7a50757dd3",
+      "parser": "none; G1 association/replay contract",
+      "record_ref": "58d25562d22f36aaebc7d986a55e0a860ebd1128a176b2915998f3e731c887ac",
+      "sample_path": "samples/G1-D19-D18-OFFLINE-09-03-RAW-ANCHOR.json",
+      "sanitized_copy_sha256": "fb29850f12f665b86b74b16280e41d22a3132929475e2489fb4cf34cfc2e39a8",
+      "source": "E09-archive",
+      "source_db_sha256": "08746ee7562bf3bf73bae060e5ca8e2b141ddc1a003ed69a5625396c61ab2810",
+      "unknown_fields": [
+        "actual event-time AP/Radio identity",
+        "actual station/section",
+        "historical alias validity"
+      ],
+      "verification": "PASS own SQL row and Raw hash/offset, D18 relation evidence",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 2,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "2ce51f736598a7b018964c6783ad71c675710207ee80893d1b7730a6a1153751",
+        "reason_presence": "PRESENT",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": "duplicate_exact_alias",
+        "stored_status": "ambiguous"
+      }
+    },
+    {
+      "baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+      "d18_cross_reference": {
+        "line_number": 4,
+        "raw_container_sha256": "cfaa3174a75bb97e588c7c721ce04e44486d5c4a5f36a531214650c1fecf3372",
+        "raw_logical_sha256": "94481a0ca1b7eab1175aa4ffa1bcc91a19554b0c7d991c891f64f48787d874cf",
+        "raw_offset_end": 527,
+        "raw_offset_start": 345,
+        "raw_slice_sha256": "c81719841a3f9c87674d86fa346093cb6c142b7cd1e29fe77da0d66a5972ceca",
+        "raw_status": "EXACT_SOURCE_HASH_AND_BYTE_SLICE",
+        "sample_id": "D18-OFFLINE-10-03",
+        "source_row_ref": "6f4dc1730fe9aacfbae507105aeb30ad5d21ef2b9ff127927f2b3d4a0e681064",
+        "source_row_sha256": "5cc399c06c7ef608ce808c44a23259bc87c2cd2e40f62449a81acb21f86860d8",
+        "verification": "PASS independently rehashed byte slice and line offset"
+      },
+      "dataset_id": "G1-D19-D18-OFFLINE-10-03-RAW-ANCHOR",
+      "expected": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "c81719841a3f9c87674d86fa346093cb6c142b7cd1e29fe77da0d66a5972ceca",
+        "reason_presence": "EMPTY",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": null,
+        "stored_status": "unresolved"
+      },
+      "grade": "G1",
+      "limitations": "Direct DB row verification and D18 alias candidate contract; raw byte slice independently rehashed. The slice proves raw evidence source only, not event-time identity or location.",
+      "original_row_canonical_sha256": "cd34a5f35c71aac708e2748bb4a74b3e950a44d2936d805b2cbf815c39289fa7",
+      "parser": "none; G1 association/replay contract",
+      "record_ref": "6f4dc1730fe9aacfbae507105aeb30ad5d21ef2b9ff127927f2b3d4a0e681064",
+      "sample_path": "samples/G1-D19-D18-OFFLINE-10-03-RAW-ANCHOR.json",
+      "sanitized_copy_sha256": "9888b7982fee0a996deb25b4d9d26d6a7ffa5e45ec28beb3cd240c7cfe63b9ad",
+      "source": "E10-archive",
+      "source_db_sha256": "3fc7ffff0b3ce1f5d08fe9d2f74441a4af0e23c7d36084b4e4854857de94fb8f",
+      "unknown_fields": [
+        "actual event-time AP/Radio identity",
+        "actual station/section",
+        "historical alias validity"
+      ],
+      "verification": "PASS own SQL row and Raw hash/offset, D18 relation evidence",
+      "verified_fields": {
+        "actual_event_time_relationship": "UNKNOWN",
+        "current_alias_cardinality": 1,
+        "matched_radio_present": false,
+        "raw_byte_slice_sha256": "c81719841a3f9c87674d86fa346093cb6c142b7cd1e29fe77da0d66a5972ceca",
+        "reason_presence": "EMPTY",
+        "section_present": false,
+        "site_present": false,
+        "stored_reason": null,
+        "stored_status": "unresolved"
+      }
+    }
+  ],
+  "prior_manifest_sha256": "0e0f03eb8fc09631ef592e8e585dbdc79210234d64990c9e2cbf642125b45cfc",
+  "retained_existing": [
+    {
+      "dataset_id": "G0-WMESH-09-device-01",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 17:18:50 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-device-01.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "5e7fea3ae7fff0e5ccdf67c55d30ad59b57c13bb50293da2bbbde145e556a8dc",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "06b71e9737db32f9de4e06190e208660bff4d272fa3c5ca9e9145f6d82402102",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "f020b5607f804bc9575909d8e148e623d6eff6a4cc3a6b0c8c840f0acb9b5c84",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 37,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-09-device-02",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 17:18:50 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-device-02.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "0aeb009eb51267b8ff84860e9b202e9170e211c79df6db68c5b72b71262c28e9",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "443436e192e37e3b08e93f331877da4f33e444b1e15592b5e1a392ac3b54a485",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "378e797ea765fb1776aaeb21f9645a2b6ffa84dd94c885db0a47191e065dfba3",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKDOWN",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": "UNKNOWN",
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 31,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-09-negative_gt30-03",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 15:18:29 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-negative_gt30-03.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "9bc4b98e5119aa0088d5fcb5f38f3b4faa3309db09d84a6bff426564bb0af85f",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "b1f74b35255a2a13890b7a64e042a0b3dfa231b7156fb52ca1a72f248ea1e28b",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "6487fd4375e16f46238a0b0a7e190fd168ca8c64086a8cb1938d70a2b4a53fed",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKDOWN",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": "UNKNOWN",
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 26,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-09-negative_gt30-04",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 15:18:34 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-negative_gt30-04.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "19dd7067173917cbf3c756502cd0107f9c781240a54ff19777ee1a664e902b01",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "500e0184e198098a2345d704a1711e47b3985053b880bf12484b0ec9c27b6bf5",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "49fe732138a7d7db71a8b5013d848f297bbeec80b8014eb949a3b56ff6db548f",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 26,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-09-receive_near-05",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 15:48:34 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-receive_near-05.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "7b15402a203425f699edc23917768762fd177af826877c3005a889ad27cdd478",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "12d03df19f69c33af64c265b7971190b36e1132f2f3fb19657fb72c7677a02e6",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "60481b7cd50a3d597352acdd22e988b7a8e6ae5dfdace6db2180f3355a20fc26",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 26,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-09-receive_near-06",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 21 15:56:37 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-09-receive_near-06.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "0c23ee1877ce32c12b706903be5432aaf72bc8edeabff2dcdeb529662ac335e0",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "c3ae5ccfd30a416ea77c9a2397d8d127399d1d07280d2af87f129747ac083329",
+      "source_db_sha256": "587734afa489296af416ce35193f2444a7ea4d617c3479e715b31f7befb746e8",
+      "source_record_ref": "b96118106d8e2f2303dd18c350e04d6db5025235f78931eebe0f1f30678822b6",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKDOWN",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": "UNKNOWN",
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 27,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-01",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-09-ADDR-01.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "c04cc49c0f1a2476510db2f1bbec82a5c2001111deb1c6f0f622d9dca70f9fe6",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "1384a2002355b0ffc9d3f0ffc86064495cb39c555ee32ca74153312e1d4b81a6",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "source_record_ref": "51ecbce52307695fa67e9e5e5b7f6c6fd55ec7b4839ec4df05836662043399de",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-02",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-09-ADDR-02.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "c924f0ad5345104b730e0fb062d0414f380e9511edfbee5287b5bfe2477d4f86",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "b6694ec9c8bdbd71f13453bc43102130677f36317ff12d4dc0e86fc6a2da8732",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "source_record_ref": "82fd7573898f6c9ac06f22bc62b7ebb702ed62b10e8049f7268dbb419bedfc13",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    },
+    {
+      "dataset_id": "G1-FITAP-09-ADDR-03",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-09-ADDR-03.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "f1602a4a5e208ebf0eb5a370b6b30ef54a8f2f8a357cc9e0bed6d511262ad354",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "46ca172ceedbe2a3d02102ef38fe73c518c51e7d873dffe53b54e444086a5def",
+      "source_db_sha256": "162bfffb74099677aba0040deba197d8d8473cf70a68c5d179b9cc9e9788188b",
+      "source_record_ref": "c2b6015ca9ad5f83837216c6048589f25ef97a7d711a2d7dfa214f2722874aa1",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    },
+    {
+      "dataset_id": "G0-WMESH-10-positive_gt30-10",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 17:34:45 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-positive_gt30-10.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "4c34fcc93b5794d42309ab2afd7f9ad01f9c1ba9513bb6a51b61c5099dc373de",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "06e471b654abcb5feb49dfcaa0943b4200c9f4181aace1dc04d6c0866d5ebb48",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "e3f437945efc4cf333d9d217f3a4e35c87629a82e2d6ccf54de5fa9f1c4dcd9a",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKDOWN",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": "WEAK_RSSI_LOCAL",
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 19,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-positive_gt30-11",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 17:34:45 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-positive_gt30-11.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "af3fafa02e2ce91e21e54e1ada250822cc0a660b7d0571b062360b71936d701f",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "cd1ebec4a2ce507d8a65e7a6ee5d42e34acf3e426bb5675317a907f33059f0e9",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "39af51294c4e802f2e60c4605fe0cca2c8cb07d0f16b3bb3db99ca009d1ba7c7",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 3,
+        "reported_rssi": 24,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-receive_near-12",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 17:56:21 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-receive_near-12.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "3a99635cea486fbb004e9378745429d98ce8c47e8a4c1b1907cac044bd24eddf",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "59f8575a16b3bafec245993d1ab020d3ff30d465ef8ad83923bea3c7cb3955c2",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "a6e2d7a03e07048a23139eb568dd474da8aa1b4091fa5dd223d70ff0a12e53d8",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 18,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-receive_near-13",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 17:57:04 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-receive_near-13.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "eefc495d4f2cb1a0733622ff6836ead7ef5a962a0a0bd82fd982fad0a028e707",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "32b54a6d0b1341110024e0f4d53cb7450f1ad242a3ca7f2b257064f53b2e4e95",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "5d39d97a8a6dbc9f15e5c59053a43d081372fe67790d7ddd8dad634ee46d76e9",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_ACTIVELINK_SWITCH",
+        "family": "WMESH",
+        "old_active_link_missing": false,
+        "physical_state": null,
+        "previous_reported_rssi": 14,
+        "reason_code": null,
+        "reported_link_quantity": 3,
+        "reported_peer_quantity": 7,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 21,
+        "state": "PARSED",
+        "switch_reason_code": 4
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-negative_gt30-14",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 19:08:36 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-negative_gt30-14.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "d3e92a9b109a6e9da7bef069def7eef15ce920ca921d40ae42c3449a823bc48a",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "3f5ffc8cbbb8ccf92591fb6fd5128429f07faed133eb324043c1f6009a6dcfd2",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "cadc3f6689e82e2ef65684a9576bcef2642244568deb7a7b6601acd4ccb6a14c",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 18,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-negative_gt30-15",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 19:08:40 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-negative_gt30-15.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "e5d2a6fa074ba2e4ac54285fbaa50008e7747de4cff2d92f9b82d2d193c3d543",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "4b882bb9e238922d3a41b2daeb2043860ee344cf43fb5b2cfe038b2e46ee4b01",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "af68b1987887e57fefa91f6333f360496e0a5e833d511a5556e307bad49b9bfc",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 19,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-device-16",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 19:17:35 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-device-16.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "2271fb32beb5692d4cec785a8890544981cc66b7a27420eefc5ea13d561ad9fc",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "0ea10995f3610d3db0852420caa3b6f90f70eb0f2cfa169d3ed1b6dccf71c995",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "8bdc2bd36288d8cc2caf798ece21966e2630b49765a92fd890b1b0280dcb76e7",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKUP",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": null,
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": 2,
+        "reported_rssi": 17,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G0-WMESH-10-device-17",
+      "expected_header": {
+        "device_time_with_offset": null,
+        "hostname": "DOT-HOST",
+        "reported_time_text": "Dec 17 18:58:37 2026"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G0-WMESH-10-device-17.syslog",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G0",
+      "limitations": "payload redacted; mapping does not preserve derived BSSID arithmetic, not intended for identity or deployment. No G2.",
+      "original_input_sha256": "05cd92dfe43b8509cd69b2e55b97ce8789edbaf93cd4571b14fa032e72fb35da",
+      "parser": "syslog_facts_parser._payload_fields + v2_syslog_radio_event.classify_verified_syslog_radio_event",
+      "sha256": "c9b58fa7fea7a02ec44f52e85e41c886e914bf73fa197c529e057269b2bc98b3",
+      "source_db_sha256": "5a5404b2563c3602062893b2baea49e12d4d4e28fbaae81ada7223829154cb93",
+      "source_record_ref": "201acb071bd2e4f804945db48c33fa862197a1892aa63fb8018fbea6bf4a153e",
+      "unknown_fields": [
+        "physical device identity",
+        "device timezone from raw header",
+        "event-time AP position",
+        "four-DB product integration"
+      ],
+      "verification": "PASS specialized exact fields, fixed header and null aware time",
+      "verified_fields": {
+        "event_type": "MESH_LINKDOWN",
+        "family": "WMESH",
+        "old_active_link_missing": null,
+        "physical_state": null,
+        "previous_reported_rssi": null,
+        "reason_code": "UNKNOWN",
+        "reported_link_quantity": null,
+        "reported_peer_quantity": null,
+        "reported_peer_radio_mode": null,
+        "reported_rssi": 15,
+        "state": "PARSED",
+        "switch_reason_code": null
+      }
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-01",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-10-ADDR-01.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "302a692058e1857ed3be79ff2f34c03b6efb3764bf178bdabf81e8c996d5233e",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "5c2d2acc8478eee5b9b945947c35da4bc4d5b23c99ad8a982a338a321a7d0aa8",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "source_record_ref": "3533e3f87baa4e1763397ddd9e4d10c70c6976d0fdec65b0af8d3a82408d5abe",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-02",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-10-ADDR-02.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "c800a5b771a022a819adce0e95a55c657b188b198fa24f9409a66c10e7b7d204",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "56fa8befaac6a5ec53b90dcb86b4ca73f69004f71c01d3d91638d3f739f1cef0",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "source_record_ref": "49b0912b29ccd5a15c59ee701bfc1bc9cc0516f0a8fc563c8d1e435bb51a950a",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    },
+    {
+      "dataset_id": "G1-FITAP-10-ADDR-03",
+      "expected": {
+        "address_changed": true,
+        "dhcp_lease_times": "UNKNOWN",
+        "location_transfer": "not implied",
+        "new_device": false,
+        "old_address_history": "preserve",
+        "same_physical_identity": true,
+        "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2"
+      },
+      "git_blob_path": "dot/datasets/third-round/samples/G1-FITAP-10-ADDR-03.json",
+      "git_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+      "grade": "G1",
+      "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement",
+      "original_input_sha256": "870549dfa65ab3d37a494aac4e60983b57e2eff14b2e97dced20f190239a6dfa",
+      "parser": "V2 native integer catalog, address validity/history; structured G1, not raw G0",
+      "sha256": "4911e59304271e4f512606a27349b71cdad038272d31d64823e16e1db2c2adf3",
+      "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+      "source_record_ref": "19003e84481cabb735502d28b1116f5af373434d4c2e07ec08f641a5db17d9f9",
+      "unknown_fields": [
+        "lease validity",
+        "previous AC if not explicit",
+        "replacement/retirement"
+      ],
+      "verification": "PASS source row projection and original state-pair digest; historical G1 frozen"
+    }
+  ],
+  "run_counts": {
+    "existing_G0_verified": 14,
+    "existing_G1_verified": 6,
+    "new_G0_MESH": 3,
+    "new_G0_WMESH": 2,
+    "new_G1_AC": 2,
+    "new_G1_D18_raw_anchored": 3,
+    "new_G1_OFFLINE": 6,
+    "new_G1_ONLINE": 4
+  },
+  "schema_version": 1,
+  "source_dot_commit": "97bfdbe006ca88761f0152bad69cf3d432ebd5d1",
+  "source_files_hash_verified_unchanged_primary_run": 18,
+  "source_files_hash_verified_unchanged_wmesh_supplement_run": 5,
+  "source_mainline_sha": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+  "untested_coverage": {
+    "AC_dis_wlan_ap_all_raw": "NOT_VERIFIED_NO_HASH_BOUND_RAW_SELECTED; G1 DB relationship only",
+    "Product_and_fourdb": "NOT_VERIFIED_WAIT_ROG_D20",
+    "RFC5424": "NOT_VERIFIED_NO_REAL_RAW_IN_SELECTED_VERIFIED_SCOPE",
+    "offline_MESH_Hang10_G0": "NOT_SELECTED; Hang9 true active/standby/zero replay, Hang10 G1 source rows and D18 anchored raw",
+    "online_MR_raw_protocol": "NOT_VERIFIED_NO_HASH_BOUND_ONLINE_RAW_SELECTED; G1 DB relationship only"
+  }
+}

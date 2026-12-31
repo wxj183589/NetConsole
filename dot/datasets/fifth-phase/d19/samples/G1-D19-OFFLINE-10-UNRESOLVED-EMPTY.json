@@ -1,0 +1,16 @@
+{
+  "observations": {
+    "actual_event_time_relationship": "UNKNOWN",
+    "current_alias_cardinality": 1,
+    "matched_ap_present": false,
+    "matched_radio_present": false,
+    "reason_presence": "EMPTY",
+    "section_present": false,
+    "site_present": false,
+    "stored_reason": null,
+    "stored_status": "unresolved"
+  },
+  "peer_alias": "PEER-A",
+  "source_record_ref": "d0ca776655943fcaa6936614b763dfb719c6496d4b7baf1c8e48ba4fd070cec9",
+  "source_ref": "9cca8ae31ca839bb2b9bfc63442e15327b515ad49e7f386ce6d82bace26388f7"
+}
