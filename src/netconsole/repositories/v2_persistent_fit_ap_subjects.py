@@ -4,6 +4,7 @@ DDL is owned by foundation initialization, not created or repaired here.
 """
 
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import sqlite3
@@ -16,6 +17,79 @@ from netconsole.core.v2_integer_identity import require_id
 
 _COLUMNS = "task_id,session_id,observation_kind,observation_ordinal,entity_kind,fit_ap_id,ac_id"
 _MAX_SUBJECTS = 5000
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedAcInventoryRow:
+    """Original evidence only: intentionally has no newly allocated AP identity."""
+
+    site_id: int
+    task_id: int
+    session_id: int
+    source_id: int
+    generation_id: int
+    ac_id: int
+    execution_address_id: int
+    execution_role: str
+    observation_kind: str
+    observation_ordinal: int
+    observed_at_ns: int
+    receipt_sha256: str
+    raw_sha256: str
+    command_sha256: str
+    line_sha256: str
+    original_line: str
+
+
+def read_verified_ac_inventory_row(site, *, task_id, session_id, receipt_sha256,
+                                   ac_id, observation_kind, observation_ordinal):
+    """Registration/read seam: verify original AC and row without allocating an AP.
+
+    Caller must retain the Product lease and writer gate through any subsequent
+    registration. This does not prove physical identity, freshness, current
+    assignment, or cross-command MAC/serial correspondence for the caller.
+    """
+    from netconsole.application.rail_transit.v2_fit_ap_observation_rows import (
+        INVENTORY_COMMAND, INVENTORY_KIND, original_inventory_rows,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+
+    for identity in (task_id, session_id, ac_id, observation_ordinal):
+        require_id(identity)
+    if observation_kind != INVENTORY_KIND:
+        raise ValueError("unsupported original AC observation kind")
+    with site.transaction_guard():
+        item, payload, receipt = read_exact_persisted_task_raw_evidence(site, task_id, session_id, receipt_sha256)
+        if (item.operation, item.outcome, item.device_id) != ("AC_FIT_AP_RESOURCES", "OBSERVED", ac_id):
+            raise ValueError("original AC execution differs from requested observation")
+        # The generic reader checks original Tasks/History and AC capture fields.
+        # Require the local canonical envelope explicitly; machine-return
+        # evidence needs its separately authorized provenance contract.
+        if item.raw_locator != f"ac_fit_ap_resources/session-{session_id}/1.raw":
+            raise ValueError("registration requires original local AC capture")
+        metadata = json.loads(receipt)
+        if metadata.get("fit_ap_subjects"):
+            subjects = metadata["fit_ap_subjects"]
+            if type(subjects) is not list or len(subjects) > _MAX_SUBJECTS:
+                raise ValueError("original AC subject list exceeds bound")
+            rows = [(task_id, session_id, subject["observation_kind"], subject["observation_ordinal"],
+                     subject["entity_kind"], subject["fit_ap_id"], subject["ac_id"]) for subject in subjects]
+            verify_ac_subject_raw(item, payload, receipt, rows)
+        locations = original_inventory_rows(payload)
+        key = (observation_kind, observation_ordinal)
+        if key not in locations:
+            raise ValueError("selected observation is not an original AC inventory row")
+        location = locations[key]
+        text = json.loads(payload)[INVENTORY_COMMAND]
+        line = text.splitlines()[observation_ordinal - 1]
+        if not site.active():
+            raise PermissionError("original AC observation lease ended")
+        return VerifiedAcInventoryRow(
+            site.site_id, task_id, session_id, item.source_id, item.generation_id, ac_id,
+            item.address_id, item.role, observation_kind, observation_ordinal, item.observed_at_ns,
+            receipt_sha256, sha256(payload).hexdigest(), location["command_sha256"],
+            location["line_sha256"], line,
+        )
 
 
 def _bounded_rows(db, schema, task_id, *, receipt=False):
