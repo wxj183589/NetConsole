@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from netconsole.services.ground_unattended.byte_digest import file_sha256 as _sha256
-from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.core.storage_io import StorageIOProfile
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.core.test_storage import safe_path
@@ -414,6 +413,8 @@ class RawCompressionWorker:
                 os.fsync(raw_output.fileno())
             _verify_compressed_raw(temporary, source_size, source_hash.hexdigest())
             if self.data_type == "ping":
+                from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
+
                 GroundProbeFactsRepository.alongside(
                     self.repository.db_path, self.repository.site_id,
                 ).ingest_current_file(
