@@ -62,6 +62,41 @@ def create_binding_schema(db):
     with _atomic(db):
         db.execute("CREATE UNIQUE INDEX deep_mr_exact_session ON sessions(task_id,session_id)")
         db.execute(DDL)
+        for event, exclusion in (("INSERT", ""),
+                                 ("UPDATE OF work_unit_id,online_session_id,probe_task_id,probe_session_id,mr_task_id,mr_session_id",
+                                  " AND b.work_unit_id<>OLD.work_unit_id")):
+            name = "insert" if event == "INSERT" else "update"
+            db.execute(f"""CREATE TRIGGER deep_mr_binding_{name} BEFORE {event}
+                ON deep_mr_work_bindings BEGIN
+                SELECT RAISE(ABORT,'Deep MR child reused across work or role') WHERE EXISTS (
+                    SELECT 1 FROM deep_mr_work_bindings b WHERE (
+                        b.probe_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
+                        OR b.mr_task_id IN (NEW.probe_task_id,NEW.mr_task_id)
+                        OR b.probe_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
+                        OR b.mr_session_id IN (NEW.probe_session_id,NEW.mr_session_id)
+                    ){exclusion});
+                SELECT RAISE(ABORT,'Deep MR probe admission mismatch') WHERE NOT EXISTS (
+                    SELECT 1 FROM collection_admissions a
+                    JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
+                    JOIN mr_online_sessions m ON m.online_session_id=NEW.online_session_id
+                    WHERE (a.task_id,a.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
+                      AND a.operation='QUICK_PING'
+                      AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
+                      AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id));
+                SELECT RAISE(ABORT,'Deep MR round admission mismatch') WHERE NEW.mr_task_id IS NOT NULL
+                    AND NOT EXISTS (
+                    SELECT 1 FROM collection_admissions a
+                    JOIN sessions s ON (s.task_id,s.session_id)=(a.task_id,a.session_id)
+                    JOIN mr_online_session_rounds r ON (r.task_id,r.session_id)=(a.task_id,a.session_id)
+                    JOIN mr_online_sessions m ON m.online_session_id=r.online_session_id
+                    JOIN collection_admissions p ON
+                        (p.task_id,p.session_id)=(NEW.probe_task_id,NEW.probe_session_id)
+                    WHERE (a.task_id,a.session_id)=(NEW.mr_task_id,NEW.mr_session_id)
+                      AND r.online_session_id=NEW.online_session_id AND a.operation='MR_MESH_LINK'
+                      AND (a.device_id,a.address_id,a.role)=(m.device_id,m.address_id,m.role)
+                      AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id)
+                      AND (a.source_id,a.generation_id)=(p.source_id,p.generation_id));
+                END""")
 
 
 def read_work_binding(db, work_unit_id):

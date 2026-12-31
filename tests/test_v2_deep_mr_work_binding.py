@@ -143,5 +143,53 @@ class DeepMrWorkBindingTests(unittest.TestCase):
             self.probe_bind()
 
 
+    def test_direct_sql_insert_rejects_cross_role_task_or_session_reuse(self):
+        self.probe_bind()
+        self.mr_bind()
+        for task, session in (self.probe, self.mr):
+            with self.subTest(task=task), self.assertRaisesRegex(sqlite3.IntegrityError, "reused"):
+                self.db.execute("INSERT INTO deep_mr_work_bindings(work_unit_id,online_session_id,probe_task_id,probe_session_id) VALUES (?,2,?,?)", ("d" * 32, task, session))
+        # Crossed identities still hit the global constraint before the FK.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "reused"):
+            self.db.execute("INSERT INTO deep_mr_work_bindings(work_unit_id,online_session_id,probe_task_id,probe_session_id) VALUES (?,2,?,?)", ("d" * 32, self.mr[0], self.probe[1]))
+
+    def test_direct_sql_update_rejects_cross_work_and_role_reuse(self):
+        self.probe_bind()
+        self.mr_bind()
+        other = self.child("QUICK_PING")
+        self.probe_bind(work_unit_id="d" * 32, online_session_id=2, task_id=other[0], session_id=other[1])
+        for task, session in (self.probe, self.mr):
+            with self.subTest(task=task), self.assertRaisesRegex(sqlite3.IntegrityError, "reused"):
+                self.db.execute("UPDATE deep_mr_work_bindings SET probe_task_id=?,probe_session_id=? WHERE work_unit_id=?", (task, session, "d" * 32))
+            with self.subTest(mr=task), self.assertRaisesRegex(sqlite3.IntegrityError, "reused"):
+                self.db.execute("UPDATE deep_mr_work_bindings SET mr_task_id=?,mr_session_id=? WHERE work_unit_id=?", (task, session, "d" * 32))
+        self.assertEqual(read_work_binding(self.db, "d" * 32).probe_task_id, other[0])
+
+    def test_direct_sql_insert_rejects_wrong_operations_and_foreign_round(self):
+        # No prior binding: rejection is native admission validation, not UNIQUE.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "probe admission"):
+            self.db.execute("INSERT INTO deep_mr_work_bindings(work_unit_id,online_session_id,probe_task_id,probe_session_id) VALUES (?,1,?,?)", (WORK, *self.mr))
+        other_probe = self.child("QUICK_PING")
+        foreign_mr = self.child("MR_MESH_LINK", parent=2)
+        for pair in (other_probe, foreign_mr):
+            with self.subTest(pair=pair), self.assertRaisesRegex(sqlite3.IntegrityError, "round admission"):
+                self.db.execute("INSERT INTO deep_mr_work_bindings(work_unit_id,online_session_id,probe_task_id,probe_session_id,mr_task_id,mr_session_id) VALUES (?,1,?,?,?,?)", (WORK, *self.probe, *pair))
+
+    def test_direct_sql_update_rejects_wrong_operation_and_scope(self):
+        self.probe_bind()
+        other_probe = self.child("QUICK_PING")
+        foreign_mr = self.child("MR_MESH_LINK", parent=2)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "probe admission"):
+            self.db.execute("UPDATE deep_mr_work_bindings SET probe_task_id=?,probe_session_id=? WHERE work_unit_id=?", (*self.mr, WORK))
+        for pair in (other_probe, foreign_mr):
+            with self.subTest(pair=pair), self.assertRaisesRegex(sqlite3.IntegrityError, "round admission"):
+                self.db.execute("UPDATE deep_mr_work_bindings SET mr_task_id=?,mr_session_id=? WHERE work_unit_id=?", (*pair, WORK))
+        self.mr_bind()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "round admission"):
+            self.db.execute("UPDATE deep_mr_work_bindings SET online_session_id=2 WHERE work_unit_id=?", (WORK,))
+        self.assertEqual(read_work_binding(self.db, WORK).online_session_id, 1)
+
+
+
 if __name__ == "__main__":
     unittest.main()
