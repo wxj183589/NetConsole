@@ -1,4 +1,7 @@
 """Real Windows Product first-run and read-only open of a fresh split site."""
+from contextlib import closing
+from http.client import HTTPConnection
+from importlib.util import find_spec
 import json
 import os
 from queue import Queue
@@ -15,8 +18,12 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows Product CONTROL")
-@pytest.mark.parametrize("fail_before_publish", [False, True], ids=["start", "stage-rejected"])
-def test_split_product_first_run_and_managed_open(control_temp, fail_before_publish):  # noqa: F811
+@pytest.mark.parametrize("scenario", ["start", "stage-rejected", "fit-ap-read"])
+def test_split_product_first_run_and_managed_open(control_temp, scenario):  # noqa: F811
+    fail_before_publish = scenario == "stage-rejected"
+    read_fit_ap = scenario == "fit-ap-read"
+    if read_fit_ap and find_spec("netconsole.backend.v2_persistent_fit_ap_catalog") is None:
+        pytest.skip("requires the C194 read API in the combination tree")
     _acl(control_temp)
     operator = control_temp / "NetConsole-V2-Operator"
     business = control_temp / "business"
@@ -39,6 +46,24 @@ def test_split_product_first_run_and_managed_open(control_temp, fail_before_publ
         "def reject(*args, **kwargs):\n    raise ValueError('synthetic verification failure before publication')\n"
         "bootstrap._verify_built_site = reject\n"
     ) if fail_before_publish else "\n"
+    if read_fit_ap:
+        # Seed authenticated fixture facts before the genuine publisher writes
+        # its marker and receipt. Never rewrite published fixture bytes/pins.
+        failure = """
+from hashlib import sha256
+original_preview = first.first_empty_preview
+@first.contextmanager
+def fixture_preview(*args, **kwargs):
+    with original_preview(*args, **kwargs) as (offer, selected, raw, op, data, target):
+        value = __import__('json').loads(raw)
+        value['records']['devices'] = [[1, 'AC 1', 'ac', 1, 0], [2, 'AC 2', 'ac', 1, 0]]
+        value['records']['fit_ap_devices'] = [[1, 1, 'ac', 'AP same number', 0],
+                                              [2, 1, 'ac', 'AP second', 0], [3, 2, 'ac', 'AP other AC', 0]]
+        raw = first._canonical(value)
+        offer = offer | {'devices': 2, 'installed_snapshot_sha256': sha256(raw).hexdigest()}
+        yield offer, selected, raw, op, data, target
+first.first_empty_preview = fixture_preview
+"""
     first = setup + failure + "raise SystemExit(first.main())"
     steps = [{"command": "preview-first-empty-fit-ap-split", "display_name": "Synthetic split site", "data_parent": str(business)},
              {"command": "confirm-first-import", "preview_id": "a" * 32}]
@@ -66,7 +91,7 @@ def test_split_product_first_run_and_managed_open(control_temp, fail_before_publ
     assert create().returncode != 0
     assert all(path.read_bytes() == raw for path, raw in files.items())
 
-    def run(*, permitted):
+    def run(*, permitted, launch_id="c" * 32):
         child_source = _CHILD.replace("raise SystemExit(managed.serve_from_parent(", """
 original_split = managed._serve_split_catalog
 def explain_split(*args, **kwargs):
@@ -91,7 +116,7 @@ raise SystemExit(managed.serve_from_parent(""")
             reader.start()
             try:
                 wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
-                        "session_token": _TOKEN, "launch_id": "c" * 32}
+                        "session_token": _TOKEN, "launch_id": launch_id}
                 child.stdin.write(json.dumps(wire) + "\n")
                 child.stdin.flush()
                 event = events.get(timeout=20)
@@ -100,6 +125,22 @@ raise SystemExit(managed.serve_from_parent(""")
                     code, ready = _call(event, "GET", "/api/v2/integer/ready")
                     assert code == 200 and ready["site_schema"] == 4 and not ready["write_enabled"], ready
                     assert _call(event, "POST", "/api/v2/integer/syslog/reopen")[0] == 404
+                    if read_fit_ap:
+                        suffix = f"?site_id=1&requested_launch_id={launch_id}"
+                        path = "/api/v2/integer/catalog/acs/1/fit-aps"
+                        with closing(HTTPConnection("127.0.0.1", event["port"], timeout=3)) as connection:
+                            connection.request("GET", path + suffix)
+                            assert connection.getresponse().status == 401
+                        code, page = _call(event, "GET", path + suffix + "&limit=1")
+                        assert code == 200 and str(page["next_after_fit_ap_id"]) == "1"
+                        assert page["items"] == [{"entity_kind": "FIT_AP", "fit_ap_id": 1, "ac_id": 1,
+                                                  "name": "AP same number", "retired": False}]
+                        code, last = _call(event, "GET", path + suffix + "&limit=1&after_fit_ap_id=1")
+                        assert code == 200 and last["items"][0]["fit_ap_id"] == 2 and last["next_after_fit_ap_id"] is None
+                        code, detail = _call(event, "GET", path + "/1" + suffix)
+                        assert code == 200 and detail == {"site_id": 1, "launch_id": launch_id, **page["items"][0]}
+                        assert _call(event, "GET", path + "/3" + suffix)[0] == 404
+                        assert _call(event, "POST", path + "/1" + suffix)[0] == 405
                     child.stdin.write('{"command":"shutdown"}\n')
                     child.stdin.close()
                     assert child.wait(timeout=10) == 0
@@ -114,6 +155,8 @@ raise SystemExit(managed.serve_from_parent(""")
                 reader.join(timeout=2)
 
     run(permitted=True)
+    if read_fit_ap:
+        run(permitted=True, launch_id="d" * 32)
     assert all(path.read_bytes() == raw for path, raw in files.items())
     with sqlite3.connect(site / "tasks.sqlite3") as db:
         db.execute("UPDATE site_meta SET version=3")
