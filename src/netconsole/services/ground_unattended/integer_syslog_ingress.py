@@ -593,15 +593,9 @@ class IntegerSyslogIngress:
                     self._workers = workers
                 for worker in workers:
                     self._startup_pending = worker
-                    try:
-                        worker.start()
-                    except RuntimeError as error:
-                        # CPython reports rejected native thread creation
-                        # this way; anything ambiguous (including async
-                        # interruption) keeps ownership of the bootstrap.
-                        if worker.ident is None and str(error) == "can't start new thread":
-                            self._startup_pending = None
-                        raise
+                    # No exception type or message proves that bootstrap did
+                    # not start. Only returning normally clears this marker.
+                    worker.start()
                     self._startup_pending = None
                 if self._shutdown_requested.is_set():
                     raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
@@ -622,7 +616,15 @@ class IntegerSyslogIngress:
                     self._last_error = partial_error
                     self._failure_code = None
             except BaseException as exc:
-                self._fail_closed(f"INTEGER_SYSLOG_LISTENER_START_FAILED: {type(exc).__name__}: {exc}")
+                reason = f"INTEGER_SYSLOG_LISTENER_START_FAILED: {type(exc).__name__}: {exc}"
+                if self._startup_pending is not None:
+                    note = (
+                        "Syslog worker bootstrap drain unconfirmed: prove the original thread exited "
+                        "or perform an operator-controlled restart"
+                    )
+                    exc.add_note(note)
+                    reason = f"{reason}; {note}"
+                self._fail_closed(reason)
                 with self._lock:
                     self._admission = None
                     self._native_receive_scope = None
@@ -784,9 +786,11 @@ class IntegerSyslogIngress:
             with self._lock:
                 failure = self._rollback_failure
                 if failure is not None:
-                    if not getattr(failure, "__notes__", None):
+                    notes = getattr(failure, "__notes__", ())
+                    other = tuple(note for note in notes if not note.startswith("Syslog startup listener close unconfirmed:"))
+                    if len(notes) == len(other):
                         failure.add_note(reason)
-                    self._last_error = f"{failure}; {reason}"
+                    self._last_error = "; ".join((str(failure), *other, reason))
             return None
         with self._lock:
             self._rollback_listeners = None

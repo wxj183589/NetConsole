@@ -1171,19 +1171,30 @@ def test_native_worker_start_failure_fences_reads_and_retains_listener(monkeypat
     assert owner.stop(timeout=0) is False
     assert closed == [udp, udp, udp]
     active = [worker for worker in workers if worker.is_alive()]
-    if active:
-        assert active == workers[:1] and ingress._workers == active
+    if phase == "start":
+        pending = workers[index - 1]
+        assert ingress._workers == active + [pending]
         assert not owner.shutdown_resources_released and not finished
-        active[0].resume()
-        assert not reads, "a worker released after failed startup must not read"
+        assert "operator-controlled restart" in (ingress.last_error or "")
+        for worker in active:
+            worker.resume()
+            assert not reads, "a worker released after failed startup must not read"
+        assert owner.stop(timeout=0) is False
+        assert ingress._workers == [pending]
+        assert not owner.shutdown_resources_released and not finished
+        pending.ident = pending.number  # original bootstrap finally became visible
+        pending.resume()
+        assert not reads
         assert owner.stop(timeout=0) is False
     assert owner.shutdown_resources_released and finished == [False]
 
 
-def test_interrupted_worker_bootstrap_has_a_per_generation_io_fence_and_pending_exit(monkeypatch):
+@pytest.mark.parametrize("error_type, text", [(KeyboardInterrupt, "native bootstrap interrupted"),
+                                              (RuntimeError, "can't start new thread")])
+def test_interrupted_worker_bootstrap_has_a_per_generation_io_fence_and_pending_exit(monkeypatch, error_type, text):
     from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
 
-    failure = KeyboardInterrupt("native bootstrap interrupted")
+    failure = error_type(text)
     workers = []
     reads = []
     sockets = []
@@ -1235,7 +1246,7 @@ def test_interrupted_worker_bootstrap_has_a_per_generation_io_fence_and_pending_
     ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=MemoryIntegerRaw(), publish=lambda *_: None)
     monkeypatch.setattr(ingress, "_receive", reads.append)
     config = listener_binding.SyslogListenerConfig("127.0.0.1", 5514, False, True)
-    with pytest.raises(KeyboardInterrupt) as raised:
+    with pytest.raises(error_type) as raised:
         ingress._start_listeners(config)
     assert raised.value is failure
     old, = workers
