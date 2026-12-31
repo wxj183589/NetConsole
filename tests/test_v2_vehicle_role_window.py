@@ -255,3 +255,78 @@ def test_same_native_identity_conflicting_evidence_is_not_deduplicated(merge):
         query(runtime, limit=2)
     with pytest.raises(ValueError, match="conflicting native"):
         query(runtime, include_stats=True)
+
+
+@pytest.mark.parametrize("late_seconds,expected_in_continuation", [(5, False), (15, True)])
+@pytest.mark.parametrize("prefix_count", [0, 130])
+def test_exhausted_assignment_append_respects_global_forward_boundary(
+    runtime, monkeypatch, late_seconds, expected_in_continuation, prefix_count,
+):
+    from netconsole.backend import v2_persistent_vehicle_history as history
+    from test_v2_vehicle_quality_report import _item, _seed_probe_rows
+
+    with closing(connect(runtime.site.directory / "static.sqlite3")) as db, db:
+        db.execute("UPDATE vehicle_device_address_assignments SET effective_from=?,effective_until=NULL WHERE assignment_id=17",
+                   (START,))
+        db.execute("INSERT INTO devices(device_id,name,kind) VALUES(31,'parallel','mr')")
+        db.execute("INSERT INTO management_addresses VALUES(33,31,'PRIMARY','192.0.2.31')")
+        db.execute("INSERT INTO vehicle_device_address_assignments VALUES(18,11,31,33,'PRIMARY',?,NULL)", (START,))
+    def stamp(seconds):
+        return f"2026-12-01T00:00:{seconds:02d}.000Z"
+    _seed_probe_rows(runtime, [_item(0, stamp(1)), _item(1, stamp(10), device_id=31, address_id=33),
+                               _item(2, stamp(20), device_id=31, address_id=33)])
+    monkeypatch.setattr(runtime, "hold_local_source", lambda _: nullcontext(SimpleNamespace(source_id=1, generation_id=2)),
+                        raising=False)
+    monkeypatch.setattr(history, "_read_fact", lambda site, root, held, item, **kwargs: {
+        "outcome": "REPLY", "rtt_ms": 1, "task_id": str(item.task_id), "session_id": str(item.collection_id),
+        "sequence": item.sequence, "receipt_sha256": "a" * 64, "capture_launch_id": "c" * 32,
+    })
+    # Exercise the real bounded merge and persistent History reader, not a replacement page reader.
+    real_reader = quality._read_bounded_page
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(deepcopy(kwargs))
+        return real_reader(*args, **kwargs)
+
+    monkeypatch.setattr(quality, "_read_bounded_page", observed)
+    first = query(runtime, limit=2)
+    assert [row["assignment_id"] for row in first["events"]] == ["17", "18"]
+    assert first["has_more"]
+    _seed_probe_rows(runtime, [_item(3, stamp(late_seconds))])
+    _seed_probe_rows(runtime, [_item(100 + index, stamp(5)) for index in range(prefix_count)])
+    calls.clear()
+    second = query(runtime, limit=2, after=first["next_cursor"])
+    late_id = str((1 << 53) + 3)
+    assert any(row["raw_reference"]["collection_id"] == late_id for row in second["events"]) == expected_in_continuation
+    assert all(quality._sort_key(row) > quality._sort_key(first["events"][-1]) for row in second["events"])
+    assert {call["assignment_id"] for call in calls} == {17, 18}
+    assert all(0 < call["limit"] <= 64 for call in calls)
+    assert len(calls) <= 5
+    restarted = query(runtime, limit=64)
+    restarted_rows = restarted["events"][:]
+    for _ in range(4):
+        if not restarted["has_more"]:
+            break
+        restarted = query(runtime, limit=64, after=restarted["next_cursor"])
+        restarted_rows.extend(restarted["events"])
+    assert any(row["raw_reference"]["collection_id"] == late_id for row in restarted_rows)
+
+
+def test_forward_prefix_read_budget_fails_explicitly(merge, monkeypatch):
+    runtime, _, data, _ = merge
+    first = query(runtime, limit=2)
+    reads = []
+
+    def endless_prefix(*args, source_cursors, **kwargs):
+        row = deepcopy(data[1][0])
+        row["timestamp_ns"] = "0"
+        row["raw_reference"]["sequence"] = len(reads) + 100
+        row["raw_reference"]["collection_id"] = str(len(reads) + 1000)
+        reads.append(1)
+        return [row], {"QUICK_PING": {"state": "AVAILABLE"}}, True
+
+    monkeypatch.setattr(quality, "_read_bounded_page", endless_prefix)
+    with pytest.raises(ValueError, match="64 bounded batches"):
+        query(runtime, after=first["next_cursor"])
+    assert len(reads) == 64
