@@ -729,7 +729,12 @@ def open_v2_persistent_catalog(
             runtime_shared=runtime_admission is not None,
             data_root=runtime_admission.enrollment.root if runtime_admission is not None else None,
             resource_probe=collection_resources,
-        ) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
+        ) if (
+            runtime_admission is not None
+            or any(owner is not None for owner in finite_owners)
+            or quick_ping_application_factory is not None
+            or heartbeat_application_factory is not None
+        ) else nullcontext()
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         switch_collection_service = None
@@ -2280,7 +2285,19 @@ def open_v2_persistent_catalog(
                     runtime_quick_ping_request.release()
             if payload is not None:
                 raise HTTPException(403, "native runtime admission unavailable", headers=_NO_STORE)
-            return execute_quick_ping(response, site_id, launch_id)
+            if collection_scheduler is None:
+                raise HTTPException(503, "Quick Ping scheduler unavailable", headers=_NO_STORE)
+            device_id = (
+                quick_ping_history.approval.start.scope.approved_request.device_id
+                if quick_ping_history is not None
+                else quick_ping_application_factory.device_id
+            )
+            return run_catalog_collection(
+                collection_scheduler, operation="QUICK_PING", site_id=site.site_id,
+                device_id=device_id,
+                lease_active=lambda: site.active() and not quick_ping_stopping.is_set(),
+                run=lambda: execute_quick_ping(response, site_id, launch_id),
+            )
 
         def execute_quick_ping(response: Response, site_id: str, launch_id: str, selected=None) -> dict:
             """Run only a host-installed, already-approved one-shot application."""
