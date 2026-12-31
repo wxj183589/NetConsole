@@ -304,7 +304,7 @@ async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promi
     })
     if (!current()) return
     if (String(result.site_id) !== requestedSite || result.launch_id !== requestedLaunch
-        || String(result.device.device_id) !== deviceId) {
+        || String(result.device.device_id) !== deviceId || result.device.kind === 'fit_ap') {
       throw new Error('设备详情与当前局点或设备不匹配')
     }
     detail.value = page && previous ? { ...previous, [page]: result[page] } : result

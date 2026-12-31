@@ -480,8 +480,6 @@ describe('mature persistent inventory', () => {
   it.each([
     { kind: 'switch', role: 'BACKUP', address: '192.0.2.1' },
     { kind: 'switch', role: 'PRIMARY', address: '192.0.2.99' },
-    { kind: 'fit_ap', role: 'BACKUP', address: '192.0.2.1' },
-    { kind: 'fit_ap', role: 'PRIMARY', address: '192.0.2.99' },
   ])('invalidates displayed and pending $kind facts when the same address ID becomes $role $address', async ({ kind, role, address }) => {
     const original = { address_id: 3, role: 'PRIMARY', address: '192.0.2.1' }
     m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device: { ...device, kind },
@@ -855,269 +853,25 @@ describe('mature persistent inventory', () => {
     } finally { finish?.(observed); wrapper.unmount() }
   })
 
-  it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
-    m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
-      items: [{ interface: 'GE1', ac_id: 7, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
-        rx_dbm: null, tx_dbm: 0 }] })
-    const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
-    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+  it('rejects AP entities from ordinary inventory before detail or batch operations', async () => {
+    m.list.mockResolvedValue({ site_id: 8, launch_id: launch, items: [{ ...device, kind: 'fit_ap' }], has_more: false, next_cursor: null })
     const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    expect(m.optical).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('Verified AC')
-    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
-    expect(m.optical.mock.lastCall?.[0]).toEqual({ siteId:'8', launchId:launch, fitApId:highId, addressId:'3' })
-    const facts = wrapper.get('[aria-label="当前 AP 光功率"]')
-    expect(facts.text()).toContain('GE1')
-    expect(facts.text()).toContain('接收 (dBm)未记录')
-    expect(facts.text()).toContain('发送 (dBm)0')
-    expect(facts.text()).not.toContain(highId)
+    expect(wrapper.text()).toContain('已拒绝混用')
+    expect(wrapper.text()).not.toContain('当前 1 台')
+    expect(wrapper.find('[data-testid="select-current-page"]').exists()).toBe(false)
+    expect(m.detail).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  it('passes the displayed AC, assignment period and endpoint to ordinary FIT-AP collection', async () => {
-    m.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch },
-      v2RuntimeCollectionOperations: ['fit-ap'] })
-    const observed = { site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
-      items: [{ interface: 'GE1', ac_id: 7, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000', rx_dbm: -3, tx_dbm: -2 }] }
-    m.optical.mockResolvedValue(observed)
-    m.nativeCollect.mockResolvedValue({ status: 'observed' })
-    const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' },
-      controller_id: 7, controller_assignment_period: '4', controller_name: 'Verified AC' })
-    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+  it('keeps AC detail ordinary and directs AP reads to wireless management', async () => {
+    m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device: { ...device, kind: 'ac' }, controller_id: null,
+      addresses: { items: [], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null },
+      fit_aps: { items: [{ ...device, kind: 'fit_ap', name: 'Do not navigate by bare ID' }], has_more: false, next_cursor: null } })
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
-    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
-    await clickText(wrapper, '采集一次光衰'); await flushPromises()
-    expect(m.nativeCollect).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: highId, addressId: '3',
-      opticalSelection: { ac_id: '7', assignment_period: '4', role: 'PRIMARY', address: '192.0.2.1' } })
-    expect(wrapper.text()).toContain('本次光衰已发布')
-    wrapper.unmount()
-  })
-
-  it('passes the selected FIT-AP address role to the optical history consumer', async () => {
-    const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
-    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
-    m.optical.mockImplementation(({ addressId }: { addressId: string }) => Promise.resolve({
-      site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: addressId, next_cursor: null, items: [],
-    }))
-    const wrapper = open(); await flushPromises()
-    try {
-      await clickText(wrapper, '详情'); await flushPromises()
-      await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
-      expect(wrapper.findComponent(V2CollectionHistoryPanel).props('addressRole')).toBe('BACKUP')
-    } finally { wrapper.unmount() }
-  })
-
-  it('keeps the new address collection busy when the previous address response arrives late', async () => {
-    m.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch },
-      v2NativeCollectionScopes: [
-        { operation: 'fit-ap', deviceId: highId, addressId: '3' },
-        { operation: 'fit-ap', deviceId: highId, addressId: '4' },
-      ] })
-    m.nativeCollect.mockReset()
-    m.optical.mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null, items: [] })
-    let finishPrimary!: (value: { status: 'observed' }) => void
-    let finishBackup!: (value: { status: 'observed' }) => void
-    m.nativeCollect.mockImplementation(({ addressId }: { addressId: string }) => new Promise(resolve => {
-      if (addressId === '3') finishPrimary = resolve
-      else finishBackup = resolve
-    }))
-    const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
-    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
-    const wrapper = open(); await flushPromises()
-    try {
-      await clickText(wrapper, '详情'); await flushPromises()
-      await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
-      await clickText(wrapper, '采集一次光衰'); await flushPromises()
-      expect(m.nativeCollect).toHaveBeenCalledExactlyOnceWith({ operation: 'fit-ap', deviceId: highId, addressId: '3' })
-
-      await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
-      await clickText(wrapper, '采集一次光衰'); await flushPromises()
-      expect(m.nativeCollect).toHaveBeenCalledTimes(2)
-      expect(m.nativeCollect.mock.lastCall?.[0]).toEqual({ operation: 'fit-ap', deviceId: highId, addressId: '4' })
-
-      finishPrimary({ status: 'observed' }); await flushPromises()
-      expect(wrapper.get('[aria-label="当前 AP 光功率"]').text()).toContain('正在执行已批准的光衰采集')
-      expect(wrapper.findAll('button').some(button => button.text() === '采集一次光衰')).toBe(false)
-
-      finishBackup({ status: 'observed' }); await flushPromises()
-      expect(wrapper.get('[aria-label="当前 AP 光功率"]').text()).toContain('本次光衰已发布')
-    } finally {
-      finishPrimary?.({ status: 'observed' }); finishBackup?.({ status: 'observed' }); wrapper.unmount()
-    }
-  })
-
-  it('opens exact linked FIT-AP and AC details outside the current inventory page, then returns without guessing identities', async () => {
-    const ac = { ...device, name: 'Controller', kind: 'ac' }
-    const apId = '9007199254740995'
-    const ap = { device_id: apId, name: 'Retired AP', kind: 'fit_ap', org_id: 2, retired: true }
-    const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { afterPortId?: number }) => {
-      if (id === highId) return { ...fixture, device: ac, controller_id: null, controller_name: null,
-        fit_aps: { items: [ap], has_more: false, next_cursor: null } }
-      if (id === apId) return { ...fixture, device: ap, controller_id: highId, controller_name: ac.name,
-        ports: options.afterPortId
-          ? { items: [{ port_id: 7, name: 'AP uplink 2' }], has_more: false, next_cursor: null }
-          : { items: [{ port_id: 6, name: 'AP uplink 1' }], has_more: true, next_cursor: 6 } }
-      throw new Error('unknown device')
-    })
-    m.list.mockResolvedValue(page([ac], null))
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    await clickText(wrapper, 'Retired AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
-    expect(wrapper.text()).toContain('AP uplink 1')
-    expect(wrapper.text()).toContain('已退役')
-    // Linked detail is not a row of the current page, so detail pagination must
-    // use the actual verified returned device identity rather than list index.
-    await clickText(wrapper, '加载更多端口'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
-    expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(6)
-    expect(wrapper.text()).toContain('AP uplink 2')
-    await clickText(wrapper, 'Controller'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
-    await clickText(wrapper, '返回上一级设备'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
-    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
-    const count = m.detail.mock.calls.length
-    await clickText(wrapper, 'Controller'); await flushPromises()
-    await clickText(wrapper, '返回上一级设备'); await flushPromises()
-    expect(m.detail.mock.calls).toHaveLength(count)
-    expect(wrapper.text()).not.toContain(apId)
-    wrapper.unmount()
-  })
-
-  it('restores more than 500 linked APs from fresh Static pages before continuing pagination', async () => {
-    const fixture = await m.detail('8', highId, {})
-    const ac = { ...device, name: 'Large AC', kind: 'ac' }
-    const aps = Array.from({ length: 601 }, (_, index) => ({ ...device, device_id: String(index + 1),
-      name: `AP ${index + 1}`, kind: 'fit_ap' }))
-    m.list.mockResolvedValue(page([ac], null))
-    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string }) => {
-      if (id !== highId) return { ...fixture, device: aps[Number(id) - 1], controller_id: highId, controller_name: ac.name }
-      const start = Number(options.afterFitApId ?? 0)
-      const items = aps.slice(start, start + 100)
-      return { ...fixture, device: ac, fit_aps: { items, has_more: start + items.length < aps.length,
-        next_cursor: start + items.length < aps.length ? items.at(-1)!.device_id : null } }
-    })
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    for (let index = 0; index < 5; index++) { await clickText(wrapper, '加载更多 FIT-AP'); await flushPromises() }
-    expect(wrapper.findAll('.inventory-related-list li').filter(item => item.text().startsWith('AP '))).toHaveLength(600)
-    await clickText(wrapper, 'AP 550'); await flushPromises()
-    aps[549] = { ...aps[549], name: 'AP 550 updated' }
-    await clickText(wrapper, '返回上一级设备'); await flushPromises()
-    expect(wrapper.text()).toContain('AP 550 updated')
-    expect(wrapper.findAll('.inventory-related-list li').filter(item => item.text().startsWith('AP '))).toHaveLength(600)
-    await clickText(wrapper, '加载更多 FIT-AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2].afterFitApId).toBe('600')
-    expect(wrapper.text()).toContain('AP 601')
-    wrapper.unmount()
-  })
-
-  it('searches all linked APs on the server and preserves the AC search after a detail round trip', async () => {
-    const fixture = await m.detail('8', highId, {})
-    const ac = { ...device, name: 'Search AC', kind: 'ac' }
-    const ap = { ...device, device_id: '601', name: 'Hidden AP 601', kind: 'fit_ap' }
-    m.list.mockResolvedValue(page([ac], null))
-    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { fitApSearch?: string }) => ({
-      ...fixture, device: id === highId ? ac : ap, controller_id: id === highId ? null : highId,
-      fit_aps: { items: id === highId && options.fitApSearch === 'Hidden' ? [ap] : [], has_more: false, next_cursor: null },
-    }))
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    await wrapper.get('[data-testid=fit-ap-search]').setValue(' Hidden ')
-    await clickText(wrapper, '查找 FIT-AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2].fitApSearch).toBe('Hidden')
-    await clickText(wrapper, 'Hidden AP 601'); await flushPromises()
-    await clickText(wrapper, '返回上一级设备'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2].fitApSearch).toBe('Hidden')
-    expect((wrapper.get('[data-testid=fit-ap-search]').element as HTMLInputElement).value).toBe('Hidden')
-    expect(wrapper.text()).toContain('Hidden AP 601')
-    wrapper.unmount()
-  })
-
-  it('keeps server search on later AP pages and clears its cursor for a new search', async () => {
-    const fixture = await m.detail('8', highId, {})
-    const ac = { ...device, kind: 'ac' }
-    const ap = { ...device, device_id: '501', name: 'Matched AP 501', kind: 'fit_ap' }
-    m.list.mockResolvedValue(page([ac], null))
-    m.detail.mockClear().mockImplementation(async (_site: string, _id: string, options: { fitApSearch?: string; afterFitApId?: string }) => ({
-      ...fixture, device: ac, fit_aps: options.fitApSearch === 'Matched'
-        ? { items: [{ ...ap, ...(options.afterFitApId ? { device_id: '601', name: 'Matched AP 601' } : {}) }],
-          has_more: !options.afterFitApId, next_cursor: options.afterFitApId ? null : '501' }
-        : { items: [], has_more: false, next_cursor: null },
-    }))
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    await wrapper.get('[data-testid=fit-ap-search]').setValue('Matched')
-    await clickText(wrapper, '查找 FIT-AP'); await flushPromises()
-    await clickText(wrapper, '加载更多 FIT-AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2]).toMatchObject({ fitApSearch: 'Matched', afterFitApId: '501' })
-    expect(wrapper.text()).toContain('Matched AP 501')
-    expect(wrapper.text()).toContain('Matched AP 601')
-    await wrapper.get('[data-testid=fit-ap-search]').setValue('Missing')
-    await clickText(wrapper, '查找 FIT-AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2].afterFitApId).toBeUndefined()
-    expect(wrapper.text()).toContain('没有匹配的 FIT-AP')
-    expect(wrapper.text()).not.toContain('Matched AP 601')
-    await wrapper.get('[data-testid=fit-ap-search]').setValue('')
-    await clickText(wrapper, '查找 FIT-AP'); await flushPromises()
-    expect(m.detail.mock.lastCall?.[2].fitApSearch).toBe('')
-    expect(wrapper.text()).toContain('暂无关联 FIT-AP')
-    wrapper.unmount()
-  })
-
-  it.each([
-    { items: [{ device_id: '100', name: 'Repeated AP' }], has_more: true, next_cursor: '100' },
-    { items: [], has_more: true, next_cursor: '101' },
-    { items: [{ device_id: '101', name: 'Wrong cursor AP' }], has_more: true, next_cursor: '102' },
-  ])('rejects invalid linked AP continuation without losing the verified page %#', async invalid => {
-    const fixture = await m.detail('8', highId, {})
-    const ac = { ...device, kind: 'ac' }
-    m.list.mockResolvedValue(page([ac], null))
-    m.detail.mockClear().mockResolvedValueOnce({ ...fixture, device: ac,
-      fit_aps: { items: [{ ...device, device_id: '100', name: 'Original AP' }], has_more: true, next_cursor: '100' } })
-      .mockResolvedValueOnce({ ...fixture, device: ac, fit_aps: invalid })
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    await clickText(wrapper, '加载更多 FIT-AP'); await flushPromises()
-    expect(wrapper.text()).toContain('关联 FIT-AP 分页状态无效')
-    expect(wrapper.text()).toContain('Original AP')
-    expect(wrapper.text()).not.toContain('Repeated AP')
-    expect(wrapper.text()).not.toContain('Wrong cursor AP')
-    wrapper.unmount()
-  })
-
-  it('aborts restored AC pages when the active site changes', async () => {
-    const fixture = await m.detail('8', highId, {})
-    const ac = { ...device, kind: 'ac' }
-    const ap = { ...device, device_id: '100', name: 'Original AP', kind: 'fit_ap' }
-    const first = { ...fixture, device: ac, fit_aps: { items: [ap], has_more: true, next_cursor: '100' } }
-    const second = { ...first, fit_aps: { items: [{ ...ap, device_id: '200', name: 'Later AP' }], has_more: false, next_cursor: null } }
-    let resolveRestore!: (value: typeof second) => void
-    m.list.mockResolvedValue(page([ac], null))
-    m.detail.mockClear().mockResolvedValueOnce(first).mockResolvedValueOnce(second)
-      .mockResolvedValueOnce({ ...fixture, device: ap }).mockResolvedValueOnce(first)
-      .mockImplementationOnce(() => new Promise(resolve => { resolveRestore = resolve }))
-    const wrapper = open(); await flushPromises()
-    await clickText(wrapper, '详情'); await flushPromises()
-    await clickText(wrapper, '加载更多 FIT-AP'); await flushPromises()
-    await clickText(wrapper, 'Later AP'); await flushPromises()
-    await clickText(wrapper, '返回上一级设备'); await flushPromises()
-    const signal = m.detail.mock.lastCall?.[2].signal as AbortSignal
-    m.list.mockResolvedValue({ ...page([], null), site_id: 9, launch_id: 'b'.repeat(32) })
-    m.organizations.mockResolvedValue({ ...orgPage, site_id: 9, launch_id: 'b'.repeat(32) })
-    await wrapper.setProps({ expectedSiteId: '9', expectedLaunchId: 'b'.repeat(32) })
-    expect(signal.aborted).toBe(true)
-    resolveRestore(second); await flushPromises()
-    expect(wrapper.find('.device-detail-drawer').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('Later AP')
+    expect(wrapper.text()).toContain('不按普通设备 ID 打开 AP')
+    expect(wrapper.text()).not.toContain('Do not navigate by bare ID')
+    expect(wrapper.find('[data-testid=fit-ap-search]').exists()).toBe(false)
     wrapper.unmount()
   })
 

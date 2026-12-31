@@ -90,7 +90,7 @@ watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.dev
   sshConfigStatus.value=''
 }, {flush:'sync'})
 onBeforeUnmount(()=>sshConfigRevision++)
-const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
+const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
@@ -783,18 +783,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 <el-button v-if="detail.ports.has_more" link :disabled="detailLoading" @click="moreDetail('ports')">加载更多端口</el-button>
                 <DevicePortRegistration v-if="portCreateAllowed" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="showDetail(detail.device, 'ports')"/>
               </section>
-              <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
-                <el-input v-model="fitApSearchInput" data-testid="fit-ap-search" maxlength="100" clearable
-                  :aria-label="t('device_inventory.fit_ap.search_label', '查找关联 FIT-AP 名称或地址')"
-                  :placeholder="t('device_inventory.fit_ap.search_placeholder', '搜索名称或地址')" :disabled="detailLoading"
-                  @keydown.enter="currentDetailScope() && searchFitAps()" />
-                <el-button link :disabled="detailLoading" @click="currentDetailScope() && searchFitAps()">{{ t('device_inventory.fit_ap.search', '查找 FIT-AP') }}</el-button>
-                <p v-if="!detail.fit_aps.items.length">{{ fitApSearch ? t('device_inventory.fit_ap.no_match', '没有匹配的 FIT-AP') : t('device_inventory.fit_ap.none', '暂无关联 FIT-AP') }}</p>
-                <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">
-                  <el-button link type="primary" :disabled="detailLoading || detailTrail.length >= 20" @click="openRelatedDevice(String(ap.device_id), 'fit_ap')">{{ ap.name }}</el-button><span v-if="ap.retired"> · 已退役</span>
-                </li></ul>
-                <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
-              </section>
+              <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>所属 FIT-AP</h3><p>请在无线管理中选择此 AC 查看独立 FIT-AP 目录；不按普通设备 ID 打开 AP。</p></section>
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail"
                 :enrolled-history-read="enrolledHistoryRead" />

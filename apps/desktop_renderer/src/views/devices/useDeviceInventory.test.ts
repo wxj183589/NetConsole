@@ -26,6 +26,18 @@ const page = (name: string) => ({
 afterEach(() => vi.resetAllMocks())
 
 describe('useDeviceInventory refresh failure handling', () => {
+  it('rejects AP rows before ordinary display, counts or batch selection can consume them', async () => {
+    api.organizations.mockResolvedValue({ site_id: '8', launch_id: launchId, items: [], has_more: false, next_cursor: null })
+    api.list.mockResolvedValue({ ...page('AP'), items: [{ ...page('AP').items[0], kind: 'fit_ap' }] })
+    const scope = effectScope()
+    let inventory!: ReturnType<typeof useDeviceInventory>
+    scope.run(() => { inventory = useDeviceInventory({ expectedSiteId: '8', expectedLaunchId: launchId }) })
+    await flushPromises()
+    expect(inventory.rows.value).toEqual([])
+    expect(inventory.error.value).toContain('已拒绝混用')
+    expect(api.detail).not.toHaveBeenCalled()
+    scope.stop()
+  })
   it('keeps the last verified device page when a reset refresh fails', async () => {
     api.organizations.mockResolvedValue({ site_id: '8', launch_id: launchId, items: [], has_more: false, next_cursor: null })
     api.list.mockResolvedValue(page('verified-device'))

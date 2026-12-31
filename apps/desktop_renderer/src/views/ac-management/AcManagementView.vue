@@ -41,6 +41,7 @@ import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, Fi
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
 import AcFitApPointMetadata from './AcFitApPointMetadata.vue'
+import AcFitApCatalog from './AcFitApCatalog.vue'
 import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../../api/v2AcFitApConnectionHistory'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
@@ -354,8 +355,9 @@ const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.stat
 })))
 const nativeAcResourceBusy = ref(false)
 const nativeApRegistrationBusy = ref(false)
-const nativeApRegistrationAvailable = computed(() => Boolean(nativeScope.value)
-  && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('ac-fit-ap-resources') === true)
+// Registration's typed evidence response is owned by C194. Never use the
+// former ordinary-device/address registration contract for independent APs.
+const nativeApRegistrationAvailable = computed(() => false)
 
 async function registerNativeObservedAp(ap: { name: string; address: string; mac: string; serial: string }, replace = false) {
   const scope = nativeScope.value
@@ -1610,17 +1612,11 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
   const key = nativeKey.value
   const after = cursors[cursors.length - 1]
   try {
-    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { afterFitApId: after, fitApOrganization: nativeApOrgApplied.value, fitApSearch: nativeApSearchApplied.value, signal: request.signal })
+    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { signal: request.signal })
     if (request.signal.aborted || request !== nativeApRequest || key !== nativeKey.value) return
     if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
       || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'ac'
-      || result.device.retired !== row.retired || !nativePageValid(result.fit_aps, 'fit_ap', after)) throw new Error('AP 关联范围无效')
-    const summary = result.fit_ap_summary
-    if (!summary || !Number.isSafeInteger(summary.total) || summary.total < result.fit_aps.items.length
-      || ![summary.retired, summary.unassigned, summary.segment_unrecorded].every(value => Number.isSafeInteger(value) && value >= 0 && value <= summary.total)) throw new Error('关联资源统计无效')
-    if (nativeApOrgApplied.value && result.fit_aps.items.some(item =>
-      nativeApOrgApplied.value === '__unassigned__' ? item.org_id !== null : item.org_id === null || nativeId(item.org_id) !== nativeApOrgApplied.value
-    )) throw new Error('关联资源组织范围无效')
+      || result.device.retired !== row.retired) throw new Error('AC 范围无效')
     nativeControllerDetail.value = result
     nativeApCursors.value = cursors
     if (!result.addresses.items.some(item => String(item.address_id) === nativeAcResourceAddressId.value)) {
@@ -2537,159 +2533,7 @@ function formatBytes(value: number): string {
       </div>
       <AcFitApConnectionHistory v-if="nativeConnectionHistory" v-bind="nativeConnectionHistory"
         @close="nativeConnectionHistory = undefined" />
-      <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
-        <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
-        <article><span>已登记（非退役）</span><strong>{{ nativeFitApSummary.total - nativeFitApSummary.retired }}</strong></article>
-        <article><span>已退役</span><strong>{{ nativeFitApSummary.retired }}</strong></article>
-        <article><span>未归属组织</span><strong>{{ nativeFitApSummary.unassigned }}</strong></article>
-        <article><span>未登记区间</span><strong>{{ nativeFitApSummary.segment_unrecorded }}</strong></article>
-        <article><span>在线 / 离线</span><strong>未知</strong></article>
-      </div>
-      <div class="content-card">
-        <el-alert v-if="nativeApError" :title="nativeApError" type="error" :closable="false" />
-        <div class="filter-bar filter-bar--compact">
-          <el-input v-model="nativeApQuery" maxlength="100" clearable placeholder="关联 AP 名称或管理 IP" :disabled="!nativeController" @keyup.enter="queryNativeAps" />
-          <el-select v-model="nativeApOrg" filterable clearable placeholder="全部组织（非 AC 配置分组）" :disabled="!nativeController">
-            <el-option value="" label="全部组织" />
-            <el-option value="__unassigned__" label="未归属组织" />
-            <el-option v-for="org in nativeOrgChoices" :key="org.value" :value="org.value" :label="org.label" />
-          </el-select>
-          <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
-          <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
-          <span>FIT-AP 资源 · 此列表仅登记关联，不代表在线率；采集后的分组、Radio 和状态在上方独立观测快照中显示，不猜测合并。</span>
-        </div>
-        <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
-          :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
-          :empty-text="nativeControllerDetail ? '当前页暂无关联 FIT-AP' : '请选择控制器以读取资源'" @selection-change="nativeReportSelection=$event">
-          <template #cell-name="{ row }"><el-button link type="primary" @click="openNativeAp(row)">{{ row.name }}</el-button></template>
-          <template #cell-actions="{ row }"><el-button link type="primary" @click="openNativeAp(row)">详情</el-button></template>
-        </NcDataTable>
-        <div class="pagination-row">
-          <span>第 {{ nativeApCursors.length }} 页 · 本页 {{ nativeControllerDetail?.fit_aps.items.length ?? '—' }} 条</span>
-          <el-button :disabled="!nativeControllerDetail?.fit_aps.items.length || nativeApBusy" @click="copyNativeApPage">复制本页 FIT-AP 资源</el-button>
-          <el-button :disabled="!nativeControllerDetail||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('filtered')">导出当前筛选 Excel</el-button>
-          <el-button :disabled="!nativeReportSelection.length||nativeReportSelection.length>64||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('selected')">导出本页勾选（{{nativeReportSelection.length}}）</el-button>
-          <el-button :disabled="!nativeControllerDetail||nativeApBusy||nativeReportBusy" @click="exportNativeApInventory('all')">导出当前 AC 全部 Excel</el-button>
-
-          <el-button :disabled="nativeApBusy || !nativeController || nativeApCursors.length <= 1" @click="nativeController && loadNativeAp(nativeController,nativeApCursors.slice(0,-1))">上一页 AP</el-button>
-          <el-button :disabled="nativeApBusy || !nativeController || nativeControllerDetail?.fit_aps.next_cursor == null" @click="nativeController && nativeControllerDetail?.fit_aps.next_cursor != null && loadNativeAp(nativeController,[...nativeApCursors,nativeControllerDetail.fit_aps.next_cursor])">下一页 AP</el-button>
-        </div>
-      </div>
-      <NcFloatingWindow v-if="nativeApVisible" v-model="nativeApVisible" title="FIT-AP 详情" initial-position="right" window-id="fit-ap-detail" route-key="/ac-management">
-        <p v-if="nativeDetailBusy">正在读取 AP 资料…</p>
-        <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
-        <template v-if="nativeApDetail"><h3>{{ nativeApDetail.device.name }}</h3>
-          <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
-          <RouterLink v-if="nativeApArchiveRoute" :to="nativeApArchiveRoute">查看 FIT-AP 档案</RouterLink>
-          <el-divider v-if="nativeApPlacementRoute" direction="vertical" />
-          <RouterLink v-if="nativeApPlacementRoute" :to="nativeApPlacementRoute">区间布点</RouterLink>
-          <AcFitApPointMetadata v-if="nativeApRouteTarget && !nativeApRouteTarget.retired && !nativeController?.retired"
-            :key="nativeKey + ':' + nativeApRouteTarget.acId + ':' + nativeApRouteTarget.deviceId" :target="nativeApRouteTarget" />
-          <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
-            {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
-            <el-button v-if="address.role === 'PRIMARY' || address.role === 'BACKUP'" link type="primary"
-              :aria-pressed="nativeOpticalHistoryAddress?.address_id === address.address_id"
-              @click="openNativeOpticalHistory(address.address_id)">查看光衰历史</el-button>
-            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
-            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired && canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeOpticalCollection?.state === 'collecting'" :disabled="!!nativeOpticalCollection" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
-          </p>
-          <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
-          <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
-          <template v-if="nativeCollectionUnconfirmed">
-            <el-alert :title="nativeCollectionError || '上次 AP 光衰采集退出尚未确认。'" type="warning" :closable="false" />
-            <el-button :loading="nativeOpticalCollection?.state === 'recovering'" :disabled="nativeOpticalCollection?.state === 'recovering'"
-              @click="recoverNativeFitApOptical">确认上次光衰采集退出</el-button>
-          </template>
-          <section v-if="nativeHistorySiteId && nativeOpticalHistoryAddress">
-            <h4>光衰历史 · {{ nativeOpticalHistoryAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeOpticalHistoryAddress.address }}</h4>
-            <V2CollectionHistoryPanel
-              :key="`fit-ap-optical-history-${nativeOpticalHistorySelection ?? ''}-${nativeOpticalHistoryAddress.address_id}-${nativeOpticalHistoryRevision}`"
-              :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-              :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalHistoryAddress.address_id"
-              :address-role="nativeOpticalHistoryAddress.role"
-              :auto-load="nativeOpticalHistorySelection !== undefined || nativeOpticalHistoryRevision > 0" />
-          </section>
-          <p>在线状态：未知</p>
-          <section class="content-card" data-testid="native-fit-ap-resource-detail">
-            <h4>当前 AC 资源观测</h4>
-            <p v-if="nativeResourceDetailBusy">正在读取本次 AC 资源详情…</p>
-            <el-alert v-if="nativeResourceDetailError" :title="nativeResourceDetailError" type="warning" :closable="false" />
-            <template v-if="nativeResourceDetail">
-              <p v-if="nativeAcResourceAddress">AC 地址：{{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeAcResourceAddress.address }}</p>
-              <p v-if="nativeResourceDetail.status === 'unknown'">
-                详情未知：<template v-if="nativeResourceDetail.reason === 'current_absent'">当前 AC 尚无完整资源观测</template>
-                <template v-else-if="nativeResourceDetail.reason === 'ap_assignment_unconfirmed'">当前归属尚无已核验的 AP 观测</template>
-                <template v-else>资源详情不可用</template>
-              </p>
-              <p v-else-if="nativeResourceDetail.status === 'ambiguous'">该 AP 名称在当前 AC 的登记或采集记录中不唯一，无法显示资源详情。</p>
-              <template v-else-if="nativeResourceDetail.resource">
-                <p>观测时间：{{ nativeObservationTime(nativeResourceDetail.observed_at_ns || '') }}</p>
-                <dl class="native-fit-ap-detail-fields">
-                  <dt>连接记录证据状态</dt>
-                  <dd data-testid="native-fit-ap-connection-status">{{ nativeFitApConnectionStatus }}</dd>
-                  <template v-for="[field,label] in nativeFitApDetailFields" :key="field">
-                    <template v-if="nativeResourceDetail.resource[field] != null && nativeResourceDetail.resource[field] !== ''">
-                      <dt>{{ label }}</dt><dd>{{ nativeResourceDetail.resource[field] }}</dd>
-                    </template>
-                  </template>
-                </dl>
-              </template>
-            </template>
-            <el-button :disabled="nativeResourceDetailBusy || nativeAcResourceBusy || !nativeAcResourceAddress" @click="readNativeFitApDetail()">读取当前 AC 资源详情</el-button>
-            <el-button v-if="nativeControllerDetail && nativeAcResourceAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))" :disabled="nativeAcResourceCollectionBusy" :loading="nativeAcResourceCollectionBusy" @click="collectNativeAcFitApResources(nativeAcResourceAddress.address_id)">刷新 AC 资源观测</el-button>
-          </section>
-          <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary"
-            :disabled="nativeSwitchAssociationBusy" @click="readNativeSwitchAssociation">查看已保存交换机关联</el-button>
-          <p v-if="nativeSwitchAssociationBusy">正在读取已保存的 LLDP 关联…</p>
-          <el-alert v-if="nativeSwitchAssociationError" :title="nativeSwitchAssociationError" type="warning" :closable="false" />
-          <div v-if="nativeSwitchAssociation" class="ac-info-details" data-testid="native-switch-association">
-            <h4>已保存的交换机关联</h4>
-            <template v-if="nativeSwitchAssociation.association_state === 'reported_ip_match'">
-              <p>关联依据：已保存 LLDP 邻居 IP 唯一匹配（非在线状态）</p>
-              <p>交换机：{{ nativeSwitchAssociation.device_name }} · 端口：{{ nativeSwitchAssociation.interface_name }}</p>
-              <p>邻居报告 MAC：{{ nativeSwitchAssociation.ap_mac || '未报告' }}</p>
-              <p>LLDP 观测时间：{{ nativeSwitchAssociation.lldp_observed_at_ns ? nativeObservationTime(nativeSwitchAssociation.lldp_observed_at_ns) : '未知' }}</p>
-              <el-button v-if="nativeSwitchAssociation.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
-                link type="primary" :disabled="nativeNeighborProofBusy" @click="readNativeNeighborProof">核对该 AP 的 LLDP 邻居</el-button>
-              <p v-else>未确认唯一交换机观测地址，不能核对此 LLDP 快照。</p>
-              <template v-if="nativeNeighborProofBusy">
-                <p>正在核对同一已保存快照内的 AP 邻居…</p>
-                <el-button link @click="cancelNativeNeighborProof">取消 LLDP 核对</el-button>
-              </template>
-              <el-alert v-if="nativeNeighborProofError" :title="nativeNeighborProofError" type="warning" :closable="false" />
-              <div v-if="nativeNeighborProof" data-testid="native-neighbor-proof">
-                <p>已确认唯一登记邻居 · {{ nativeNeighborProof.role === 'PRIMARY' ? '主管理' : '备用' }}</p>
-                <p>邻居报告 IP：{{ nativeNeighborProof.neighbor_ip }} · 邻居接口：{{ nativeNeighborProof.neighbor_interface || '未报告' }}</p>
-                <p>邻居报告名称：{{ nativeNeighborProof.neighbor_sysname || '未报告' }}</p>
-              </div>
-            </template>
-            <p v-else-if="nativeSwitchAssociation.association_state === 'ambiguous'">关联存在歧义，不显示猜测交换机或端口。</p>
-            <p v-else-if="nativeSwitchAssociation.association_state === 'not_observed'">尚无已验证的当前 LLDP 关联，不代表设备离线。</p>
-            <p v-else>LLDP 事实不可用，不代表无关联或设备离线。</p>
-            <p v-if="nativeSwitchAssociation.ap_optical_state === 'observed'">
-              AP 已保存收光观测：{{ nativePower(nativeSwitchAssociation.ap_rx_power) }} dBm ·
-              {{ nativeSwitchAssociation.ap_optical_observed_at_ns ? nativeObservationTime(nativeSwitchAssociation.ap_optical_observed_at_ns) : '未知' }}（业务汇总，未指定主备地址）
-            </p>
-            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'rx_unavailable'">AP 光衰有观测但未报告收光值。</p>
-            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'ambiguous'">AP 光衰观测存在歧义，不选择读数。</p>
-            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'not_observed'">尚无已验证 AP 收光观测。</p>
-            <p v-else>AP 光衰事实不可用。</p>
-          </div>
-          <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
-          <el-alert v-if="nativeCollectionError && !nativeCollectionUnconfirmed" :title="nativeCollectionError" type="warning" :closable="false" />
-          <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
-          <template v-if="nativeOpticalPage">
-            <h4>当前 AP 光衰 · {{ nativeApDetail.addresses.items.find(address => String(address.address_id) === String(nativeOpticalAddress))?.address || '未知地址' }}</h4>
-            <NcDataTable table-id="ac-fit-ap-native-optical" route-key="/ac-management" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" height="240" empty-text="没有已验证的当前光衰记录" />
-            <el-button :disabled="nativeOpticalAddress == null" @click="nativeOpticalAddress != null && readNativeOptical(nativeOpticalAddress)">返回光衰首页</el-button>
-            <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalAddress != null && nativeOpticalPage.next_cursor !== null && readNativeOptical(nativeOpticalAddress,nativeOpticalPage.next_cursor)">下一页光衰</el-button>
-          </template>
-          <V2CollectionHistoryPanel
-            v-if="nativeHistorySiteId && nativeSwitchAssociation?.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
-            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
-            :device-id="nativeSwitchAssociation.switch_device_id" :address-id="nativeSwitchAssociation.switch_address_id" />
-        </template>
-      </NcFloatingWindow>
+      <AcFitApCatalog v-if="nativeScope && nativeController" :scope="{ ...nativeScope, acId: nativeId(nativeController.device_id) }" />
     </div>
   </section>
   <section v-else class="ac-management">

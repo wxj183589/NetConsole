@@ -34,7 +34,7 @@ const {
 } = useDeviceInventory(props, true)
 const router=useRouter()
 function closeArchiveDetail(){ if(props.focusedDeviceId) void router.push({name:'device-archives'}); else closeDetail() }
-const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他设备' }
+const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', mr: 'MR', other: '其他设备' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
 const replacementLinks = computed(() => {
   const record = detail.value
@@ -504,10 +504,7 @@ async function saveRaw(item: ArchiveHistoryItem) {
               <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>
               <DevicePortRegistration v-if="portCreateEnabled" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="detailLoading" @created="showDetail(detail.device, 'ports')"/>
             </section>
-            <section v-if="detail.device.kind === 'ac'"><h3>所属 FIT-AP 资源</h3><p v-if="!detail.fit_aps.items.length">暂无已登记关联</p>
-              <ul><li v-for="ap in detail.fit_aps.items" :key="identity(ap.device_id)">{{ ap.name }} · {{ ap.primary_address ?? '未登记主管理地址' }} · {{ ap.retired ? '已退役' : '在库' }}</li></ul>
-              <el-button v-if="detail.fit_aps.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'fit_aps')">读取更多 FIT-AP</el-button>
-            </section>
+            <section v-if="detail.device.kind === 'ac'"><h3>所属 FIT-AP</h3><p>请从无线管理的 AC 详情查看独立 AP 目录。</p></section>
             <section><h3>采集档案</h3>
               <p>按实际登记管理地址查询；历史任务与原始数据不代表当前在线。</p>
               <el-select v-model="historyAddress" aria-label="档案管理地址" placeholder="选择地址">
