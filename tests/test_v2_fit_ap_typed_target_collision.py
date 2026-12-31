@@ -35,7 +35,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
         address = db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (?,'PRIMARY','192.0.2.1')", (ac,)).lastrowid
         ap = db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (?,'AP')", (ac,)).lastrowid
     assert ac == ap == 1
-    view = _ReadOnlySite(folder, 1, Event())
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
                                      source_id=1, generation_id=1, device_id=ac, address_id=address, role="PRIMARY")
     subject = FitApObservationSubject(ap, ac, "INVENTORY", 1)
@@ -109,7 +109,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
     # Reassignment is fixture setup via SQL, not a Product business mutation.
     with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
         db.execute("UPDATE fit_ap_devices SET ac_id=? WHERE fit_ap_id=?", (other_ac, ap))
-    cold = _ReadOnlySite(folder, 1, Event())
+    cold = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     assert read_history_subjects(cold, task_id=admission.task_id, session_id=admission.session_id) == (subject,)
 
     assert read_collection_raw_evidence(cold, admission.task_id) == original
@@ -132,7 +132,7 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
         "from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite;"
         "from netconsole.repositories.v2_persistent_fit_ap_subjects import read_history_subjects;"
         "from dataclasses import asdict;"
-        "print(json.dumps([asdict(s) for s in read_history_subjects(_ReadOnlySite(Path(sys.argv[1]),1,Event()),"
+        "print(json.dumps([asdict(s) for s in read_history_subjects(_ReadOnlySite(Path(sys.argv[1]),1,Event(),site_schema=4),"
         "task_id=int(sys.argv[2]),session_id=int(sys.argv[3]))]))"
     )
     process = subprocess.run([sys.executable, "-B", "-c", code, str(folder), str(admission.task_id), str(admission.session_id)],
@@ -159,7 +159,7 @@ def test_bound_subject_without_raw_can_terminalize_without_verified_history(tmp_
         db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
         db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
         db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
-    view = _ReadOnlySite(folder, 1, Event())
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
                                      source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     bind_collection_fit_ap_subject(view, admission, FitApObservationSubject(1, 1, "INVENTORY", 1))
@@ -182,7 +182,7 @@ def test_subject_binding_and_reconciliation_reject_overflow_before_terminal(tmp_
         db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
         db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
         db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
-    view = _ReadOnlySite(folder, 1, Event())
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
                                      source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     monkeypatch.setattr(subjects, "_MAX_SUBJECTS", 1)
