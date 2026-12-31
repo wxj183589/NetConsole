@@ -132,6 +132,44 @@ def roll_vehicle_device_address_assignment(db, device_id, role, old_id, new_id, 
     )
 
 
+def read_vehicle_role_window_assignments(site, *, vehicle_id: int, role: str, start: str, before: str):
+    """Read a bounded exact vehicle/address-role manifest, including retired endpoints."""
+    from netconsole.core.v2_integer_identity import require_id
+    from netconsole.core.v2_history_index_scope import history_utc_millis
+    from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+
+    require_id(vehicle_id)
+    if role not in {"PRIMARY", "BACKUP"}:
+        raise ValueError("exact vehicle address role required")
+    with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        _verify_vehicle_assignment_schema(db)
+        rows = db.execute("""SELECT a.assignment_id,a.vehicle_id,v.fleet_code,a.device_id,a.address_id,a.role,
+                   a.effective_from,a.effective_until
+            FROM vehicle_device_address_assignments a JOIN vehicles v USING(vehicle_id)
+            WHERE a.vehicle_id=? AND a.role=? AND a.effective_from<?
+              AND (a.effective_until IS NULL OR a.effective_until>?)
+            ORDER BY a.effective_from,a.assignment_id LIMIT 9""", (vehicle_id, role, before, start)).fetchall()
+        if len(rows) > 8:
+            raise ValueError("vehicle role window exceeds 8 assignments")
+        for row in rows:
+            for value in (row[0], row[1], row[3], row[4]):
+                require_id(value)
+            if (history_utc_millis(row[6]) != row[6]
+                    or row[7] is not None and history_utc_millis(row[7]) != row[7]):
+                raise ValueError("noncanonical vehicle role assignment interval")
+            lower, upper = max(start, row[6]), min(before, row[7] or before)
+            conflict = db.execute("""SELECT 1 FROM vehicle_device_address_assignments
+                WHERE assignment_id<>? AND device_id=? AND address_id=? AND role=?
+                AND effective_from<? AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
+                (row[0], row[3], row[4], role, upper, lower)).fetchone()
+            if conflict:
+                raise ValueError("vehicle role window has conflicting endpoint assignments")
+    keys = ("assignment_id", "vehicle_id", "fleet_code", "device_id", "address_id", "role", "effective_from", "effective_until")
+    return tuple(dict(zip(keys, row, strict=True)) for row in rows)
+
+
 def read_vehicle_device_address_assignments(
     site, *, device_id: int, address_id: int, role: str, first_received_utc: str, last_received_utc: str,
     include_address_period: bool = False,

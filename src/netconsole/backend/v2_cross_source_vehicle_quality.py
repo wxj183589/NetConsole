@@ -856,7 +856,201 @@ def prepare_cross_source_snapshot(runtime, snapshot_path, *, vehicle_id: int, as
     return sha256(payload).hexdigest()
 
 
+def query_vehicle_role_window(runtime, *, vehicle_id: int, role: str, received_from: str,
+                              received_before: str, limit: int = 32, after: str | None = None,
+                              sources: tuple[str, ...] = _SOURCES, include_stats: bool = False):
+    """Merge at most eight concurrent assignment views without rescanning their past pages."""
+    from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_role_window_assignments
+
+    require_id(vehicle_id)
+    start, before = history_utc_millis(received_from), history_utc_millis(received_before)
+    if ((start, before) != (received_from, received_before) or start >= before
+            or history_epoch_millis(before) - history_epoch_millis(start) > 31 * 86_400_000
+            or role not in {"PRIMARY", "BACKUP"} or type(limit) is not int or not 1 <= limit <= _MAX_PAGE
+            or not sources or any(source not in _SOURCES for source in sources)):
+        raise ValueError("exact bounded vehicle role window required")
+    sources = tuple(dict.fromkeys(sources))
+
+    def manifest():
+        with runtime.hold_site() as (site, _, __):
+            return read_vehicle_role_window_assignments(site, vehicle_id=vehicle_id, role=role, start=start, before=before)
+
+    assignments = manifest()
+    scope = sha256(json.dumps(["role-window-v2", runtime.enrollment.site_id, runtime.launch_id,
+                              vehicle_id, role, start, before, sources, assignments],
+                             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    positions = {}
+    boundary = None
+    returned_counts = Counter()
+    if after is not None:
+        if type(after) is not str or len(after) > 32768:
+            raise ValueError("role window cursor exceeds bound")
+        try:
+            cursor = json.loads(base64.urlsafe_b64decode(after + "=" * (-len(after) % 4)))
+            if set(cursor) != {"scope", "positions", "counts", "boundary"} or cursor["scope"] != scope:
+                raise ValueError("role window cursor scope changed")
+            boundary = cursor["boundary"]
+            if (not isinstance(boundary, list) or len(boundary) != 3
+                    or type(boundary[0]) is not int or boundary[0] < 0
+                    or boundary[1] not in _SOURCE_ORDER.values()
+                    or not isinstance(boundary[2], str) or len(boundary[2]) > 1024):
+                raise ValueError("invalid role window boundary")
+            boundary = tuple(boundary)
+            if (not isinstance(cursor["counts"], dict) or set(cursor["counts"]) - set(sources)
+                    or any(type(value) is not int or not 0 <= value <= _MAX_EVENTS_PER_SOURCE
+                           for value in cursor["counts"].values())
+                    or sum(cursor["counts"].values()) > _MAX_TOTAL_EVENTS):
+                raise ValueError("invalid role window counts")
+            returned_counts.update(cursor["counts"])
+            positions = cursor["positions"]
+            allowed = {str(row["assignment_id"]) for row in assignments}
+            if not isinstance(positions, dict) or not set(positions) <= allowed:
+                raise ValueError("invalid role window assignment cursor")
+            for state in positions.values():
+                if not isinstance(state, dict):
+                    raise ValueError("invalid role window stream positions")
+                # Reuse the native stream shape and stream-count admission.
+                _decode_global_cursor_state(encode_global_cursor("role", (0, 10, "cursor"), state), "role")
+        except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError("invalid role window cursor") from error
+
+    def complete(statuses):
+        if any(statuses[source]["state"] != "AVAILABLE" for source in sources):
+            raise ValueError("vehicle role window source incomplete")
+
+    stats = None
+    if include_stats:
+        all_events = {}
+        source_counts = Counter()
+        for assignment in assignments:
+            rows, status = _read_all(runtime, vehicle_id=vehicle_id, assignment_id=assignment["assignment_id"],
+                                     start=start, before=before, selected=sources, expected_assignment=assignment)
+            complete(status)
+            for event in rows:
+                key = (event["source"], event["event_id"])
+                if key in all_events and _public_event(all_events[key]) != _public_event(event):
+                    raise ValueError("conflicting native event identity")
+                if key not in all_events:
+                    all_events[key] = event
+                    source_counts[event["source"]] += 1
+                if len(all_events) > _MAX_TOTAL_EVENTS or source_counts[event["source"]] > _MAX_EVENTS_PER_SOURCE:
+                    raise ValueError("vehicle role window exceeds global event bound")
+        stats = _stats(sorted(all_events.values(), key=_sort_key), _ns_from_utc(start), _ns_from_utc(before))
+
+    merged = []
+    pending = {}
+    read_batches = 0
+    for assignment in assignments:
+        identity = str(assignment["assignment_id"])
+        state = positions.setdefault(identity, {})
+        scan = dict(state)
+        rows = []
+        # Re-probe exhausted views: exhaustion is not a permanent fact in append-only History.
+        # Only skip the already-passed prefix; never rescan an unbounded window.
+        while len(rows) < _MAX_PAGE:
+            read_batches += 1
+            if read_batches > 64:
+                raise ValueError("role window forward read exceeds 64 bounded batches")
+            batch, status, more = _read_bounded_page(
+                runtime, vehicle_id=vehicle_id, assignment_id=assignment["assignment_id"], start=start, before=before,
+                selected=sources, source_cursors=scan, limit=_MAX_PAGE - len(rows),
+            )
+            complete(status)
+            previous = dict(scan)
+            for row in batch:
+                stream, position = _event_stream_cursor(row)
+                scan[stream] = position
+                if boundary is not None and _sort_key(row) <= boundary:
+                    state[stream] = position
+                else:
+                    rows.append(row)
+            if not more:
+                break
+            if previous == scan:
+                raise ValueError("role window forward reader made no progress")
+        pending[identity] = (len(rows), more)
+        for row in rows:
+            merged.append(dict(row, assignment_id=identity))
+    merged.sort(key=lambda row: (*_sort_key(row), int(row["assignment_id"])))
+    selected_rows = []
+    seen = {}
+    consumed = Counter()
+    for row in merged:
+        key = (row["source"], row["event_id"])
+        evidence = {field: value for field, value in _public_event(row).items() if field != "assignment_id"}
+        if key in seen and seen[key] != evidence:
+            raise ValueError("conflicting native event identity")
+        if key not in seen and len(selected_rows) == limit:
+            break
+        identity = row["assignment_id"]
+        consumed[identity] += 1
+        state = positions.setdefault(identity, {})
+        stream, position = _event_stream_cursor(row)
+        state[stream] = position
+        if key not in seen:
+            seen[key] = evidence
+            selected_rows.append(row)
+            returned_counts[row["source"]] += 1
+            if (sum(returned_counts.values()) > _MAX_TOTAL_EVENTS
+                    or returned_counts[row["source"]] > _MAX_EVENTS_PER_SOURCE):
+                raise ValueError("vehicle role window exceeds global event bound")
+    # Endpoint conflicts and manifest drift invalidate the whole query, not a source.
+    if manifest() != assignments:
+        raise ValueError("vehicle role window assignment manifest changed")
+    has_more = any(consumed[identity] < count or more for identity, (count, more) in pending.items())
+    next_cursor = None
+    if has_more:
+        next_cursor = base64.urlsafe_b64encode(json.dumps(
+            {"scope": scope, "positions": positions, "counts": dict(returned_counts),
+             "boundary": _sort_key(selected_rows[-1]) if selected_rows else boundary},
+            separators=(",", ":")).encode()).decode().rstrip("=")
+        if len(next_cursor) > 32768:
+            raise ValueError("role window cursor exceeds bound")
+    return {
+        "model": "netconsole-v2-vehicle-role-window-quality", "schema_version": 1,
+        "site_id": encode_id(runtime.enrollment.site_id), "launch_id": runtime.launch_id,
+        "vehicle_id": encode_id(vehicle_id), "role": role, "received_from": start, "received_before": before,
+        "assignments": [{key: encode_id(value) if key.endswith("_id") else value for key, value in row.items()}
+                        for row in assignments],
+        "assignment_digest": scope, "sources": list(sources), "stats": stats, "stats_complete": include_stats,
+        "source_status": {source: {"state": "AVAILABLE"} for source in sources},
+        "limits": {"assignments": 8, "native_streams": 80, "cursor_bytes": 32768,
+                   "events": _MAX_TOTAL_EVENTS, "events_per_source": _MAX_EVENTS_PER_SOURCE,
+                   "assignment_page_events": _MAX_PAGE, "forward_read_batches": 64},
+        "events": [_public_event(row) for row in selected_rows], "has_more": has_more, "next_cursor": next_cursor,
+        "snapshot": "FIXED_ASSIGNMENT_MANIFEST_APPEND_ONLY_HISTORY",
+        "continuation": "FORWARD_ONLY_VISIBLE_APPEND_LATE_PREFIX_REQUIRES_NEW_QUERY",
+    }
+
+
 def install_cross_source_vehicle_quality(app, runtime, *, lease_active):
+    @app.get(_PATH + "/role-window")
+    def role_window(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                    vehicle_id: str, role: str, received_from: str, received_before: str,
+                    limit: int = Query(default=32, ge=1, le=_MAX_PAGE), after: str | None = None,
+                    sources: str | None = None, include_stats: bool = False):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id) or not lease_active():
+            raise HTTPException(409, "vehicle role window scope changed", headers=_NO_STORE)
+        try:
+            fields = [key for key, _ in request.query_params.multi_items()]
+            if len(fields) != len(set(fields)) or set(fields) - {
+                "site_id", "requested_launch_id", "vehicle_id", "role", "received_from", "received_before",
+                "limit", "after", "sources", "include_stats",
+            } or not re.fullmatch(r"[1-9][0-9]{0,18}", vehicle_id):
+                raise ValueError("unexpected role window selector")
+            return query_vehicle_role_window(
+                runtime, vehicle_id=require_id(int(vehicle_id)), role=role, received_from=received_from,
+                received_before=received_before, limit=limit, after=after,
+                sources=_SOURCES if sources is None else tuple(sources.split(",")), include_stats=include_stats,
+            )
+        except HTTPException:
+            raise
+        except (ValueError, TypeError, OSError, RuntimeError, LookupError):
+            raise HTTPException(409, "vehicle role window query unavailable", headers=_NO_STORE) from None
+
     @app.get(_PATH)
     def cross_source(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      vehicle_id: str, assignment_id: str, received_from: str, received_before: str,
