@@ -2,13 +2,20 @@
 
 ## 使用范围
 
-当前接管基线回读为 GitHub `nc-v2@8308aadb8a6e402ffca2349c874d8e464596136a`。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)和 J012/J013 的历史结果继续按各自实际 SHA、环境和测试范围计证。V1 参考为冻结资产，V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+当前接管基线回读为 GitHub `nc-v2@3c18854cd8e35c8c4844b30170b78524640833ff`。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)和各历史切片结果继续按各自实际 SHA、环境和测试范围计证。V1 参考为冻结资产，V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+
+## 当前轮次的新增证据
+
+- **B212 管理地址代次历史映射。** 正式主线 `3c18854cd8e35c8c4844b30170b78524640833ff`。B212 定向集成测试 **204 passed、1 skipped**。该测试范围验证管理地址代次映射与精确历史回放，不扩大为完整 FIT-AP 地址代次接管验收。FIT-AP 地址代次闭环仍进行中，完整冷启、其他业务消费者及现场地址变化仍需按各自证据验收。
+- **F165 中断采集原始证据。** 专项 **28 passed**，范围限于任务中心核验并下载中断采集原始证据，原 Task/Session 关联按专项验证记录。该结果不代替全来源引擎或产品验收。
+- **A186 Ground 混合暂停恢复。** 本轮 **19 passed**。结果只记录混合暂停恢复定向用例，不将产品冷启动门标为 PASS。
+- **公共门状态。** Gate A 仍为 **PARTIAL**。Gate B 的既有 PASS 保持原范围，不因本轮重复运行或文档更新扩大。Windows GUI、真实设备和长稳仍未验证。
 
 ## J015 当前主线回读与剩余公共缺口
 
 - **W247/W251 已进入主线等价提交。** W247 `617e6440f100c514811e49688a13b99294a616db` 已由主线 `eb220b91492436d596f128bec0774f36b3c86d5a` 合入，W251 `343275fe2932d5c81550265bc7bbdf8ac80d8533` 已由主线 `8308aadb8a6e402ffca2349c874d8e464596136a` 合入。两项均以 patch-id 回读确认，不能重复开发。
 - **V1 旧入口仍为 PARTIAL。** 六类消费者继续分别记录正式 Product、普通 Backend、TEST/fixtures、构建与启动、迁移/保全和历史工具。`electron_runtime` 仍是 POSIX TEST replay sidecar 消费者，普通 Backend、迁移工具及旧仓储仍有隔离消费者。W251 删除无消费者的旧 MESH parser，不代表所有旧运行入口已退役，也不改变 Gate C 的 `PARTIAL`。
-- **Gate A fixed-grant bypass 仍未关闭。** 现有定向证据证明通常有限采集经公共 Scheduler、Admission 和 SSH 预算运行。固定授权路径最终调用共享有限执行函数，但 `run_fixed` 保留独立 fixed-owner/占用集合，交换机服务明确记载 fixed grant 没有 live exact stop route，Catalog 的固定授权历史读取也有 owner-specific 分支。当前没有跨来源证据证明固定授权与公共准入、停止、排空和预算统计在所有正式来源上完全同一边界，因此该项继续记为 `PARTIAL`，不得改成 Gate A PASS。
+- **Gate A fixed-grant 复核状态。** 较早文档中关于 fixed-owner 和 exact-stop 的缺口描述对应当时主线。当前主线已有固定授权调度、精确停止及跨来源预算变更和回归记录，不能把旧描述直接当作当前已复现缺陷。Gate A 仍为 **PARTIAL**，当前未通过的产品冷启动门以及 Windows GUI、真实设备和长稳范围仍未完成验收。
 - **历史证据范围不变。** 既有 PASS、SKIP、FAIL、NOT VERIFIED 继续绑定原 SHA、原环境和原测试范围。Windows GUI、同源正式制品、真实设备及长稳不因本次文档更新而变为已验证。
 
 ## P0 十源业务接管矩阵
