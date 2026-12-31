@@ -32,7 +32,7 @@ from netconsole.models.api.ground_unattended import (
     GroundModeProgressDTO,
     GroundModeRunStatusDTO,
 )
-from netconsole.services.ground_unattended.application_service import GroundUnattendedError
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 
 _TERMINAL = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 _LEDGER = "runs.json"

@@ -109,6 +109,81 @@ assert not loaded, f"isolated replay routes loaded ordinary startup modules: {so
     assert result.returncode == 0, result.stderr
 
 
+def test_terminal_receipt_replays_sealed_ledger_without_legacy_modules(tmp_path, monkeypatch):
+    active = tmp_path / "active"
+    active.mkdir(mode=0o700)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    code = """
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from time import monotonic, sleep
+from uuid import UUID
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.backend.electron_terminal_receipt import register_terminal_receipt
+from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+
+active = Path(sys.argv[1])
+ledger = active.parent / "ground-run-ledger"
+ledger.mkdir(mode=0o700)
+site, authority_site = "demo", str(UUID(int=1))
+mode = CollectionMode.OFFLINE_REPLAY
+writer = GroundRunRegistry(ledger, active_data_root=active)
+try:
+    start = writer.submit(site, mode, lambda _stop: CollectionProgress())
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        terminal = writer.status(site, mode, start.run_id)
+        if terminal.state == "COMPLETED":
+            break
+        sleep(0.01)
+    else:
+        raise AssertionError("synthetic terminal receipt was not saved")
+    payload = json.loads(json.dumps(asdict(writer.pin_terminal(authority_site, site, mode, start.run_id))))
+finally:
+    assert writer.close()
+
+app = FastAPI()
+before = {part.name: part.read_bytes() for part in ledger.iterdir()}
+register_terminal_receipt(app, active=active, authority_site=authority_site, payload=payload)
+path = f"/api/rail-transit/ground-unattended/execution-runs/{start.run_id}"
+with TestClient(app) as client:
+    response = client.get(path, params={"expected_site_id": site, "mode": mode.value})
+    assert response.status_code == 200
+    assert response.json() == terminal.model_dump(mode="json")
+    assert response.headers["Cache-Control"] == "no-store"
+    response = client.get(path, params={"expected_site_id": "other", "mode": mode.value})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "GROUND_V2_SCOPE"
+assert not any(active.iterdir())
+assert {part.name: part.read_bytes() for part in ledger.iterdir()} == before
+legacy_modules = {
+    "netconsole.backend.api.main",
+    "netconsole.core.database",
+    "netconsole.services.ground_unattended.application_service",
+    "netconsole.services.job_center.local_process_adapter",
+    "netconsole.services.job_center.task_application_service",
+    "netconsole.repositories.task_repository",
+}
+loaded = legacy_modules.intersection(sys.modules)
+assert not loaded, f"terminal receipt loaded legacy modules: {sorted(loaded)}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(active)],
+        text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("mode", "accepted"),
     [

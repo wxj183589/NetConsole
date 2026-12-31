@@ -126,6 +126,7 @@ from netconsole.services.ground_unattended.ap_resolver import (
     GroundApDisplayResolver,
 )
 from netconsole.services.ap_identity import ApIdentityMapService
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.ground_unattended.inventory import TrainInventorySyncService
 from netconsole.services.ground_unattended.identity import (
     GroundIdentityResolutionError,
@@ -197,14 +198,6 @@ class DesktopActionPort(Protocol):
         *,
         expect_directory: bool,
     ) -> DesktopActionResultPort: ...
-
-
-class GroundUnattendedError(ValueError):
-    def __init__(self, code: str, message: str, *, status_code: int = 422) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
 
 
 def _syslog_position_projection(

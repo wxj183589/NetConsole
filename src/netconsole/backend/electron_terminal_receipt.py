@@ -12,9 +12,7 @@ from netconsole.models.api.ground_unattended import (
     GROUND_V2_RUN_ID_PATTERN,
     GroundModeRunStatusDTO,
 )
-from netconsole.services.ground_unattended.application_service import (
-    GroundUnattendedError,
-)
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.services.v2_ground_run_registry import (
     GroundTerminalRunPin,
     GroundTerminalRunReader,
