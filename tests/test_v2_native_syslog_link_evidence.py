@@ -1,6 +1,7 @@
 """Pure in-memory frame/receipt projection tests; never bind a listener."""
 from dataclasses import fields, replace
 from hashlib import sha256
+from enum import StrEnum
 import unittest
 
 from netconsole.application.rail_transit.v2_native_syslog_link_evidence import (
@@ -97,6 +98,61 @@ class NativeSyslogLinkEvidenceTests(unittest.TestCase):
     def test_repeated_projection_is_identical_not_new_evidence(self):
         self.assertEqual(self.project(), self.project())
         self.assertEqual(self.frame.payload, UP)
+
+
+    def test_exact_role_rejects_enum_subclass_and_arbitrary_equality(self):
+        class Role(StrEnum):
+            PRIMARY = "PRIMARY"
+
+        class Text(str):
+            pass
+
+        class Equal:
+            def __eq__(self, other):
+                return True
+
+        for value in (Role.PRIMARY, Text("PRIMARY"), Equal(), True, 1):
+            with self.subTest(value=repr(value)), self.assertRaises(ValueError):
+                replace(self.reporter, role=value)
+            # Recheck at use even if an upstream object was tampered with.
+            reporter = replace(self.reporter)
+            object.__setattr__(reporter, "role", value)
+            with self.assertRaises(ValueError):
+                self.project(reporter=reporter)
+
+    def test_ipv4_and_ipv6_canonical_source_strings_are_supported(self):
+        for value in ("192.0.2.1", "2001:db8::1", "::1"):
+            frame = replace(self.frame, source_ip=value)
+            reporter = replace(self.reporter, envelope=frame)
+            self.assertEqual(self.project(frame, reporter=reporter).link_state, "UP")
+
+    def test_both_envelopes_reject_nonexact_or_noncanonical_source_ip(self):
+        class Text(str):
+            pass
+
+        bad = (1, True, Text("192.0.2.1"), "2001:0db8::1", "2001:DB8::1",
+               "fe80::1%12", "" , "x" * 100)
+        for value in bad:
+            # Frozen dataclasses are a consistency boundary, not authentication:
+            # inject malformed upstream DTOs to exercise both use-time guards.
+            frame = replace(self.frame)
+            object.__setattr__(frame, "source_ip", value)
+            with self.subTest(value=repr(value), side="input"), self.assertRaises(ValueError):
+                self.project(frame)
+            reporter = replace(self.reporter)
+            object.__setattr__(reporter, "envelope", frame)
+            with self.subTest(value=repr(value), side="reporter"), self.assertRaises(ValueError):
+                self.project(reporter=reporter)
+            with self.subTest(value=repr(value), side="construct"), self.assertRaises(ValueError):
+                replace(self.reporter, envelope=frame)
+
+    def test_changed_payload_length_cannot_borrow_original_receipt(self):
+        frame = replace(self.frame, payload=UP + b" ")
+        with self.assertRaises(ValueError):
+            self.project(frame)
+        with self.assertRaises(ValueError):
+            self.project(frame, self.seal(frame))
+
 
 
 if __name__ == "__main__":

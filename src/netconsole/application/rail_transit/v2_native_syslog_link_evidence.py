@@ -6,6 +6,7 @@ callers. No history, storage, network, MR-online state or authorization here.
 """
 from dataclasses import dataclass
 from hashlib import sha256
+from ipaddress import ip_address
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
@@ -13,6 +14,25 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
 )
 from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
 from netconsole.services.local_network_services.v2_syslog_radio_event import classify_verified_syslog_radio_event
+
+
+def _require_projection_source_ip(envelope):
+    """Projection domain: exact, bounded canonical IP without an IPv6 zone.
+
+    Ingress validates an exact string but preserves its spelling and can accept
+    scoped IPv6. Do not normalize its original frame here. This not-installed
+    projection deliberately declines zone-qualified/noncanonical spellings;
+    their Raw remains valid under the separate ingress contract.
+    """
+    value = envelope.source_ip
+    if type(value) is not str or not 1 <= len(value) <= 45 or "%" in value:
+        raise ValueError("canonical unscoped source IP string required")
+    try:
+        canonical = str(ip_address(value))
+    except ValueError:
+        raise ValueError("canonical unscoped source IP string required") from None
+    if value != canonical:
+        raise ValueError("canonical unscoped source IP string required")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +55,10 @@ class VerifiedNativeSyslogReporter:
     def __post_init__(self):
         if type(self.envelope) is not IntegerSyslogEnvelope or type(self.receipt) is not IntegerSyslogDurableReceipt:
             raise ValueError("exact native frame and receipt required")
+        _require_projection_source_ip(self.envelope)
         for value in (self.device_id, self.address_id, self.source_id, self.generation_id, self.local_device_id):
             require_id(value)
-        if self.role not in ("PRIMARY", "BACKUP"):
+        if type(self.role) is not str or self.role not in ("PRIMARY", "BACKUP"):
             raise ValueError("exact reporter role required")
 
 
@@ -76,6 +97,10 @@ def project_native_syslog_link_evidence(envelope, receipt, *, admission, reporte
             or type(admission) is not IntegerSyslogRawAdmission
             or type(reporter) is not VerifiedNativeSyslogReporter):
         raise ValueError("exact native admission, frame, receipt and reporter required")
+    _require_projection_source_ip(envelope)
+    _require_projection_source_ip(reporter.envelope)
+    if type(reporter.role) is not str or reporter.role not in ("PRIMARY", "BACKUP"):
+        raise ValueError("exact reporter role required")
     scope = (envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id)
     if scope != (admission.site_id, admission.run_id, admission.session_id, admission.raw_stream_id):
         raise ValueError("frame differs from current native admission")
