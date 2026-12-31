@@ -55,7 +55,7 @@ from netconsole.services.netmiko_connection import (
     build_netmiko_params,
     normalize_command_output,
 )
-from netconsole.core.mr_collect.scheduler import MRClientScheduler
+from netconsole.services.online_mr.interval_scheduler import OnlineMrIntervalScheduler
 from netconsole.services.online_mr.core.event_model import (
     EVENT_BUSY_SAMPLE,
     EVENT_INTERFACE_SAMPLE,
@@ -402,7 +402,7 @@ class OnlineMrCollector:
             for task, interval in config.intervals.as_dict().items()
             if task in config.tasks.enabled_tasks()
         }
-        self.scheduler = MRClientScheduler.from_intervals(enabled_intervals, clock=self.clock)
+        self.scheduler = OnlineMrIntervalScheduler.from_intervals(enabled_intervals, clock=self.clock)
         self.cancelled = False
         self.status = "CREATED"
         self.started_monotonic = self.clock()

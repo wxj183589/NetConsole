@@ -13,7 +13,7 @@ from netconsole.application.rail_transit.v2_heartbeat_transfer import TimedHeart
 from netconsole.core.v2_collection_engine import RAW_ONLY_REPLAY
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationEnvelope, ObservationKey, TargetRole
 from netconsole.repositories.v2_shadow import Shadow
-from netconsole.services.ground_unattended.application_service import GroundUnattendedError
+from netconsole.services.ground_unattended.errors import GroundUnattendedError
 from netconsole.core.v2_heartbeat_shard_contract import HEARTBEAT_TIMED_PROFILE
 from netconsole.services.ground_unattended.history_v2_heartbeat import PARSER, PublishedHeartbeatEvidence
 from netconsole.storage.v2_batch_transfer_adoption import inspect_published_batch, open_published_batch, restore_batch
