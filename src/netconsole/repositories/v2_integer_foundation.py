@@ -3114,13 +3114,18 @@ def verify_fit_ap_split_test_site(root: Path, site_id: int) -> None:
             if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise ValueError("FIT-AP split has inconsistent foundation references")
             if domain == "static":
-                from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+                _verify_split_static_ddl(db)
 
-                query = "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT IN ('site_meta','sqlite_sequence') ORDER BY type,name"
-                with closing(sqlite3.connect(":memory:")) as expected:
-                    expected.executescript(split_fit_ap_static_schema(_STORES["static"]))
-                    if db.execute(query).fetchall() != expected.execute(query).fetchall():
-                        raise ValueError("split Static does not match the exact candidate DDL")
+
+def _verify_split_static_ddl(db: sqlite3.Connection) -> None:
+    from netconsole.repositories.v2_fit_ap_static_schema import split_fit_ap_static_schema
+
+    query = ("SELECT type,name,tbl_name,sql FROM sqlite_schema "
+             "WHERE name NOT IN ('site_meta','sqlite_sequence') ORDER BY type,name")
+    with closing(sqlite3.connect(":memory:")) as expected:
+        expected.executescript(split_fit_ap_static_schema(_STORES["static"]))
+        if db.execute(query).fetchall() != expected.execute(query).fetchall():
+            raise ValueError("split Static does not match the exact candidate DDL")
 
 
 def _fit_ap_split_snapshot_tables(db: sqlite3.Connection):
@@ -3220,8 +3225,8 @@ def _build_integer_site(
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if split_fit_ap_static and (not include_heartbeat_test_history or snapshot is not None or any(folder.iterdir())):
-        raise ValueError("FIT-AP split requires a fresh isolated TEST site without a snapshot")
+    if split_fit_ap_static and (snapshot is not None or any(folder.iterdir())):
+        raise ValueError("FIT-AP split requires a fresh site without a legacy snapshot")
     if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history or include_formal_mr_radio_statistics) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
@@ -3283,7 +3288,7 @@ def _build_integer_site(
                 if domain == "history":
                     connection.execute(_QUICK_PING_HISTORY_RANGE_DDL)
                     connection.execute(_QUICK_PING_COMPLETION_EVIDENCE_DDL)
-            if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
+            if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA and not (split_fit_ap_static and domain == "static"):
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
                 if domain == "history":
@@ -3388,7 +3393,7 @@ def _build_integer_site(
                     _read_plan(connection,site_id,present=True)
                 if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("imported V2 Static references are inconsistent")
-            if include_formal_syslog and domain == "static" and (
+            if include_formal_syslog and domain == "static" and not split_fit_ap_static and (
                 snapshot is None or "syslog_settings" not in snapshot.records
             ):
                 # Formal fresh sites have a saved listener configuration, not
