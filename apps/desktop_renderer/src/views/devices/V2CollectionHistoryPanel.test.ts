@@ -134,13 +134,19 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
-it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
-  'continues persisted %s history and binds Facts, JSON and Raw to the captured identity', async operation => {
+it.each([
+  { operation: 'SWITCH_PORT_INVENTORY', acrossRoles: false },
+  { operation: 'SWITCH_LLDP', acrossRoles: false },
+  { operation: 'SWITCH_PORT_INVENTORY', acrossRoles: true },
+  { operation: 'SWITCH_LLDP', acrossRoles: true },
+] as const)('continues $operation history and binds evidence to the captured identity (across roles: $acrossRoles)', async ({ operation, acrossRoles }) => {
   const lldp = operation === 'SWITCH_LLDP'
   const target = {
     ...props, operation, persistedSwitchPorts: !lldp, persistedSwitchLldp: lldp,
-    addressRole: 'BACKUP', addressId: '9007199254740996',
+    addressRole: acrossRoles ? undefined : 'BACKUP', addressId: '9007199254740996',
+    switchAddressHistoryAcrossRoles: acrossRoles,
   }
+  const selectedTarget = { deviceId: target.deviceId, addressId: target.addressId, ...(acrossRoles ? {} : { role: 'BACKUP' }) }
   const historical = {
     session_id: '42', task_id: '41', operation: operation, state: 'COMPLETED' as const,
     source_id: '7', generation_id: '8', device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP' as const,
@@ -151,7 +157,8 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
   persistedTaskHistoryMock.mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
     items: [], next_cursor: '50', unknown_time_count: 0 })
     .mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
-      items: [historical], next_cursor: null, unknown_time_count: 0 })
+      items: acrossRoles ? [historical, { ...historical, task_id: '39', session_id: '40', role: 'PRIMARY' }] : [historical],
+      next_cursor: null, unknown_time_count: 0 })
   exactSwitchHistoryMock.mockResolvedValueOnce({
     task_id: '41', session_id: '42', site_id: target.siteId, launch_id: target.launchId,
     device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP', observed_at_ns: '200',
@@ -166,12 +173,18 @@ it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)(
     await wrapper.get(lldp ? 'button' : '[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
     expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(
       { siteId: target.siteId, launchId: target.launchId },
-      expect.objectContaining({ operation, target: { deviceId: target.deviceId, addressId: target.addressId, role: 'BACKUP' }, cursor: null }),
+      expect.objectContaining({ operation, target: selectedTarget, cursor: null }),
     )
     expect(wrapper.get('[role="status"]').text()).toContain('继续下一页')
     await wrapper.get(lldp ? '[data-testid="collection-history-next"]' : '[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
-    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '50', target: { addressId: target.addressId, role: 'BACKUP' } })
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '50', target: selectedTarget })
     expect(wrapper.text()).toContain(target.addressId + ' · 备用')
+    if (acrossRoles) {
+      expect(persistedTaskHistoryMock.mock.lastCall?.[1]?.target).toEqual(selectedTarget)
+      expect(wrapper.text()).toContain(target.addressId + ' · 主用')
+      expect(wrapper.find(lldp ? '[data-testid="switch-lldp-history-all"]' : '[data-testid="switch-port-history-all"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="imported-resource-history"]').exists()).toBe(true)
+    }
     expect(wrapper.find('[data-testid="save-switch-history-json"]').exists()).toBe(false)
     const selectedRow = wrapper.findAll('tbody tr')[0]!
     await selectedRow.get(lldp ? '[data-testid="collection-history-switch-lldp"]' : '[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()

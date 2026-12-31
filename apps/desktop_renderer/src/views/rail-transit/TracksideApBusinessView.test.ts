@@ -2926,7 +2926,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
-      switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
+      switch_device_id: 81727, switch_address_id: 81728,
       association_state: 'reported_ip_match', ap_optical_state: 'observed',
       lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '101',
       site: 'TEST station', device_name: 'TEST switch', switch_vendor: null, interface_name: 'GE1/0/1',
@@ -2954,7 +2954,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
     const historyMounts: string[] = []
     const HistoryStub = defineComponent({
-      props: { operation: String, addressRole: String },
+      props: { operation: String, addressRole: String, deviceId: [Number, String], addressId: [Number, String] },
       setup(props) { onMounted(() => historyMounts.push(props.operation || '')) },
       template: '<section data-testid="trackside-history-stub">统一采集历史 / Raw · {{ operation }}</section>',
     })
@@ -2991,8 +2991,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
     const initialPortHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
     expect(initialPortHistory).toHaveLength(1)
-    expect(initialPortHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
-    expect(initialPortHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
+    expect(initialPortHistory[0].props('deviceId')).toBe(row.switch_device_id)
+    expect(initialPortHistory[0].props('addressId')).toBe(row.switch_address_id)
+    expect(initialPortHistory[0].attributes('persisted-switch-ports')).toBe('')
+    expect(initialPortHistory[0].attributes('switch-address-history-across-roles')).toBe('')
+    const initialLldpHistory = wrapper.findAllComponents(HistoryStub).find(panel => panel.props('operation') === 'SWITCH_LLDP')!
+    expect(initialLldpHistory.props('deviceId')).toBe(row.switch_device_id)
+    expect(initialLldpHistory.props('addressId')).toBe(row.switch_address_id)
+    expect(initialLldpHistory.attributes('persisted-switch-lldp')).toBe('')
+    expect(initialLldpHistory.attributes('switch-address-history-across-roles')).toBe('')
     expect(buttons(wrapper, '采集交换机端口')).toHaveLength(0)
     expect(wrapper.text()).toContain('单任务采集')
     await buttons(wrapper, '复制本页表格')[0].trigger('click')
@@ -3064,13 +3071,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
     const lldpHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_LLDP')
     expect(lldpHistory).toHaveLength(1)
-    expect(lldpHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
-    expect(lldpHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
+    expect(lldpHistory[0].props('deviceId')).toBe(row.switch_device_id)
+    expect(lldpHistory[0].props('addressId')).toBe(row.switch_address_id)
     expect(wrapper.text()).toContain('此前已核实的 LLDP 历史目标：TEST switch')
     const previousPortHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
     expect(previousPortHistory).toHaveLength(1)
-    expect(previousPortHistory[0].attributes('device-id')).toBe(String(row.switch_device_id))
-    expect(previousPortHistory[0].attributes('address-id')).toBe(String(row.switch_address_id))
+    expect(previousPortHistory[0].props('deviceId')).toBe(row.switch_device_id)
+    expect(previousPortHistory[0].props('addressId')).toBe(row.switch_address_id)
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain('Registered TEST neighbor')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
@@ -3089,8 +3096,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('AP 与 AC 关联已变化，请刷新当前业务表')
     const opticalHistory = wrapper.findAllComponents(HistoryStub).filter(panel => panel.props('operation') === 'FIT_AP_OPTICAL')
     expect(opticalHistory).toHaveLength(1)
-    expect(opticalHistory[0].attributes('device-id')).toBe(String(row.fit_ap_id))
-    expect(opticalHistory[0].attributes('address-id')).toBe(address.address_id)
+    expect(opticalHistory[0].props('deviceId')).toBe(row.fit_ap_id)
+    expect(opticalHistory[0].props('addressId')).toBe(address.address_id)
     expect(opticalHistory[0].props('addressRole')).toBe('PRIMARY')
     expect(wrapper.text()).toContain('历史核对地址：主管理 · 192.0.2.11')
     expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(opticalReads)

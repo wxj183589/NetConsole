@@ -1935,7 +1935,12 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         _positive(device_id, "device_id")
     if address_id is not None:
         _positive(address_id, "address_id")
-    if (address_id is None) != (target_role is None) or address_id is not None and (device_id is None or target_role not in {"PRIMARY", "BACKUP"}):
+    address_scope_without_role = (
+        address_id is not None and target_role is None and operation in _NATIVE_SWITCH_RAW_DOMAINS
+    )
+    if target_role is not None and (address_id is None or target_role not in _ROLES):
+        raise ValueError("exact device/address/role scope required")
+    if address_id is not None and (device_id is None or (target_role is None and not address_scope_without_role)):
         raise ValueError("exact device/address/role scope required")
     items = []
     qp_targets = []
@@ -1985,7 +1990,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 raise ValueError("persisted task/session identity mismatch")
             if (operation is not None and op != operation) or (state is not None and persisted != state):
                 continue
-            if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
+            if (device_id is not None and device != device_id) or (address_id is not None and address != address_id):
+                continue
+            if (target_role is not None and role != target_role) or (address_scope_without_role and role not in _ROLES):
                 continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted,
                               source_id=source, generation_id=generation, device_id=device,

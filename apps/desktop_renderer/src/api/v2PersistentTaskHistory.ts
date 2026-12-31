@@ -52,10 +52,14 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
   if (options.cursor !== null) params.set('before_session_id', String(options.cursor))
   if (options.target) {
     const {deviceId,addressId,role}=options.target
-    if (!integerQuickPingIdText(deviceId) || (addressId===undefined)!==(role===undefined) ||
-        addressId!==undefined && (!integerQuickPingIdText(addressId)||!role||!['PRIMARY','BACKUP'].includes(role))) throw Error('设备或地址范围无效')
+    const switchOperation = options.operation === 'SWITCH_LLDP' || options.operation === 'SWITCH_PORT_INVENTORY'
+    if (!integerQuickPingIdText(deviceId) ||
+        role !== undefined && (addressId === undefined || !['PRIMARY', 'BACKUP'].includes(role)) ||
+        addressId !== undefined && (!integerQuickPingIdText(addressId) || role === undefined && !switchOperation))
+      throw Error('设备或地址范围无效')
     params.set('device_id',String(deviceId))
-    if(addressId!==undefined) {params.set('address_id',String(addressId));params.set('role',role!)}
+    if (addressId !== undefined) params.set('address_id', String(addressId))
+    if (role !== undefined) params.set('role', role)
   }
   if (options.time) {
     const {kind,from,before}=options.time
@@ -76,7 +80,9 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     if (!id || previous !== null && BigInt(id) >= previous || !integerQuickPingIdText(row.task_id)
       || !Object.hasOwn(taskHistoryOperations,row.operation) || !Object.hasOwn(taskHistoryStates,row.state)
       || options.operation && row.operation !== options.operation || options.state && row.state !== options.state
-      || options.target && (String(row.device_id)!==String(options.target.deviceId) || options.target.addressId!==undefined && (String(row.address_id)!==String(options.target.addressId)||row.role!==options.target.role))
+      || options.target && String(row.device_id) !== String(options.target.deviceId)
+      || options.target?.addressId !== undefined && (String(row.address_id) !== String(options.target.addressId) || row.role === null)
+      || options.target?.role !== undefined && row.role !== options.target.role
       || row.device_id !== null && !integerQuickPingIdText(row.device_id)
       || row.address_id !== null && !integerQuickPingIdText(row.address_id)
       || row.role !== null && !['PRIMARY','BACKUP'].includes(row.role)

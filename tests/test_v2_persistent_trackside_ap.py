@@ -79,8 +79,8 @@ def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitt
 
     @contextmanager
     def ssh(slot, *, credential_provider, **_kwargs):
-        assert credential_provider(slot).slot == slot and slot.approved_address == switch_ip
-        yield SimpleNamespace(host=switch_ip, send_command_timing=lambda command, **_opts: outputs[command])
+        assert credential_provider(slot).slot == slot and slot.approved_address in {switch_ip, "192.0.2.29"}
+        yield SimpleNamespace(host=slot.approved_address, send_command_timing=lambda command, **_opts: outputs[command])
 
     for module in (lldp_approval, port_approval):
         monkeypatch.setattr(module, "open_native_switch_ssh_session", ssh)
@@ -113,33 +113,42 @@ def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitt
         assert response.status_code == 200, response.text
         return next(row for row in response.json()["items"] if int(row["fit_ap_id"]) == ap)
 
-    def history_evidence(client, operation, kind):
-        result = client.get(history, params=scope | target | {"operation": operation, "role": "BACKUP"}, headers=headers)
-        assert result.status_code == 200, result.text
-        item, = result.json()["items"]
-        assert (item["role"], int(item["address_id"]), item["outcome"]) == ("BACKUP", address, "OBSERVED")
+    def history_evidence(client, item, kind):
         evidence = scope | {"session_id": str(item["session_id"]), "receipt_sha256": item["raw_receipt_sha256"]}
         raw = client.get(f"{history}/{item['task_id']}/raw", params=evidence, headers=headers)
         assert raw.status_code == 200, raw.text
         facts = client.get(f"{history}/{item['task_id']}/{kind}", params=evidence, headers=headers)
         assert facts.status_code == 200, facts.text
-        return item["task_id"], raw.content, facts.json()["items"]
+        proof = facts.json()
+        for key in ("task_id", "session_id", "address_id", "role"):
+            assert proof[key] == item[key]
+        assert proof["receipt_sha256"] == item["raw_receipt_sha256"]
+        return item["task_id"], item["session_id"], item["raw_receipt_sha256"], raw.content, proof["items"]
+
+    def role_history(client, operation, kind, role, captured_target=target):
+        result = client.get(history, params=scope | captured_target | {"operation": operation, "role": role}, headers=headers)
+        assert result.status_code == 200, result.text
+        item, = result.json()["items"]
+        assert (item["role"], str(item["address_id"]), item["outcome"]) == (role, captured_target["address_id"], "OBSERVED")
+        return history_evidence(client, item, kind)
+
+    def capture_operations(client, owners, capture_target, first_token):
+        for index, (operation, route, header, _) in enumerate(capture_specs, first_token):
+            coordinator = owners[operation]
+            token = f"{index:032x}"
+            prepared = coordinator.prepare(switch, int(capture_target["address_id"]), token)
+            coordinator.provide(token, prepared, 22, "fixture", "synthetic")
+            response = client.post(f"{base}/{route}/collect", params=scope | capture_target, headers=headers | {header: token})
+            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
 
     owners, opened = application(runtime)
     with opened as app, TestClient(app) as client:
-        for index, (operation, route, header, _) in enumerate(capture_specs, 1):
-            coordinator = owners[operation]
-            token = f"{index:032x}"
-            prepared = coordinator.prepare(switch, address, token)
-            coordinator.provide(token, prepared, 22, "fixture", "synthetic")
-            response = client.post(f"{base}/{route}/collect", params=scope | target, headers=headers | {header: token})
-            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
-
+        capture_operations(client, owners, target, 1)
         initial = trackside_row(client)
         assert initial["association_state"] == "reported_ip_match"
         assert (int(initial["switch_device_id"]), int(initial["switch_address_id"])) == (switch, address)
         assert (initial["link_status"], initial["switch_rx_power"]) == ("UP", -2.1)
-        histories = {operation: history_evidence(client, operation, kind) for operation, kind in history_kinds.items()}
+        backup_histories = {operation: role_history(client, operation, kind, "BACKUP") for operation, kind in history_kinds.items()}
         roles = client.get(roles_path, params=scope, headers=headers)
         assert roles.status_code == 200, roles.text
         swapped = client.post(swap_path, params=scope, headers=headers, json=_role_swap_request(roles.json()))
@@ -149,10 +158,10 @@ def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitt
     fresh = admitted.admission()
     cold = admission.ProductRuntimeAdmission(admitted.selection, fresh.static_receipt, "c" * 32)
     scope["requested_launch_id"] = cold.launch_id
-    _, opened = application(cold)
+    owners, opened = application(cold)
     with opened as app, TestClient(app) as client:
         for operation, kind in history_kinds.items():
-            assert history_evidence(client, operation, kind) == histories[operation]
+            assert role_history(client, operation, kind, "BACKUP") == backup_histories[operation]
         assert trackside_row(client) == initial
         for _, route, _, _ in capture_specs:
             current = client.get(f"{base}/{route}", params=scope | target, headers=headers)
@@ -167,6 +176,8 @@ def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitt
         point, = optical.json()["items"]
         assert (point["role"], point["captured_address"], point["rx_dbm"]) == ("BACKUP", switch_ip, -2.1)
 
+        capture_operations(client, owners, target, 3)
+        primary_histories = {operation: role_history(client, operation, kind, "PRIMARY") for operation, kind in history_kinds.items()}
         cutover = client.post(f"{base}/devices/{switch}/change-primary-address", params=scope, headers=headers, json={
             "expected_primary_address_id": str(address), "expected_primary_address": switch_ip,
             "replacement_primary_address": "192.0.2.29",
@@ -183,9 +194,45 @@ def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitt
             current = client.get(path, params=scope | target | {"address_id": successor}, headers=headers)
             assert current.status_code == 200 and current.json()["status"] == "absent", current.text
         for operation, kind in history_kinds.items():
-            assert history_evidence(client, operation, kind) == histories[operation]
+            assert role_history(client, operation, kind, "BACKUP") == backup_histories[operation]
         assert client.get(optical_path, params=optical_query, headers=headers).json()["items"] == [point]
         assert client.get(optical_path, params=optical_query | {"address_id": successor}, headers=headers).json()["items"] == []
+
+        successor_target = target | {"address_id": successor}
+        capture_operations(client, owners, successor_target, 5)
+
+    reopened = admitted.admission()
+    cold = admission.ProductRuntimeAdmission(admitted.selection, reopened.static_receipt, "d" * 32)
+    scope["requested_launch_id"] = cold.launch_id
+    _, opened = application(cold)
+    with opened as app, TestClient(app) as client:
+        for operation, kind in history_kinds.items():
+            unrelated = role_history(client, operation, kind, "PRIMARY", successor_target)
+            params = scope | target | {"operation": operation, "limit": 1}
+            items = []
+            for _ in range(10):
+                response = client.get(history, params=params, headers=headers)
+                assert response.status_code == 200, response.text
+                page = response.json()
+                items.extend(page["items"])
+                if page["next_cursor"] is None:
+                    break
+                params["before_session_id"] = str(page["next_cursor"])
+            else:
+                pytest.fail("exact switch address history cursor did not terminate")
+            assert [item["role"] for item in items] == ["PRIMARY", "BACKUP"]
+            assert all(str(item["address_id"]) == target["address_id"] and item["task_id"] != unrelated[0] for item in items)
+            assert [history_evidence(client, item, kind) for item in items] == [primary_histories[operation], backup_histories[operation]]
+            assert role_history(client, operation, kind, "PRIMARY") == primary_histories[operation]
+            assert role_history(client, operation, kind, "BACKUP") == backup_histories[operation]
+
+        for invalid in (
+            target,
+            target | {"operation": "QUICK_PING"},
+            {"operation": "SWITCH_LLDP", "address_id": target["address_id"]},
+            {"operation": "SWITCH_LLDP", "device_id": target["device_id"], "role": "PRIMARY"},
+        ):
+            assert client.get(history, params=scope | invalid, headers=headers).status_code == 409
 
 
 @pytest.fixture

@@ -43,6 +43,32 @@ const row: PersistedTaskRow = {
 const unconfirmedSave = { ...row, operation: 'CONFIG_SAVE_FORCE', state: 'UNCONFIRMED',
   outcome: 'UNCONFIRMED', fact_count: null, admitted_at_ns: 100, completed_at_ns: 101 } as const
 
+it.each(['SWITCH_PORT_INVENTORY', 'SWITCH_LLDP'] as const)('reads exact %s address history across capture roles', async operation => {
+  const smallTarget = operation === 'SWITCH_LLDP' ? { device_id: 21, address_id: 22 } : {}
+  const first = { ...row, ...smallTarget, operation, admitted_at_ns: 100, completed_at_ns: 101 }
+  const second = { ...first, task_id: 41, session_id: 42, role: 'BACKUP' }
+  const page = { site_id: scope.siteId, launch_id: scope.launchId, next_cursor: 42, unknown_time_count: 0, items: [first, second] }
+  const target = { deviceId: first.device_id!, addressId: first.address_id! }
+  const query = { operation, state: '' as const, cursor: null, signal: new AbortController().signal, target }
+  mocks.apiRequest.mockResolvedValueOnce(page)
+  await expect(readPersistedTaskHistory(scope, query)).resolves.toEqual(page)
+  const params = new URLSearchParams(String(mocks.apiRequest.mock.lastCall?.[0]).split('?')[1])
+  expect(params.get('operation')).toBe(operation)
+  expect(params.get('device_id')).toBe(String(target.deviceId))
+  expect(params.get('address_id')).toBe(String(target.addressId))
+  expect(params.has('role')).toBe(false)
+
+  for (const invalid of [{ address_id: 43 }, { device_id: 44 }, { role: null }]) {
+    mocks.apiRequest.mockResolvedValueOnce({ ...page, items: [{ ...first, ...invalid }] })
+    await expect(readPersistedTaskHistory(scope, query)).rejects.toThrow('历史任务证据无效')
+  }
+  mocks.apiRequest.mockResolvedValueOnce(page)
+  await expect(readPersistedTaskHistory(scope, { ...query, target: { ...target, role: 'PRIMARY' } })).rejects.toThrow('历史任务证据无效')
+  expect(mocks.apiRequest.mock.lastCall?.[0]).toContain('&role=PRIMARY')
+  await expect(readPersistedTaskHistory(scope, { ...query, operation: 'QUICK_PING' })).rejects.toThrow('设备或地址范围无效')
+  expect(mocks.apiRequest).toHaveBeenCalledTimes(5)
+})
+
 it('preserves Raw evidence for a configuration save with an unconfirmed outcome', async () => {
   mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
     next_cursor: null, unknown_time_count: 0, items: [unconfirmedSave, { ...row, session_id: 50, admitted_at_ns: 90, completed_at_ns: 91 }] })
