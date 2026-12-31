@@ -292,8 +292,10 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
     wrong_replay = f.register(picked | predecessor | {"retired_serial_number": "SN-WRONG"})
     assert wrong_replay.status_code == 409, wrong_replay.text
     assert _stores(f.site) == after and f.owner.static_receipt == after_receipt
-    with pytest.raises(ValueError, match="Static upgrade FIT-AP reassignment does not continue the exact base"):
-        create_static_upgrade(static_before, _static_snapshot(f.site), site_id=8)
+    upgrade = json.loads(create_static_upgrade(static_before, _static_snapshot(f.site), site_id=8))
+    assert upgrade["schema"] == 12
+    assert upgrade["base_snapshot_sha256"] == sha256(static_before).hexdigest()
+    assert upgrade["target_snapshot_sha256"] == after_receipt.static_snapshot_sha256
 
     if not structured:
         def remove_fixture_edge(site):
