@@ -826,6 +826,62 @@ def _validate_management_address_periods(periods, addresses, role_timeline) -> N
         raise ValueError("changed management address role requires one active address")
 
 
+def _validate_device_replacements(records, devices):
+    successors = set()
+    fit_ap_replacements = []
+    for row in records.get("device_replacements", ()):
+        old, new = row["old_device_id"], row["new_device_id"]
+        if old >= new or old not in devices or not devices[old]["retired"] or new not in devices or new in successors:
+            raise ValueError("device replacement requires unique exact retired and new V2 device identities")
+        successors.add(new)
+        if "fit_ap" in (devices[old]["kind"], devices[new]["kind"]):
+            if devices[old]["kind"] != devices[new]["kind"]:
+                raise ValueError("FIT-AP replacement requires two FIT-AP device identities")
+            fit_ap_replacements.append((old, new))
+    if not fit_ap_replacements:
+        return
+
+    involved = {device for edge in fit_ap_replacements for device in edge}
+    address_generations = {row["address_id"] for row in records.get("management_address_periods", ())}
+    primary_addresses = {}
+    for row in records["management_addresses"]:
+        device = row["device_id"]
+        if device in involved and row["role"] == "PRIMARY":
+            if device in primary_addresses or row["address_id"] in address_generations:
+                raise ValueError("FIT-AP replacement requires one stable primary address per device")
+            primary_addresses[device] = row["address"]
+
+    initial_assignment = {row["fit_ap_id"]: row for row in records.get("fit_ap_controller_transitions", ())
+                          if row["fit_ap_id"] in involved and row["assignment_period"] == 0}
+    initial_mac = {}
+    terminal_mac = {}
+    for row in records.get("fit_ap_mac_periods", ()):
+        device, stamp = row["fit_ap_id"], row["effective_from_ns"]
+        if device in involved:
+            if device not in terminal_mac or stamp > terminal_mac[device]["effective_from_ns"]:
+                terminal_mac[device] = row
+            # Later additions can record historical intervals. The original row
+            # is identified by allocation order rather than backdated time.
+            if row["assignment_period"] == 0 and (
+                device not in initial_mac or row["period_id"] < initial_mac[device]["period_id"]
+            ):
+                initial_mac[device] = row
+    current_controller = {row["fit_ap_id"]: row["ac_id"] for row in records["fit_ap_ac"]}
+    current_assignment = {row["fit_ap_id"]: row["assignment_period"] for row in records.get("fit_ap_assignment_periods", ())}
+    for old, new in fit_ap_replacements:
+        if old not in primary_addresses or primary_addresses[old] != primary_addresses.get(new):
+            raise ValueError("FIT-AP replacement must retain the exact primary management address")
+        archived, installed, opening = terminal_mac.get(old), initial_mac.get(new), initial_assignment.get(new)
+        if archived is None or installed is None or opening is None:
+            raise ValueError("FIT-AP replacement requires the predecessor and successor controller and MAC evidence")
+        end = archived["effective_until_ns"]
+        if (archived["vendor"] != "H3C" or installed["vendor"] != "H3C" or archived["mac"] == installed["mac"]
+                or archived["assignment_period"] != current_assignment.get(old, 0)
+                or archived["ac_id"] != current_controller.get(old) or archived["ac_id"] != opening["ac_id"]
+                or end is None or end != archived["closed_at_ns"] or end >= opening["effective_from_ns"]):
+            raise ValueError("FIT-AP replacement requires distinct physical evidence across the same installation")
+
+
 def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], site_id: int) -> None:
     organizations = {row["org_id"]: row for row in records["organizations"]}
     parents: dict[int, int | None] = {}
@@ -882,14 +938,6 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             if station is not None and (station in retired_orgs or organizations.get(station, {}).get("kind") != "station"):
                 raise ValueError("FIT-AP station override requires an active registered station")
 
-    replacements = set()
-    for row in records.get("device_replacements", ()):
-        old, new = row["old_device_id"], row["new_device_id"]
-        if (old >= new or old not in devices or not devices[old]["retired"]
-                or devices[old]["kind"] == "fit_ap" or new not in devices or new in replacements):
-            raise ValueError("device replacement requires unique exact retired and new V2 device identities")
-        replacements.add(new)
-
     address_keys: set[tuple[object, object, object]] = set()
     for row in records["management_addresses"]:
         device_id = row["device_id"]
@@ -936,6 +984,7 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         _validate_fit_ap_controller_history(records, devices)
     if "fit_ap_mac_periods" in records:
         _validate_fit_ap_mac_periods(records, devices)
+    _validate_device_replacements(records, devices)
 
     segment_ids = set()
     segment_keys = set()
