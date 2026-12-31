@@ -182,6 +182,8 @@ async function getNativeMrCommandResult<Row>(target:NativeMrCommandResultTarget,
   const result=await apiRequest<NativeMrCommandResult<Row> & {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;evidence:string;command:{site_id:string|number;device_id:string|number;address_id:string|number;historical_role:string;task_id:string|number;session_id:string|number;source_id:string|number;generation_id:string|number;received_ns:string;terminal_at_ns:string;origin:string;observation_semantics:string;raw_sha256:string;raw_receipt_sha256:string;original_receipt_sha256:string;observations:Row[];radio:number}}>(path,{signal,coalesce:false})
   signal.throwIfAborted()
   const rawOnly=target.outcome==='RAW_ONLY',command=result?.command
+  const observedSemantics = operation === 'MR_RADIO_STATISTICS' ? 'DEVICE_REPORTED_RADIO_COUNTERS' : 'OBSERVATION_ONLY'
+  const expectedSemantics = rawOnly ? 'RAW_ONLY_UNPARSED' : observedSemantics
   if(!command||integerQuickPingIdText(result.site_id)!==target.siteId||result.launch_id!==target.launchId||
     integerQuickPingIdText(result.device_id)!==target.deviceId||integerQuickPingIdText(result.address_id)!==target.addressId||
     result.role!==target.role||result.operation!==operation||result.outcome!==target.outcome||result.fact_count!==target.factCount||
@@ -191,7 +193,7 @@ async function getNativeMrCommandResult<Row>(target:NativeMrCommandResultTarget,
     integerQuickPingIdText(command.task_id)!==target.taskId||integerQuickPingIdText(command.session_id)!==target.sessionId||
     !integerQuickPingIdText(command.source_id)||!integerQuickPingIdText(command.generation_id)||syslogHistoryNs(command.received_ns)===null||
     command.terminal_at_ns!==command.received_ns||
-    command.origin!=='NATIVE_CAPTURE'||command.observation_semantics!==(rawOnly?'RAW_ONLY_UNPARSED':'OBSERVATION_ONLY')||
+    command.origin!=='NATIVE_CAPTURE'||command.observation_semantics!==expectedSemantics||
     !/^[a-f0-9]{64}$/.test(command.raw_sha256)||command.raw_receipt_sha256!==target.receiptSha256||command.original_receipt_sha256!==target.receiptSha256||
     !Array.isArray(command.observations)||command.observations.length!==(rawOnly?0:target.factCount)||
     !validObservations(command.observations,command.radio))
