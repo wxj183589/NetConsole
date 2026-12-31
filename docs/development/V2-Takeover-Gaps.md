@@ -45,6 +45,10 @@
 
 ### 本轮交付与待验证事项
 
+- **Windows Backend 局点交接。** H 在 `5fdc74ca0` 隔离运行 **1 PASS**，实测旧 TCP 监听、已接入对端和 UDP 监听在正常退出后释放，新局点保持 Task/History 隔离，原 TCP/UDP 报文与 Task、Session、Facts、History 和 Raw 收据一致。真实 Electron 切站和 T18 保持待验。[Gate A](V2-Collection-Engine-Acceptance.md)
+
+- **TEST 终态回执隔离。** J009 `2df9c346a` 已进入正式主线，原回执路由与账本读取器独立导入，主线 **137 PASS、9 个既有 POSIX SKIP**。合成 Syslog 旧接收依赖、POSIX 完整回放与当前同源正式制品仍待验。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md)
+
 - **同一 Static 基线的 FIT-AP 改派轻量包。** B205 `dbcb9b9e7` 仅沿原生归属见证追加改派，正式文件预览显示原 AC 与后继 AC。设备、管理地址及身份档案保持原样。准备中的光衰任务阻止提交。隔离回归验证单段及 A→B→A、事务失败四库保全、其他 AP 的开放 MAC 证据、配对重复导入与冷启后的新旧 Raw。主线 Python 173 PASS、1 个基线可复现失败，Electron 68 PASS、13 个既有平台项 SKIP，类型检查通过。局点或基线不同继续拒绝。异构基础资料安全合并、退役后同地址物理替换和正式双机 GUI 待验。证据 `ROG-B205-integration`。[正式选文件与原证据回归](../../tests/test_v2_static_catalog_selected.py)
 
 - **Syslog 重开。** A182 `814959bea → 114f30f3b`，分配时少一次 History 扫描，后两道新视图排重保留。主线 27 PASS。59.23 万条合成 Facts 的 24 次绑定 P95 从 834.235 降为 621.680 ms。现场运行和长稳仍待验。[Gate A](V2-Collection-Engine-Acceptance.md)

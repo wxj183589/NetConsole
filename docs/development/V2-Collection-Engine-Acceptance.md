@@ -47,6 +47,8 @@ J002 在 `d8f33cbd59901d8a8726985cb617e7b2099ed3ed` 使用隔离 Product Catalog
 
 在 `0c16e195e8a5fca1e2c76cb4bddd78cc07e9e1de`，真实 Windows Product Python child 双局点冷切换 **1 PASS**。A 接收并按原 Task/Session 归档一条回环 UDP Syslog，校验 Raw 收据、Facts 和 History。A 退出后可独占重绑 UDP 端口并独占打开四库。B 以新进程和启动身份打开独立四库，设备、任务及历史隔离，A 四库摘要保持一致。两侧四库 `quick_check` 均通过。B 拒绝旧局点和启动身份（409）及旧 token（401）。证据 `A-GateA-product-sites/0c16e195e8-dual-07/summary.json`。本次使用隔离 CONTROL/DATA 和最小静态页。原生 Windows GUI、真实设备、跨账户和长稳待验。
 
+H 在 `5fdc74ca09b10906111b2db1448f55fa64a38df5` 的隔离 Windows Backend 局点交接补验 **1 PASS**。停机前旧进程持有 TCP 监听、已接入 TCP 对端和 UDP 监听。正常退出后对端收到 EOF，测试对端关闭后旧进程树套接字归零，TCP 与 UDP 都可独占重绑。新局点使用新进程和 launch，退出后套接字同样归零。原 Task/Session 为 `COMPLETED / OBSERVED`，TCP、UDP 各一条 Facts 与同段 History 及 Raw 收据一致，新局点无旧任务或历史，旧四库摘要保持一致。从关闭请求到完成退出核对为 1.360 秒，包含辅助核对耗时。证据 `H-GateA-stop/5fdc74ca-owned-sockets-03/`。覆盖本机回环、合成四库和受管 Python child。Electron 交互切站和 T18 待验。
+
 组合源码 `aa820ec14c80de042d3f15f1c6edd76aa22c1896` 验收了 J003 与 A181。J003 的 [Catalog 派发](../../src/netconsole/backend/v2_persistent_collection_admission.py) 在共用 [Scheduler](../../src/netconsole/core/v2_collection_scheduler.py) 申请原生 SSH 租约，等待期间保留原票及 Raw 预留，成功派发后把租约交给连接持有方。正式提交为 `eedccceed1fb29c4719a411f37298804fbb91ec0`、`3ef1e3790f6d5f4965577561d0add5cd8b6c129e`。A181 `c9a07e376522ae8293913cb8f1e1d2a0fb4a1c09` 从[原生监听和排空](../../src/netconsole/backend/v2_product_runtime_syslog.py)保存全协议绑定失败且未准入的正向证明，由[计划停止和冷启动恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)核验原代次、Raw 目录、Tasks 和 History 后结清。
 
 | 集成复验 | 实际结果 |
