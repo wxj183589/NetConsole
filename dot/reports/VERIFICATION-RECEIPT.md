@@ -21,7 +21,7 @@ FIT-AP boundary: 3b2570f5b6d508eedb94e5f3d76b8d687a0d686b
 | FIT-AP ordinary API | inventory、batch retire、single retire 三个定向 pytest | **3 PASS** |
 | Python import | Python 3.13 import modified backend/repository modules | **PASS** |
 | whitespace | `git diff --check`、`git diff --cached --check` | **PASS** |
-| GitHub push/readback | `git push github HEAD:refs/heads/dot/w313-convergence-20261231`；随后 `git ls-remote`；只读 GitHub API branch/commit readback | push **PASS**；SSH `ls-remote` **BLOCKED**（known_hosts）；API branch/commit **PASS**，远端提交为 `e7379cefcbbb13acb25373aab037779be77b617f` |
+| GitHub push/readback | `git push github HEAD:refs/heads/dot/w313-convergence-20261231`；随后 `git ls-remote`；只读 GitHub API branch/commit readback | push **PASS**；SSH `ls-remote` **BLOCKED**（known_hosts）；API branch/commit **PASS**，远端提交为 `55aa0c52c1d091ac2106e889d7e836300780bf73` |
 
 Python 3.11 不可作为本项目完整语法验证器：项目源码使用 Python 3.12+ 类型参数语法；本轮改用已安装 Python 3.13。测试环境出现 1 个 Starlette/httpx deprecation warning，不影响通过结论。
 
