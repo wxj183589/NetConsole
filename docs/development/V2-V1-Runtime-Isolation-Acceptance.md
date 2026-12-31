@@ -62,6 +62,8 @@ J008 来源 `04d9dfcfe`，主线 `88e659afb`。TEST replay 直接复用 `desktop
 
 J009 在 `2df9c346a5682c902def3bb36fd36905703bd213` 将 TEST 终态回执及账本读取器的共享错误类型迁至轻量模块，旧调用方仍可从原路径导入同一类型。回归在独立进程装配原路由，核对 200、局点冲突 409、封账字节不变和旧应用、Database、Tasks 模块零加载。主线 Windows **137 PASS、9 个既有 POSIX SKIP**。Ruff 与差异检查通过。来源分支扩展组的 4 个失败及 7 个夹具错误在父基线同节点复现。合成 Syslog 旧接收依赖与完整 POSIX replay 待验。证据 `ROG-J009-integration/mainline-2df9c346.xml`。[回执装配](../../src/netconsole/backend/electron_terminal_receipt.py) · [共享错误类型](../../src/netconsole/services/ground_unattended/errors.py) · [独立进程用例](../../tests/test_electron_runtime.py)
 
+J010 来源 `0fcadafa82227bf22bee51977779f925c71f0df0`，正式主线 `9b65787cff5c4ce21053ab64dbe57c9d6f8e91bf`。TEST Syslog 三条路由独立装配，原接收、停采排空与 Raw 收据共用行为保持。独立进程用例验证旧 Backend 启动、Database、Ground 应用和任务服务均未加载，并核对原导出对象同一性。主线 Windows **167 PASS、10 SKIP、0 FAIL**，执行 `tests/test_electron_runtime.py`、`tests/test_v2_syslog_product.py`、`tests/test_udp_syslog_reliable_spool.py`、`tests/test_v2_packaged_product_child.py`。来源扩展回归的普通 Ground API 缺 `schedule_start_time` 失败已在父基线复现，该组未纳入本次主线复验。来源 Product 构建图 449 项且前后摘要一致，排除旧 Runtime 和 TEST。完整 POSIX replay 和同源正式制品仍待验。[TEST 路由装配](../../src/netconsole/backend/electron_loopback_syslog.py) · [共享模式接口](../../src/netconsole/services/ground_unattended/v2_mode_ports.py) · [独立进程回归](../../tests/test_electron_runtime.py)
+
 独立复核 `0f1db80a1f12b6752f54f1095df4f566fee39ac6` 到 `f8f8b8f480d7288256d4e0e12f26107dfbdfcd19`，净差异为两份验收文档。E204 源码模式的验证保留原 SHA。现有候选 H019 和 H020 分别绑定 `b830db37` 和 `20ea4681`，尚无 `f8f8b8f48` 同源双包或 GUI 证据。
 
 在 `f083156bc853954bc61d91b910d483515f5a5cf2` 定向复核三条已挂载 Product 的路径。WMESH 经整数 Syslog Facts/History，MR 离线解析经 `v2_local_mesh_log.py`，任务中心经整数 Tasks 和 Resident Plan。Renderer 五文件 122 PASS，隔离后端 47 PASS（包含 `test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1`）。这三条路径未发现旧运行依赖。旧 WMESH 读取保留供隔离历史演练。证据 `J003-runtime-review/f083156bc-product-paths-34eedd70`。
@@ -95,7 +97,7 @@ V1 最终实物保全继续标记 **NOT VERIFIED**。现场停用回执及末次
 | --- | --- | --- |
 | 旧模块引用关系完整 | PARTIAL | CW 索引与正式调用链已核对。仍需覆盖剩余普通 Backend、测试和维护工具的动态消费者。 |
 | 六类调用来源已区分 | PASS | 上文六类消费者表记录了入口、用途及隔离边界。 |
-| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。J008 与 J009 分别断开 TEST replay 预检和终态回执的旧服务导入。合成 Syslog、普通 Backend 与迁移工具仍有隔离消费者，按实际调用处理旧仓储和任务夹具。 |
+| 保留、迁出和删除决策完成 | PARTIAL | 已处理 CW、F194/F195 的旧页面、J005 的归档边界及 J007 的 Main source map。J008、J009、J010 依次断开 TEST replay 预检、终态回执和合成 Syslog 装配的旧服务导入。普通 Backend 与迁移工具仍有隔离消费者，按实际调用处理旧仓储和任务夹具。 |
 | Product 无旧 Runtime 依赖 | PARTIAL | Windows 源码 Product Backend 与冷启动通过。当前同源 Electron 的实际运行待验。 |
 | Backend 无旧服务依赖 | PASS（受管源码路径） | 三个来源版本的六次受管运行加载集合一致，退役名单零命中。 |
 | 正式业务无旧数据库依赖 | PASS（受管源码路径） | SQLite 打开审计仅观察到获准的 V2 四库，首启及冷启检查通过。 |
