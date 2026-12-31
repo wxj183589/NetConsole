@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本报告核对 `nc-v2@73eab64fa3891fb946407294142850c653e118a1` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
+本报告核对 `nc-v2@dbcb9b9e7d0790c396010b409542d4677279a751` 的阶段交付。三项验收门分别见[统一采集引擎](V2-Collection-Engine-Acceptance.md)、[四库一致性](V2-Four-Store-Acceptance.md)及 [V1 运行隔离](V2-V1-Runtime-Isolation-Acceptance.md)。[CW 六项集成](V2-CW-Integration-Acceptance.md)已完成主线集成验证。历史提交 `2675084793fa101edc6e362ff9c4a68fa048a9cb` 调整通用 Backend 的 [设备任务计划 API](../../src/netconsole/backend/api/device_operations_router.py) 及 [UUID 请求和局点 JSON 存储](../../src/netconsole/services/device_task_service.py)。该 SHA 的 [设备任务回归](../../tests/test_device_task_center.py) 62 PASS。正式 Product 的任务创建仍由 [Ground 原生表单](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue) 接入 [Persistent Catalog](../../src/netconsole/backend/v2_persistent_catalog.py)。初次盘点为 `c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`，C086/E097 核对 `67340cf6407aaedf848517aad34b8a9d3e2160f5`，F103/A100/B095 核对 `9600cd0aca37d743aeee77709f803bdefb8d2aff`。下文各次验收以原源码 SHA 计证。V1 参考为冻结的 `nc-v1@3c4c23fd2681a2058f00d69318fce51364ea2234`，`main` 同 SHA。V2 产品以[架构清单](../../config/architecture/product_architecture.json)、[版本源码](../../src/netconsole/core/version.py)、[功能注册](../../src/netconsole/core/feature_registry.py)和[路径解析](../../src/netconsole/core/paths.py)为准。历史测试结果按原提交理解，现场部署状态待核。
 
 ## P0 十源业务接管矩阵
 
@@ -44,6 +44,8 @@
 | 车辆质量 | E205 将通过核证的 MR 射频轮次接入正式多源历史、统计、时间轴与同窗 XLSX。E198 核验同址换车后的观测时点旧车辆与原证据 | 实际覆盖率、完整现场样本及长窗口性能 |
 
 ### 本轮交付与待验证事项
+
+- **同一 Static 基线的 FIT-AP 改派轻量包。** B205 `dbcb9b9e7` 仅沿原生归属见证追加改派，正式文件预览显示原 AC 与后继 AC。设备、管理地址及身份档案保持原样。准备中的光衰任务阻止提交。隔离回归验证单段及 A→B→A、事务失败四库保全、其他 AP 的开放 MAC 证据、配对重复导入与冷启后的新旧 Raw。主线 Python 173 PASS、1 个基线可复现失败，Electron 68 PASS、13 个既有平台项 SKIP，类型检查通过。局点或基线不同继续拒绝。异构基础资料安全合并、退役后同地址物理替换和正式双机 GUI 待验。证据 `ROG-B205-integration`。[正式选文件与原证据回归](../../tests/test_v2_static_catalog_selected.py)
 
 - **Syslog 重开。** A182 `814959bea → 114f30f3b`，分配时少一次 History 扫描，后两道新视图排重保留。主线 27 PASS。59.23 万条合成 Facts 的 24 次绑定 P95 从 834.235 降为 621.680 ms。现场运行和长稳仍待验。[Gate A](V2-Collection-Engine-Acceptance.md)
 
