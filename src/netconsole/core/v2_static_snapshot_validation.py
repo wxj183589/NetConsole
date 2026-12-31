@@ -939,15 +939,13 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             if station is not None and (station in retired_orgs or organizations.get(station, {}).get("kind") != "station"):
                 raise ValueError("FIT-AP station override requires an active registered station")
 
-    address_keys: set[tuple[object, object, object]] = set()
+    address_keys: dict[tuple[object, object, object], list[int]] = {}
     for row in records["management_addresses"]:
         device_id = row["device_id"]
         if device_id not in devices:
             raise ValueError("management address device foreign key is missing")
         key = (device_id, row["role"], row["address"])
-        if key in address_keys:
-            raise ValueError("duplicate management address")
-        address_keys.add(key)
+        address_keys.setdefault(key, []).append(row["address_id"])
 
     addresses = {row["address_id"]: row for row in records["management_addresses"]}
     periods = records.get("management_address_periods", ())
@@ -956,6 +954,27 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
     ) if MANAGEMENT_ADDRESS_ROLE_SWAP_TABLE in records else {}
     if "management_address_periods" in records:
         _validate_management_address_periods(periods, addresses, role_timeline)
+    period_ids = {row["address_id"] for row in periods}
+    for address_ids in address_keys.values():
+        if len(address_ids) < 2:
+            continue
+        if any(address_id not in period_ids for address_id in address_ids):
+            raise ValueError("reused management address requires an exact period for every generation")
+        intervals = sorted(
+            [
+                next(row for row in periods if row["address_id"] == address_id)
+                for address_id in address_ids
+            ],
+            key=lambda period: (period["opened_at_ns"] is not None, period["opened_at_ns"] or 0),
+        )
+        previous_closed = None
+        for index, period in enumerate(intervals):
+            opened, closed = period["opened_at_ns"], period["closed_at_ns"]
+            if index and previous_closed is None:
+                raise ValueError("reused management address periods overlap")
+            if index and (opened is None or opened < previous_closed):
+                raise ValueError("reused management address periods overlap")
+            previous_closed = closed
 
     port_keys: set[tuple[object, object]] = set()
     for row in records["ports"]:

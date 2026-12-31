@@ -701,14 +701,19 @@ def test_first_change_is_backed_up_before_publication_and_keeps_old_identity(adm
 
     with pytest.raises(DeviceEditConflict, match="sole active primary"):
         _change(admitted)
-    with pytest.raises(DeviceEditConflict, match="historical Static"):
-        _change(admitted, old_id=new_id, old_ip="192.0.2.2", new_ip="192.0.2.1")
-    with pytest.raises(DeviceEditConflict, match="change time"):
-        _change(admitted, old_id=new_id, old_ip="192.0.2.2", new_ip="192.0.2.3")
-    assert _static_state(admitted) == raw
     monkeypatch.setattr(addresses, "time_ns", lambda: 1_800_000_000_000_000_001)
-    next_id = _change(admitted, old_id=new_id, old_ip="192.0.2.2", new_ip="192.0.2.3")
-    assert next_id > new_id
+    returned_id = _change(admitted, old_id=new_id, old_ip="192.0.2.2", new_ip="192.0.2.1")
+    assert returned_id > new_id and returned_id != 1
+    current = admitted.admission()
+    with current.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT address_id,address FROM management_addresses WHERE role='PRIMARY' ORDER BY address_id").fetchall() == [
+            (1, "192.0.2.1"), (new_id, "192.0.2.2"), (returned_id, "192.0.2.1"),
+        ]
+        assert addresses.management_address_id_at(db, admitted.device, "PRIMARY", "192.0.2.1", 1_799_999_999_999_999_999) == 1
+        assert addresses.management_address_id_at(db, admitted.device, "PRIMARY", "192.0.2.1", 1_800_000_000_000_000_001) == returned_id
+    monkeypatch.setattr(addresses, "time_ns", lambda: 1_800_000_000_000_000_002)
+    next_id = _change(admitted, old_id=returned_id, old_ip="192.0.2.1", new_ip="192.0.2.3")
+    assert next_id > returned_id
     assert len(list(admitted.control.glob("management-address-periods-before-*.sqlite3"))) == 1
 
 
@@ -727,6 +732,49 @@ def test_first_change_rolls_back_schema_and_address_when_candidate_is_rejected(a
     with admitted.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
         assert not addresses.management_address_period_schema_present(db)
         assert db.execute("SELECT address FROM management_addresses").fetchall() == [("192.0.2.1",)]
+
+
+def test_address_generation_migration_preserves_ids_indexes_and_foreign_keys(tmp_path):
+    import sqlite3
+
+    database = tmp_path / "static.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript("""
+            CREATE TABLE devices(device_id INTEGER PRIMARY KEY);
+            INSERT INTO devices VALUES (7);
+            CREATE TABLE management_addresses(
+                address_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL REFERENCES devices(device_id),
+                role TEXT NOT NULL, address TEXT NOT NULL, UNIQUE(device_id,role,address)
+            );
+            INSERT INTO management_addresses VALUES (11,7,'PRIMARY','192.0.2.1');
+            CREATE INDEX management_addresses_device_role_idx ON management_addresses(device_id,role);
+            CREATE TABLE address_observations(
+                observation_id INTEGER PRIMARY KEY,
+                address_id INTEGER NOT NULL REFERENCES management_addresses(address_id)
+            );
+            INSERT INTO address_observations VALUES (1,11);
+        """)
+
+    class Site:
+        def _open(self, name, *, writable=False):
+            assert name == "static" and writable
+            db = sqlite3.connect(database)
+            db.execute("PRAGMA foreign_keys=ON")
+            return db
+
+    addresses.upgrade_management_address_generation_schema(Site())
+    with sqlite3.connect(database) as db:
+        assert addresses.management_address_generation_schema_present(db)
+        assert db.execute("SELECT address_id,device_id,role,address FROM management_addresses").fetchall() == [
+            (11, 7, "PRIMARY", "192.0.2.1"),
+        ]
+        assert db.execute("PRAGMA foreign_key_list(address_observations)").fetchone()[2] == "management_addresses"
+        assert db.execute("PRAGMA index_list(management_addresses)").fetchall()[0][1] == "management_addresses_device_role_idx"
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (7,'PRIMARY','192.0.2.1')")
 
 
 def test_committed_change_with_failed_publication_stops_native_runtime(admitted, monkeypatch):

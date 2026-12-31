@@ -42,7 +42,8 @@ from netconsole.repositories.v2_persistent_fit_ap_point_metadata import FitApPoi
 from netconsole.repositories.v2_persistent_rail_base_data import VehicleOperatingScopeSchemaRequired
 from netconsole.repositories.v2_persistent_management_address import (
     ManagementAddressPeriodSchemaRequired, ManagementAddressRoleSwapSchemaRequired,
-    management_address_period_schema_present, management_address_role_swap_schema_present,
+    management_address_generation_schema_present, management_address_period_schema_present,
+    management_address_role_swap_schema_present,
 )
 from netconsole.repositories.v2_persistent_rail_placement import FitApSegmentPeriodSchemaRequired
 from netconsole.storage.v2_catalog_operator_receipt import (
@@ -438,6 +439,7 @@ class PersistentCatalogWriteSession:
                     replacement_before = replacement_schema_present(db)
                     segment_periods_before = fit_ap_segment_period_schema_present(db)
                     address_periods_before = management_address_period_schema_present(db)
+                    address_generations_before = management_address_generation_schema_present(db)
                     address_role_swaps_before = management_address_role_swap_schema_present(db)
                     point_metadata_before = fit_ap_point_metadata_schema(db)
                     vehicle_scope_before = vehicle_operating_scope_schema_present(db)
@@ -467,6 +469,7 @@ class PersistentCatalogWriteSession:
                 committed = False
                 segment_period_schema_approved = False
                 address_period_schema_approved = False
+                address_generation_schema_approved = False
                 address_role_swap_schema_approved = False
                 point_schema_approved = None
                 vehicle_scope_approved = False
@@ -534,10 +537,14 @@ class PersistentCatalogWriteSession:
                         segment_period_schema_approved = True
                         result = operation(self.site, allow_period_schema=True)
                     except ManagementAddressPeriodSchemaRequired:
-                        if not management_address_periods or address_periods_before:
+                        if (not management_address_periods
+                                or (address_periods_before and address_generations_before)):
                             raise
-                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension="management-address-periods")
-                        address_period_schema_approved = True
+                        extension = ("management-address-generations" if not address_generations_before
+                                     else "management-address-periods")
+                        self._backup_before_device_metadata(marker_raw, receipt_raw, extension=extension)
+                        address_period_schema_approved = not address_periods_before
+                        address_generation_schema_approved = not address_generations_before
                         result = operation(self.site, allow_period_schema=True)
                     except ManagementAddressRoleSwapSchemaRequired:
                         if not management_address_role_swaps or address_role_swaps_before:
@@ -593,6 +600,7 @@ class PersistentCatalogWriteSession:
                         replacement_after = replacement_schema_present(db)
                         segment_periods_after = fit_ap_segment_period_schema_present(db)
                         address_periods_after = management_address_period_schema_present(db)
+                        address_generations_after = management_address_generation_schema_present(db)
                         address_role_swaps_after = management_address_role_swap_schema_present(db)
                         point_metadata_after = fit_ap_point_metadata_schema(db)
                         vehicle_scope_after = vehicle_operating_scope_schema_present(db)
@@ -609,6 +617,9 @@ class PersistentCatalogWriteSession:
                     if (address_periods_before != address_periods_after
                             and (not address_periods_after or not address_period_schema_approved)):
                         raise PermissionError("unapproved Static management address period extension change")
+                    if (address_generations_before != address_generations_after
+                            and (not address_generations_after or not address_generation_schema_approved)):
+                        raise PermissionError("unapproved Static management address generation extension change")
                     if (address_role_swaps_before != address_role_swaps_after
                             and (not address_role_swaps_after or not address_role_swap_schema_approved)):
                         raise PermissionError("unapproved Static management address role swap extension change")

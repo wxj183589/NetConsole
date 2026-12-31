@@ -4821,7 +4821,7 @@ def test_machine_native_fact_targets_preflight_before_static_or_task_publication
     invalid = isolated / "invalid-fact-targets.zip"
     export_machine_return(invalid, site_id=526, source_id=source, generation_id=generation,
         base_revision=0, revision=1, resources=[resource], facts=facts, raw=raw)
-    with pytest.raises(ValueError, match="unknown source device|address has no exact host Static match"):
+    with pytest.raises(ValueError, match="unknown source device|generation is missing or ambiguous"):
         import_machine_return(site, invalid, source_id=source, generation_id=generation)
     assert snapshot() == before
     ledger = transfer._ledger_path(site)

@@ -124,7 +124,7 @@ def test_rejects_duplicate_or_unsorted_rows() -> None:
     duplicate_address["records"]["management_addresses"].append(
         {"address_id": 3, "device_id": 1, "role": "PRIMARY", "address": "192.0.2.1"}
     )
-    with pytest.raises(ValueError, match="duplicate management address"):
+    with pytest.raises(ValueError, match="reused management address requires an exact period"):
         validation.preflight_static_snapshot(_wire(duplicate_address), expected_site_id=7)
 
     duplicate_port = _payload()
