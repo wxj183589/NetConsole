@@ -51,7 +51,9 @@ def verify_ac_subject_raw(item, payload, receipt, rows):
             or metadata.get("fit_ap_subjects") != expected
             or any(row[0:2] != (item.task_id, item.session_id) or row[6] != item.device_id for row in rows)):
         raise ValueError("AP subjects differ from complete original AC Raw receipt")
-    if "observation_locations" in metadata:
+    if rows and type(metadata.get("observation_locations")) is not list:
+        raise ValueError("typed AP receipt requires original inventory row locations")
+    if rows:
         from netconsole.application.rail_transit.v2_fit_ap_observation_rows import original_inventory_rows
 
         locations = original_inventory_rows(payload)
