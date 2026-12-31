@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from netconsole.application.rail_transit import v2_persistent_switch_lldp as switch
 from netconsole.application.rail_transit import v2_switch_host_session as host
 from netconsole.backend import v2_product_switch_lldp_approval as product
+from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
@@ -237,6 +238,69 @@ def test_owned_exact_route_persists_raw_before_projection_and_never_reuses(prote
         assert len(calls) == 1
     owner.request_shutdown()
     assert owner.shutdown_drained
+
+
+def test_fixed_child_exact_stop_cancels_running_lldp_and_preserves_raw(protected_switch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    f = protected_switch
+    entered, release = Event(), Event()
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, command, **_options):
+            assert command == "display lldp neighbor-information list"
+            entered.set()
+            assert release.wait(5)
+            return (_HEADER + _ROW + _END).decode()
+
+    owner = f.owner(session=Session())
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+    child_service = CatalogSwitchCollectionService(view, f.scheduler)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_switch_lldp_route(
+        app, view, _LAUNCH, owner=owner, scheduler=f.scheduler, child_service=child_service,
+    )
+    collect_path = _PATH + "/collect"
+    stop_path = _PATH + "/collect/stop"
+    dispatch = "d" * 32
+    headers = _HEADERS | {"x-netconsole-switch-request": dispatch}
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as workers:
+        pending = workers.submit(client.post, collect_path, params=f.params, headers=headers)
+        try:
+            assert entered.wait(5)
+            assert client.post(stop_path, params=f.params, headers=_HEADERS | {
+                "x-netconsole-switch-request": "e" * 32,
+            }).status_code == 403
+            wrong_scope = f.params | {"address_id": str(f.slot.request.address_id + 1)}
+            assert client.post(stop_path, params=wrong_scope, headers=headers).status_code == 403
+            stopping = client.post(stop_path, params=f.params, headers=headers)
+            assert stopping.status_code == 202, stopping.text
+            assert stopping.json()["drain"] == "DRAIN_PENDING"
+            assert int(stopping.json()["device_id"]) == f.slot.request.device_id
+        finally:
+            release.set()
+        collected = pending.result(timeout=5)
+        assert collected.status_code == 200, collected.text
+        result = collected.json()
+        assert result["status"] == "raw_only"
+        task_id = int(result["task_id"])
+        drained = client.post(stop_path, params=f.params, headers=headers)
+        assert drained.status_code == 200, drained.text
+        assert drained.json()["drain"] == "DRAINED"
+        assert drained.json()["state"] == "CANCELLED"
+        assert int(drained.json()["task_id"]) == task_id
+        assert drained.json()["raw_receipt_sha256"] == result["raw_receipt_sha256"]
+        with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("CANCELLED",)
+        with closing(sqlite3.connect(f.site.directory / "history.sqlite3")) as db:
+            assert db.execute("SELECT outcome,session_id,raw_locator FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (
+                "CANCELLED", f.slot.session_id, f"switch_lldp/session-{f.slot.session_id}/1.raw",
+            )
+        assert f.raw.read_bytes() == (_HEADER + _ROW + _END)
+    view.closed.set()
 
 
 @pytest.mark.parametrize("postcommit", [False, True])

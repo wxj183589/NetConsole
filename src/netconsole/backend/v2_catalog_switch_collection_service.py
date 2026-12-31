@@ -28,6 +28,7 @@ class CatalogSwitchCollectionService:
         self._lock = Lock()
         self._cycle = None
         self._fixed_devices: set[int] = set()
+        self._fixed_dispatches = {}
         self._owners = {
             "SWITCH_LLDP": lldp_owner,
             "SWITCH_PORT_INVENTORY": port_owner,
@@ -130,24 +131,84 @@ class CatalogSwitchCollectionService:
         request = owner.request
         device_id = require_id(request.device_id)
         address_id = require_id(request.address_id)
-        if operation not in _OWNER_TYPES or request.site_id != self.site.site_id:
+        if (operation not in _OWNER_TYPES or request.site_id != self.site.site_id
+                or type(dispatch_id) is not str or len(dispatch_id) != 32):
             raise PermissionError("exact fixed switch scope required")
         with self._lock:
             self._require_unreserved(device_id)
             if device_id in self._fixed_devices:
                 raise RuntimeError("fixed switch device already occupied")
+            if dispatch_id in self._fixed_dispatches:
+                raise PermissionError("fixed switch dispatch already registered")
             self._fixed_devices.add(device_id)
+            self._fixed_dispatches[dispatch_id] = (operation, device_id, address_id, owner)
         try:
             return run_native_finite_ssh_collection(
                 self.scheduler, site=self.site, operation=operation, device_id=device_id,
                 address_id=address_id, dispatch_id=dispatch_id, fixed_owner=owner,
             )
         finally:
-            # The fixed grant has no live exact stop route. Keep an unconfirmed
-            # owner fenced for the launch, as the existing scheduler does.
             if not self.scheduler.owns_parked_device(f"{self.site.site_id}:{device_id}", owner):
                 with self._lock:
                     self._fixed_devices.remove(device_id)
+
+    def cancel_fixed(self, operation, device_id, address_id, dispatch_id):
+        """Stop only the fixed grant currently bound to this exact dispatch."""
+        require_id(device_id)
+        require_id(address_id)
+        with self._lock:
+            selected = self._fixed_dispatches.get(dispatch_id)
+        if selected is None or selected[:3] != (operation, device_id, address_id):
+            raise PermissionError("original fixed switch dispatch required")
+        owner = selected[3]
+        owner.request_shutdown()
+        from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+
+        key = catalog_collection_job_id(operation, self.site.site_id, device_id)
+        self.scheduler.cancel_owned(
+            key, owner,
+        )
+        task_id = owner.last_task_id
+        if task_id is None:
+            drained = owner.shutdown_drained and not self.scheduler.owns_job(key, owner)
+            return {
+                "state": "CANCELLED" if drained else "RUNNING",
+                "outcome": "CANCELLED" if drained else None,
+                "task_id": None, "session_id": None, "fact_count": None,
+                "raw_receipt_sha256": None, "drain": "DRAINED" if drained else "DRAIN_PENDING",
+            }
+        from netconsole.core.v2_integer_identity import encode_id
+
+        proof = owner._readback
+        session_id = owner._grant.slot.session_id
+        if proof is not None and (proof.admission.task_id, proof.admission.session_id, proof.admission.operation) != (
+            task_id, session_id, operation,
+        ):
+            raise PermissionError("fixed switch task differs from its original session")
+        state = "RUNNING" if proof is None else (
+            "COMPLETED" if proof.outcome == "OBSERVED" else proof.outcome
+        )
+        outcome = None if proof is None else proof.outcome
+        fact_count = None if proof is None else proof.count
+        drained = (owner.shutdown_drained and not self.scheduler.owns_job(key, owner)
+                   and proof is not None and state in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
+        receipt = None
+        if drained and proof.receipt_sha256:
+            try:
+                evidence = owner.read_collection_evidence(task_id)
+                if (evidence.item.task_id, evidence.item.session_id, evidence.item.operation,
+                        evidence.item.outcome, evidence.item.fact_count) == (
+                    task_id, session_id, operation, outcome, fact_count,
+                ):
+                    receipt = evidence.item.raw_receipt_sha256
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return {
+            "state": state, "outcome": outcome,
+            "task_id": encode_id(task_id), "session_id": encode_id(session_id),
+            "fact_count": fact_count, "raw_receipt_sha256": receipt,
+            "drain": "DRAINED" if drained else "DRAIN_PENDING",
+        }
 
     def _run(self, owner, device_id, address_id, dispatch_id, *, connection_hold_stop=None,
              admission_active=lambda: True, prepare_connection=None):
