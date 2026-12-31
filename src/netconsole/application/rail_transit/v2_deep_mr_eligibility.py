@@ -1,10 +1,11 @@
 """Pure Deep MR qualification; no production reader or runtime is installed.
 
-Only an owner-serialized Core reader may supply this input. It must attest that
-samples are distinct native observations in one scope-local acquisition stream,
-not repeated projections, and that latest_sequence is its independent current
-high-water mark. All times use the same owner clock. This module cannot verify
-that provenance or produce a probe readback or a READY transition by itself.
+Only an owner-serialized Core reader may supply input from a real native source.
+Its read must be strictly bounded and reject overflow, never trim the window.
+It must independently verify that samples are distinct native observations in
+one scope-local acquisition stream, not repeated projections, and read the
+current high-water mark. All times must use the same monotonic owner clock.
+This function cannot verify provenance, read probes or transition to READY.
 """
 
 import re
@@ -72,15 +73,16 @@ class DeepMrQualification:
 def qualify_deep_mr(
     scope: DeepMrGroundScope, *, current_scope: DeepMrGroundScope,
     observations: tuple[DeepMrGroundObservation, ...], latest_sequence: int,
-    now_ns: int, max_age_ns: int, max_gap_ns: int, long_stay_ns: int,
+    now_ns: int, max_age_ns: int, max_gap_ns: int, long_stay_ns: int, max_observations: int,
 ) -> DeepMrQualification:
     """Assess a contiguous current window; absence of a switch is not motion evidence."""
     unknown = DeepMrQualification(DeepMrQualificationState.UNKNOWN)
     if (type(now_ns) is not int or now_ns < 0
-            or any(type(value) is not int or value <= 0 for value in (max_age_ns, max_gap_ns, long_stay_ns))):
+            or any(type(value) is not int or value <= 0 for value in (max_age_ns, max_gap_ns, long_stay_ns, max_observations))):
         raise ValueError("invalid Deep MR owner clock or qualification limits")
     if (type(scope) is not DeepMrGroundScope or type(current_scope) is not DeepMrGroundScope
-            or scope != current_scope or type(observations) is not tuple or not observations):
+            or scope != current_scope or type(observations) is not tuple
+            or not 1 <= len(observations) <= max_observations):
         return unknown
     try:
         require_id(latest_sequence)
@@ -125,7 +127,8 @@ def qualify_deep_mr(
     # The latest same-AP suffix gives a lower bound for long stay. The last
     # distinct AP observation bounds when the current stay could have started.
     first_same_ns = latest.observed_ns
-    for row in reversed(observations[:-1]):
+    for index in range(len(observations) - 2, -1, -1):
+        row = observations[index]
         if row.ap_id != latest.ap_id:
             expires_ns = min(expires_ns, row.observed_ns + long_stay_ns)
             break

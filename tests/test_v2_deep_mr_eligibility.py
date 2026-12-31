@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from unittest import TestCase
+from unittest.mock import patch
 
 from netconsole.application.rail_transit.v2_deep_mr_eligibility import (
     DeepMrGroundObservation,
@@ -26,6 +27,7 @@ class TestDeepMrEligibility(TestCase):
         return qualify_deep_mr(self.scope, **({
             "current_scope": self.scope, "observations": self.window, "latest_sequence": 5,
             "now_ns": 41, "max_age_ns": 12, "max_gap_ns": 10, "long_stay_ns": 30,
+            "max_observations": 5,
         } | overrides))
 
     def test_exact_fresh_online_mainline_window_yields_bounded_qualification(self):
@@ -82,6 +84,22 @@ class TestDeepMrEligibility(TestCase):
         ):
             with self.subTest(overrides=overrides):
                 self.assertIs(self.qualify(**overrides).state, DeepMrQualificationState.UNKNOWN)
+
+    def test_window_capacity_allows_exact_limit_and_rejects_overflow_before_validation(self):
+        self.assertIs(self.qualify(max_observations=len(self.window)).state, DeepMrQualificationState.ELIGIBLE)
+        with patch(
+            "netconsole.application.rail_transit.v2_deep_mr_eligibility.require_id",
+            side_effect=AssertionError("overflow reached identity or observation validation"),
+        ):
+            rejected = self.qualify(max_observations=len(self.window) - 1)
+            self.assertIs(rejected.state, DeepMrQualificationState.UNKNOWN)
+            self.assertIsNone(rejected.evidence)
+            self.assertIsNone(rejected.expires_ns)
+
+    def test_window_capacity_requires_a_strict_positive_integer(self):
+        for invalid in (0, -1, True, 5.0, "5", None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.qualify(max_observations=invalid)
 
     def test_invalid_target_or_clock_limits_are_rejected(self):
         with self.assertRaises(ValueError):
