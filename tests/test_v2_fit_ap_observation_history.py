@@ -203,3 +203,97 @@ def test_resource_items_limit_stops_before_materializing_full_input(original):
             site, **(selection | {"observation_reader": lambda *args: Oversized()}),
         )
     assert len(consumed) == history.MAX_ROWS + 1
+
+
+def test_real_typed_history_page_and_export_after_reassignment(tmp_path):
+    from contextlib import closing
+    from dataclasses import asdict
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from threading import Event
+
+    from netconsole.application.rail_transit.v2_fit_ap_observation_rows import original_inventory_rows
+    from netconsole.core.v2_collection_targets import FitApObservationSubject
+    from netconsole.repositories.v2_integer_foundation import initialize_fit_ap_split_test_site
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, bind_collection_fit_ap_subject, finish_collection_task, transition_collection_task,
+    )
+
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("INSERT INTO devices(device_id,name,kind) VALUES(1,'AC','ac'),(2,'other','ac')")
+        db.execute("INSERT INTO management_addresses(address_id,device_id,role,address) VALUES(1,1,'PRIMARY','192.0.2.1')")
+        db.execute("INSERT INTO fit_ap_devices(fit_ap_id,ac_id,name) VALUES(1,1,'AP')")
+    site = _ReadOnlySite(folder, 1, Event(), site_schema=4)
+    task = admit_collection_task(site, operation="AC_FIT_AP_RESOURCES", session_id=None,
+                                source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
+    subjects = [FitApObservationSubject(1, 1, "INVENTORY", ordinal) for ordinal in (1, 2)]
+    for subject in subjects:
+        bind_collection_fit_ap_subject(site, task, subject)
+    transition_collection_task(site, task, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(site, task, expected="DISPATCH_CLAIMED", state="RUNNING")
+    payload = json.dumps({"display wlan ap all": "AP-01 1 R/M WA SN-01\nAP-02 2 R/M WA SN-02"},
+                         sort_keys=True, separators=(",", ":")).encode()
+    metadata = {"kind": "ac-fit-ap-resources", "schema": 1, "task_id": task.task_id,
+                "session_id": task.session_id, "observed_at_ns": 100, "size": len(payload),
+                "raw_sha256": sha256(payload).hexdigest(), "capture": {"site_id": 1, "source_id": 1,
+                "generation_id": 1, "ac_id": 1, "address_id": 1, "role": "PRIMARY"},
+                "fit_ap_subjects": [asdict(subject) for subject in subjects],
+                "observation_locations": [{"observation_kind": kind, "observation_ordinal": ordinal, **proof}
+                                          for (kind, ordinal), proof in original_inventory_rows(payload).items()]}
+    receipt = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
+    digest = sha256(receipt).hexdigest()
+    path = folder / "raw" / f"ac_fit_ap_resources/session-{task.session_id}/1.raw"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    path.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(site, task, outcome="OBSERVED", fact_count=2, observed_at_ns=100,
+                           raw_receipt_sha256=digest, raw_file_id="b" * 32, receipt_file_id="c" * 32,
+                           raw_locator=str(path.relative_to(folder / "raw")).replace("\\", "/"))
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("UPDATE fit_ap_devices SET ac_id=2 WHERE fit_ap_id=1")
+    selection = dict(ac_id=1, fit_ap_id=1, task_id=task.task_id, session_id=task.session_id, receipt_sha256=digest)
+    original_stores = {name: (folder / f"{name}.sqlite3").read_bytes()
+                       for name in ("static", "dynamic", "tasks", "history")}
+    first = history.read_verified_task_ap_page(site, **selection, limit=1)
+    second = history.read_verified_task_ap_page(site, **selection, after_ordinal=first["next_after_ordinal"], limit=1)
+    assert [first["items"][0]["observation_ordinal"], second["items"][0]["observation_ordinal"]] == [1, 2]
+    assert first["items"][0]["fit_ap_id"] == first["items"][0]["ac_id"] == 1
+    with pytest.raises(ValueError):
+        history.read_verified_task_ap_page(site, **(selection | {"ac_id": 2}))
+    output = history.export_verified_task_ap_page(site, **selection, limit=1)
+    book = load_workbook(BytesIO(output), read_only=True)
+    values = list(book["AP原任务核证页"].values)
+    assert len(values) == 2 and values[1][-1] == first["items"][0]["original_line"]
+    book.close()
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", "\n".join([
+            "import json, sys",
+            "from pathlib import Path",
+            "from threading import Event",
+            "from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite",
+            "from netconsole.backend.v2_fit_ap_observation_history import read_verified_task_ap_page",
+            "site = _ReadOnlySite(Path(sys.argv[1]), 1, Event(), site_schema=4)",
+            "page = read_verified_task_ap_page(site, **json.loads(sys.argv[2]))",
+            "assert [row['observation_ordinal'] for row in page['items']] == [1, 2]",
+            "assert all(row['ac_id'] == row['fit_ap_id'] == 1 for row in page['items'])",
+        ]), str(folder), json.dumps(selection)], capture_output=True, text=True, timeout=30,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert {name: (folder / f"{name}.sqlite3").read_bytes() for name in original_stores} == original_stores
+    assert path.read_bytes() == payload and path.with_suffix(".receipt").read_bytes() == receipt
+    path.write_bytes(payload.replace(b"SN-01", b"SN-99"))
+    with pytest.raises((ValueError, PermissionError)):
+        history.read_verified_task_ap_page(site, **selection)
+    changed_payload = path.read_bytes()
+    metadata["raw_sha256"] = sha256(changed_payload).hexdigest()
+    changed_receipt = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
+    path.with_suffix(".receipt").write_bytes(changed_receipt)
+    with pytest.raises((ValueError, PermissionError)):
+        history.read_verified_task_ap_page(
+            site, **(selection | {"receipt_sha256": sha256(changed_receipt).hexdigest()}),
+        )

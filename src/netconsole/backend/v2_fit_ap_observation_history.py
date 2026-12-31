@@ -7,12 +7,77 @@ from hashlib import sha256
 from io import BytesIO
 from itertools import islice
 from copy import deepcopy
+from dataclasses import asdict
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_ac_resource_readback
 from netconsole.application.rail_transit.v2_fit_ap_inventory_export import MAX_BYTES, MAX_ROWS, build_fit_ap_observation_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+
+
+def read_verified_task_ap_page(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
+                               after_ordinal=0, limit=100):
+    """Production-evidence adapter; no caller-supplied subject or row resolver.
+
+    A full B page has an exclusive continuation hint, not proof that another
+    observation exists. Empty continuation terminates it. No Current lookup.
+    """
+    from netconsole.repositories.v2_persistent_fit_ap_subjects import (
+        VerifiedFitApHistoryRow, read_verified_fit_ap_history_rows,
+    )
+
+    rows = read_verified_fit_ap_history_rows(
+        site, ac_id=ac_id, fit_ap_id=fit_ap_id, task_id=task_id, session_id=session_id,
+        receipt_sha256=receipt_sha256, after_ordinal=after_ordinal, limit=limit,
+    )
+    frozen = []
+    previous = after_ordinal
+    for row in rows:
+        if type(row) is not VerifiedFitApHistoryRow or (
+            row.site_id, row.ac_id, row.fit_ap_id, row.task_id, row.session_id, row.receipt_sha256, row.entity_kind,
+        ) != (site.site_id, ac_id, fit_ap_id, task_id, session_id, receipt_sha256, "FIT_AP"):
+            raise ValueError("verified AP original evidence scope differs")
+        if row.observation_ordinal <= previous or sha256(row.original_line.encode("utf-8")).hexdigest() != row.line_sha256:
+            raise ValueError("verified AP original row order or body differs")
+        previous = row.observation_ordinal
+        frozen.append(asdict(row))
+    if not site.active():
+        raise PermissionError("AP History scope ended")
+    return {"site_id": encode_id(site.site_id), "entity_kind": "FIT_AP", "ac_id": encode_id(ac_id),
+            "fit_ap_id": encode_id(fit_ap_id), "task_id": encode_id(task_id), "session_id": encode_id(session_id),
+            "raw_receipt_sha256": receipt_sha256, "after_ordinal": after_ordinal, "limit": limit,
+            "items": frozen, "next_after_ordinal": previous if len(frozen) == limit else None}
+
+
+def export_verified_task_ap_page(site, **selection):
+    """Export exactly one independently verified page, not an implied full window."""
+    page = read_verified_task_ap_page(site, **selection)
+    # Reuse the mature workbook's bounded serialization and literal-cell rules.
+    from netconsole.application.rail_transit.v2_fit_ap_inventory_export import _literal
+
+    book = Workbook()
+    sheet = book.worksheets[0]
+    sheet.title = "AP原任务核证页"
+    sheet.delete_rows(1, sheet.max_row)
+    fields = ("entity_kind", "fit_ap_id", "ac_id", "task_id", "session_id", "observation_kind",
+              "observation_ordinal", "source_id", "generation_id", "observed_at_ns", "receipt_sha256",
+              "raw_sha256", "command_sha256", "line_sha256", "original_line")
+    _literal(sheet, list(fields))
+    for row in page["items"]:
+        _literal(sheet, [str(row[field]) for field in fields])
+    sheet.auto_filter.ref = sheet.dimensions
+    note = book.create_sheet("导出说明")
+    _literal(note, ["范围", "单原 Task 核证分页；非全量历史／非 Current"])
+    for key in ("site_id", "ac_id", "fit_ap_id", "task_id", "session_id", "raw_receipt_sha256",
+                "after_ordinal", "limit", "next_after_ordinal"):
+        _literal(note, [key, str(page[key]) if page[key] is not None else None])
+    output = BytesIO()
+    book.save(output)
+    book.close()
+    if output.tell() > MAX_BYTES or not site.active():
+        raise ValueError("AP verified page export exceeds bound or scope ended")
+    return output.getvalue()
 
 
 def _freeze_task_ap_observations(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,
