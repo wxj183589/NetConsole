@@ -3,6 +3,7 @@ from dataclasses import fields, replace
 from hashlib import sha256
 from enum import StrEnum
 import unittest
+from unittest.mock import patch
 
 from netconsole.application.rail_transit.v2_native_syslog_link_evidence import (
     VerifiedNativeSyslogReporter, project_native_syslog_link_evidence,
@@ -152,6 +153,23 @@ class NativeSyslogLinkEvidenceTests(unittest.TestCase):
             self.project(frame)
         with self.assertRaises(ValueError):
             self.project(frame, self.seal(frame))
+
+
+
+    def test_public_projection_checks_and_classifies_once(self):
+        from netconsole.application.rail_transit import v2_native_syslog_link_evidence as module
+        with (patch.object(module, "sha256", wraps=module.sha256) as digest,
+              patch.object(module, "_payload_fields", wraps=module._payload_fields) as parser,
+              patch.object(module, "classify_verified_syslog_radio_event",
+                           wraps=module.classify_verified_syslog_radio_event) as classifier):
+            self.project()
+            self.assertEqual((digest.call_count, parser.call_count, classifier.call_count), (1, 1, 1))
+
+    def test_public_unrelated_still_rejected(self):
+        frame = replace(self.frame, payload=b"ordinary valid log")
+        receipt = self.seal(frame)
+        with self.assertRaises(ValueError):
+            self.project(frame, receipt, reporter=replace(self.reporter, envelope=frame, receipt=receipt))
 
 
 

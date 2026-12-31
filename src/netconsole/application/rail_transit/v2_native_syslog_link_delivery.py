@@ -4,10 +4,8 @@ Existing native owner serializes calls under its lock. Reporter verification is
 upstream Core's responsibility. This consumer neither issues trust nor controls
 Raw durability, receiver stop, workers, authorization or Deep MR readiness.
 """
-from hashlib import sha256
-
 from netconsole.application.rail_transit.v2_native_syslog_link_evidence import (
-    VerifiedNativeSyslogReporter, _require_projection_source_ip, project_native_syslog_link_evidence,
+    VerifiedNativeSyslogReporter, _project_native_syslog_link_once,
 )
 from netconsole.application.rail_transit.v2_native_syslog_link_window import (
     NativeLinkWindowScope, NativeSyslogLinkWindow,
@@ -15,8 +13,6 @@ from netconsole.application.rail_transit.v2_native_syslog_link_window import (
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt, IntegerSyslogEnvelope, IntegerSyslogRawAdmission,
 )
-from netconsole.services.local_network_services.syslog_facts_parser import _payload_fields
-from netconsole.services.local_network_services.v2_syslog_radio_event import classify_verified_syslog_radio_event
 
 
 class NativeSyslogLinkDelivery:
@@ -62,19 +58,7 @@ class NativeSyslogLinkDelivery:
             if (type(envelope) is not IntegerSyslogEnvelope or type(receipt) is not IntegerSyslogDurableReceipt
                     or type(reporter) is not VerifiedNativeSyslogReporter):
                 raise ValueError("exact trusted callback inputs required")
-            _require_projection_source_ip(envelope)
-            _require_projection_source_ip(reporter.envelope)
-            if type(reporter.role) is not str or reporter.role not in ("PRIMARY", "BACKUP"):
-                raise ValueError("exact reporter role required")
             scope = self._scope
-            if ((envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id)
-                    != (scope.site_id, scope.run_id, scope.session_id, scope.raw_stream_id)
-                    or (receipt.site_id, receipt.run_id, receipt.session_id, receipt.raw_stream_id,
-                        receipt.sequence, receipt.raw_sha256, receipt.raw_byte_length) != (
-                        envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
-                        envelope.sequence, sha256(envelope.payload).hexdigest(), len(envelope.payload))
-                    or reporter.envelope != envelope or reporter.receipt != receipt):
-                raise ValueError("callback receipt or original frame differs")
             for key, name in (("device_id", "reporter_device_id"), ("address_id", "reporter_address_id"),
                               ("role", "reporter_role"), ("source_id", "source_id"),
                               ("generation_id", "generation_id"), ("local_device_id", "local_device_id")):
@@ -83,14 +67,12 @@ class NativeSyslogLinkDelivery:
             if (type(envelope.sequence) is not int or envelope.sequence <= 0
                     or self._last_frame_sequence is not None and envelope.sequence != self._last_frame_sequence + 1):
                 raise ValueError("physical frame sequence is unproven")
-            _payload_fields(envelope.payload)
-            event = classify_verified_syslog_radio_event(envelope.payload, parsed=True)
-            if event.event_type not in ("MESH_LINKUP", "MESH_LINKDOWN"):
-                if event.state in ("MALFORMED", "PARTIAL", "RAW_ONLY"):
-                    raise ValueError("unknown or malformed frame")
+            evidence = _project_native_syslog_link_once(
+                envelope, receipt, admission=current_admission, reporter=reporter,
+            )
+            if evidence is None:
                 self._last_frame_sequence = envelope.sequence
                 return "IGNORED_UNRELATED"
-            evidence = project_native_syslog_link_evidence(envelope, receipt, admission=current_admission, reporter=reporter)
             self._window.append(evidence, current_scope=current_scope, observed_ns=observed_ns)
             self._last_frame_sequence = envelope.sequence
             return "ACCEPTED"

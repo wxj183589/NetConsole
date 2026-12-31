@@ -86,7 +86,7 @@ class NativeSyslogLinkEvidence:
     semantics: str = "REPORTED_SINGLE_LINK_ONLY"
 
 
-def project_native_syslog_link_evidence(envelope, receipt, *, admission, reporter):
+def _project_native_syslog_link_once(envelope, receipt, *, admission, reporter):
     """Project one complete reported WMESH link event, never MR online/READY.
 
     Invalid, unrelated, partial or unbound evidence raises ValueError. The
@@ -114,6 +114,10 @@ def project_native_syslog_link_evidence(envelope, receipt, *, admission, reporte
     # remains unchanged; do not use a stripped message or preview as evidence.
     _payload_fields(envelope.payload)
     event = classify_verified_syslog_radio_event(envelope.payload, parsed=True)
+    if event.event_type not in ("MESH_LINKUP", "MESH_LINKDOWN"):
+        if event.state in ("MALFORMED", "PARTIAL", "RAW_ONLY"):
+            raise ValueError("unknown or malformed frame")
+        return None  # Valid unrelated frame; not evidence of packet loss.
     if (event.state != "PARSED" or event.family != "WMESH"
             or event.event_type not in ("MESH_LINKUP", "MESH_LINKDOWN")
             or not event.interface_name or len(event.interface_name) > 128
@@ -127,3 +131,15 @@ def project_native_syslog_link_evidence(envelope, receipt, *, admission, reporte
         "UP" if event.event_type == "MESH_LINKUP" else "DOWN", event.interface_name,
         event.peer_mac, event.reported_rssi,
     )
+
+
+def project_native_syslog_link_evidence(envelope, receipt, *, admission, reporter):
+    """Strict public E216 projection; unrelated frames still raise ValueError.
+
+    All entry points run the same checks from original callback inputs. No
+    prevalidated flag, caller-supplied classification or trust DTO is accepted.
+    """
+    result = _project_native_syslog_link_once(envelope, receipt, admission=admission, reporter=reporter)
+    if result is None:
+        raise ValueError("complete single-link UP/DOWN evidence required")
+    return result

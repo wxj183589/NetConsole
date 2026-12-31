@@ -77,7 +77,7 @@ class NativeLinkDeliveryTests(unittest.TestCase):
                                               current_admission=self.admission, current_scope=self.scope, observed_ns=1), "INVALID")
 
     def test_projection_exception_is_contained_without_raw_or_ready_claim(self):
-        path = "netconsole.application.rail_transit.v2_native_syslog_link_delivery.project_native_syslog_link_evidence"
+        path = "netconsole.application.rail_transit.v2_native_syslog_link_delivery._project_native_syslog_link_once"
         with patch(path, side_effect=RuntimeError("observer failed")):
             self.assertEqual(self.send(), "INVALID")
         self.assertEqual(self.delivery.snapshot().state, "INVALID")
@@ -98,6 +98,41 @@ class NativeLinkDeliveryTests(unittest.TestCase):
         self.assertEqual(self.send(), "CLOSED")
         self.assertEqual(self.delivery.snapshot().observations, ())
         self.assertEqual((frame.payload, reporter.receipt), (UP, receipt))
+
+
+    def test_delivery_hash_parser_and_classifier_each_run_once(self):
+        from netconsole.application.rail_transit import v2_native_syslog_link_evidence as module
+        for payload, expected in ((UP, "ACCEPTED"), (b"ordinary valid log", "IGNORED_UNRELATED")):
+            with self.subTest(payload=payload):
+                self.setUp()
+                frame, receipt, reporter = self.inputs(payload=payload)
+                with (patch.object(module, "sha256", wraps=module.sha256) as digest,
+                      patch.object(module, "_payload_fields", wraps=module._payload_fields) as parser,
+                      patch.object(module, "classify_verified_syslog_radio_event",
+                                   wraps=module.classify_verified_syslog_radio_event) as classifier):
+                    result = self.delivery.deliver(frame, receipt, reporter=reporter,
+                                                   current_admission=self.admission, current_scope=self.scope, observed_ns=1)
+                    self.assertEqual(result, expected)
+                    self.assertEqual((digest.call_count, parser.call_count, classifier.call_count), (1, 1, 1))
+
+    def test_wrong_receipt_short_circuits_parser_and_classifier(self):
+        from netconsole.application.rail_transit import v2_native_syslog_link_evidence as module
+        frame, receipt, reporter = self.inputs()
+        receipt = replace(receipt, raw_sha256="0" * 64)
+        with (patch.object(module, "_payload_fields", wraps=module._payload_fields) as parser,
+              patch.object(module, "classify_verified_syslog_radio_event",
+                           wraps=module.classify_verified_syslog_radio_event) as classifier):
+            self.assertEqual(self.delivery.deliver(frame, receipt, reporter=reporter,
+                             current_admission=self.admission, current_scope=self.scope, observed_ns=1), "INVALID")
+            self.assertEqual((parser.call_count, classifier.call_count), (0, 0))
+
+    def test_public_and_delivered_evidence_identical(self):
+        from netconsole.application.rail_transit.v2_native_syslog_link_evidence import project_native_syslog_link_evidence
+        frame, receipt, reporter = self.inputs()
+        expected = project_native_syslog_link_evidence(frame, receipt, admission=self.admission, reporter=reporter)
+        self.assertEqual(self.send(), "ACCEPTED")
+        self.assertEqual(self.delivery.snapshot().observations[0].evidence, expected)
+
 
 
 if __name__ == "__main__":
