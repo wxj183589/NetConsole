@@ -1,5 +1,5 @@
 import { afterEach,expect,it,vi } from 'vitest'
-import { getNativeMrArchive,getNativeMrArchiveRawEvidence,getNativeMrChannelBusyResult,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,nativeMrArchiveRawDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget,type NativeMrArchiveRawTarget } from './v2NativeMrHistory'
+import { getNativeMrArchive,getNativeMrArchiveRawEvidence,getNativeMrChannelBusyResult,getNativeMrRadioStatisticsResult,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,nativeMrArchiveRawDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget,type NativeMrArchiveRawTarget } from './v2NativeMrHistory'
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const from=BigInt(Date.parse(target.from))*1_000_000n, before=BigInt(Date.parse(target.before))*1_000_000n
 const item={task_id:17,session_id:18,source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+2n),observed_address:'192.0.2.1',
@@ -54,6 +54,37 @@ it('reads Channel Busy Facts only for the exact indexed task, session, role and 
  expect(new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost').pathname).toBe('/api/v2/integer/history-index/mr-channel-busy/17/result')
  vi.stubGlobal('fetch',vi.fn(async()=>response({...exact,command:{...command,raw_receipt_sha256:'c'.repeat(64)}})))
  await expect(getNativeMrChannelBusyResult(target,new AbortController().signal)).rejects.toThrow('事实证据不一致')
+})
+it.each(['OBSERVED', 'RAW_ONLY'] as const)('replays an exact MR radio statistics result with outcome %s', async outcome => {
+ const observed = outcome === 'OBSERVED'
+ const scope = {...rawTarget, operation:'MR_RADIO_STATISTICS' as const, outcome, factCount: observed ? 2 : null}
+ const observations = observed ? [
+   {ordinal:1,radio:2,raw_line_number:2,counter:'TxFrameAllCnt',component:null,unit:'frames',value:'12'},
+   {ordinal:2,radio:2,raw_line_number:3,counter:'RxFrameAllBytes',component:null,unit:'bytes',value:'901'},
+ ] : []
+ const command = {site_id:8,device_id:11,address_id:22,historical_role:'BACKUP',task_id:17,session_id:18,
+   source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+1n),origin:'NATIVE_CAPTURE',
+   raw_sha256:'e'.repeat(64),observation_semantics:observed ? 'DEVICE_REPORTED_RADIO_COUNTERS' : 'RAW_ONLY_UNPARSED',
+   raw_receipt_sha256:scope.receiptSha256,original_receipt_sha256:scope.receiptSha256,radio:2,observations}
+ const exact = {site_id:8,launch_id:scope.launchId,device_id:11,address_id:22,role:'BACKUP',operation:scope.operation,
+   outcome,fact_count:scope.factCount,evidence:observed ? 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED' : 'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED',command}
+ const fetchMock = vi.fn(async (_input:RequestInfo|URL) => response(exact))
+ vi.stubGlobal('fetch',fetchMock)
+ const signal = new AbortController().signal
+ expect((await getNativeMrRadioStatisticsResult(scope,signal)).command).toEqual(command)
+ const url = new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
+ expect(url.pathname).toBe('/api/v2/integer/history-index/mr-radio-statistics/17/result')
+ expect(url.searchParams.get('session_id')).toBe(scope.sessionId)
+ expect(url.searchParams.get('receipt_sha256')).toBe(scope.receiptSha256)
+ for (const invalid of [
+   {...exact,operation:'MR_CHANNEL_BUSY'},
+   {...exact,command:{...command,observation_semantics:observed ? 'OBSERVATION_ONLY' : 'DEVICE_REPORTED_RADIO_COUNTERS'}},
+   {...exact,command:{...command,session_id:99}},
+   {...exact,command:{...command,raw_receipt_sha256:'f'.repeat(64)}},
+ ]) {
+   vi.stubGlobal('fetch',vi.fn(async () => response(invalid)))
+   await expect(getNativeMrRadioStatisticsResult(scope,signal)).rejects.toThrow('事实证据不一致')
+ }
 })
 it('binds MR archive Raw replay and save to the full selected record identity',async()=>{
  const request=nativeMrArchiveRawDownloadRequest(rawTarget)
