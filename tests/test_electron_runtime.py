@@ -121,6 +121,7 @@ legacy_modules = {
     "netconsole.backend.api.main",
     "netconsole.core.database",
     "netconsole.core.legacy_startup_environment",
+    "netconsole.repositories.ground_probe_facts",
     "netconsole.repositories.ground_unattended_repository",
     "netconsole.repositories.task_repository",
     "netconsole.services.ap_identity.query_service",
