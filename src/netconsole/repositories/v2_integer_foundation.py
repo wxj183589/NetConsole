@@ -3133,7 +3133,8 @@ def _fit_ap_split_snapshot_tables(db: sqlite3.Connection):
     expected = {"organizations", "devices", "management_addresses", "ports", "rail_segments", "fit_ap_segments",
                 "site_profile", "vehicles", "syslog_settings", "sources", "source_generations",
                 "source_device_bindings", "light_pack_receipts", "light_pack_devices",
-                "fit_ap_devices", "fit_ap_radios", "fit_ap_wlans"}
+                "fit_ap_devices", "fit_ap_radios", "fit_ap_wlans", "fit_ap_registration_observations",
+                "fit_ap_registration_identities"}
     actual = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")} - {"sqlite_sequence", "site_meta"}
     if actual != expected:
         raise ValueError("unexpected split Static snapshot table inventory")
@@ -3189,7 +3190,8 @@ def _import_fit_ap_split_snapshot(db: sqlite3.Connection, site_id: int, raw: byt
     db.execute("PRAGMA defer_foreign_keys=ON")
     layout = {table: columns for table, columns, _ in tables}
     # AC rows must precede AP rows because the active-owner trigger is immediate.
-    for table in ("devices", *(name for name in layout if name != "devices")):
+    immediate = ("devices", "fit_ap_devices")
+    for table in (*immediate, *(name for name in layout if name not in immediate)):
         columns = layout[table]
         db.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
                        records[table])
