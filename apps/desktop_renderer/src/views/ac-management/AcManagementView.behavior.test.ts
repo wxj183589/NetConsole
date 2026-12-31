@@ -3,7 +3,7 @@
 import { defineComponent, h, reactive, useAttrs, type Component } from 'vue'
 import { mount, flushPromises, RouterLinkStub, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 const mocks = vi.hoisted(() => ({
   routerPush: vi.fn(),
@@ -811,6 +811,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     }
     const register = wrapper.get('[data-testid="native-ac-fit-ap-register"]')
     const registrationMessage = vi.spyOn(ElMessage, 'success').mockImplementation(() => ({ close: () => undefined }))
+    const retiredSelection = vi.spyOn(ElMessageBox, 'prompt')
     try {
       mocks.registerDiscoveredFitAp.mockReset()
       mocks.confirm.mockReset().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
@@ -844,29 +845,38 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
         status: 'replacement_confirmation_required', retired_device_id: '9007199254740996',
         retired_address_id: '98', retired_mac: '001122334499', retired_serial_number: 'SN-OLD',
       }
+      const replace = wrapper.get('[data-testid="native-ac-fit-ap-replace"]')
       registrationMessage.mockClear()
-      mocks.confirm.mockReset().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+      retiredSelection.mockRejectedValueOnce('cancel')
+      mocks.registerDiscoveredFitAp.mockReset()
+      await replace.trigger('click'); await flushPromises()
+      expect(mocks.registerDiscoveredFitAp).not.toHaveBeenCalled()
+
+      retiredSelection.mockResolvedValue({ value: preview.retired_device_id, action: 'confirm' } as
+        Parameters<typeof retiredSelection.mockResolvedValue>[0])
+      mocks.confirm.mockReset().mockResolvedValueOnce(false)
       mocks.registerDiscoveredFitAp.mockReset().mockResolvedValueOnce(preview)
-      await wrapper.get('[data-testid="native-ac-fit-ap-register"]').trigger('click'); await flushPromises()
-      expect(mocks.confirm).toHaveBeenCalledTimes(2)
+      await replace.trigger('click'); await flushPromises()
+      expect(mocks.confirm).toHaveBeenCalledTimes(1)
       expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({
         title: '登记替换后的 FIT-AP', message: expect.stringContaining(
-          '沿用管理地址 192.0.2.41。退役设备 ID 9007199254740996，物理 MAC 001122334499，序列号 SN-OLD。新设备物理 MAC 00:11:22:33:44:55，序列号 SN-01。',
+          '报告地址为 192.0.2.41。退役设备 ID 9007199254740996，物理 MAC 001122334499，序列号 SN-OLD。新设备物理 MAC 00:11:22:33:44:55，序列号 SN-01。',
         ),
       }))
-      expect(mocks.registerDiscoveredFitAp).toHaveBeenCalledTimes(1)
+      expect(mocks.registerDiscoveredFitAp).toHaveBeenCalledExactlyOnceWith(...originalSelection, preview.retired_device_id)
       expect(registrationMessage).not.toHaveBeenCalled()
 
-      mocks.confirm.mockReset().mockResolvedValueOnce(true).mockResolvedValueOnce(true)
+      mocks.confirm.mockReset().mockResolvedValueOnce(true)
       mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
       mocks.registerDiscoveredFitAp.mockReset().mockResolvedValueOnce(preview).mockResolvedValueOnce({
         status: 'registered', device_id: '9007199254740998', address_id: '101',
       })
-      await wrapper.get('[data-testid="native-ac-fit-ap-register"]').trigger('click'); await flushPromises()
+      await replace.trigger('click'); await flushPromises()
       expect(mocks.registerDiscoveredFitAp).toHaveBeenCalledTimes(2)
       expect(mocks.registerDiscoveredFitAp).toHaveBeenLastCalledWith(...originalSelection, preview)
       expect(registrationMessage).toHaveBeenCalledExactlyOnceWith('FIT-AP 已登记')
     } finally {
+      retiredSelection.mockRestore()
       registrationMessage.mockRestore()
       mocks.confirm.mockReset()
     }

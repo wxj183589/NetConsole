@@ -1,4 +1,4 @@
-"""Register one local FIT-AP without modifying any existing Static identity."""
+"""Register a discovered FIT-AP or explicitly replace a retired installation."""
 
 from contextlib import closing
 from dataclasses import dataclass
@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.repositories.v2_integer_foundation import (
     _insert_device_with_addresses, _validate_managed_device_addresses, _validate_managed_device_target,
+    fit_ap_point_metadata_projections, fit_ap_point_metadata_schema, fit_ap_segment_period_schema_present,
     read_fit_ap_assignment_periods,
 )
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
@@ -19,9 +20,8 @@ from netconsole.repositories.v2_persistent_fit_ap_controller_history import reco
 from netconsole.repositories.v2_persistent_fit_ap_mac_periods import (
     FIT_AP_MAC_RETIREMENT_EVIDENCE, _preflight, fit_ap_mac_period_schema_present, insert_fit_ap_mac_period,
 )
-from netconsole.repositories.v2_persistent_management_address import (
-    active_management_address_filter, read_management_address_period,
-)
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
+from netconsole.repositories.v2_persistent_rail_placement import _assignment_timestamp, open_fit_ap_segment_periods
 
 
 def _serial_claimants(db, serial):
@@ -43,48 +43,38 @@ class RetiredFitApInstallation:
     serial: str
 
 
-def _replacement_candidate(db, *, ac_id, name, ip, mac, serial, observed_at_ns):
-    replacement_schema = replacement_schema_present(db)
-    if replacement_schema:
-        links = "incoming.old_device_id, outgoing.new_device_id"
-        joins = """LEFT JOIN device_replacements incoming ON incoming.new_device_id=d.device_id
-                   LEFT JOIN device_replacements outgoing ON outgoing.old_device_id=d.device_id"""
-    else:
-        links, joins = "NULL, NULL", ""
-    conflicts = db.execute(
-        f"""WITH conflicts(device_id) AS (
-                SELECT device_id FROM management_addresses WHERE address=?
-                UNION SELECT f.fit_ap_id FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
-                WHERE f.ac_id=? AND d.name=?
-            ) SELECT d.device_id, d.kind, d.retired, {links}
-              FROM conflicts JOIN devices d USING(device_id) {joins}""", (ip, ac_id, name),
-    ).fetchall()
-    if not conflicts:
-        return None
-    conflict_message = "同一地址或该 AC 下的同名 AP 已有登记，请先核对既有设备"
-    ids = {device for device, *_ in conflicts}
-    tails = [device for device, _, _, _, successor in conflicts if successor is None]
-    # A single tail is meaningful only when every claimant is retired and its
-    # structured edges stay inside this set. ID-ordered, unique edges cannot cycle or branch.
-    if (len(tails) != 1 or any(
-            kind != "fit_ap" or retired != 1 or previous is not None and previous not in ids
-            or successor is not None and successor not in ids for _, kind, retired, previous, successor in conflicts
-    ) or not fit_ap_mac_period_schema_present(db) or not device_metadata_present(db)):
-        raise BatchScopeChanged(conflict_message)
+def _require_unclaimed_installation(db, *, ac_id, name, ip, predecessor=None):
+    active_addresses = active_management_address_filter(db)
+    conflicts = {row[0] for row in db.execute(
+        f"""SELECT a.device_id FROM management_addresses a WHERE a.address=?{active_addresses}
+            UNION SELECT f.fit_ap_id FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
+            WHERE f.ac_id=? AND d.name=?""", (ip, ac_id, name),
+    )}
+    while predecessor is not None and conflicts:
+        conflicts.discard(predecessor)
+        predecessor, _ = read_device_replacement_ids(db, predecessor)
+    if conflicts:
+        raise BatchScopeChanged("同一地址或该 AC 下的同名 AP 已有登记，请先核对既有设备")
 
-    old_id, = tails
+
+def _replacement_candidate(db, *, ac_id, ip, mac, serial, observed_at_ns, retired_device_id):
+    old_id = retired_device_id
+    _, successor = read_device_replacement_ids(db, old_id)
+    conflict_message = "所选设备须为此 AC 下已退役且尚未替换的 FIT-AP"
+    if successor is not None or not fit_ap_mac_period_schema_present(db) or not device_metadata_present(db):
+        raise BatchScopeChanged(conflict_message)
+    active_addresses = active_management_address_filter(db)
     old = db.execute(
-        """SELECT a.address_id, a.address, m.serial FROM devices d JOIN fit_ap_ac f ON f.fit_ap_id=d.device_id
+        f"""SELECT a.address_id, d.name, m.serial FROM devices d JOIN fit_ap_ac f ON f.fit_ap_id=d.device_id
            JOIN management_addresses a ON a.device_id=d.device_id JOIN device_metadata m ON m.device_id=d.device_id
-           WHERE d.device_id=? AND d.name=? AND f.ac_id=?
-             AND a.role='PRIMARY' AND m.vendor='H3C' AND m.source='USER_CONFIRMED' LIMIT 2""",
-        (old_id, name, ac_id),
+           WHERE d.device_id=? AND d.kind='fit_ap' AND d.retired=1 AND f.ac_id=?
+             AND a.role='PRIMARY'{active_addresses} AND m.vendor='H3C' AND m.source='USER_CONFIRMED' LIMIT 2""",
+        (old_id, ac_id),
     ).fetchall()
     if len(old) != 1:
         raise BatchScopeChanged(conflict_message)
-    old_address, old_ip, old_serial = old[0]
-    if old_ip != ip or read_management_address_period(db, old_address) is not None:
-        raise BatchScopeChanged(conflict_message)
+    old_address, old_name, old_serial = old[0]
+    _require_unclaimed_installation(db, ac_id=ac_id, name=old_name, ip=ip, predecessor=old_id)
     period = read_fit_ap_assignment_periods(db, (old_id,)).get(old_id, 0)
     prior = db.execute(
         """SELECT vendor, mac, effective_until_ns, closed_at_ns, close_evidence_reference FROM fit_ap_mac_periods
@@ -111,8 +101,21 @@ def read_fit_ap_discovery_replacement(site, **evidence):
         return _replacement_candidate(db, **evidence)
 
 
+def _inherit_fit_ap_placement(db, predecessor, successor):
+    pairs = tuple((successor, segment_id) for (segment_id,) in db.execute(
+        "SELECT segment_id FROM fit_ap_segments WHERE fit_ap_id=? ORDER BY segment_id", (predecessor,),
+    ))
+    db.executemany("INSERT INTO fit_ap_segments VALUES (?, ?)", pairs)
+    if pairs and fit_ap_segment_period_schema_present(db):
+        open_fit_ap_segment_periods(db, pairs, _assignment_timestamp(), allow_period_schema=False)
+    for table, (_, *columns), _ in fit_ap_point_metadata_projections(fit_ap_point_metadata_schema(db)):
+        fields = ",".join(columns)
+        db.execute(f"INSERT INTO {table}(fit_ap_id,{fields}) SELECT ?,{fields} FROM {table} WHERE fit_ap_id=?",
+                   (successor, predecessor))
+
+
 def read_discovered_fit_ap_registration(
-    site, *, ac_id: int, name: str, ip: str, mac: str, serial: str, expected_reference=None, expected_predecessor=None,
+    site, *, ac_id: int, ip: str, mac: str, serial: str, expected_reference=None, expected_predecessor=None,
     allow_legacy_replay=False,
 ):
     """Read back the same physical AP only when its current registered scope still agrees."""
@@ -133,7 +136,7 @@ def read_discovered_fit_ap_registration(
             f"""SELECT a.address_id FROM fit_ap_ac f JOIN devices d ON d.device_id=f.fit_ap_id
                 JOIN management_addresses a ON a.device_id=d.device_id AND a.role='PRIMARY'{active}
                 WHERE f.fit_ap_id=? AND f.ac_id=? AND d.kind='fit_ap' AND d.retired=0
-                  AND d.name=? AND a.address=?""", (ap_id, ac_id, name, ip),
+                  AND a.address=?""", (ap_id, ac_id, ip),
         ).fetchall()
         if expected_predecessor is not None:
             predecessor, _ = read_device_replacement_ids(db, ap_id)
@@ -164,21 +167,26 @@ def register_discovered_fit_ap(
         ).fetchone() is None:
             raise BatchScopeChanged("采集 AC 已变更或退役")
         _validate_managed_device_addresses(ip, None)
-        candidate = _replacement_candidate(db, ac_id=ac_id, name=name, ip=ip, mac=mac, serial=serial,
-                                           observed_at_ns=observed_at_ns)
-        if candidate != replacement:
-            raise BatchScopeChanged("退役 FIT-AP 身份或确认范围已变更")
-        if candidate is None:
+        org_id = None
+        if replacement is None:
+            _require_unclaimed_installation(db, ac_id=ac_id, name=name, ip=ip)
             _validate_managed_device_target(db, name, "fit_ap", None, ip, None)
+        else:
+            if _replacement_candidate(db, ac_id=ac_id, ip=ip, mac=mac, serial=serial, observed_at_ns=observed_at_ns,
+                                      retired_device_id=replacement.device_id) != replacement:
+                raise BatchScopeChanged("退役 FIT-AP 身份或确认范围已变更")
+            name, org_id = db.execute("SELECT name,org_id FROM devices WHERE device_id=?",
+                                      (replacement.device_id,)).fetchone()
         if _serial_claimants(db, serial):
             raise BatchScopeChanged("该 FIT-AP 序列号已有登记，请先核对既有设备")
-        ap_id = _insert_device_with_addresses(db, name, "fit_ap", None, ip, None)
+        ap_id = _insert_device_with_addresses(db, name, "fit_ap", org_id, ip, None)
         db.execute("INSERT INTO fit_ap_ac(fit_ap_id, ac_id) VALUES (?, ?)", (ap_id, ac_id))
         record_fit_ap_controller_transition(site, db, ap_id, 0, None, ac_id, allow_schema=allow_history_schema)
-        if candidate is not None:
+        if replacement is not None:
             if not replacement_schema_present(db):
                 db.execute(DEVICE_REPLACEMENTS_DDL)
-            db.execute("INSERT INTO device_replacements VALUES (?, ?)", (candidate.device_id, ap_id))
+            db.execute("INSERT INTO device_replacements VALUES (?, ?)", (replacement.device_id, ap_id))
+            _inherit_fit_ap_placement(db, replacement.device_id, ap_id)
         insert_fit_ap_mac_period(
             db, ap_id, ac_id, assignment_period=0, vendor="H3C", mac=mac, effective_from_ns=None,
             effective_until_ns=None, evidence_reference=evidence_reference, allow_mac_period_schema=allow_mac_period_schema,

@@ -21,11 +21,13 @@ from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWri
 from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.core.v2_static_snapshot_validation import MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, preflight_static_snapshot
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_persistent_fit_ap_discovery as repository
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from netconsole.repositories.v2_persistent_fit_ap_point_metadata import write_fit_ap_point_metadata
+from netconsole.repositories.v2_persistent_rail_placement import add_rail_placement
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_product_runtime_ac_resources import _OUTPUTS
 from test_v2_runtime_metadata_write import _configure_native_fit_ap_fixture, admitted  # noqa: F401
@@ -215,6 +217,21 @@ def test_discovered_ap_registration_rejects_serial_claimed_by_retired_device(dis
     assert _stores(f.site) == before and f.owner.static_receipt == receipt
 
 
+def _place_registered_fit_ap(f, device_id):
+    with f.owner.metadata_writer().open(runtime=f.owner) as writer:
+        station = writer.mutate(lambda site: site.register_organization("Station A", "station"))
+        other = writer.mutate(lambda site: site.register_organization("Station B", "station"))
+        segment = writer.mutate(lambda site: site.register_rail_segment(station, other, "UP"))
+        writer.mutate(lambda site: site.save_device("Registered AP Name", kind="fit_ap", org_id=station, device_id=device_id))
+        writer.mutate(lambda site, **opts: add_rail_placement(site, device_id, segment, **opts), fit_ap_segment_periods=True)
+        writer.mutate(lambda site, **opts: write_fit_ap_point_metadata(
+            site, device_id, f.ac_id, expected_assignment_period=0, expected_updated_at_ns=None,
+            fields={"mileage": "12+345", "location_note": "North portal", "station_org_id": station, "direction": "UP"},
+            **opts,
+        ), fit_ap_point_metadata=True)
+    return station, segment
+
+
 @pytest.mark.parametrize("structured", [True, False], ids=["structured-chain", "legacy-no-edge"])
 def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_identity(discovered, tmp_path, structured):
     f = discovered
@@ -227,6 +244,7 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
     original_outputs = dict(f.outputs)
     replacement_serial = "SN-REPLACEMENT"
     new_mac = "0011-2233-4466"
+    new_ip = "192.0.2.42" if structured else _AP_IP
     f.outputs.update({key: value.replace(initial["serial_number"], replacement_serial).replace(
         "0011-2233-4455", new_mac,
     ) for key, value in original_outputs.items()})
@@ -235,13 +253,16 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
     receipt = f.owner.static_receipt
     blocked = f.register(active_conflict)
     assert blocked.status_code == 409, blocked.text
+    assert f.register(active_conflict | {"retired_device_id": str(old_device)}).status_code == 409
     assert _stores(f.site) == before and f.owner.static_receipt == receipt
 
+    if structured:
+        station, segment = _place_registered_fit_ap(f, int(old_device))
     with f.owner.metadata_writer().open(runtime=f.owner) as writer:
         assert writer.mutate(lambda site: site.retire_device(int(old_device)))
     retired_stores = _stores(f.site)
     retired_receipt = f.owner.static_receipt
-    before_retirement = f.register(active_conflict)
+    before_retirement = f.register(active_conflict | {"retired_device_id": str(old_device)})
     assert before_retirement.status_code == 409, before_retirement.text
     assert _stores(f.site) == retired_stores and f.owner.static_receipt == retired_receipt
 
@@ -252,16 +273,20 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
         _, partial = f.collect(request * 32)
         before = _stores(f.site)
         receipt = f.owner.static_receipt
-        rejected = f.register(partial)
+        rejected = f.register(partial | {"retired_device_id": str(old_device)})
         assert rejected.status_code == 409, rejected.text
         assert _stores(f.site) == before and f.owner.static_receipt == receipt
     f.outputs.update(both_different)
+    if structured:
+        f.outputs.update({key: value.replace(_AP_IP, new_ip) for key, value in both_different.items()})
 
     new_task, picked = f.collect("f" * 32)
     before = _stores(f.site)
     static_before = _static_snapshot(f.site)
     receipt = f.owner.static_receipt
-    preview = f.register(picked)
+    if not structured:
+        assert f.register(picked).status_code == 409
+    preview = f.register(picked | {"retired_device_id": str(old_device)})
     assert preview.status_code == 200, preview.text
     predecessor = {"retired_device_id": str(old_device), "retired_address_id": str(old_address),
                    "retired_mac": _AP_MAC, "retired_serial_number": initial["serial_number"]}
@@ -322,9 +347,19 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
             """SELECT d.device_id, a.address_id, d.retired, a.address FROM devices d
                JOIN management_addresses a USING(device_id) WHERE d.device_id IN (?, ?) ORDER BY d.device_id""",
             (old_device, new_device),
-        ).fetchall() == [(int(old_device), int(old_address), 1, _AP_IP), (int(new_device), int(new_address), 0, _AP_IP)]
+        ).fetchall() == [(int(old_device), int(old_address), 1, _AP_IP), (int(new_device), int(new_address), 0, new_ip)]
         assert db.execute("SELECT mac, close_evidence_reference FROM fit_ap_mac_periods WHERE fit_ap_id=?",
                           (old_device,)).fetchone() == (_AP_MAC, repository.FIT_AP_MAC_RETIREMENT_EVIDENCE)
+        if structured:
+            assert db.execute("SELECT name,org_id FROM devices WHERE device_id IN (?,?) ORDER BY device_id",
+                              (old_device, new_device)).fetchall() == [("Registered AP Name", station)] * 2
+            assert db.execute("SELECT fit_ap_id,segment_id FROM fit_ap_segments ORDER BY fit_ap_id").fetchall() == [
+                (int(old_device), segment), (int(new_device), segment),
+            ]
+            assert db.execute("SELECT fit_ap_id,segment_id,effective_until FROM fit_ap_segment_assignment_periods "
+                              "ORDER BY period_id").fetchall() == [(int(old_device), segment, None), (int(new_device), segment, None)]
+            assert db.execute("SELECT mileage,location_note,station_org_id,direction FROM fit_ap_point_metadata "
+                              "ORDER BY fit_ap_id").fetchall() == [("K12+345", "North portal", station, "UP")] * 2
 
     with _open_discovery(cold, f.ac_id, f.address_id) as (client, query, collect, register):
         proof = query | {"ac_id": str(f.ac_id), "assignment_period": "0"}
@@ -334,12 +369,26 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
         assert period.json()["period"]["mac"] == "001122334466"
         assert reference.startswith(f"AC_FIT_AP_RESOURCES task={new_task} session={new_item.session_id} "
                                     f"receipt={new_item.raw_receipt_sha256} replaces={old_device}/{old_address}/")
+        if structured:
+            detail_path = _AC_RESOURCES + "/detail"
+            detail_scope = query | {"ac_id": str(f.ac_id), "address_id": str(f.address_id), "fit_ap_id": new_device}
+            before_registration = client.get(detail_path, params=detail_scope, headers=_HEADERS)
+            assert before_registration.status_code == 200 and before_registration.json()["status"] == "unknown"
+            fresh_outputs = dict(f.outputs)
+            f.outputs.update({key: value.replace(new_mac, "0011-2233-4481") for key, value in fresh_outputs.items()})
+            collect("8" * 32)
+            wrong_chassis = client.get(detail_path, params=detail_scope, headers=_HEADERS)
+            assert wrong_chassis.status_code == 200 and wrong_chassis.json()["status"] == "unknown"
+            f.outputs.update(fresh_outputs)
         _, refreshed = collect("1" * 32)
         detail = query | {key: refreshed[key] for key in ("ac_id", "address_id", "source_id", "generation_id",
                                                           "observed_at_ns", "evidence")}
         selected = client.get(_AC_RESOURCES + "/detail", params=detail | {"fit_ap_id": new_device}, headers=_HEADERS)
         assert selected.status_code == 200 and selected.json()["status"] == "observed", selected.text
         assert selected.json()["resource"]["serial_number"] == replacement_serial
+        if structured:
+            assert selected.json()["ap_name"] == "Registered AP Name"
+            assert selected.json()["resource"]["ap_name"] == picked["ap_name"]
         retired = client.get(_AC_RESOURCES + "/detail", params=detail | {"fit_ap_id": old_device}, headers=_HEADERS)
         assert retired.status_code == 404, retired.text
         download = client.get(f"/api/v2/integer/tasks/history/{old_task}/raw", headers=_HEADERS,
@@ -354,7 +403,7 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
         _, next_observation = collect("2" * 32)
         two_retired = _stores(f.site)
         two_retired_receipt = cold.static_receipt
-        preview = register(next_observation)
+        preview = register(next_observation | {"retired_device_id": str(new_device)})
         if not structured:
             assert preview.status_code == 409, preview.text
             assert _stores(f.site) == two_retired and cold.static_receipt == two_retired_receipt
@@ -400,11 +449,11 @@ def test_discovered_ap_requires_confirmation_to_replace_a_retired_physical_ident
     with closing(restored._open("static")) as db:
         assert db.execute("SELECT * FROM device_replacements ORDER BY old_device_id").fetchall() == links
 
-    _verify_later_edits_preserve_replacement_edges(f, reopened, final_device, links)
+    _verify_later_edits_preserve_replacement_edges(f, reopened, final_device, links, station)
     _assert_invalid_replacement_snapshots(f, snapshot, old_device, final_device, final_address)
 
 
-def _verify_later_edits_preserve_replacement_edges(f, owner, device_id, links):
+def _verify_later_edits_preserve_replacement_edges(f, owner, device_id, links, station):
     path = f"{_CATALOG}/devices/{device_id}"
     with _open_discovery(owner, f.ac_id, f.address_id) as (client, query, _, __):
         archive_path = path + "/archive-metadata"
@@ -416,7 +465,7 @@ def _verify_later_edits_preserve_replacement_edges(f, owner, device_id, links):
         })
         assert updated.status_code == 200, updated.text
         assigned = client.put(path + "/fit-ap-controller", params=query, headers=_HEADERS, json={
-            "ap_name": "AP-01", "ap_org_id": None, "ac_id": str(f.other_ac), "ac_name": "Other AC",
+            "ap_name": "Registered AP Name", "ap_org_id": str(station), "ac_id": str(f.other_ac), "ac_name": "Other AC",
             "ac_org_id": None, "ac_primary_address": "192.0.2.21", "ac_backup_address": None,
             "expected_ac_id": str(f.ac_id), "expected_assignment_period": "0",
         })
@@ -453,21 +502,15 @@ def _assert_invalid_replacement_snapshots(f, snapshot, old_device, final_device,
 
     malformed = json.loads(snapshot)
     row = next(row for row in malformed["records"]["management_addresses"] if row["address_id"] == final_address)
-    row["address"] = "192.0.2.99"
-    with pytest.raises(ValueError, match="retain the exact primary management address"):
+    row["role"] = "BACKUP"
+    with pytest.raises(ValueError, match="one terminal primary address"):
         preflight_static_snapshot(_canonical(malformed), expected_site_id=8)
 
     malformed = json.loads(snapshot)
-    malformed["base_schema"] = MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA
     records = malformed["records"]
     address = next(row for row in records["management_addresses"] if row["address_id"] == final_address)
-    successor = final_address + 1
-    records["management_addresses"].append(address | {"address_id": successor, "address": "192.0.2.99"})
-    records["management_address_periods"] = [
-        {"address_id": final_address, "opened_at_ns": None, "closed_at_ns": 100, "successor_address_id": successor},
-        {"address_id": successor, "opened_at_ns": 100, "closed_at_ns": None, "successor_address_id": None},
-    ]
-    with pytest.raises(ValueError, match="one stable primary address"):
+    records["management_addresses"].append(address | {"address_id": final_address + 1, "address": "192.0.2.99"})
+    with pytest.raises(ValueError, match="one terminal primary address"):
         preflight_static_snapshot(_canonical(malformed), expected_site_id=8)
 
     malformed = json.loads(snapshot)
@@ -512,7 +555,7 @@ def test_discovered_ap_requires_one_retired_identity_with_mac_evidence(discovere
     _, observation = f.collect("c" * 32)
     before = _stores(f.site)
     receipt = f.owner.static_receipt
-    denied = f.register(observation)
+    denied = f.register(observation | {"retired_device_id": str(old)})
     assert denied.status_code == 409, denied.text
     assert _stores(f.site) == before and f.owner.static_receipt == receipt
 
@@ -526,7 +569,7 @@ def _prepare_replacement(f):
         assert writer.mutate(lambda site: site.retire_device(old_id))
     f.outputs.update({key: value.replace(original["serial_number"], "SN-REPLACEMENT").replace(
         "0011-2233-4455", "0011-2233-4466",
-    ) for key, value in f.outputs.items()})
+    ).replace(_AP_IP, "192.0.2.42") for key, value in f.outputs.items()})
     task_id, picked = f.collect("d" * 32)
     return task_id, picked | {
         "retired_device_id": str(old_id), "retired_address_id": str(first.json()["address_id"]),

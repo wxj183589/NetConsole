@@ -35,6 +35,7 @@ from netconsole.repositories.v2_product_runtime_targets import preview_runtime_t
 _FIELDS = {"ac_id", "address_id", "role", "address", "source_id", "generation_id", "observed_at_ns",
            "evidence", "ap_name", "ap_ip", "ap_mac", "serial_number"}
 _REPLACEMENT_FIELDS = {"retired_device_id", "retired_address_id", "retired_mac", "retired_serial_number"}
+_REPLACEMENT_PREVIEW_FIELDS = {"retired_device_id"}
 
 
 def _registration_result(status, registered):
@@ -67,10 +68,11 @@ def _register(runtime, selection):
         "ac_id", "address_id", "source_id", "generation_id", "observed_at_ns",
     ))
     evidence = selection["evidence"]
+    predecessor = _id(selection["retired_device_id"]) if "retired_device_id" in selection else None
     replaces = None
-    if "retired_device_id" in selection:
+    if "retired_address_id" in selection:
         replaces = RetiredFitApInstallation(
-            _id(selection["retired_device_id"]), _id(selection["retired_address_id"]),
+            predecessor, _id(selection["retired_address_id"]),
             selection["retired_mac"], selection["retired_serial_number"],
         )
     role, address = selection["role"], selection["address"]
@@ -102,31 +104,32 @@ def _register(runtime, selection):
             raise BatchScopeChanged("缺少本次 AC 采集原始证据")
         payload = _verified_native_current_ac_payload(site, root, held, current, item, role=role, address=address)
         verified_serial = _require_unique_h3c_identity(json.loads(payload), name, ip, mac, serial)
-        arguments = {"ac_id": ac, "name": name, "ip": ip, "mac": mac, "serial": verified_serial}
+        arguments = {"ac_id": ac, "ip": ip, "mac": mac, "serial": verified_serial}
         reference = f"AC_FIT_AP_RESOURCES task={item.task_id} session={item.session_id} receipt={item.raw_receipt_sha256}"
         if replaces is not None:
             identity = json.dumps((replaces.mac, replaces.serial)).encode("ascii")
             proof = urlsafe_b64encode(sha256(identity).digest()).decode("ascii").rstrip("=")
             reference += f" replaces={replaces.device_id}/{replaces.address_id}/{proof}"
-        predecessor = None if replaces is None else replaces.device_id
         registered = read_discovered_fit_ap_registration(site, **arguments,
                                                           expected_reference=reference if replaces else None,
                                                           expected_predecessor=predecessor, allow_legacy_replay=True)
         if registered is not None:
             return _registration_result("already_registered", registered)
 
-        replacement = read_fit_ap_discovery_replacement(site, **arguments, observed_at_ns=stamp)
-        if replaces is None and replacement is not None:
-            return {"status": "replacement_confirmation_required", "retired_device_id": encode_id(replacement.device_id),
-                    "retired_address_id": encode_id(replacement.address_id), "retired_mac": replacement.mac,
-                    "retired_serial_number": replacement.serial}
-        if replaces != replacement:
-            raise BatchScopeChanged("退役 FIT-AP 或管理地址已变更，请重新核对后确认")
+        if predecessor is not None:
+            replacement = read_fit_ap_discovery_replacement(site, **arguments, observed_at_ns=stamp,
+                                                            retired_device_id=predecessor)
+            if replaces is None:
+                return {"status": "replacement_confirmation_required", "retired_device_id": encode_id(replacement.device_id),
+                        "retired_address_id": encode_id(replacement.address_id), "retired_mac": replacement.mac,
+                        "retired_serial_number": replacement.serial}
+            if replaces != replacement:
+                raise BatchScopeChanged("退役 FIT-AP 或管理地址已变更，请重新核对后确认")
         created = writer.mutate(
-            lambda site, **options: register_discovered_fit_ap(site, **arguments, evidence_reference=reference,
-                                                                observed_at_ns=stamp, replacement=replacement, **options),
+            lambda site, **options: register_discovered_fit_ap(site, **arguments, name=name, evidence_reference=reference,
+                                                               observed_at_ns=stamp, replacement=replaces, **options),
             fit_ap_controller_history=True, fit_ap_mac_periods=True, device_metadata=True,
-            fit_ap_discovery_replacement=replacement is not None,
+            fit_ap_discovery_replacement=replaces is not None,
         )
 
     with runtime.hold_site() as (site, _, __):
@@ -148,7 +151,9 @@ def install_fit_ap_discovery_registration(app, *, runtime, active):
         if (not active() or (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id)
                 or sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
             raise HTTPException(409, "AC FIT-AP 登记范围已变更", headers=headers)
-        if type(payload) is not dict or set(payload) not in (_FIELDS, _FIELDS.union(_REPLACEMENT_FIELDS)) or any(
+        if type(payload) is not dict or set(payload) not in (
+            _FIELDS, _FIELDS | _REPLACEMENT_PREVIEW_FIELDS, _FIELDS | _REPLACEMENT_FIELDS,
+        ) or any(
             type(value) is not str or not value.strip() or len(value) > 255 for value in payload.values()
         ):
             raise HTTPException(422, "请选择本次 AC 原始观测中的一条完整 FIT-AP", headers=headers)
