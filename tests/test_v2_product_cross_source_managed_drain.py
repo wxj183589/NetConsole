@@ -153,7 +153,7 @@ def _serve(operator, renderer, resources, boundary):
 
 
 @contextmanager
-def _running(operator, renderer, env, resources, boundary):
+def _running(operator, renderer, env, resources, boundary, *, direct_writer=False):
     entry = (
         "from pathlib import Path; import sys; "
         "from test_v2_product_cross_source_managed_drain import _serve; "
@@ -163,7 +163,7 @@ def _running(operator, renderer, env, resources, boundary):
     stderr = operator.parent / (f"{boundary or 'cold'}.log")
     executable = sys.executable
     mixed_exit = boundary and boundary.startswith("mixed-exit-")
-    if mixed_exit:
+    if mixed_exit or direct_writer:
         from site import getsitepackages
 
         # The Windows venv launcher delegates to another Python process.
@@ -632,6 +632,128 @@ def test_exact_syslog_stop_preserves_switch_drain_and_independent_probes(
             assert cycle_progress(first["launch_id"], cycle_id) == first_recovery_cycle
             assert persisted_evidence() == original_evidence
             close(child, events)
+
+
+@windows_control
+def test_pause_pending_survives_forced_writer_exit_without_redispatch(control_temp, route_runtime):  # noqa: F811
+    source, _ = route_runtime
+    site_id = str(source.site_id)
+    with closing(source._open("static")) as db:
+        switch_address, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (_SWITCH_ID,),
+        ).fetchone()
+    config = SyslogListenerConfig("127.0.0.1", _port(), False, True)
+    source.set_syslog_settings(bind_address=config.address, port=config.port, tcp_enabled=False, udp_enabled=True)
+    operator, renderer, env, site = _seed(control_temp, source)
+    control = read_fixed_catalog_selection(operator).location.directory
+    resources = ((_SWITCH_ID, switch_address),)
+    switch = {"device_id": str(_SWITCH_ID), "address_id": str(switch_address)}
+    plan = {
+        "quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [], "syslog": True,
+        "period_seconds": 3600,
+        "switch_targets": [switch | {"operation": operation, "role": "PRIMARY", "address": "192.0.2.33"}
+                          for operation in (_LLDP, _PORTS)],
+    }
+    revision = syslog_listener_revision(source.site_id, config)
+
+    def query(event, method, path, body=None):
+        return _request(event, method, path, {"site_id": site_id, "launch_id": event["launch_id"]}, body,
+                        _HTTP_HEADERS)
+
+    def rows(domain, sql, *args):
+        with closing(sqlite3.connect((site / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(sql, args).fetchall()
+
+    def evidence():
+        raw = {path.relative_to(site): path.read_bytes() for path in (site / "raw").rglob("*") if path.is_file()}
+        return (
+            raw,
+            rows("tasks", "SELECT * FROM tasks ORDER BY task_id"),
+            rows("tasks", "SELECT * FROM sessions ORDER BY session_id"),
+            rows("tasks", "SELECT * FROM collection_admissions ORDER BY task_id"),
+            rows("history", "SELECT * FROM collection_history_index ORDER BY task_id"),
+            rows("history", "SELECT * FROM syslog_facts ORDER BY session_id, raw_stream_id, sequence"),
+            rows("history", "SELECT * FROM switch_port_facts ORDER BY task_id"),
+            rows("dynamic", "SELECT * FROM switch_lldp_current ORDER BY device_id"),
+            rows("dynamic", "SELECT * FROM switch_port_current ORDER BY device_id"),
+        )
+
+    def journal():
+        return [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))
+                if ".stage-" not in path.name]
+
+    def cycle_progress(launch_id, cycle_id):
+        return rows("tasks", """SELECT rounds_started, rounds_completed, closed_at_ns FROM ground_switch_cycle_origins
+                             WHERE launch_id=? AND cycle_id=?""", launch_id, cycle_id)
+
+    with _running(operator, renderer, env, resources, "during-drain", direct_writer=True) as (child, _events, first):
+        code, saved = query(first, "PUT", _GROUND + "/plan", {
+            "plan": plan, "expected_revision": None, "syslog_revision": revision,
+        })
+        assert code == 200, saved
+        code, started = query(first, "POST", _GROUND + "/start", plan | {"syslog_revision": revision})
+        assert code == 202, started
+        _await((control_temp / "switch-boundary").is_file)
+        cycle_id = journal()[-1]["switch_cycle_id"]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(_PAYLOAD, (config.address, config.port))
+        _await(lambda: query(first, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+        (control_temp / "release-switch").touch()
+        _await((control_temp / "switch-dispatched").is_file)
+        plan_view = query(first, "GET", _GROUND + "/plan")[1]
+        pause_body = {
+            "expected_revision": plan_view["revision"],
+            "action_token": plan_view["management"]["action_token"],
+        }
+        code, paused = query(first, "POST", _GROUND + "/plan/pause", pause_body)
+        assert code == 202, paused
+        assert paused["management"]["state"] == "PAUSE_PENDING", paused
+        stop_record = journal()[-1]
+        assert (stop_record["action"], stop_record["stop_reason"]) == ("STOP_REQUESTED", "PAUSE")
+        original_journal = journal()
+        original_evidence = evidence()
+        members = rows("tasks", """SELECT o.operation, o.task_id, o.session_id
+                         FROM ground_switch_dispatch_origins o
+                         JOIN tasks t ON t.task_id=o.task_id
+                         JOIN sessions s ON s.session_id=o.session_id AND s.task_id=t.task_id
+                         JOIN collection_admissions a ON a.task_id=t.task_id AND a.session_id=s.session_id
+                         WHERE o.launch_id=? AND o.cycle_id=? AND o.round_number=1 ORDER BY o.position""",
+                       first["launch_id"], cycle_id)
+        assert [operation for operation, _, _ in members] == [_LLDP, _PORTS]
+        for operation, task_id, session_id in members:
+            domain = {_LLDP: "switch_lldp", _PORTS: "switch_port_inventory"}[operation]
+            locator = f"{domain}/session-{session_id}/1.raw"
+            assert rows("history", """SELECT raw_locator FROM collection_history_index
+                                     WHERE task_id=? AND session_id=? AND operation=?""",
+                        task_id, session_id, operation) == [(locator,)]
+            assert original_evidence[0][Path("raw") / locator]
+        original_progress = cycle_progress(first["launch_id"], cycle_id)
+        assert original_progress == [(1, 0, None)]
+        child.kill()
+        assert child.wait(timeout=10) != 0
+
+    with _running(operator, renderer, env, resources, None, direct_writer=True) as (successor, events, cold):
+        assert cold["launch_id"] != first["launch_id"]
+        code, ready = query(cold, "GET", _API + "/ready")
+        assert code == 200 and ready["metadata_edit_enabled"] and not ready.get("launch_fallback_reason"), ready
+        assert ready["collection_finite_budget"]["dispatched_slots"] == 0
+        code, view = query(cold, "GET", _GROUND + "/plan")
+        assert code == 200 and view["management"]["state"] == "PAUSED", view
+        assert view["revision"] == plan_view["revision"]
+        assert view["management"]["can_resume"] is True
+        recovered_journal = journal()
+        assert recovered_journal[:-1] == original_journal
+        revoked = recovered_journal[-1]
+        assert (revoked["action"], revoked["stop_reason"], revoked["launch_id"]) == (
+            "REVOKED", "PAUSE", cold["launch_id"],
+        )
+        assert evidence() == original_evidence
+        (rounds_started, rounds_completed, closed_at), = cycle_progress(first["launch_id"], cycle_id)
+        assert (rounds_started, rounds_completed) == original_progress[0][:2] and closed_at is not None
+        assert query(cold, "GET", _GROUND + "/status")[1]["cycle"]["active"] is False
+        successor.stdin.close()
+        assert successor.wait(timeout=15) == 0
+        assert events.get(timeout=5) == {"event": "closed"}
 
 
 @windows_control
