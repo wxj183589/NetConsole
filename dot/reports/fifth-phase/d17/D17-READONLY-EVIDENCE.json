@@ -1,0 +1,1274 @@
+{
+  "cw_audit_commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+  "cw_audit_files": {
+    "W314_FIT_AP_DATABASE_SCHEMA.md": {
+      "bytes": 6759,
+      "sha256": "39158db0659e8ec1c987dab7a8d9fec906728cc21e86b533b1be133d8ef208f5"
+    },
+    "W314_FIT_AP_IDENTITY_MODEL.md": {
+      "bytes": 4581,
+      "sha256": "58da325e3253ae5ac046fe529647ca41669bb8b028b9923febc536880535c70d"
+    },
+    "W314_FOUR_STORE_REFERENCE_DESIGN.md": {
+      "bytes": 4941,
+      "sha256": "58570da89a48626bd51c9c2a3f404208c3bbc1ca5fb7d93d504b236c726ff94b"
+    },
+    "W314_MIGRATION_FREE_REBUILD_IMPACT.md": {
+      "bytes": 3817,
+      "sha256": "212b54c3029381437a2275135a3e0fb6529fb4500aee5679200f9e5c0206b939"
+    },
+    "W315_CROSS_DOMAIN_IDENTITY_MATRIX.md": {
+      "bytes": 3176,
+      "sha256": "07fbf1d19751599b87ab46cb2385e5eb640cef5a56ba953825b6dc349b61ff78"
+    },
+    "W315_FOUR_STORE_CONSISTENCY_AUDIT.md": {
+      "bytes": 7101,
+      "sha256": "c446751bd1a04cc4e31b834ea6a8b024400ea318e9c97822ff7252f14021b70d"
+    },
+    "W316_AC_WIRELESS_PRODUCT_BOUNDARY_AUDIT.md": {
+      "bytes": 4448,
+      "sha256": "5d276968a2f387ec4d264c91bd3f3bec26f3fdb737c6a966fb11ef1ac8b84e0f"
+    },
+    "W316_API_RENDERER_BOUNDARY_MATRIX.md": {
+      "bytes": 2731,
+      "sha256": "ae94cd7edb2d730533f254f8c62341fa5ac7f143586fe102015f9d770b35786b"
+    },
+    "W317_DATABASE_VERSIONING_POLICY.md": {
+      "bytes": 2617,
+      "sha256": "71556630ff6a9a08887668ae5c16014dd4718a1096eeea0b7d138a41ae986a37"
+    },
+    "W317_V2_DATABASE_INITIALIZATION_SPEC.md": {
+      "bytes": 4069,
+      "sha256": "51b80e8d7052f63005a15d39c35faf457da5a611c693ae9296820d050d0294d5"
+    },
+    "W317_V2_DATABASE_REBUILD_RUNBOOK.md": {
+      "bytes": 3556,
+      "sha256": "8fdb706b1000c3f2652c88aa9eb6fec7d8fd835ac8418884ab332cab728fedf9"
+    },
+    "W318_V2_ACCEPTANCE_MASTER_MATRIX.md": {
+      "bytes": 7199,
+      "sha256": "7917a1d6e1cbe8b5e6faad252e53b1dfb8d4aa6b1e5deb51191f3b41def64937"
+    },
+    "W318_V2_GATE_ABC_STATUS.md": {
+      "bytes": 3200,
+      "sha256": "0759366ad6648d79f464409c41910e18bc8df5d17b8efbabb0ceccff2eb8e587"
+    },
+    "W318_V2_REMAINING_GAPS.md": {
+      "bytes": 3992,
+      "sha256": "aa4e958dae920700982ef7df95a0c4ff46cdcaad005e2f8f475da4b395969878"
+    }
+  },
+  "limitations": [
+    "All databases are previously verified isolated read-only copies; no original DB reopened and no Product process started.",
+    "Current source evidence is exactly pinned source with CRLF normalization verified against Git blobs; no source edits.",
+    "No DHCP/address-period analysis; no new schema execution, rebuild, upgrade or migration; proposed text only.",
+    "Data from site 9001 has UNKNOWN provenance, excluded from field truth and G2; no repairs.",
+    "Ordinary device mixed-kind inventory/cross-domain source only; GUI behavior not independently run."
+  ],
+  "nc_v2_baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+  "phase": "D17",
+  "previous_9001_audit_correction": {
+    "confirmed_gap": "one FIT_AP_OPTICAL OBSERVED target lacks fit_ap_ac relation; site_profile absent. Raw availability and actual Product replay not verified; no deletion / repair.",
+    "false_positives": [
+      "history_session_missing_or_mismatch=1",
+      "history_static_device_missing=1",
+      "history_static_address_missing_or_mismatch=1"
+    ],
+    "previous_report_commit": "65c99d044a305f223a9e2357d50099768eeebe10",
+    "technical_reason": "SYSLOG RAW_ONLY is site-scoped; exact DDL requires source_id,generation_id,device_id,address_id,role all NULL. Previous SQL used = on NULL fields and did not gate device/address by operation. Null-safe tuple compare plus operation scope shows zero corresponding mismatch."
+  },
+  "sites": {
+    "1": {
+      "cross_store_checks": {
+        "admission_mismatch": 0,
+        "ap_optical_target_missing_ac": 0,
+        "bad_source_generation": 0,
+        "bad_static_address_association": 0,
+        "history_rows": 0,
+        "missing_static_device": 0,
+        "missing_task": 0,
+        "non_syslog_incomplete_scope": 0,
+        "session_mismatch": 0,
+        "syslog_non_null_target": 0,
+        "syslog_site_scope_rows": 0
+      },
+      "stores": {
+        "dynamic": {
+          "expected_prior_sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "device_state": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fit_ap_optical_current": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fit_ap_resource_current": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "device_state": 0,
+            "fit_ap_optical_current": 0,
+            "fit_ap_resource_current": 0,
+            "site_meta": 1,
+            "switch_lldp_current": 0,
+            "switch_port_current": 0
+          },
+          "sha256": "aedd6f515e250f66fc1af96ed39281672c15154ee4c7b4bfa75db24f19879410",
+          "site_meta": [
+            [
+              1,
+              "dynamic",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "history": {
+          "expected_prior_sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_history_index": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "device_events": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fit_ap_resource_facts": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "observations_by_operation_outcome": [],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "ac_mesh_link_observations": 0,
+            "collection_history_index": 0,
+            "device_events": 0,
+            "fit_ap_resource_facts": 0,
+            "mr_mesh_link_observations": 0,
+            "quick_ping_test_samples_v1": 0,
+            "site_meta": 1,
+            "switch_port_facts": 0
+          },
+          "sha256": "1473c33d20bbf206ceac2d7f81905328c70f0e3ca1ce4c741eb33bf0d692025a",
+          "site_meta": [
+            [
+              1,
+              "history",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "static": {
+          "ac_child_count_distribution_including_zero": [
+            0,
+            189,
+            494
+          ],
+          "devices_by_kind": {
+            "ac": 3,
+            "fit_ap": 683,
+            "other": 82,
+            "switch": 32
+          },
+          "expected_prior_sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+          "fit_ap_checks": {
+            "ac_count": 3,
+            "active_under_retired": 0,
+            "ap_count": 683,
+            "ap_management_address_rows": 0,
+            "ap_missing_owner": 0,
+            "ap_port_rows": 0,
+            "ap_source_binding_rows": 0,
+            "ap_with_org": 0,
+            "ap_with_segment": 0,
+            "ordinary_count": 117,
+            "ownership_rows": 683,
+            "same_ac_name_groups": 0,
+            "same_name_cross_ac_groups": 0,
+            "wrong_relation_kind": 0
+          },
+          "fit_ap_fk": [
+            [
+              "devices",
+              "ac_id",
+              "device_id",
+              "NO ACTION"
+            ],
+            [
+              "devices",
+              "fit_ap_id",
+              "device_id",
+              "NO ACTION"
+            ]
+          ],
+          "foreign_key_violation_count": 0,
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "devices": 800,
+            "fit_ap_ac": 683,
+            "fit_ap_segments": 0,
+            "light_pack_devices": 0,
+            "light_pack_receipts": 0,
+            "management_addresses": 200,
+            "organizations": 38,
+            "ports": 1076,
+            "rail_segments": 0,
+            "site_meta": 1,
+            "site_profile": 1,
+            "source_device_bindings": 0,
+            "source_generations": 0,
+            "sources": 0,
+            "syslog_settings": 0,
+            "vehicles": 0
+          },
+          "sha256": "4e87a8aa2979cc97ff254664c7f1293ee3074e9925480ca3d1605cf91ec5f8e3",
+          "site_meta": [
+            [
+              1,
+              "static",
+              3
+            ]
+          ],
+          "static_fk_columns": {
+            "devices": [
+              [
+                "organizations",
+                "org_id",
+                "org_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_ac": [
+              [
+                "devices",
+                "ac_id",
+                "device_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_segments": [
+              [
+                "rail_segments",
+                "segment_id",
+                "segment_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "management_addresses": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "ports": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "source_device_bindings": [
+              [
+                "source_generations",
+                "source_id",
+                "source_id",
+                "NO ACTION"
+              ],
+              [
+                "source_generations",
+                "generation_id",
+                "generation_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ]
+          },
+          "unchanged_after_read": true
+        },
+        "tasks": {
+          "expected_prior_sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_admissions": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "sessions": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ]
+          },
+          "observations_by_operation_outcome": [],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "collection_admissions": 0,
+            "sessions": 0,
+            "site_meta": 1,
+            "tasks": 0
+          },
+          "sha256": "fde2b165a90851122f65e6bbd2e4ef464604a395896e875094c73031a18c111f",
+          "site_meta": [
+            [
+              1,
+              "tasks",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        }
+      }
+    },
+    "2": {
+      "cross_store_checks": {
+        "admission_mismatch": 0,
+        "ap_optical_target_missing_ac": 0,
+        "bad_source_generation": 0,
+        "bad_static_address_association": 0,
+        "history_rows": 0,
+        "missing_static_device": 0,
+        "missing_task": 0,
+        "non_syslog_incomplete_scope": 0,
+        "session_mismatch": 0,
+        "syslog_non_null_target": 0,
+        "syslog_site_scope_rows": 0
+      },
+      "stores": {
+        "dynamic": {
+          "expected_prior_sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "device_state": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fit_ap_optical_current": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fit_ap_resource_current": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "device_state": 0,
+            "fit_ap_optical_current": 0,
+            "fit_ap_resource_current": 0,
+            "site_meta": 1,
+            "switch_lldp_current": 0,
+            "switch_port_current": 0
+          },
+          "sha256": "02cd9b697683831f677fdc395f4d635e41648d8e56cd9088d02b937eb456fa35",
+          "site_meta": [
+            [
+              2,
+              "dynamic",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "history": {
+          "expected_prior_sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_history_index": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "device_events": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fit_ap_resource_facts": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "observations_by_operation_outcome": [],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "ac_mesh_link_observations": 0,
+            "collection_history_index": 0,
+            "device_events": 0,
+            "fit_ap_resource_facts": 0,
+            "mr_mesh_link_observations": 0,
+            "quick_ping_test_samples_v1": 0,
+            "site_meta": 1,
+            "switch_port_facts": 0
+          },
+          "sha256": "da7a3b08eaaf7c02c1fb3950c37fe8528bf5f082ef773ae0685376ad86045704",
+          "site_meta": [
+            [
+              2,
+              "history",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "static": {
+          "ac_child_count_distribution_including_zero": [
+            0,
+            0,
+            950
+          ],
+          "devices_by_kind": {
+            "ac": 3,
+            "fit_ap": 950,
+            "mr": 42,
+            "switch": 31
+          },
+          "expected_prior_sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+          "fit_ap_checks": {
+            "ac_count": 3,
+            "active_under_retired": 0,
+            "ap_count": 950,
+            "ap_management_address_rows": 0,
+            "ap_missing_owner": 0,
+            "ap_port_rows": 0,
+            "ap_source_binding_rows": 0,
+            "ap_with_org": 0,
+            "ap_with_segment": 0,
+            "ordinary_count": 76,
+            "ownership_rows": 950,
+            "same_ac_name_groups": 0,
+            "same_name_cross_ac_groups": 0,
+            "wrong_relation_kind": 0
+          },
+          "fit_ap_fk": [
+            [
+              "devices",
+              "ac_id",
+              "device_id",
+              "NO ACTION"
+            ],
+            [
+              "devices",
+              "fit_ap_id",
+              "device_id",
+              "NO ACTION"
+            ]
+          ],
+          "foreign_key_violation_count": 0,
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "devices": 1026,
+            "fit_ap_ac": 950,
+            "fit_ap_segments": 0,
+            "light_pack_devices": 0,
+            "light_pack_receipts": 0,
+            "management_addresses": 76,
+            "organizations": 37,
+            "ports": 3264,
+            "rail_segments": 0,
+            "site_meta": 1,
+            "site_profile": 1,
+            "source_device_bindings": 0,
+            "source_generations": 0,
+            "sources": 0,
+            "syslog_settings": 0,
+            "vehicles": 0
+          },
+          "sha256": "831d21665e1f4dc89d9edbad4b261afc688ba1a6804747008f78259d70afef18",
+          "site_meta": [
+            [
+              2,
+              "static",
+              3
+            ]
+          ],
+          "static_fk_columns": {
+            "devices": [
+              [
+                "organizations",
+                "org_id",
+                "org_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_ac": [
+              [
+                "devices",
+                "ac_id",
+                "device_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_segments": [
+              [
+                "rail_segments",
+                "segment_id",
+                "segment_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "management_addresses": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "ports": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "source_device_bindings": [
+              [
+                "source_generations",
+                "source_id",
+                "source_id",
+                "NO ACTION"
+              ],
+              [
+                "source_generations",
+                "generation_id",
+                "generation_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ]
+          },
+          "unchanged_after_read": true
+        },
+        "tasks": {
+          "expected_prior_sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_admissions": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "sessions": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ]
+          },
+          "observations_by_operation_outcome": [],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "collection_admissions": 0,
+            "sessions": 0,
+            "site_meta": 1,
+            "tasks": 0
+          },
+          "sha256": "196bea4e25aae055cbc0053941bfb83abd360323c15f2055f615892db2807c35",
+          "site_meta": [
+            [
+              2,
+              "tasks",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        }
+      }
+    },
+    "9001": {
+      "cross_store_checks": {
+        "admission_mismatch": 0,
+        "ap_optical_target_missing_ac": 1,
+        "bad_source_generation": 0,
+        "bad_static_address_association": 0,
+        "history_rows": 2,
+        "missing_static_device": 0,
+        "missing_task": 0,
+        "non_syslog_incomplete_scope": 0,
+        "session_mismatch": 0,
+        "syslog_non_null_target": 0,
+        "syslog_site_scope_rows": 1
+      },
+      "stores": {
+        "dynamic": {
+          "expected_prior_sha256": "38f1b535eb3654644574bfb6ec5f07683efc7e55ce8d63d2e789406527e2094e",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "device_state": [
+              "device_id",
+              "observed_at_ns",
+              "state"
+            ],
+            "fit_ap_optical_current": [
+              "observation_id",
+              "fit_ap_id",
+              "address_id",
+              "interface",
+              "ac_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "rx_dbm",
+              "tx_dbm",
+              "evidence"
+            ],
+            "fit_ap_resource_current": [
+              "observation_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "device_state": 0,
+            "fit_ap_optical_current": 0,
+            "fit_ap_resource_current": 0,
+            "site_meta": 1,
+            "switch_lldp_current": 0,
+            "switch_port_current": 0
+          },
+          "sha256": "38f1b535eb3654644574bfb6ec5f07683efc7e55ce8d63d2e789406527e2094e",
+          "site_meta": [
+            [
+              9001,
+              "dynamic",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "history": {
+          "expected_prior_sha256": "3fe136e263833d7efd983bf4e15c720160d97a8044eb56c7891f7f50fcf30173",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_history_index": [
+              "task_id",
+              "session_id",
+              "site_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "observed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator"
+            ],
+            "device_events": [
+              "event_id",
+              "device_id",
+              "session_id",
+              "observed_at_ns",
+              "event_kind"
+            ],
+            "fit_ap_resource_facts": [
+              "observation_id",
+              "task_id",
+              "session_id",
+              "site_id",
+              "ac_id",
+              "address_id",
+              "source_id",
+              "generation_id",
+              "observed_at_ns",
+              "evidence",
+              "resources_json"
+            ]
+          },
+          "observations_by_operation_outcome": [
+            [
+              "FIT_AP_OPTICAL",
+              "OBSERVED",
+              1
+            ],
+            [
+              "SYSLOG",
+              "RAW_ONLY",
+              1
+            ]
+          ],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "ac_mesh_link_observations": 0,
+            "collection_history_index": 2,
+            "device_events": 0,
+            "fit_ap_resource_facts": 0,
+            "mr_mesh_link_observations": 0,
+            "quick_ping_test_samples_v1": 0,
+            "site_meta": 1,
+            "switch_port_facts": 0
+          },
+          "sha256": "3fe136e263833d7efd983bf4e15c720160d97a8044eb56c7891f7f50fcf30173",
+          "site_meta": [
+            [
+              9001,
+              "history",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        },
+        "static": {
+          "ac_child_count_distribution_including_zero": [],
+          "devices_by_kind": {
+            "fit_ap": 1
+          },
+          "expected_prior_sha256": "ee6d10655b8c2334ae3c89e6f49b333824f21b9a68cd1d6e4975fc9154666ee2",
+          "fit_ap_checks": {
+            "ac_count": 0,
+            "active_under_retired": 0,
+            "ap_count": 1,
+            "ap_management_address_rows": 1,
+            "ap_missing_owner": 1,
+            "ap_port_rows": 0,
+            "ap_source_binding_rows": 1,
+            "ap_with_org": 0,
+            "ap_with_segment": 0,
+            "ordinary_count": 0,
+            "ownership_rows": 0,
+            "same_ac_name_groups": 0,
+            "same_name_cross_ac_groups": 0,
+            "wrong_relation_kind": 0
+          },
+          "fit_ap_fk": [
+            [
+              "devices",
+              "ac_id",
+              "device_id",
+              "NO ACTION"
+            ],
+            [
+              "devices",
+              "fit_ap_id",
+              "device_id",
+              "NO ACTION"
+            ]
+          ],
+          "foreign_key_violation_count": 0,
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "devices": 1,
+            "fit_ap_ac": 0,
+            "fit_ap_segments": 0,
+            "light_pack_devices": 0,
+            "light_pack_receipts": 0,
+            "management_addresses": 1,
+            "organizations": 0,
+            "ports": 0,
+            "rail_segments": 0,
+            "site_meta": 1,
+            "site_profile": 0,
+            "source_device_bindings": 1,
+            "source_generations": 1,
+            "sources": 1,
+            "syslog_settings": 0,
+            "vehicles": 0
+          },
+          "sha256": "ee6d10655b8c2334ae3c89e6f49b333824f21b9a68cd1d6e4975fc9154666ee2",
+          "site_meta": [
+            [
+              9001,
+              "static",
+              3
+            ]
+          ],
+          "static_fk_columns": {
+            "devices": [
+              [
+                "organizations",
+                "org_id",
+                "org_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_ac": [
+              [
+                "devices",
+                "ac_id",
+                "device_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "fit_ap_segments": [
+              [
+                "rail_segments",
+                "segment_id",
+                "segment_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "fit_ap_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "management_addresses": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "ports": [
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ],
+            "source_device_bindings": [
+              [
+                "source_generations",
+                "source_id",
+                "source_id",
+                "NO ACTION"
+              ],
+              [
+                "source_generations",
+                "generation_id",
+                "generation_id",
+                "NO ACTION"
+              ],
+              [
+                "devices",
+                "device_id",
+                "device_id",
+                "NO ACTION"
+              ]
+            ]
+          },
+          "unchanged_after_read": true
+        },
+        "tasks": {
+          "expected_prior_sha256": "1fce13f491fafb4b2d939fe615aec42046f8f71dd46e9c1b59ee6d909994cd9c",
+          "foreign_key_violation_count": 0,
+          "identity_columns": {
+            "collection_admissions": [
+              "task_id",
+              "session_id",
+              "operation",
+              "source_id",
+              "generation_id",
+              "device_id",
+              "address_id",
+              "role",
+              "admitted_at_ns",
+              "started_at_ns",
+              "completed_at_ns",
+              "outcome",
+              "fact_count",
+              "raw_receipt_sha256",
+              "raw_file_id",
+              "receipt_file_id",
+              "raw_locator",
+              "error_code"
+            ],
+            "sessions": [
+              "session_id",
+              "task_id",
+              "source_id",
+              "generation_id"
+            ]
+          },
+          "observations_by_operation_outcome": [
+            [
+              "FIT_AP_OPTICAL",
+              "OBSERVED",
+              1
+            ],
+            [
+              "SYSLOG",
+              "RAW_ONLY",
+              1
+            ]
+          ],
+          "quick_check": [
+            [
+              "ok"
+            ]
+          ],
+          "row_counts": {
+            "collection_admissions": 2,
+            "sessions": 2,
+            "site_meta": 1,
+            "tasks": 2
+          },
+          "sha256": "1fce13f491fafb4b2d939fe615aec42046f8f71dd46e9c1b59ee6d909994cd9c",
+          "site_meta": [
+            [
+              9001,
+              "tasks",
+              3
+            ]
+          ],
+          "unchanged_after_read": true
+        }
+      }
+    }
+  },
+  "source_files": {
+    "apps/desktop_renderer/src/views/devices/DeviceBatchImportDialog.vue": {
+      "bytes": 21583,
+      "git_blob_bytes_sha256": "91f9e74b4326592294cee2fa40df924a103fa0a2e51d36483fcca1d2ec81e76d"
+    },
+    "apps/desktop_renderer/src/views/devices/DeviceManagementInventory.vue": {
+      "bytes": 64629,
+      "git_blob_bytes_sha256": "0a80b55ab40ec7200c66fed5cec33cb37c330304e18ed8613ce317c01077a969"
+    },
+    "apps/desktop_renderer/src/views/devices/DeviceManagementRouteView.vue": {
+      "bytes": 5043,
+      "git_blob_bytes_sha256": "9abaca7075c05ff6b6e09a23dec0d880b7792e4f8845881c49fd723d25ba12b7"
+    },
+    "apps/desktop_renderer/src/views/devices/V2IntegerDeviceManagementView.vue": {
+      "bytes": 50218,
+      "git_blob_bytes_sha256": "9228dff69510f8e2fe5df8da2b3342ef975b05dbd08ec8fcee1760d0dfda3272"
+    },
+    "apps/desktop_renderer/src/views/devices/useDeviceInventory.ts": {
+      "bytes": 14472,
+      "git_blob_bytes_sha256": "d19de3326a4f095d8f2a83c8161ec0b2c4c6b45ff765c9f49d99d0bf5c982226"
+    },
+    "src/netconsole/application/rail_transit/v2_integer_persistent_bootstrap.py": {
+      "archive_copy_sha256": "88a1f98884bff9232b7ae0b8f5db7e4c25794b844da6b73a43e3b8f8f55c5e2b",
+      "git_blob_bytes_sha256": "eefba3bb0f3018fa72ef23d1ce0538aa4a0bd1cc9cad3c08a1fbd7d9ef8b7422",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/application/rail_transit/v2_persistent_fit_ap_optical.py": {
+      "archive_copy_sha256": "11bb2d0f77f65a927a033276faf1e54f83ab5dff62654d6f8e044a05af0e0d2f",
+      "git_blob_bytes_sha256": "a5005a37bd995c418ce20b86d5f7e4054f8d0eee68b9859f6c435d8d8268899f",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/application/rail_transit/v2_persistent_fit_ap_resources.py": {
+      "archive_copy_sha256": "34678197f42ae49d16f996bfd91a962f89186c583f35b3d61b0c398fd5efbeb6",
+      "git_blob_bytes_sha256": "f1d821608a266a226c00ebf887bca62d6aa06cea1348ab6035d255556b6f7534",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/backend/v2_persistent_catalog.py": {
+      "archive_copy_sha256": "851c5d2f50353f7cb732113480ccf0aad4107ea6582c1c48d689b80591bef98f",
+      "git_blob_bytes_sha256": "7311bf1aca47ca7f55606ac785afdf78ad2b86b0ca559aef3508d765eb0fcbbd",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/backend/v2_persistent_fit_ap_discovery.py": {
+      "archive_copy_sha256": "f9f4455908038a481ae41b8f6945110297f65416cbe0a75e114037f54d7b5944",
+      "git_blob_bytes_sha256": "1fb311ff3f0760cdda9d173ea1f06731cac52fe21b5421c5d5e3bfa8f10e8246",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/backend/v2_persistent_fit_ap_optical.py": {
+      "archive_copy_sha256": "6e678194a176f2144969a85a284a4d81a775f34d18c9e88afac21ecec816d4ac",
+      "git_blob_bytes_sha256": "28d01a33e027f660dae18dd72cc5c6e4edc06b61141db2c3caa3d6a5c835396a",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/backend/v2_persistent_fit_ap_resources.py": {
+      "archive_copy_sha256": "dcff5209bf89776557d464bee8b682252d08155575466b94dd868ea04beafcfb",
+      "git_blob_bytes_sha256": "117e3c8cdcc7d222f6e8efd2c6f016e9b235e8b595ce01789b2bdbdf98683d26",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/backend/v2_product_runtime_admission.py": {
+      "archive_copy_sha256": "99cc483473b9e1e038790e392f98345d2dd02a51bd00fe12d6167d2c799aef32",
+      "git_blob_bytes_sha256": "05e869a7a1e4538c3535692c1fa1103fe4daad9a9057ca958e24b02227b08959",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/core/v2_collection_engine.py": {
+      "archive_copy_sha256": "c7cb0e41cf04a3d4ea9aba3036d10ec5e0e0e396dc87b2aad06727c30887ecb4",
+      "git_blob_bytes_sha256": "bea0c327d93a3dbea6eb67b7f78192a3ca0bb505323c4d86d56527fe5d32337b",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/core/v2_identity_contract.py": {
+      "archive_copy_sha256": "2002c05e5d793c18c575f7af8ed0b6fd557cf35b3b2ee236482ccd9817d7e452",
+      "git_blob_bytes_sha256": "427880d54a3d97b12b1e8113b456c558fc3af05f984069ec55e419b5cb0111dd",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_integer_catalog.py": {
+      "archive_copy_sha256": "a9700ce03e0191b4f8795c892a19615a4af084d8dbf50e8141997c193472a9fa",
+      "git_blob_bytes_sha256": "2f506b285c441427ea7bea1fa67d2252d4315037527822e48d2d870aa3afd0a2",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_integer_foundation.py": {
+      "archive_copy_sha256": "fcf1d99a5eae3da84bf98280b01dd50b6192715b50a5714340cc74bf353fabd4",
+      "git_blob_bytes_sha256": "f5546fcee4eca16b9e681bc57cf5549a556333995e15b67a4a1ba1d9e758aa39",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_catalog.py": {
+      "archive_copy_sha256": "f9a4c4aa728f877b86f89067756dd758ff2f9fe076366969b6182ec8d3b7f5aa",
+      "git_blob_bytes_sha256": "c359a21210a10053c1a5b3638b4dc194b237512a8b782b2bfdd9a11ac0854efd",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_collection_tasks.py": {
+      "archive_copy_sha256": "8d7a8223f3bc69078da2d4832bf0c81418e34365943b188fa0a23e174dc42f97",
+      "git_blob_bytes_sha256": "255939796ce88345bee91eb4cac113fc4033af32747e76f75eeb5617ae802eb4",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_device_batch.py": {
+      "archive_copy_sha256": "690e50aa2d871054ff6c7b1ef5344a8d3c868d6b2ee21be0b5c078306604cd8c",
+      "git_blob_bytes_sha256": "6b677464e322aa4bfb3a56848070719ef5f7d392d51023eaf468cc9851f0047d",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_device_import.py": {
+      "archive_copy_sha256": "b531c231454c03dd042ce10ddfe3571dfa08362c49ac6267be9c233721a439e5",
+      "git_blob_bytes_sha256": "bf70f5b67612e988c078278ec132c8cd14e26dd35f20a92bd6f23ad3b847e5a7",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_fit_ap_assignment.py": {
+      "archive_copy_sha256": "597eaa5a10490fd8aab6a521059e6c840812f3b69a31ce8944b4373065d2e058",
+      "git_blob_bytes_sha256": "4070e10af36d45009053e7268ca5bf113aa7e133aed187cc230c21c53dea879f",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_fit_ap_discovery.py": {
+      "archive_copy_sha256": "237cecfe275e902ad0600817fadef7d69006df456c7fa3568bd1673ad709ec50",
+      "git_blob_bytes_sha256": "07c0efa8670c17e6da039e56540cb113d6bc9e24f392c24839e07944a90362f9",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_fit_ap_optical.py": {
+      "archive_copy_sha256": "1b4f3af0378c40ab7676130b7e05c6c7f579819909ad75dc096096ca6466f6b4",
+      "git_blob_bytes_sha256": "1e10cea83189aa8dcf377bdfceee9f0377090a18fdf09411111ed9f4cdc950a7",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_fit_ap_resources.py": {
+      "archive_copy_sha256": "41a98d92bb21b2ffcd068498aff9f46ae8a7cbf2dfbef5f2fd17babeb653196c",
+      "git_blob_bytes_sha256": "d3d163bd521305be24ddea807384ca964b9e706b842bee18cc219d163d768ad4",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_persistent_fit_ap_target.py": {
+      "archive_copy_sha256": "03303d6c3cf12d1b41782f336a68d9c2799a80b13e7a5bcfc951c4ecae85a3e3",
+      "git_blob_bytes_sha256": "d04485900ba26ab5574a2f55f9bbffb5475a57b434286392aaf9cd54bcae139c",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/repositories/v2_product_runtime_targets.py": {
+      "archive_copy_sha256": "b0ed547fb51d12532c0d269b5ba9ddc9d928dc82a064080b7f251b5ce8e4f9bc",
+      "git_blob_bytes_sha256": "c6e6571f043f2f64384c65bc853cbe5a38af4d29d3ccf0c93bf5ae7acbc44b8a",
+      "normalized_text_matches": true
+    },
+    "src/netconsole/storage/v2_collection_file_raw.py": {
+      "archive_copy_sha256": "3dd7231600e60f8cd2a83c7f80ebd53a6bc6728b83611c8d38b11c3b884da252",
+      "git_blob_bytes_sha256": "1d02feb78740021405dfa5e17ad187882c2bd042a9a2e7504cef4397bf61e2c5",
+      "normalized_text_matches": true
+    }
+  },
+  "sqlite_runtime": "3.50.4",
+  "status": "PARTIAL_SCHEMA_DESIGN_ONLY"
+}
