@@ -253,6 +253,38 @@ def test_registered_fit_ap_dhcp_change_requires_current_ac_evidence_and_reads_ba
         assert periods[0][0] == old_address_id and periods[0][2] == periods[1][1]
         assert periods[0][3] == successor_id and periods[1][2:] == (None, None)
 
+    f.outputs.update({key: value.replace("192.0.2.42", _AP_IP) for key, value in f.outputs.items()})
+    _, returned = f.collect("d" * 32)
+    second_scope = returned | {
+        "fit_ap_id": str(fit_ap_id), "expected_address_id": str(successor_id),
+        "expected_address": "192.0.2.42", "replacement_address": _AP_IP,
+    }
+    returned_change = f.client.post(path, params=f.query, headers=_HEADERS, json=second_scope)
+    assert returned_change.status_code == 200, returned_change.text
+    final_address_id = int(returned_change.json()["address_id"])
+    assert final_address_id > successor_id
+    with f.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
+        rows = db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+            (fit_ap_id,),
+        ).fetchall()
+        assert rows == [
+            (old_address_id, _AP_IP),
+            (successor_id, "192.0.2.42"),
+            (final_address_id, _AP_IP),
+        ]
+        periods = db.execute(
+            "SELECT address_id,opened_at_ns,closed_at_ns,successor_address_id FROM management_address_periods "
+            "WHERE address_id IN (?,?,?) ORDER BY address_id",
+            (old_address_id, successor_id, final_address_id),
+        ).fetchall()
+        assert len(periods) == 3
+        assert periods[0][0] == old_address_id and periods[0][2] == periods[1][1]
+        assert periods[0][3] == successor_id
+        assert periods[1][0] == successor_id and periods[1][2] == periods[2][1]
+        assert periods[1][3] == final_address_id
+        assert periods[2] == (final_address_id, periods[2][1], None, None)
+
 
 def test_discovered_ap_registration_rejects_serial_claimed_by_retired_device(discovered):
     f = discovered
