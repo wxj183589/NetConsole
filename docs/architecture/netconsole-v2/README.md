@@ -6,6 +6,7 @@ NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准
 
 - [全项目研发与验收台账](V2-PRODUCT-EXECUTION-MATRIX.md)：产品 R0–R3、任务依赖、34 项状态与独立验收。
 - [原始架构符合性矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)：逐条原架构要求及源码、定向验证的证据范围；保留原 R0–R9 编号。
+- [FIT-AP 独立实体与证据恢复 ADR](ADR-FIT-AP-ENTITY-AND-EVIDENCE.md)：B215 方案 A 候选，含签发、类型目标及恢复矩阵；待独审签收，不授权 Schema 或数据根实施。
 - [C15 34 项模块迁移清单](C15-module-migration.md)：旧能力、原映射、留存入口与验收口径；不是默认切换或退役授权。
 
 ## 依赖关系
