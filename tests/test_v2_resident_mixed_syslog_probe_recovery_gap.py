@@ -490,8 +490,8 @@ def test_complete_mixed_probe_history_allows_cold_revoke(mixed_probe_site):
 
 @pytest.mark.parametrize("stage_writer", ["owner", "successor"])
 @pytest.mark.parametrize("fault", [None, "QUICK_PING", "HEARTBEAT", "syslog-raw", "unknown-writer",
-                                        "duplicate-stage", "truncated-stage", "not-pause"])
-def test_staged_mixed_pause_recovers_only_verified_original_evidence(mixed_probe_site, monkeypatch, stage_writer, fault):
+                                        "duplicate-stage", "truncated-stage", "not-pause", "conflicting-stop-reason"])
+def test_staged_mixed_stop_recovers_only_verified_original_evidence(mixed_probe_site, monkeypatch, stage_writer, fault):
     from netconsole.backend import v2_product_launch_rotation as rotation
 
     @contextmanager
@@ -508,10 +508,11 @@ def test_staged_mixed_pause_recovers_only_verified_original_evidence(mixed_probe
     _write_closed_launch_fixture(original, original.launch_id)
     publisher = (original if stage_writer == "owner" else
                  ProductRuntimeAdmission(original._selection, original._receipt, "e" * 32))
+    stop_reason = None if fault in {"not-pause", "conflicting-stop-reason"} else "PAUSE"
     stopped = publisher.append_resident_plan_event(
         "STOP_REQUESTED", plan=active.plan, syslog_revision=active.syslog_revision,
         source_id=active.source_id, generation_id=active.generation_id, prior=active,
-        stop_reason=None if fault == "not-pause" else "PAUSE",
+        stop_reason=stop_reason,
     )
     rename = resident_plan._rename_no_replace
     staged = []
@@ -544,6 +545,10 @@ def test_staged_mixed_pause_recovers_only_verified_original_evidence(mixed_probe
         duplicate.write_bytes(body)
     elif fault == "truncated-stage":
         stage.write_bytes(body[:len(body) // 2])
+    elif fault == "conflicting-stop-reason":
+        # Keep the stage canonical and valid in isolation; only its reason
+        # disagrees with the preceding explicit stop fence.
+        stage.write_bytes(resident_plan._canonical(json.loads(body) | {"stop_reason": "PAUSE"}))
     snapshots = {path: path.read_bytes() for path in stage.parent.glob("unattended-resident-plan-*.json")}
     raw_root = original.enrollment.root / str(original.enrollment.site_id) / "raw"
     raw_snapshot = {path: sha256(path.read_bytes()).hexdigest() for path in raw_root.rglob("*") if path.is_file()}
@@ -560,14 +565,15 @@ def test_staged_mixed_pause_recovers_only_verified_original_evidence(mixed_probe
             assert {path: sha256(path.read_bytes()).hexdigest() for path in raw_root.rglob("*") if path.is_file()} == raw_snapshot
             if fault != "syslog-raw":
                 fixture.verify_raw_and_facts()
-            if fault is None:
-                assert management["state"] == "PAUSED", management
+            if fault in {None, "not-pause"}:
+                assert management["state"] == ("PAUSED" if stop_reason == "PAUSE" else "STOPPED"), management
                 assert management["can_resume"] and management["action_token"]
                 assert not stage.exists() and final.read_bytes() == body
-                assert cold.read_resident_plan_intent(include_revoked=True).stop_reason == "PAUSE"
+                assert cold.read_resident_plan_intent(include_revoked=True).stop_reason == stop_reason
                 fixture.verify_raw_and_facts()
             else:
                 assert management["state"] == "BLOCKED", management
+                assert management["action_token"] is None
                 assert not any(management[key] for key in ("can_pause", "can_resume", "can_delete"))
                 assert not final.exists()
                 assert all(path.read_bytes() == raw for path, raw in snapshots.items())

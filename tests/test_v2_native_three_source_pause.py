@@ -1,10 +1,12 @@
-"""Native writer exit after the three-source pause journal was durably staged."""
+"""Native writer exit after the three-source stop or pause was durably staged."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 from pathlib import Path
 import socket
 import sqlite3
+
+import pytest
 
 from netconsole.backend.v2_product_runtime_syslog import syslog_listener_revision
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
@@ -18,7 +20,8 @@ from test_v2_product_trackside_optical_parent_route import route_runtime  # noqa
 
 
 @windows_control
-def test_native_three_source_pause_stage_survives_writer_kill(control_temp, route_runtime):  # noqa: F811
+@pytest.mark.parametrize("pause", [True, False], ids=["pause", "explicit-stop"])
+def test_native_three_source_pause_stage_survives_writer_kill(control_temp, route_runtime, pause):  # noqa: F811
     source, _ = route_runtime
     heartbeat_device = source.register_device("Synthetic Heartbeat", kind="mr")
     heartbeat_address = source.register_management_address(heartbeat_device, "PRIMARY", "127.0.0.1")
@@ -64,17 +67,26 @@ def test_native_three_source_pause_stage_survives_writer_kill(control_temp, rout
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
             sender.sendto(_PAYLOAD, (config.address, config.port))
         _await(lambda: query(first, "GET", _API + "/syslog/status")[1]["traffic"]["UDP"]["raw_confirmed_records"] == 1)
-        view = query(first, "GET", _GROUND + "/plan")[1]
         with ThreadPoolExecutor(max_workers=1) as requests:
-            pending = requests.submit(query, first, "POST", _GROUND + "/plan/pause", {
-                "expected_revision": view["revision"], "action_token": view["management"]["action_token"]})
+            if pause:
+                view = query(first, "GET", _GROUND + "/plan")[1]
+                pending = requests.submit(query, first, "POST", _GROUND + "/plan/pause", {
+                    "expected_revision": view["revision"], "action_token": view["management"]["action_token"]})
+            else:
+                pending = requests.submit(query, first, "POST", _GROUND + "/stop")
             _await((control_temp / "probe-revocation-staged").is_file)
             stage, = control.glob("unattended-resident-plan-*.stage-*.json")
             staged_bytes = stage.read_bytes()
             staged = json.loads(staged_bytes)
-            assert (staged["action"], staged["stop_reason"], staged["launch_id"]) == ("REVOKED", "PAUSE", first["launch_id"])
+            assert (staged["action"], staged["launch_id"]) == ("REVOKED", first["launch_id"])
             original_journal = journal()
-            assert json.loads(original_journal[-1])["action"] == "STOP_REQUESTED"
+            stopped = json.loads(original_journal[-1])
+            assert stopped["action"] == "STOP_REQUESTED"
+            for record in (stopped, staged):
+                if pause:
+                    assert record["stop_reason"] == "PAUSE"
+                else:
+                    assert "stop_reason" not in record
             original = evidence()
             assert len(original[5]) == 3 and len(original[6]) == 1 and len(original[7]) == 1
             with closing(sqlite3.connect(site / "history.sqlite3")) as db:
@@ -102,15 +114,18 @@ def test_native_three_source_pause_stage_survives_writer_kill(control_temp, rout
             ready = query(cold, "GET", _API + "/ready")[1]
             assert ready["metadata_edit_enabled"] and not ready.get("launch_fallback_reason"), ready
             assert ready["collection_finite_budget"]["dispatched_slots"] == 0
-            code, paused = query(cold, "GET", _GROUND + "/plan")
-            assert code == 200 and paused["management"]["state"] == "PAUSED", paused
-            assert paused["management"]["can_resume"]
+            code, stopped = query(cold, "GET", _GROUND + "/plan")
+            assert code == 200 and stopped["management"]["state"] == ("PAUSED" if pause else "STOPPED"), stopped
+            assert stopped["management"]["can_resume"]
             assert not stage.exists() and journal() == original_journal + [staged_bytes]
             assert evidence() == original
             if resume:
-                code, result = query(cold, "POST", _GROUND + "/plan/resume", {
-                    "expected_revision": paused["revision"], "action_token": paused["management"]["action_token"],
-                    "syslog_revision": revision})
+                if pause:
+                    code, result = query(cold, "POST", _GROUND + "/plan/resume", {
+                        "expected_revision": stopped["revision"], "action_token": stopped["management"]["action_token"],
+                        "syslog_revision": revision})
+                else:
+                    code, result = query(cold, "POST", _GROUND + "/start", plan | {"syslog_revision": revision})
                 assert code == 202, result
                 _await(lambda: query(cold, "GET", _GROUND + "/status")[1]["cycle"]["rounds_completed"] == 1)
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
