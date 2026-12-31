@@ -115,7 +115,6 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
         { limit: size.value, afterId: cursors.value[page.value - 1], signal: request.signal })
       if (request.signal.aborted || rowRequest !== request) return false
       if (!sameScope(result, site, launch)) throw new Error('设备目录局点已变更')
-      if (result.items.some(item => item.kind === 'fit_ap')) throw new Error('普通设备目录包含独立 AP 实体，已拒绝混用')
       const ids = result.items.map(item => identity(item.device_id))
       const tail = cursors.value[page.value - 1]
       if (ids.some((id, index) => (index ? BigInt(id) <= BigInt(ids[index - 1]) : tail !== undefined && BigInt(id) <= BigInt(tail)))
@@ -173,7 +172,6 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
   }
 
   async function showDetail(row: Pick<InventoryDevice, 'device_id'>, part?: 'addresses' | 'ports' | 'fit_aps', position?: InventoryDetailPosition) {
-    if (part === 'fit_aps') { detailError.value = 'FIT-AP 请从无线管理的所属 AC 打开'; return }
     const id = identity(row.device_id)
     if (part && selected.value !== id) return
     if (!part) closeDetail()
@@ -189,20 +187,35 @@ export function useDeviceInventory(scope: InventoryScope, includeReplacements = 
       // Registration can add ports after a previously exhausted page.
       const cursor = part === 'ports' ? prior?.ports.items.at(-1)?.port_id : part ? prior?.[part].next_cursor : undefined
       if (part && (!prior || (part !== 'ports' && (cursor == null || !prior[part].has_more)))) return
-      const result = await getIntegerInventoryDetail(site, id, {
+      let result = await getIntegerInventoryDetail(site, id, {
         ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor ?? undefined }
-          : {}),
+          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}),
         ...(!part && includeReplacements ? { includeReplacements } : {}),
-        signal: request.signal,
+        fitApSearch: fitApSearch.value, signal: request.signal,
       })
       if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
       if (!sameScope(result, site, launch) || identity(result.device.device_id) !== id) throw new Error('设备详情身份已变更')
-      if (result.device.kind === 'fit_ap') throw new Error('FIT-AP 请从无线管理的所属 AC 打开')
+      if (part === 'fit_aps' && result.device.kind !== 'ac') throw new Error('设备详情身份已变更')
       if (!part || part === 'addresses') validateIntegerPage(result.addresses, item => item.address_id, part ? cursor : undefined)
       if (!part || part === 'ports') validateIntegerPage(result.ports, item => item.port_id, part ? cursor : undefined)
+      if (result.device.kind === 'ac' && (!part || part === 'fit_aps')) {
+        validateFitApPage(result, part === 'fit_aps' ? cursor : undefined)
+        // Re-read previously viewed pages from Static instead of restoring stale facts.
+        while (position && result.fit_aps.items.length < position.fitApCount && result.fit_aps.has_more) {
+          const after = result.fit_aps.next_cursor!
+          const more = await getIntegerInventoryDetail(site, id, { afterFitApId: after,
+            fitApSearch: position.fitApSearch, signal: request.signal })
+          if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
+          if (!sameScope(more, site, launch) || identity(more.device.device_id) !== id || more.device.kind !== 'ac') throw new Error('设备详情身份已变更')
+          validateFitApPage(more, after)
+          result = { ...result, fit_aps: { ...more.fit_aps, items: [...result.fit_aps.items, ...more.fit_aps.items] },
+            fit_ap_summary: more.fit_ap_summary }
+        }
+      }
       if (prior && part) {
         if (part === 'addresses') detail.value = { ...prior, addresses: { ...result.addresses, items: [...prior.addresses.items, ...result.addresses.items] } }
         else if (part === 'ports') detail.value = { ...prior, ports: { ...result.ports, items: [...prior.ports.items, ...result.ports.items] } }
+        else detail.value = { ...prior, fit_aps: { ...result.fit_aps, items: [...prior.fit_aps.items, ...result.fit_aps.items] } }
       } else detail.value = result
     } catch (cause) {
       if (!request.signal.aborted && request === detailRequest) detailError.value = cause instanceof Error ? cause.message : '设备详情读取失败'
