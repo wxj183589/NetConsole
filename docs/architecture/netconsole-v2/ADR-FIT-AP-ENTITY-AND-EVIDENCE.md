@@ -39,6 +39,8 @@
 4. 同模型快照可保留实体 ID，但普通导入包/副本不是继续签发授权。复制/恢复后只有原生谱系及唯一 writer 接管证据完整才允许写；同局点双根不得同时写。
 5. 新局点由独立授权初始化，不将原局点降号伪装成重建；本轮不操作既有数据根。
 
+**实施前必签**：CONTROL 独立最新签发头的字段、认证与持久顺序，预留烧号与 Static 提交/发布顺序，跨根 epoch/writer 围栏与旧 writer 提交拒绝机制均尚未冻结。不得仅调高旧快照的 max(id) 放行，不得把 CONTROL 头复制到第二根当作接管授权；这些机制必须经独审与故障注入签收。
+
 ### 2.3 AP 实体、核证绑定与 AC 归属
 
 - AP 物理证据与归属是独立轴；名称、APID、IP、单个来源 local ID 均不是稳定主身份。规范化 MAC 需有厂商/机身语义及原出处，SN 存在时必须核对，无充分证据保留 UNRESOLVED/AMBIGUOUS 观察，不签发 confirmed 实体。
@@ -58,6 +60,15 @@
 | SITE_SCOPE | 原专用 run/session/stream 及该 operation 声明的来源范围 | DEVICE/AP 目标位；不能用 0 或空字符串占位 |
 
 共同证据按 operation 明确适用项：site/谱系、launch、Task、Session、source/generation、operation、目标版本。Raw receipt、Tasks admission、Session、History terminal、批次/恢复凭证逐字段比较完整目标；不仅比 hash 或操作名。
+
+AP 目标必须把两组来源显式分栏，不能用上述共同 source/generation 隐含代替：
+
+| 来源栏 | 核证范围 | 拒绝条件 |
+| --- | --- | --- |
+| execution_source / execution_generation | 本次 AP Task/Session 的执行授权、目标类别绑定、writer/launch 与该 operation 的采集能力 | 用原 AC 观察来源冒充执行授权，或源绑定未支持 FIT_AP 类别 |
+| observation_source / observation_generation | observation_key 所指原 AC Task/Session、AC 的 DEVICE 绑定及原 Raw receipt 中的出处 | 用当前执行源重写原观察来源，或原 AC 绑定/回执无法核证 |
+
+两组来源可以合法不同；不要求 generation 数值相等，也不因相等而免核证。跨来源引用仅在明确支持的能力下、持有受信局点谱系与两侧绑定时准入；尚未实现该能力便拒绝，而非猜映射。终态与恢复保留两栏原值，禁止当前源代次覆盖旧观察出处。
 
 AP 派发前重核当前 AC、归属代次、物理绑定、观察 freshness 和原生授权。观察过期或当前 IP 已变，拒绝并要求复采/重审；不自动改拨。**已接纳后的历史结算始终使用原目标**，当前改派/退役只阻止 Current 晋升，不把有效原 Raw 改记到新归属。回放不要求原归属仍是今天的归属，但必须证明其原始存在。
 
@@ -84,7 +95,9 @@ AC 清单是一项 DEVICE_ENDPOINT Task，不为每个 AP 行伪建采集任务�
 
 ### 5.1 去重单位与发布意图
 
-批次意图以原 AC Task/Session/source/generation、原 Raw receipt、目标版本及投影版本形成精确 key。批次内每条映射再以 observation_key 标识；同批一行失败不能把另一行映射复用到本行。
+签发决定的稳定业务锚是受信局点谱系下的原 AC Task 与 observation_key（含 kind/ordinal），跨所有批次意图仅允许一个不可变决定，决定包含已签发/已绑定 AP ID 或未决处置及其原证据。receipt 摘要、目标版本、parser/projection 版本是该锚的核证属性，**不是重新签发的命名空间**。
+
+批次意图仍精确记录原 AC Task/Session/observation_source/generation、原 Raw receipt、目标与投影版本及行清单；其 key 变化不能绕过稳定业务锚。相同锚且全部原输入一致只读回原决定；同锚换摘要、换目标/归属、换原行定位或换物理证据为冲突，保留原决定并拒绝重新领号。合法重解析只追加带版本的派生解释，不更新原签发决定、原 Raw 或原事实；若确需重新核证实体，须独立显式裁决流程，不能借 parser 升级自动执行。
 
 冻结解析结果清单与每行 confirmed/unresolved/ambiguous 处置后，Static writer 在一个事务提交该批已批准登记/绑定及 intent→ID；任何分配约束失败整批回滚，不把已回滚映射用于投影。可选未决行是计划内结果，不等于 SQL 部分成功。Static 成功发布前不能宣称新实体可采集或让它进入有效 Current。
 
@@ -107,6 +120,10 @@ AC 清单是一项 DEVICE_ENDPOINT Task，不为每个 AP 行伪建采集任务�
 
 以可信 source/generation 及持久接纳顺序/原任务与观察序号确定稳定顺序，不以设备时钟或 IP 字符串排序。字段族分别更新，缺字段不表示有效清空；显式 null 只有 profile 定义且核证时才可作为值。旧归属、旧 fence、较老观察、失败、部分必需回执、未决身份都只能保留历史/诊断，不能覆盖有效 Current。退役 AP/失效 AC 不提供活动 Current，但历史锚点不删。
 
+比较域限定同一 AP、字段族、已证归属 revision 与观察来源谱系；比较键包含受信观察来源代次、持久接纳顺序和原 task/kind/ordinal。不同来源没有经批准的全序映射时视为不可比较，不能按 generation 数值、接收时间或摘要字典序强行取胜。同域同序且证据/值完全一致为幂等；同序异证据或异值为冲突。不可比较、同序冲突均保留有效 Current，原证据可核证时仅入 History/诊断，不虚报晋升成功。
+
+派发前检查不替代提交检查。Current 提交须在与 Static 改派/退役共用的 gate/等效互斥内重新核验 AC/AP 生命周期 revision、归属 revision 与 writer fence，并保持至 Dynamic/History/Tasks 提交完成；若采用 CAS，必须证明其覆盖相同竞态窗口。核验后提交前发生改派/退役、恢复期间已有较新 Current 时，原事实按原归属 History-only，Current 零覆盖。SQLite 跨文件 FK 不能提供这项互斥，具体 gate/revision 协议仍为实施前冻结项。
+
 ## 6. 正负例与验收矩阵（全部待实施，NOT RUN）
 
 | ID | 正例 / 负例 | 必验结果 |
@@ -117,12 +134,17 @@ AC 清单是一项 DEVICE_ENDPOINT Task，不为每个 AP 行伪建采集任务�
 | I04 | 同模型导出首导与冷启；旧模型误标新版本 | 身份/类别/高水位及表白名单一致；不支持包明确拒绝，不迁移旧库 |
 | T01 | AC 清单、独立 AP、站点监听三类目标 | 必填/禁填明确；同号错类、假 address_id、错 site/source 拒绝 |
 | T02 | AP 改派后原任务完成与历史冷读 | 原归属可核证历史保留，不能晋升新归属 Current，不重拨 |
+| T03 | 执行与观察来源/代次合法不同；交换两栏或强制等值 | 支持能力且两侧绑定/回执分别成立才准入；换栏/缺能力拒绝，历史出处不被当前执行源覆盖 |
 | R01 | 同强证据重复盘点；同名/APID/IP 不同物理证据 | 前者幂等，后者不按弱字段合并；冲突保留原因与 Raw |
 | R02 | 主命令拒绝/缺失/截断、可选失败、合法空库存 | 按第 4 节区分，原有效 Current 不被失败/空批次清除 |
 | R03 | 同文本两行、过滤/Parser 升级后回放 | ordinal 与原定位不变，不以内容去重或重排键；不改原事实投影 |
+| R04 | 同一原观察更换 receipt 摘要/目标版本/parser 版本形成另一意图 | 跨意图稳定锚仍仅一决定；换摘要/输入冲突拒绝，新解析仅追加派生解释，不再次签发 |
 | X01 | 第 5.2 节每个提交前后窗口强退 | ID/任务/receipt/行映射仅一次；坏见证/未知 kind/活写者拒绝 |
 | X02 | 终态响应丢失后 Current 又刷新 | 原 Task 幂等读取成功，不要求 Current 等于旧值，不覆盖较新观察 |
 | C01 | AP IP 变化/相同/缺失，旧 generation/失败迟到 | AP ID 不变；同 IP AP 独立；缺行/坏事实不覆盖较新有效 Current |
+| C02 | 同域同序异证据/异值，跨来源无批准全序 | 不选首末或比较 generation 数字；有效 Current 不变，可核证原事实仅 History/诊断 |
+| C03 | Current 核验后提交前改派/退役；恢复前已发布较新 Current | gate/revision/fence 核证阻止旧发布；原事实仅按原归属入 History，不覆盖新 Current |
+| I05 | 旧快照仅调高水位、CONTROL 头复制第二根、旧 writer 继续提交 | 均不形成写授权；独立最新签发头/epoch 围栏未证明则拒绝写入，保留原分配记录 |
 | L01 | AC 退役、AP 失联/退役、显式换机 | 开放归属门禁、非级联历史、失联不退役、新物理 ID 不继承任务 |
 | P01 | 普通 CRUD/批量/导入/终端混入 AP；AC 域读写 | 普通入口拒绝且零写入，AC 域按有效归属授权，原历史读不反查当前 IP |
 
