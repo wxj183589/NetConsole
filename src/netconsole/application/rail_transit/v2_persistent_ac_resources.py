@@ -601,8 +601,10 @@ def _verified_native_current_ac_payload(site,root,held,current,item,*,role,addre
     payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_RAW_LIMIT))
     body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
     capture=IntegerAcResourceCapture(site.site_id,source_id,generation_id,ac_id,address_id,item.role,address)
+    document = json.loads(body)
+    fields = {key: document[key] for key in ("task_id", "fit_ap_subjects", "observation_locations") if key in document}
     if (sha256(payload).hexdigest()!=evidence or sha256(body).hexdigest()!=item.raw_receipt_sha256
-        or body!=_receipt(capture,item.session_id,payload,observed_at_ns) or not site.active()):
+        or body!=_receipt(capture,item.session_id,payload,observed_at_ns,subject_fields=fields) or not site.active()):
         raise PermissionError("AC selected resource original receipt differs")
     verify_ac_resource_readback(site,item,payload)
     # The original publication atomically writes the same resource projection
