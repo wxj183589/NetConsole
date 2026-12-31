@@ -36,7 +36,11 @@ class _HeartbeatProductOwner:
     ):
         self._factory = factory if runtime is None else None
         self._runtime = runtime
-        self._scheduler = scheduler if runtime is not None else None
+        # Fixed Host grants and enrolled runtime owners share the Catalog
+        # Scheduler.  A fixed grant has no runtime admission object, but its
+        # approved slot still provides the exact device identity for the
+        # scheduler ticket.
+        self._scheduler = scheduler
         self._lease_active = lease_active
         self._scheduled = None
         self._lock = RLock()
@@ -190,8 +194,16 @@ class _HeartbeatProductOwner:
                 raise HTTPException(503,"Heartbeat owner is stopping",headers=_NO_STORE)
             if self._scheduled is not None or (self._application is not None and not self._application.drained):
                 raise HTTPException(409,"Heartbeat prior window not drained",headers=_NO_STORE)
-            key=f"{self._runtime.enrollment.site_id}:{selection[0]}"
-            job=catalog_collection_job_id("HEARTBEAT",self._runtime.enrollment.site_id,selection[0])
+            if self._runtime is not None:
+                site_id = self._runtime.enrollment.site_id
+                device_id = selection[0]
+            elif self._factory is not None:
+                site_id = self._factory.site_id
+                device_id = self._factory.device_id
+            else:
+                raise HTTPException(503, "Heartbeat target unavailable", headers=_NO_STORE)
+            key=f"{site_id}:{device_id}"
+            job=catalog_collection_job_id("HEARTBEAT",site_id,device_id)
             token=object()
             prior=self._application
             ticket=(job,key,token,prior)

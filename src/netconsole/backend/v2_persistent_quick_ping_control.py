@@ -18,3 +18,7 @@ class TrustedQuickPingApplicationFactory:
             raise RuntimeError("operator Quick Ping approval was already used")
         self._used = True
         return IntegerQuickPingDesktopApplication(self._approval)
+
+    @property
+    def device_id(self) -> int:
+        return self._approval.start.scope.approved_request.device_id

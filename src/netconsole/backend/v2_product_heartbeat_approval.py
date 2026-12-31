@@ -257,6 +257,14 @@ class ProductHeartbeatFactory:
     def run_id(self) -> int:
         return self._grant.slots[0].run_id
 
+    @property
+    def site_id(self) -> int:
+        return self._grant.slots[0].reservation.enrollment.site_id
+
+    @property
+    def device_id(self) -> int:
+        return self._grant.slots[0].device_id
+
     def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:
         return self.live_static_enrollment.catalog == enrollment and self.launch_id == launch_id
 
