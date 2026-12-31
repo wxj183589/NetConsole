@@ -65,7 +65,7 @@ def test_frozen_subjects_feed_production_receipt_and_reassignment_blocks_current
         db.execute("INSERT INTO devices(name,kind) VALUES ('other','ac')")
         db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
         db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
-    view = _ReadOnlySite(folder, 1, Event())
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
                                      source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     subject = FitApObservationSubject(1, 1, "INVENTORY", 2)
