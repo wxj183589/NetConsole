@@ -452,12 +452,19 @@ class LocalMeshLogHistory:
                 handle, raw_id = _create_file(root, raw_path, writer)
                 self._transition(site, row, "STAGING_RAW", raw_file_id=raw_id, directory_id=directory_id)
                 _write_and_flush_new_file(handle, _chunks(raw, check_active))
-            _read_file(root, raw_path, raw_id, row["raw_size"], row["raw_sha256"], check_active)
+            # Once the writer has closed, finish the single size-bounded
+            # verification pass even if the analysis request is cancelled.
+            _read_file(root, raw_path, raw_id, row["raw_size"], row["raw_sha256"], lambda: None)
         except (TimeoutError, HTTPException):
             self._transition(site, row, "CANCELLED", failure_code="INTERRUPTED")
             raise
         except Exception:
             self._transition(site, row, "UNCONFIRMED", failure_code="RAW_UNCONFIRMED")
+            raise
+        try:
+            check_active()
+        except (TimeoutError, HTTPException):
+            self._transition(site, row, "RAW_ONLY", failure_code="INTERRUPTED")
             raise
         self._transition(site, row, "RAW_READY")
         return directory
