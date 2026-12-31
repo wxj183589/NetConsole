@@ -9,9 +9,17 @@ from dataclasses import dataclass
 import re
 
 from netconsole.application.rail_transit.v2_native_syslog_link_evidence import NativeSyslogLinkEvidence
-from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
+from netconsole.services.local_network_services.syslog_facts_parser import _PARSER_LIMIT
 
 MAX_LINK_OBSERVATIONS = 256
+# Deliberately narrower than ingress: retain only small original frames, not
+# large frames made parseable by stripping terminal padding. Raw is untouched.
+MAX_LINK_RAW_BYTES = _PARSER_LIMIT
+
+
+def _clock(value):
+    return type(value) is int and 0 <= value <= SQLITE_MAX_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,16 +115,19 @@ class NativeSyslogLinkWindow:
         if any(type(getattr(evidence, key)) is not type(getattr(self._scope, key))
                or getattr(evidence, key) != getattr(self._scope, key) for key in names):
             self._reject("EVIDENCE_SCOPE_CHANGED")
-        if (type(evidence.sequence) is not int or evidence.sequence <= 0
-                or type(evidence.raw_byte_length) is not int or not 1 <= evidence.raw_byte_length <= 65535
+        try:
+            require_id(evidence.sequence)
+        except ValueError:
+            self._reject("INVALID_LINK_EVIDENCE")
+        if (type(evidence.raw_byte_length) is not int or not 1 <= evidence.raw_byte_length <= MAX_LINK_RAW_BYTES
                 or type(evidence.raw_sha256) is not str or re.fullmatch(r"[a-f0-9]{64}", evidence.raw_sha256) is None
-                or type(evidence.received_ns) is not int or evidence.received_ns < 0
-                or type(evidence.reported_rssi) is not int
+                or not _clock(evidence.received_ns)
+                or type(evidence.reported_rssi) is not int or not -(1 << 31) <= evidence.reported_rssi < (1 << 31)
                 or type(evidence.event_type) is not str or type(evidence.link_state) is not str
                 or (evidence.event_type, evidence.link_state) not in (("MESH_LINKUP", "UP"), ("MESH_LINKDOWN", "DOWN"))
                 or type(evidence.semantics) is not str or evidence.semantics != "REPORTED_SINGLE_LINK_ONLY"):
             self._reject("INVALID_LINK_EVIDENCE")
-        if type(observed_ns) is not int or observed_ns < 0:
+        if not _clock(observed_ns):
             self._reject("INVALID_OWNER_CLOCK")
         if self._rows:
             previous = self._rows[-1]
@@ -126,11 +137,20 @@ class NativeSyslogLinkWindow:
                 self._reject("OBSERVATION_GAP")
         if len(self._rows) >= self._capacity:
             self._reject("CAPACITY_EXCEEDED")
+        if self._high_water >= SQLITE_MAX_ID:
+            self._reject("OBSERVATION_SEQUENCE_EXHAUSTED")
         self._high_water += 1
         row = NativeLinkObservation(self._high_water, observed_ns, evidence)
         self._rows.append(row)
         return row
 
     def snapshot(self):
+        """Immutable point-in-time view; retained old snapshots are not current.
+
+        received_ns is bounded original wall time, not ordered here. Only the
+        caller's observed_ns must advance within this object's monotonic stream.
+        A consumer must obtain a fresh snapshot and recheck current owner scope;
+        an earlier OPEN snapshot remains historical after invalidation/close.
+        """
         return NativeLinkWindowSnapshot(self._scope, self._state, self._reason,
                                         self._high_water, tuple(self._rows))

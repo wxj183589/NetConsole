@@ -1,10 +1,11 @@
 """Finite pure-memory owner-consumer tests, not receiver integration."""
+from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 from dataclasses import fields, replace
 import unittest
 
 from netconsole.application.rail_transit.v2_native_syslog_link_evidence import NativeSyslogLinkEvidence
 from netconsole.application.rail_transit.v2_native_syslog_link_window import (
-    MAX_LINK_OBSERVATIONS, NativeLinkWindowScope, NativeSyslogLinkWindow,
+    MAX_LINK_OBSERVATIONS, MAX_LINK_RAW_BYTES, NativeLinkWindowScope, NativeSyslogLinkWindow,
 )
 
 
@@ -111,6 +112,47 @@ class NativeSyslogLinkWindowTests(unittest.TestCase):
         for capacity in (0, True, MAX_LINK_OBSERVATIONS + 1):
             with self.subTest(capacity=capacity), self.assertRaises(ValueError):
                 NativeSyslogLinkWindow(self.scope, capacity=capacity, max_gap_ns=10)
+
+
+    def test_numeric_positive_boundaries_and_wall_clock_regression(self):
+        self.append(replace(self.event, sequence=SQLITE_MAX_ID - 1, received_ns=SQLITE_MAX_ID,
+                            reported_rssi=-(1 << 31), raw_byte_length=MAX_LINK_RAW_BYTES), now=SQLITE_MAX_ID - 1)
+        self.append(replace(self.event, sequence=SQLITE_MAX_ID, received_ns=0,
+                            reported_rssi=(1 << 31) - 1, raw_byte_length=1), now=SQLITE_MAX_ID)
+        self.assertEqual(len(self.window.snapshot().observations), 2)
+
+    def test_numeric_invalid_boundaries_invalidate(self):
+        changes = (dict(sequence=2 ** 100), dict(sequence=0), dict(sequence=True),
+                   dict(received_ns=2 ** 100), dict(received_ns=-1), dict(received_ns=True),
+                   dict(reported_rssi=2 ** 100), dict(reported_rssi=1 << 31),
+                   dict(reported_rssi=-(1 << 31) - 1), dict(reported_rssi=True),
+                   dict(raw_byte_length=65535), dict(raw_byte_length=MAX_LINK_RAW_BYTES + 1),
+                   dict(raw_byte_length=0), dict(raw_byte_length=True))
+        for change in changes:
+            with self.subTest(change=change):
+                self.setUp()
+                with self.assertRaisesRegex(ValueError, "INVALID_LINK_EVIDENCE"):
+                    self.append(replace(self.event, **change))
+                self.assertEqual(self.window.snapshot().state, "INVALID")
+        for now in (-1, True, 2 ** 100):
+            with self.subTest(now=now):
+                self.setUp()
+                with self.assertRaisesRegex(ValueError, "INVALID_OWNER_CLOCK"):
+                    self.append(now=now)
+
+    def test_scope_and_gap_ids_require_signed64_bounds(self):
+        with self.assertRaises(ValueError):
+            replace(self.scope, run_id=2 ** 100)
+        with self.assertRaises(ValueError):
+            NativeSyslogLinkWindow(self.scope, capacity=1, max_gap_ns=2 ** 100)
+
+    def test_old_immutable_snapshot_is_not_current_after_close(self):
+        self.append(now=0)
+        old = self.window.snapshot()
+        self.window.close()
+        self.assertEqual((old.state, len(old.observations)), ("OPEN", 1))
+        self.assertEqual((self.window.snapshot().state, self.window.snapshot().observations), ("CLOSED", ()))
+
 
 
 if __name__ == "__main__":
