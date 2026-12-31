@@ -75,3 +75,21 @@ def verify_fit_ap_registration_identity(evidence, payload, *, site_id, ac_id, cu
             or sum(normalize_mac_key(item.get("ap_mac")) == mac for item in addresses) != 1):
         raise ValueError("AC registration physical MAC is unproven")
     return VerifiedFitApRegistrationIdentity(evidence, apid, name, mac, serial)
+
+
+def registration_observation(identity):
+    """Adapt already verified identity to A's transaction input, without writing.
+
+    The writer must still provide A's verifier callback; constructing this value
+    does not authorize registration or replace re-verification under its gate.
+    """
+    from netconsole.repositories.v2_fit_ap_static_registration import FitApRegistrationObservation
+
+    if type(identity) is not VerifiedFitApRegistrationIdentity:
+        raise ValueError("verified FIT-AP registration identity required")
+    row = identity.observation
+    return FitApRegistrationObservation(
+        row.site_id, row.task_id, row.session_id, row.source_id, row.generation_id, row.ac_id,
+        row.observation_kind, row.observation_ordinal, row.observed_at_ns, row.receipt_sha256,
+        row.raw_sha256, row.command_sha256, row.line_sha256, identity.name, "H3C", identity.serial, identity.mac,
+    )

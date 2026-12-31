@@ -1,12 +1,18 @@
 """Application-only identity/freshness proof; no writer, allocation or new DDL."""
 
 from dataclasses import replace
+from contextlib import closing
 from hashlib import sha256
 import json
+import sqlite3
 
 import pytest
 
-from netconsole.application.rail_transit.v2_fit_ap_registration_evidence import verify_fit_ap_registration_identity
+from netconsole.application.rail_transit.v2_fit_ap_registration_evidence import (
+    registration_observation, verify_fit_ap_registration_identity,
+)
+from netconsole.repositories.v2_fit_ap_static_registration import register_verified_fit_ap
+from netconsole.repositories.v2_integer_foundation import initialize_fit_ap_split_test_site
 from netconsole.repositories.v2_persistent_fit_ap_subjects import VerifiedAcInventoryRow
 
 
@@ -59,3 +65,37 @@ def test_registration_identity_rejects_changed_original_body_and_wrong_ac():
                                             site_id=1, ac_id=1, current=evidence)
     with pytest.raises(ValueError, match="another scope"):
         verify_fit_ap_registration_identity(evidence, payload, site_id=1, ac_id=2, current=evidence)
+
+
+def test_registration_identity_composes_with_owned_static_transaction(tmp_path):
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    evidence, payload = fixture_evidence()
+    identity = verify_fit_ap_registration_identity(evidence, payload, site_id=1, ac_id=1, current=evidence)
+    observation = registration_observation(identity)
+    checks = []
+
+    def verify_original(candidate, require_fresh):
+        checks.append(require_fresh)
+        # This isolated composition supplies server-held evidence. Production
+        # must obtain it from B's original-row verifier under the v4 writer.
+        verified = verify_fit_ap_registration_identity(evidence, payload, site_id=1, ac_id=1, current=evidence)
+        assert candidate == registration_observation(verified)
+        return registration_observation(verified)
+
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
+        result = register_verified_fit_ap(db, observation, verify_observation=verify_original)
+        assert result.fit_ap_id == result.ac_id == 1
+        assert register_verified_fit_ap(db, observation, verify_observation=verify_original) == result
+        assert checks == [True, False]
+        assert db.execute("SELECT device_id,kind FROM devices").fetchall() == [(1, "ac")]
+        assert db.execute("SELECT * FROM management_addresses").fetchall() == []
+        for changed in (replace(observation, receipt_sha256="b" * 64),
+                        replace(observation, raw_sha256="b" * 64)):
+            with pytest.raises(ValueError, match="different evidence"):
+                register_verified_fit_ap(db, changed, verify_observation=verify_original)
+        assert db.execute("SELECT count(*) FROM fit_ap_devices").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM fit_ap_registration_observations").fetchone() == (1,)
+    with closing(sqlite3.connect(folder / "static.sqlite3")) as db:
+        assert db.execute("SELECT fit_ap_id,ac_id,name FROM fit_ap_devices").fetchall() == [(1, 1, "AP-01")]
