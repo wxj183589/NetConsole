@@ -1,0 +1,25 @@
+{
+  "dataset_id": "G1-FITAP-10-ADDR-02",
+  "grade": "G1",
+  "source": "E10-archive",
+  "source_db_sha256": "70dbc9680db9cfcae492b51cd3949a45bb58b77d40ccbe537041c7d95b5dfe2f",
+  "record_ref": "49b0912b29ccd5a15c59ee701bfc1bc9cc0516f0a8fc563c8d1e435bb51a950a",
+  "changed_at_stored": "2026-12-17T17:18:14",
+  "ap_alias": "19c950ec9da1fe1d",
+  "mac_alias": "MAC-A",
+  "serial_alias": "SERIAL-A",
+  "previous_address_alias": "ADDR-OLD",
+  "new_address_alias": "ADDR-NEW",
+  "ac_prior_state_known": true,
+  "ac_alias_same_if_known": true,
+  "expected": {
+    "same_physical_identity": true,
+    "address_changed": true,
+    "new_device": false,
+    "v2_integer_id": "must remain same for confirmed adopted device; actual ID assigned only by V2",
+    "old_address_history": "preserve",
+    "location_transfer": "not implied",
+    "dhcp_lease_times": "UNKNOWN"
+  },
+  "limitations": "G1 projection, no official imported V2 IDs; do not turn observed change into inferred lease interval or replacement"
+}
