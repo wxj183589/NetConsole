@@ -41,6 +41,8 @@
 
 **实施前必签**：CONTROL 独立最新签发头的字段、认证与持久顺序，预留烧号与 Static 提交/发布顺序，跨根 epoch/writer 围栏与旧 writer 提交拒绝机制均尚未冻结。不得仅调高旧快照的 max(id) 放行，不得把 CONTROL 头复制到第二根当作接管授权；这些机制必须经独审与故障注入签收。
 
+字段、状态转换与强退负例见 [B216 签发与恢复合同候选](FIT-AP-ISSUANCE-RECOVERY-CONTRACT.md)；该增量仍为 PROPOSED，不改变本 ADR 的实施阻断状态。
+
 ### 2.3 AP 实体、核证绑定与 AC 归属
 
 - AP 物理证据与归属是独立轴；名称、APID、IP、单个来源 local ID 均不是稳定主身份。规范化 MAC 需有厂商/机身语义及原出处，SN 存在时必须核对，无充分证据保留 UNRESOLVED/AMBIGUOUS 观察，不签发 confirmed 实体。
