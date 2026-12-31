@@ -1,0 +1,3 @@
+# Published sanitized bytes are SHA-256 evidence, including CRLF in MESH logs.
+*.log -text whitespace=cr-at-eol
+*.syslog -text
