@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator
@@ -148,22 +149,101 @@ def run_fping_v5_json(
         interval_ms=interval_ms,
         native_timestamps=native_timestamps,
     )
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     raw_file = _open_text(output_raw_log_path)
-    jsonl_file = _open_text(output_jsonl_path)
+    jsonl_file = None
+    try:
+        jsonl_file = _open_text(output_jsonl_path)
+        parsed_count = 0
+        stop_event = stop_event or threading.Event()
+        with _owned_fping_v5_process(
+            args, cwd=paths.fping_path.parent, binary=binary, native_timestamps=native_timestamps,
+            stop_event=stop_event, process_started_event=process_started_event, process_observer=process_observer,
+        ) as process:
+            if process is None:
+                return
+            if process.stdout is None:
+                if binary:
+                    raise FpingOutputError("fping output stream unavailable; capture incomplete")
+                return
+            # Only the opted-in adapter sees exact combined stdout/stderr bytes.
+            # Legacy callers retain text mode, decoding and iteration unchanged.
+            lines = process.stdout if not binary else iter(
+                lambda: process.stdout.readline(FPING_OUTPUT_LIMIT + 1), b"",
+            )
+            for line in lines:
+                received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds") if parse_output or persist_timed_output is not None else ""
+                if binary:
+                    if type(line) is not bytes or len(line) > FPING_OUTPUT_LIMIT:
+                        raise FpingOutputError("fping output record exceeds the byte limit; capture incomplete")
+                    try:
+                        if persist_timed_output is not None:
+                            persist_timed_output(line, received_ts, int(timeout_ms))
+                        elif persist_output is not None:
+                            persist_output(line)
+                    except Exception as exc:
+                        raise FpingOutputError(f"fping output durability unconfirmed: {type(exc).__name__}") from exc
+                if stop_event.is_set():
+                    break
+                if not parse_output:
+                    continue
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", errors="replace")
+                if raw_file is not None:
+                    raw_file.write(f"{received_ts} {line}")
+                    raw_file.flush()
+                sample = parse_fping_v5_json_line(line, received_ts, int(timeout_ms))
+                if sample is not None:
+                    parsed_count += 1
+                    if jsonl_file is not None:
+                        jsonl_file.write(json.dumps(sample.as_dict(), ensure_ascii=False) + "\n")
+                        jsonl_file.flush()
+                    yield sample
+                    if count_json is not None and parsed_count >= int(count_json):
+                        break
+            if count_json is None and not stop_event.is_set():
+                return_code = process.poll()
+                if return_code is None:
+                    try:
+                        return_code = process.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(
+                            "fping stdout closed unexpectedly while the process was still running"
+                        ) from None
+                raise RuntimeError(
+                    f"fping process exited unexpectedly with code {return_code}"
+                )
+    finally:
+        if raw_file is not None:
+            raw_file.close()
+        if jsonl_file is not None:
+            jsonl_file.close()
+
+
+@contextmanager
+def _owned_fping_v5_process(
+    args: list[str], *, cwd: Path, binary: bool, native_timestamps: bool, stop_event: threading.Event,
+    process_started_event: threading.Event | None, process_observer: Callable[[subprocess.Popen[str]], None] | None,
+) -> Iterator[subprocess.Popen[str] | None]:
+    """Keep the original child through registration, output use and native drain.
+
+    This is a cooperative ownership handoff, not a short atomic commit. Popen
+    and registration are not time-certified and must not run under a Deep MR
+    owner lock. A Popen exception propagates, not a positive no-spawn receipt.
+    """
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     process: subprocess.Popen[str] | None = None
-    parsed_count = 0
-    stop_event = stop_event or threading.Event()
     process_done = threading.Event()
     stop_watcher: threading.Thread | None = None
     try:
-        # Tool resolution and output setup can outlast an admitted stop.
+        # Cancellation observed during setup prevents launch. This check is
+        # cooperative, not atomic with Popen or an OS launch deadline.
         if stop_event.is_set():
+            yield None
             return
         process = subprocess.Popen(
             args,
             **({"env": {**os.environ, "NETCONSOLE_FPING_HEARTBEAT": "1"}} if native_timestamps else {}),
-            cwd=paths.fping_path.parent,
+            cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -183,57 +263,7 @@ def run_fping_v5_json(
             daemon=True,
         )
         stop_watcher.start()
-        if process.stdout is None:
-            if binary:
-                raise FpingOutputError("fping output stream unavailable; capture incomplete")
-            return
-        # Only the opted-in adapter sees exact combined stdout/stderr bytes.
-        # Legacy callers retain text mode, decoding and iteration unchanged.
-        lines = process.stdout if not binary else iter(
-            lambda: process.stdout.readline(FPING_OUTPUT_LIMIT + 1), b"",
-        )
-        for line in lines:
-            received_ts = datetime.now().astimezone().isoformat(timespec="milliseconds") if parse_output or persist_timed_output is not None else ""
-            if binary:
-                if type(line) is not bytes or len(line) > FPING_OUTPUT_LIMIT:
-                    raise FpingOutputError("fping output record exceeds the byte limit; capture incomplete")
-                try:
-                    if persist_timed_output is not None:
-                        persist_timed_output(line, received_ts, int(timeout_ms))
-                    elif persist_output is not None:
-                        persist_output(line)
-                except Exception as exc:
-                    raise FpingOutputError(f"fping output durability unconfirmed: {type(exc).__name__}") from exc
-            if stop_event.is_set():
-                break
-            if not parse_output:
-                continue
-            if isinstance(line, bytes):
-                line = line.decode("utf-8", errors="replace")
-            if raw_file is not None:
-                raw_file.write(f"{received_ts} {line}")
-                raw_file.flush()
-            sample = parse_fping_v5_json_line(line, received_ts, int(timeout_ms))
-            if sample is not None:
-                parsed_count += 1
-                if jsonl_file is not None:
-                    jsonl_file.write(json.dumps(sample.as_dict(), ensure_ascii=False) + "\n")
-                    jsonl_file.flush()
-                yield sample
-                if count_json is not None and parsed_count >= int(count_json):
-                    break
-        if count_json is None and not stop_event.is_set():
-            return_code = process.poll()
-            if return_code is None:
-                try:
-                    return_code = process.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(
-                        "fping stdout closed unexpectedly while the process was still running"
-                    ) from None
-            raise RuntimeError(
-                f"fping process exited unexpectedly with code {return_code}"
-            )
+        yield process
     finally:
         process_done.set()
         try:
@@ -253,10 +283,6 @@ def run_fping_v5_json(
         finally:
             if process is not None and process.stdout is not None:
                 process.stdout.close()
-            if raw_file is not None:
-                raw_file.close()
-            if jsonl_file is not None:
-                jsonl_file.close()
 
 
 def _combined_output(result: subprocess.CompletedProcess[str]) -> str:
