@@ -47,7 +47,7 @@ MAX_UPGRADE_BYTES=MAX_SNAPSHOT_BYTES+2048
 _KIND="netconsole-v2-static-upgrade"
 _FIELDS={"kind","schema","site_id","base_snapshot_sha256","target_snapshot_sha256","target"}
 _ALLOCATED={"organizations","devices","management_addresses","ports","rail_segments","vehicles","vehicle_device_address_assignments",
-            "fit_ap_controller_transitions", "fit_ap_mac_periods"}
+            "fit_ap_controller_transitions", "fit_ap_mac_periods", "fit_ap_segment_assignment_periods"}
 _FIXED={"site_profile","syslog_settings","organization_retirements"}
 _AC_PLAN_TABLE = "unattended_plan_ac_targets"
 _SWITCH_PLAN_TABLE = "unattended_plan_switch_targets"
@@ -57,7 +57,7 @@ _ENDPOINT_SCHEMAS = (AC_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_S
                      DEDICATED_UNATTENDED_SNAPSHOT_SCHEMA, MR_RADIO_UNATTENDED_SNAPSHOT_SCHEMA)
 FIT_AP_CONTROLLER_REASSIGNMENTS = "fit_ap_controller_reassignments"
 _FIT_AP_REASSIGNMENT_TABLES = {"fit_ap_assignment_periods", "fit_ap_controller_transitions", "fit_ap_mac_periods"}
-_FIT_AP_REPLACEMENT_EVIDENCE = {"fit_ap_controller_transitions", "fit_ap_mac_periods"}
+_FIT_AP_REPLACEMENT_EVIDENCE = {"fit_ap_controller_transitions", "fit_ap_mac_periods", "fit_ap_segment_assignment_periods"}
 
 
 def static_upgrade_counts(delta):
@@ -169,11 +169,13 @@ def _fit_ap_replacement_delta(previous, following, *, allow_existing):
     predecessor, successor = edge["old_device_id"], edge["new_device_id"]
     old = next((row for row in previous["devices"] if row["device_id"] == predecessor), None)
     new = devices[successor]
-    if old is None or not old["retired"] or old["name"] != new["name"] or new["retired"] or new["org_id"] is not None:
+    if (old is None or not old["retired"] or old["name"] != new["name"] or new["retired"]
+            or old["org_id"] != new["org_id"]):
         raise ValueError("Static upgrade FIT-AP replacement requires its already-retired installation in the base")
     if tuple(row for row in following["device_replacements"] if row["old_device_id"] != predecessor) != old_edges:
         raise ValueError("Static upgrade cannot rewrite existing replacement relationships")
-    evidence_tables = {"devices", "management_addresses", "fit_ap_ac", "device_metadata", *_FIT_AP_REPLACEMENT_EVIDENCE}
+    evidence_tables = {"devices", "management_addresses", "fit_ap_ac", "device_metadata",
+                       "fit_ap_controller_transitions", "fit_ap_mac_periods"}
     if not evidence_tables <= previous.keys() or set(following) != set(previous) | {"device_replacements"}:
         raise ValueError("Static upgrade FIT-AP replacement requires the existing controller and MAC history tables")
 
@@ -184,6 +186,23 @@ def _fit_ap_replacement_delta(previous, following, *, allow_existing):
         if len(after) != len(before) + 1 or after[:-1] != before or after[-1][owner] != successor:
             raise ValueError("Static upgrade FIT-AP replacement requires append-only installation evidence")
         delta[table] = (after[-1],)
+    for table in ("fit_ap_segments", "fit_ap_point_metadata"):
+        before = previous.get(table, ())
+        inherited = tuple({**row, "fit_ap_id": successor} for row in before if row["fit_ap_id"] == predecessor)
+        if following.get(table, ()) != before + inherited:
+            raise ValueError("Static upgrade FIT-AP replacement requires exact inherited placement")
+        if inherited:
+            delta[table] = inherited
+    if "fit_ap_segment_assignment_periods" in previous:
+        before = previous["fit_ap_segment_assignment_periods"]
+        after = following["fit_ap_segment_assignment_periods"]
+        added = after[len(before):]
+        if (after[:len(before)] != before or any(row["fit_ap_id"] != successor or row["effective_until"] is not None
+                                                for row in added)
+                or [row["segment_id"] for row in added] != [row["segment_id"] for row in delta.get("fit_ap_segments", ())]):
+            raise ValueError("Static upgrade FIT-AP replacement requires new open periods for inherited segments")
+        if added:
+            delta["fit_ap_segment_assignment_periods"] = added
     if any(previous[table] != following[table] for table in previous.keys() - delta.keys()):
         raise ValueError("Static upgrade FIT-AP replacement cannot carry other Static changes")
     _validate_fit_ap_replacement_witness(previous, delta, predecessor)
@@ -202,8 +221,7 @@ def _validate_fit_ap_replacement_witness(previous, delta, predecessor):
             or not any(row["device_id"] == ac and not row["retired"] for row in previous["devices"])):
         raise ValueError("Static upgrade requires an initial FIT-AP installation with a live AC and physical MAC")
 
-    # The complete snapshot preflight already verifies the predecessor's stable
-    # PRIMARY address and installation AC on this structured edge.
+    # The complete snapshot preflight verifies the terminal PRIMARY and AC on this edge.
     old_periods = [row for row in previous["fit_ap_mac_periods"] if row["fit_ap_id"] == predecessor]
     terminal = max(old_periods, key=lambda row: row["effective_from_ns"])
     if (terminal["close_evidence_reference"] != FIT_AP_MAC_RETIREMENT_EVIDENCE
@@ -219,8 +237,9 @@ def _validate_fit_ap_replacement_witness(previous, delta, predecessor):
             or identity["vendor"] != "H3C" or any(fit_ap_serial_identity_key(row["serial"]) in {old_serial, new_serial}
                                                 for device, row in serial_rows.items() if device in fit_aps and device != predecessor)):
         raise ValueError("Static upgrade requires distinct confirmed FIT-AP serial identities")
+    closed = {row["address_id"] for row in previous.get("management_address_periods", ()) if row["closed_at_ns"] is not None}
     old_address, = (row["address_id"] for row in previous["management_addresses"]
-                    if row["device_id"] == predecessor and row["role"] == "PRIMARY")
+                    if row["device_id"] == predecessor and row["role"] == "PRIMARY" and row["address_id"] not in closed)
     # Match the native exporter witness without resolving its machine-local
     # Task/Session IDs against the receiving machine's evidence stores.
     identity_bytes = json.dumps((terminal["mac"], old_identity["serial"])).encode("ascii")
@@ -230,10 +249,10 @@ def _validate_fit_ap_replacement_witness(previous, delta, predecessor):
     if re.fullmatch(reference_pattern, installed["evidence_reference"]) is None:
         raise ValueError("Static upgrade FIT-AP replacement lacks the matching native discovery reference")
 
-    # Name and address identify possible conflicts. Only the existing edges
-    # explain every claimant and select the predecessor on the exact base.
+    # The selected edge authorizes the installation. Remaining claimants can block it.
     new_device, = delta["devices"]
-    claimants = {row["device_id"] for row in previous["management_addresses"] if row["address"] == address["address"]}
+    claimants = {row["device_id"] for row in previous["management_addresses"]
+                 if row["address"] == address["address"] and row["address_id"] not in closed}
     same_ac = {row["fit_ap_id"] for row in previous["fit_ap_ac"] if row["ac_id"] == ac}
     claimants.update(row["device_id"] for row in previous["devices"]
                      if row["name"] == new_device["name"] and row["device_id"] in same_ac)
@@ -243,8 +262,8 @@ def _validate_fit_ap_replacement_witness(previous, delta, predecessor):
     while tail in incoming:
         tail = incoming[tail]
         chain.add(tail)
-    if chain != claimants:
-        raise ValueError("Static upgrade FIT-AP replacement requires one complete preceding chain")
+    if claimants - chain:
+        raise ValueError("Static upgrade FIT-AP replacement conflicts with another registered installation")
 
 
 def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):

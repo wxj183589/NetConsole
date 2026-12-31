@@ -512,7 +512,7 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
         read_fit_ap_discovery_replacement, register_discovered_fit_ap,
     )
     from netconsole.storage import v2_catalog_operator_receipt as controls
-    from test_v2_product_fit_ap_discovery import _stores
+    from test_v2_product_fit_ap_discovery import _place_registered_fit_ap, _stores
 
     fixture = request.getfixturevalue("discovered")
     peer, owner = fixture.site, fixture.owner
@@ -520,6 +520,7 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
     registration = fixture.register(observed)
     assert registration.status_code == 200, registration.text
     predecessor = int(registration.json()["device_id"])
+    station, segment = _place_registered_fit_ap(fixture, predecessor)
     source_id = peer.register_source("Peer-owned fixture source")
     generation = peer.enroll_source_generation(source_id)
     source_key = SourceDeviceKey(source_id, generation, 901)
@@ -570,9 +571,9 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
         host_root.mkdir()
         origin = initialize_integer_site_from_snapshot(host_root, peer.site_id, base)
         assert not bindings(origin)
-        evidence = {"ac_id": fixture.ac_id, "name": observed["ap_name"], "ip": observed["ap_ip"],
+        evidence = {"ac_id": fixture.ac_id, "ip": f"192.0.2.{41 + number}",
                     "mac": mac, "serial": f"SN-ORIGIN-{number}", "observed_at_ns": time_ns()}
-        retired = read_fit_ap_discovery_replacement(origin, **evidence)
+        retired = read_fit_ap_discovery_replacement(origin, **evidence, retired_device_id=predecessor)
         assert retired.device_id == predecessor
         retired_identity = json.dumps((retired.mac, retired.serial)).encode("ascii")
         proof = urlsafe_b64encode(sha256(retired_identity).digest()).decode("ascii").rstrip("=")
@@ -580,7 +581,7 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
         # digest to exercise independent evidence namespaces across machines.
         reference = (f"AC_FIT_AP_RESOURCES task={old_task} session={original[0].session_id} receipt={'b' * 64}"
                      f" replaces={retired.device_id}/{retired.address_id}/{proof}")
-        successor = register_discovered_fit_ap(origin, **evidence, replacement=retired,
+        successor = register_discovered_fit_ap(origin, **evidence, name=f"Reported AP {number}", replacement=retired,
             evidence_reference=reference,
             allow_history_schema=False, allow_mac_period_schema=False, before_commit=None)
         target = _static_snapshot(origin)
@@ -630,7 +631,8 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
         review = preview()
         assert review["status"] == "preview", review
         assert review["preview"]["counts"] == {"device_replacements": 1, "devices": 1, "management_addresses": 1,
-                                               "fit_ap_ac": 1, "device_metadata": 1}
+                                               "fit_ap_ac": 1, "device_metadata": 1,
+                                               "fit_ap_segments": 1, "fit_ap_point_metadata": 1}
         assert review["preview"]["review"] == [["device_replacements", str(predecessor), str(successor)]]
         if peer_state == "interrupted-publication":
             marker_bytes = admitted.marker.read_bytes()
@@ -695,6 +697,11 @@ def test_selected_upgrade_fit_ap_replacement_preserves_the_peer_owned_history(
         assert bindings(site) == peer_bindings
         if expected_links:
             assert db.execute("SELECT old_device_id,new_device_id FROM device_replacements ORDER BY old_device_id").fetchall() == expected_links
+            for _, successor in expected_links:
+                assert db.execute("SELECT name,org_id FROM devices WHERE device_id=?", (successor,)).fetchone() == (
+                    "Registered AP Name", station,
+                )
+                assert db.execute("SELECT segment_id FROM fit_ap_segments WHERE fit_ap_id=?", (successor,)).fetchone() == (segment,)
     assert len(expected_links) == {"exact": 2, "interrupted-publication": 1}.get(peer_state, 0)
     assert cold.static_receipt == owner.static_receipt
 

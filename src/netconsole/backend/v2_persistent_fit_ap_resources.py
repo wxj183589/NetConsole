@@ -19,11 +19,36 @@ from netconsole.parsers.h3c.ac.state_mapper import (
 )
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
 from netconsole.repositories.v2_persistent_device_metadata import _record as read_device_metadata_record
+from netconsole.repositories.v2_persistent_device_replacement import read_device_replacement_ids
+from netconsole.repositories.v2_persistent_fit_ap_discovery import _serial_claimants
+from netconsole.repositories.v2_persistent_fit_ap_mac_periods import _read_matching_mac_periods
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     read_fit_ap_resource_current, read_fit_ap_resource_snapshot_event_page,
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _read_replacement_observation(static, current, *, ap, ac, assignment_period):
+    metadata = read_device_metadata_record(static, ap)
+    serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
+    if not serial or _serial_claimants(static, serial) != (ap,):
+        return "unknown", "ap_serial_unconfirmed", None
+    matches = [item for item in current["items"] if fit_ap_serial_identity_key(item.get("serial_number")) == serial]
+    if len(matches) != 1:
+        return "unknown", "ap_assignment_unconfirmed", None
+    match = matches[0]
+    mac = normalize_mac_key(match.get("ap_mac"))
+    captured = current.get("assignment_periods", {}).get(fit_ap_serial_fingerprint(match.get("serial_number")))
+    if (mac is None or captured != (ap, assignment_period)
+            or sum(normalize_mac_key(item.get("ap_mac")) == mac for item in current["items"]) != 1):
+        return "unknown", "ap_assignment_unconfirmed", None
+    periods = _read_matching_mac_periods(static, "AP_CHASSIS_MAC", mac, current["observed_at_ns"])
+    if len(periods) != 1 or (periods[0].fit_ap_id, periods[0].ac_id, periods[0].assignment_period, periods[0].vendor) != (
+        ap, ac, assignment_period, "H3C",
+    ):
+        return "unknown", "ap_assignment_unconfirmed", None
+    return "observed", None, match
 
 
 def _id(value: str) -> int:
@@ -159,6 +184,7 @@ def install_persistent_fit_ap_resources_route(
                     raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
                 ac_name, ap_name, conflicting_ap = rows[0]
                 assignment_period = read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0)
+                predecessor, _ = read_device_replacement_ids(static, ap)
                 metadata = read_device_metadata_record(static, ap)
                 archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
                 retired_peers = static.execute(
@@ -174,12 +200,18 @@ def install_persistent_fit_ap_resources_route(
                             and fit_ap_serial_identity_key(retired_metadata.serial) == archive_serial):
                             serial_claimed_by_retired_ap = True
                             break
-            current = exact_current(ac, address, include_assignment_periods=assignment_period > 0)
+            current = exact_current(ac, address, include_assignment_periods=assignment_period > 0 or predecessor is not None)
+            replacement_observation = None
             with closing(site._open("static")) as static:
                 static.execute("BEGIN").close()
-                current_ac = static.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap,)).fetchone()
-                if current_ac != (ac,) or read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0) != assignment_period:
+                current_ap = static.execute("SELECT r.ac_id,d.retired FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id "
+                                            "WHERE r.fit_ap_id=?", (ap,)).fetchone()
+                if (current_ap != (ac, 0) or read_fit_ap_assignment_periods(static, (ap,)).get(ap, 0) != assignment_period
+                        or read_device_replacement_ids(static, ap)[0] != predecessor):
                     raise HTTPException(409, "FIT-AP controller assignment changed", headers=_NO_STORE)
+                if predecessor is not None and current["status"] == "observed":
+                    replacement_observation = _read_replacement_observation(static, current, ap=ap, ac=ac,
+                                                                           assignment_period=assignment_period)
         except HTTPException:
             raise
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
@@ -202,7 +234,9 @@ def install_persistent_fit_ap_resources_route(
             if re.fullmatch(r"[a-f0-9]{64}", evidence or "") is None or actual != expected:
                 raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
         matches = [item for item in current["items"] if item.get("ap_name") == ap_name]
-        if not matches:
+        if replacement_observation is not None:
+            status, reason, resource = replacement_observation
+        elif not matches:
             status, reason, resource = "unknown", "not_in_observation", None
         elif conflicting_ap or len(matches) != 1:
             status, reason, resource = "ambiguous", "ap_name_not_unique", None

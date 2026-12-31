@@ -842,14 +842,17 @@ def _validate_device_replacements(records, devices):
         return
 
     involved = {device for edge in fit_ap_replacements for device in edge}
-    address_generations = {row["address_id"] for row in records.get("management_address_periods", ())}
-    primary_addresses = {}
+    closed_addresses = {row["address_id"] for row in records.get("management_address_periods", ())
+                        if row["closed_at_ns"] is not None}
+    devices_with_primary = set()
     for row in records["management_addresses"]:
         device = row["device_id"]
-        if device in involved and row["role"] == "PRIMARY":
-            if device in primary_addresses or row["address_id"] in address_generations:
-                raise ValueError("FIT-AP replacement requires one stable primary address per device")
-            primary_addresses[device] = row["address"]
+        if device in involved and row["role"] == "PRIMARY" and row["address_id"] not in closed_addresses:
+            if device in devices_with_primary:
+                raise ValueError("FIT-AP replacement requires one terminal primary address per device")
+            devices_with_primary.add(device)
+    if devices_with_primary != involved:
+        raise ValueError("FIT-AP replacement requires one terminal primary address per device")
 
     initial_assignment = {row["fit_ap_id"]: row for row in records.get("fit_ap_controller_transitions", ())
                           if row["fit_ap_id"] in involved and row["assignment_period"] == 0}
@@ -869,8 +872,6 @@ def _validate_device_replacements(records, devices):
     current_controller = {row["fit_ap_id"]: row["ac_id"] for row in records["fit_ap_ac"]}
     current_assignment = {row["fit_ap_id"]: row["assignment_period"] for row in records.get("fit_ap_assignment_periods", ())}
     for old, new in fit_ap_replacements:
-        if old not in primary_addresses or primary_addresses[old] != primary_addresses.get(new):
-            raise ValueError("FIT-AP replacement must retain the exact primary management address")
         archived, installed, opening = terminal_mac.get(old), initial_mac.get(new), initial_assignment.get(new)
         if archived is None or installed is None or opening is None:
             raise ValueError("FIT-AP replacement requires the predecessor and successor controller and MAC evidence")

@@ -138,7 +138,7 @@ export async function registerDiscoveredFitAp(
   scope: FitApResourceScope, current: FitApResourceCurrent,
   endpoint: { role: 'PRIMARY' | 'BACKUP'; address: string },
   ap: { name: string; address: string; mac: string; serial: string },
-  replacement?: RetiredFitApInstallation,
+  replacement?: string | RetiredFitApInstallation,
 ): Promise<FitApRegistration> {
   const params = new URLSearchParams({ site_id: exactId(scope.siteId), requested_launch_id: scope.launchId })
   if (current.status !== 'observed' || current.launch_id !== scope.launchId || exactId(current.site_id) !== exactId(scope.siteId)
@@ -152,7 +152,7 @@ export async function registerDiscoveredFitAp(
       source_id: exactId(current.source_id), generation_id: exactId(current.generation_id),
       observed_at_ns: current.observed_at_ns, evidence: current.evidence,
       ap_name: ap.name, ap_ip: ap.address, ap_mac: ap.mac, serial_number: ap.serial,
-      ...(replacement && {
+      ...(typeof replacement === 'string' ? { retired_device_id: exactId(replacement) } : replacement && {
         retired_device_id: exactId(replacement.retired_device_id), retired_address_id: exactId(replacement.retired_address_id),
         retired_mac: replacement.retired_mac, retired_serial_number: replacement.retired_serial_number,
       }),
@@ -160,7 +160,8 @@ export async function registerDiscoveredFitAp(
   })
   if (exactId(result.site_id) !== exactId(scope.siteId) || result.launch_id !== scope.launchId) throw new Error('FIT-AP 登记回读未确认')
   if (result.status === 'replacement_confirmation_required') {
-    if (replacement || typeof result.retired_mac !== 'string' || !/^[0-9a-f]{12}$/.test(result.retired_mac)
+    if (typeof replacement !== 'string' || exactId(result.retired_device_id) !== replacement
+      || typeof result.retired_mac !== 'string' || !/^[0-9a-f]{12}$/.test(result.retired_mac)
       || typeof result.retired_serial_number !== 'string' || !result.retired_serial_number.trim()) {
       throw new Error('退役 FIT-AP 确认范围无效')
     }

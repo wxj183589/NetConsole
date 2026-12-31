@@ -16,7 +16,7 @@ import { requestTaskCenterOpen } from '../../task-center/events'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Download, MoreFilled, Refresh, View } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
 import { getAcApCurrentLldp, getAcApRecentChanges } from '../../api/acManagement'
@@ -357,7 +357,7 @@ const nativeApRegistrationBusy = ref(false)
 const nativeApRegistrationAvailable = computed(() => Boolean(nativeScope.value)
   && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('ac-fit-ap-resources') === true)
 
-async function registerNativeObservedAp(ap: { name: string; address: string; mac: string; serial: string }) {
+async function registerNativeObservedAp(ap: { name: string; address: string; mac: string; serial: string }, replace = false) {
   const scope = nativeScope.value
   const controller = nativeController.value
   const endpoint = nativeAcResourceAddress.value
@@ -371,21 +371,29 @@ async function registerNativeObservedAp(ap: { name: string; address: string; mac
     && nativeAcResourceAddress.value === endpoint && nativeAcResourceCurrent.value === current
   nativeApRegistrationBusy.value = true
   try {
-    if (!await confirm({ type: 'WARNING', title: '登记发现的 FIT-AP', confirmText: '确认登记',
-      message: '核对当前局点的 AC「' + controller.name + '」及管理地址 ' + endpoint.address
-        + '。登记 AP「' + ap.name + '」，管理地址 ' + ap.address + '，物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。',
-    }) || !stillCurrent()) return
     const selection = [
       { ...scope, acId: controller.device_id, addressId: endpoint.address_id }, current,
       { role: endpoint.role, address: endpoint.address }, ap,
     ] as const
-    let result = await registerDiscoveredFitAp(...selection)
+    let retiredId: string | undefined
+    if (replace) {
+      const chosen = await ElMessageBox.prompt('输入设备档案中的退役 FIT-AP 设备 ID', '选择退役 FIT-AP', {
+        inputValidator: value => (validIntegerId(value?.trim()) ? true : '请输入有效的设备 ID'),
+        confirmButtonText: '核对', cancelButtonText: '取消',
+      }).catch(() => undefined)
+      if (!chosen || !stillCurrent()) return
+      retiredId = chosen.value.trim()
+    } else if (!await confirm({ type: 'WARNING', title: '登记发现的 FIT-AP', confirmText: '确认登记',
+      message: '核对当前局点的 AC「' + controller.name + '」及管理地址 ' + endpoint.address
+        + '。登记 AP「' + ap.name + '」，管理地址 ' + ap.address + '，物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。',
+    }) || !stillCurrent()) return
+    let result = retiredId ? await registerDiscoveredFitAp(...selection, retiredId) : await registerDiscoveredFitAp(...selection)
     if (!stillCurrent()) return
     if (result.status === 'replacement_confirmation_required') {
       if (!await confirm({ type: 'WARNING', title: '登记替换后的 FIT-AP', confirmText: '确认登记替换',
-        message: 'AP「' + ap.name + '」沿用管理地址 ' + ap.address + '。退役设备 ID ' + result.retired_device_id
+        message: 'AP「' + ap.name + '」的报告地址为 ' + ap.address + '。退役设备 ID ' + result.retired_device_id
           + '，物理 MAC ' + result.retired_mac + '，序列号 ' + result.retired_serial_number
-          + '。新设备物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。确认后将为新设备建立独立档案。',
+          + '。新设备物理 MAC ' + ap.mac + '，序列号 ' + ap.serial + '。新档案将承接原设备的名称和位置。',
       }) || !stillCurrent()) return
       result = await registerDiscoveredFitAp(...selection, result)
       if (!stillCurrent()) return
@@ -2515,6 +2523,10 @@ function formatBytes(value: number): string {
                     :disabled="nativeApRegistrationBusy || nativeAcResourceBusy || nativeAcResourceCollectionBusy"
                     data-testid="native-ac-fit-ap-register" :aria-label="item.name + ' 登记 FIT-AP'"
                     @click="registerNativeObservedAp(item)">登记 FIT-AP</el-button>
+                  <el-button v-if="nativeApRegistrationAvailable && connectionHistoryMac(item.mac) && item.address !== '—' && item.serial !== '—'" link type="primary"
+                    :disabled="nativeApRegistrationBusy || nativeAcResourceBusy || nativeAcResourceCollectionBusy"
+                    data-testid="native-ac-fit-ap-replace" :aria-label="item.name + ' 登记替换'"
+                    @click="registerNativeObservedAp(item, true)">登记替换</el-button>
                 </td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
                 <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
                 <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>
