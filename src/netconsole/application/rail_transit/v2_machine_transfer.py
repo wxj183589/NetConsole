@@ -1683,7 +1683,7 @@ def _has_unconfirmed_machine_admission(site, fact, *, source_id, generation_id) 
         target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
         if target is None:
             raise ValueError("machine transfer checkpoint target is missing")
-        address_id = _address_id(site, target, fact["role"], fact["address"])
+        address_id = _address_id(site, target, fact["role"], fact["address"], observed_at_ns=fact["observed_at_ns"])
         scope = (
             operation, source_id, generation_id, target, address_id, fact["role"], fact["observed_at_ns"],
         )
@@ -1712,7 +1712,7 @@ def _recover_unconfirmed_quick_ping_admission(site, package_id, fact, payload, *
     target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
     if target is None:
         raise ValueError("unfinished Quick Ping source mapping differs")
-    address_id = _address_id(site, target, fact["role"], fact["address"])
+    address_id = _address_id(site, target, fact["role"], fact["address"], observed_at_ns=fact["observed_at_ns"])
     with closing(site._open("tasks")) as db:
         rows = db.execute(
             "SELECT t.state,a.admission_id,t.task_id,s.session_id,s.source_id,s.generation_id,"
@@ -1784,7 +1784,7 @@ def _recover_unconfirmed_collection_admission(site, fact, *, source_id, generati
         target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
         if target is None:
             raise ValueError("unfinished collection source mapping differs")
-        address_id = _address_id(site, target, fact["role"], fact["address"])
+        address_id = _address_id(site, target, fact["role"], fact["address"], observed_at_ns=fact["observed_at_ns"])
         scope = (operation, source_id, generation_id, target, address_id, fact["role"], fact["observed_at_ns"])
     with closing(site._open("tasks")) as db:
         _verify_collection_schema(db, "tasks")
@@ -2012,19 +2012,20 @@ def _validate_resource_revisions(resources, prior, base_revision):
             raise ValueError("machine transfer resource revision is stale or mismatched")
 
 
-def _address_id(site, device_id: int, role: str, address: str, *, active=False) -> int:
+def _address_id(site, device_id: int, role: str, address: str, *, observed_at_ns: int | None = None) -> int:
+    from netconsole.repositories.v2_persistent_management_address import management_address_id_at
+
     with closing(site._open("static")) as db:
         db.execute("BEGIN")
-        row = db.execute(
-            "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
-            (device_id, role, address),
-        ).fetchone()
-        if row is None:
-            raise ValueError("returned fact address has no exact host Static match")
-        address_id = _positive(row[0], "host address_id")
-        if active and management_address_is_closed(db, address_id):
-            raise ValueError("machine return cannot publish a closed management address period")
-        return address_id
+        if observed_at_ns is None:
+            rows = db.execute(
+                "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=? ORDER BY address_id",
+                (device_id, role, address),
+            ).fetchall()
+            if len(rows) == 1:
+                return _positive(rows[0][0], "host address_id")
+            raise ValueError("returned fact address generation requires its observation time")
+        return management_address_id_at(db, device_id, role, address, observed_at_ns)
 
 
 def _device_address_conflict(site, address: str, local_id: int | None = None) -> None:
@@ -2220,13 +2221,12 @@ def _preflight_return_fact_targets(site, source_id, generation_id, resources, fa
             ).fetchone()
             if mapped is None:
                 raise ValueError("returned fact references an unknown source device")
-            address = db.execute(
-                "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=?",
-                (require_id(mapped[0]), fact["role"], fact["address"]),
-            ).fetchone()
-            if address is None:
-                raise ValueError("returned fact address has no exact host Static match")
-            if management_address_is_closed(db, address[0]):
+            from netconsole.repositories.v2_persistent_management_address import management_address_id_at
+
+            address_id = management_address_id_at(
+                db, require_id(mapped[0]), fact["role"], fact["address"], fact["observed_at_ns"],
+            )
+            if fact["operation"] == "SWITCH_PORT_INVENTORY" and management_address_is_closed(db, address_id):
                 raise ValueError("machine return cannot publish a closed management address period")
 
 
@@ -3693,7 +3693,7 @@ def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, 
     target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
     if target is None:
         raise ValueError("unfinished Quick Ping source mapping differs")
-    address_id=_address_id(site,target,fact["role"],fact["address"])
+    address_id=_address_id(site,target,fact["role"],fact["address"],observed_at_ns=fact["observed_at_ns"])
     resolved=resolve_runtime_target(host,target,address_id,source_id=source_id,generation_id=generation_id)
     if (resolved.local_device_id,resolved.role,resolved.address)!=(fact["device_local_id"],fact["role"],fact["address"]):
         raise ValueError("unfinished Quick Ping resolved identity differs")
@@ -3819,7 +3819,7 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
     if target is None:
         raise ValueError("unfinished resource return source mapping differs")
-    address_id = _address_id(site, target, fact["role"], fact["address"], active=True)
+    address_id = _address_id(site, target, fact["role"], fact["address"], observed_at_ns=fact["observed_at_ns"])
     with closing(host._open("static")) as static:
         if static.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source_id,)).fetchone()!=(generation_id,):
             raise ValueError("unfinished resource return source generation differs")
@@ -4127,7 +4127,7 @@ def import_machine_return(
             address = fact["address"]
             if address is None:
                 raise ValueError("returned fact requires an exact management address")
-            address_id = _address_id(site, target, fact["role"], address, active=True)
+            address_id = _address_id(site, target, fact["role"], address, observed_at_ns=fact["observed_at_ns"])
             controller = None
             if fact["operation"] == "FIT_AP_OPTICAL":
                 request, _ = _verified_return_optical(fact, raw[fact["raw_member"]], site_id=site.site_id, source_id=source_id, generation_id=generation_id)

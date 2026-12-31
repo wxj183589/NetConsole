@@ -23,6 +23,12 @@ MANAGEMENT_ADDRESS_PERIODS_DDL = """CREATE TABLE management_address_periods (
     CHECK((closed_at_ns IS NULL) = (successor_address_id IS NULL)),
     CHECK(successor_address_id IS NULL OR successor_address_id > address_id)
 ) STRICT"""
+MANAGEMENT_ADDRESSES_GENERATION_DDL = """CREATE TABLE management_addresses (
+    address_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(address_id > 0),
+    device_id INTEGER NOT NULL REFERENCES devices(device_id),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45)
+) STRICT"""
 MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS = (
     ("management_address_periods", ("address_id", "opened_at_ns", "closed_at_ns", "successor_address_id"), (0, 1, 2, 3)),
 )
@@ -40,6 +46,76 @@ MANAGEMENT_ADDRESS_ROLE_SWAP_PROJECTIONS = (
 
 class ManagementAddressPeriodSchemaRequired(ValueError):
     """First change requires the Native Catalog writer's exact Static backup."""
+
+
+def management_address_generation_schema_present(db) -> bool:
+    """Return whether address generations may preserve a repeated historical IP."""
+    for index in db.execute("PRAGMA index_list(management_addresses)").fetchall():
+        if not index[2]:
+            continue
+        name = str(index[1]).replace("'", "''")
+        columns = tuple(row[2] for row in db.execute(f"PRAGMA index_info('{name}')"))
+        if columns == ("device_id", "role", "address"):
+            return False
+    return True
+
+
+def upgrade_management_address_generation_schema(site) -> None:
+    """Rebuild only the Static address table while preserving exact IDs and FKs."""
+    with closing(site._open("static", writable=True)) as db:
+        if management_address_generation_schema_present(db):
+            return
+        indexes = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='management_addresses' AND sql IS NOT NULL"
+        ).fetchall()
+        if any(type(row[0]) is not str or not row[0].startswith("CREATE INDEX ") for row in indexes):
+            raise ValueError("management address generation migration found an unsupported index")
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE management_addresses RENAME TO management_addresses_before_generations")
+            db.execute(MANAGEMENT_ADDRESSES_GENERATION_DDL)
+            db.execute(
+                "INSERT INTO management_addresses(address_id,device_id,role,address) "
+                "SELECT address_id,device_id,role,address FROM management_addresses_before_generations ORDER BY address_id"
+            )
+            db.execute("DROP TABLE management_addresses_before_generations")
+            for (statement,) in indexes:
+                db.execute(statement)
+            db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
+        finally:
+            db.execute("PRAGMA legacy_alter_table=OFF")
+            db.execute("PRAGMA foreign_keys=ON")
+        if not management_address_generation_schema_present(db):
+            raise ValueError("management address generation migration did not remove the historical uniqueness constraint")
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError("management address generation migration failed SQLite integrity checks")
+
+
+def management_address_id_at(db, device_id: int, role: str, address: str, observed_at_ns: int) -> int:
+    """Resolve one exact address generation at a source observation timestamp."""
+    require_id(device_id)
+    require_id(observed_at_ns)
+    rows = db.execute(
+        "SELECT address_id FROM management_addresses WHERE device_id=? AND role=? AND address=? ORDER BY address_id",
+        (device_id, role, address),
+    ).fetchall()
+    matches = []
+    for (address_id,) in rows:
+        period = read_management_address_period(db, address_id)
+        if period is None or (period[0] is None or period[0] <= observed_at_ns) and (
+            period[1] is None or observed_at_ns < period[1]
+        ):
+            if management_address_role_at(db, address_id, role, observed_at_ns) == role:
+                matches.append(require_id(address_id))
+    if len(matches) != 1:
+        raise ValueError("returned fact address generation is missing or ambiguous at its observation time")
+    return matches[0]
 
 
 class ManagementAddressRoleSwapSchemaRequired(ValueError):
@@ -424,6 +500,23 @@ def change_management_address(
     if old_address == new_address:
         raise DeviceEditConflict(f"replacement management address must differ from the current {role.lower()}")
 
+    with closing(site._open("static")) as current:
+        generations_present = management_address_generation_schema_present(current)
+        periods_present = management_address_period_schema_present(current)
+        device = current.execute("SELECT kind,retired FROM devices WHERE device_id=?", (device_id,)).fetchone()
+    if device is None or device[0] not in MANAGEMENT_ADDRESS_CHANGE_KINDS or device[1]:
+        raise DeviceEditConflict("management address change requires an active device with a supported kind")
+    if not generations_present or not periods_present:
+        with closing(site._open("tasks")) as tasks:
+            _hold_drained_device_tasks(site, tasks, device_id, device[0])
+    if not generations_present or not periods_present:
+        if not allow_period_schema:
+            raise ManagementAddressPeriodSchemaRequired(
+                "management address generations and periods require the Native Catalog writer's exact Static backup"
+            )
+        if not generations_present:
+            upgrade_management_address_generation_schema(site)
+
     with (
         closing(site._open("tasks")) as tasks,
         closing(site._open("history")),
@@ -439,8 +532,14 @@ def change_management_address(
                      + active_filter)
         if db.execute(addresses + " LIMIT 2", (device_id, role)).fetchall() != [(expected_address_id, old_address)]:
             raise DeviceEditConflict(f"expected exact sole active {role.lower()} management address")
-        if db.execute("SELECT 1 FROM management_addresses WHERE address=? LIMIT 1", (new_address,)).fetchone():
-            raise DeviceEditConflict("replacement management address already belongs to current or historical Static data")
+        conflicts = db.execute(
+            "SELECT device_id,role,address_id FROM management_addresses WHERE address=?", (new_address,),
+        ).fetchall()
+        if any(
+            owner != device_id or owner_role != role or not management_address_is_closed(db, address_id)
+            for owner, owner_role, address_id in conflicts
+        ):
+            raise DeviceEditConflict("replacement management address already belongs to another address identity")
         _hold_drained_device_tasks(site, tasks, device_id, device[0])
         if not active_filter:
             if not allow_period_schema:

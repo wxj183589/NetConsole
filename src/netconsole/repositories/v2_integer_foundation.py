@@ -1383,8 +1383,7 @@ _STORES = {
             address_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(address_id > 0),
             device_id INTEGER NOT NULL REFERENCES devices(device_id),
             role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
-            address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
-            UNIQUE(device_id, role, address)
+            address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45)
         ) STRICT;
         CREATE TABLE ports (
             port_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(port_id > 0),
