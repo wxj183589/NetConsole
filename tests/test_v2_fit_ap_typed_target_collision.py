@@ -23,7 +23,9 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, bind_collection_fit_ap_subject, finish_collection_task,
     read_collection_history_task, read_collection_raw_evidence, transition_collection_task,
 )
-from netconsole.repositories.v2_persistent_fit_ap_subjects import read_history_subjects, read_verified_ac_inventory_row
+from netconsole.repositories.v2_persistent_fit_ap_subjects import (
+    read_history_subjects, read_verified_ac_inventory_row, read_verified_fit_ap_history_rows,
+)
 
 
 def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_ac(tmp_path):
@@ -114,6 +116,31 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
 
     assert read_collection_raw_evidence(cold, admission.task_id) == original
     assert read_verified_ac_inventory_row(cold, **selection) == evidence_row
+    history_selection = {key: value for key, value in selection.items() if key != "observation_ordinal"} | {"fit_ap_id": ap}
+    bound, = read_verified_fit_ap_history_rows(cold, **history_selection)
+    assert (bound.site_id, bound.task_id, bound.session_id, bound.fit_ap_id, bound.ac_id,
+            bound.raw_receipt_sha256, bound.original_line, bound.line_sha256) == (
+        1, admission.task_id, admission.session_id, ap, ac, sha256(receipt).hexdigest(),
+        evidence_row.original_line, evidence_row.line_sha256,
+    )
+    assert read_verified_fit_ap_history_rows(cold, **history_selection) == (bound,)
+    assert read_verified_fit_ap_history_rows(cold, **history_selection, after_ordinal=1) == ()
+    for wrong in ({"fit_ap_id": ap + 100}, {"ac_id": other_ac}, {"session_id": 999},
+                  {"receipt_sha256": "0" * 64}, {"after_ordinal": 999}, {"limit": 101}):
+        with pytest.raises((ValueError, LookupError, PermissionError)):
+            read_verified_fit_ap_history_rows(cold, **(history_selection | wrong))
+    # Re-signing altered command text cannot replace the original receipt that
+    # Tasks and History already froze, or borrow its original AP binding.
+    altered_payload = payload.replace(b"SN-01", b"SN-02")
+    altered_metadata = metadata | {"raw_sha256": sha256(altered_payload).hexdigest()}
+    altered_receipt = json.dumps(altered_metadata, sort_keys=True, separators=(",", ":")).encode()
+    path.write_bytes(altered_payload)
+    path.with_suffix(".receipt").write_bytes(altered_receipt)
+    with pytest.raises((ValueError, PermissionError)):
+        read_verified_fit_ap_history_rows(cold, **(history_selection | {
+            "receipt_sha256": sha256(altered_receipt).hexdigest(),
+        }))
+    seal(metadata)
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token="a" * 32)
     install_closed_task_summaries(app, cold, "b" * 32)
@@ -139,6 +166,21 @@ def test_typed_same_number_subject_persists_atomically_and_cold_reads_original_a
                              env=os.environ.copy(), capture_output=True, text=True, encoding="utf-8", timeout=15)
     assert process.returncode == 0, process.stderr
     assert json.loads(process.stdout) == [asdict(subject)]
+    history_code = (
+        "import sys,json;from pathlib import Path;from threading import Event;from dataclasses import asdict;"
+        "from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite;"
+        "from netconsole.repositories.v2_persistent_fit_ap_subjects import read_verified_fit_ap_history_rows;"
+        "print(json.dumps([asdict(s) for s in read_verified_fit_ap_history_rows("
+        "_ReadOnlySite(Path(sys.argv[1]),1,Event(),site_schema=4),task_id=int(sys.argv[2]),"
+        "session_id=int(sys.argv[3]),receipt_sha256=sys.argv[4],ac_id=1,fit_ap_id=1)]))"
+    )
+    history_process = subprocess.run(
+        [sys.executable, "-B", "-c", history_code, str(folder), str(admission.task_id),
+         str(admission.session_id), sha256(receipt).hexdigest()],
+        env=os.environ.copy(), capture_output=True, text=True, encoding="utf-8", timeout=15,
+    )
+    assert history_process.returncode == 0, history_process.stderr
+    assert json.loads(history_process.stdout) == [asdict(bound)]
     with pytest.raises(ValueError, match="task/session"):
         read_history_subjects(cold, task_id=admission.task_id, session_id=999)
     with closing(cold._open("history")) as db:
