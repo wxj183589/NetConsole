@@ -60,7 +60,8 @@ def fixture_preview(*args, **kwargs):
         value['records']['fit_ap_devices'] = [[1, 1, 'ac', 'AP same number', 0],
                                               [2, 1, 'ac', 'AP second', 0], [3, 2, 'ac', 'AP other AC', 0]]
         raw = first._canonical(value)
-        offer = offer | {'devices': 2, 'installed_snapshot_sha256': sha256(raw).hexdigest()}
+        digest = sha256(raw).hexdigest()
+        offer = offer | {'devices': 2, 'installed_snapshot_sha256': digest, 'source_snapshot_sha256': digest}
         yield offer, selected, raw, op, data, target
 first.first_empty_preview = fixture_preview
 """
