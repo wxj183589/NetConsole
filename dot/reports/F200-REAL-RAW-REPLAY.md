@@ -1,6 +1,6 @@
 # F200 Real Raw Replay
 
-核验日期：2026-12-31（UTC+08:00）  
+核验日期：2026-12-31（UTC+08:00）
 状态：**PARTIAL；真实全量 BLOCKED/NOT_VERIFIED**
 
 ## 已完成的修复与可复现实验
@@ -64,4 +64,3 @@ $env:PYTHONPATH = 'src'
 ## 时间语义
 
 H3C 头部年份只补全 RFC3164 的设备时间文本。它不等于接收时间，也不产生不存在的时区 offset；`received_at` 必须来自 Raw receipt，`event_time` 只有在业务证据明确时才可发布。当前真实 Raw/Facts/History 逐行闭环仍 **NOT_VERIFIED**。
-

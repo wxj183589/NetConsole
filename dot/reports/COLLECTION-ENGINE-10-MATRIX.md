@@ -1,6 +1,6 @@
 # Collection Engine 10-Domain Matrix
 
-核验日期：2026-12-31（UTC+08:00）  
+核验日期：2026-12-31（UTC+08:00）
 总体：**PARTIAL；严格 FULL=0**
 
 判定规则：只有当前 Product 入口、Owner/Scheduler、Task、Raw receipt、Facts、Current/History、停止/排空/恢复，以及当前执行证据同时成立才是 FULL。仅有类、路由、测试文件或历史报告不算 FULL。
@@ -46,4 +46,3 @@ Electron Main/Preload
 - F200 H3C/旧 Facts/页面/正式传输定向测试：78 PASS。
 - FIT-AP 普通 inventory、单退役、批退役 HTTP 入口：3 PASS。
 - Electron GUI、Windows、真实设备、全站采集、长稳：NOT RUN/NOT VERIFIED。
-

@@ -1,6 +1,6 @@
 # Four-DB Product Closure
 
-核验日期：2026-12-31（UTC+08:00）  
+核验日期：2026-12-31（UTC+08:00）
 状态：**PARTIAL**
 
 ## 数据边界
@@ -36,4 +36,3 @@ FIT-AP 是 AC 的子资源，不是普通顶层设备清单。当前分支新增
 - 既有 VLAB 16/16 物理完整性：PASS（历史独立副本证据）。
 - 当前真实四库 Raw → Facts → Current/History 运行闭环：NOT VERIFIED。
 - Navicat GUI、Electron、Windows、现场 AC/FIT-AP、DHCP 真实性：NOT RUN/UNKNOWN。
-

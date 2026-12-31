@@ -1,6 +1,6 @@
 # P0-P1 Implementation Order
 
-核验日期：2026-12-31（UTC+08:00）  
+核验日期：2026-12-31（UTC+08:00）
 当前结论：**P0 仍未形成 RC1；P1 证据门禁未关闭**
 
 ## 已落地到本 Worktree
@@ -42,4 +42,3 @@
 ## 交付门槛
 
 在真实 9,693 条 Raw、Electron/Windows、四库 Product 闭环、现场设备和必要长稳证据完成前，状态保持 **PARTIAL / BLOCKED / NOT_VERIFIED**，不得宣称 RC1 或生产通过。
-

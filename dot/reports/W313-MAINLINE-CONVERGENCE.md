@@ -1,7 +1,7 @@
 # W313 Mainline Convergence
 
-核验日期：2026-12-31（UTC+08:00）  
-工作区：`D:/study/NetConsole-Workspace/worktrees/dot-w313-20261231`  
+核验日期：2026-12-31（UTC+08:00）
+工作区：`D:/study/NetConsole-Workspace/worktrees/dot-w313-20261231`
 分支：`dot/w313-convergence-20261231`
 
 ## 结论
@@ -69,4 +69,3 @@ git ls-remote github refs/heads/dot/w313-convergence-20261231 refs/heads/nc-v2 r
 - Electron Renderer/Windows 安装包：NOT RUN。
 - 真实设备、真实 AC/FIT-AP、现场 H3C 报文：NOT VERIFIED。
 - 9,693 条真实 Raw 全量修复后重放：BLOCKED/NOT_VERIFIED；详见 `F200-REAL-RAW-REPLAY.md`。
-
