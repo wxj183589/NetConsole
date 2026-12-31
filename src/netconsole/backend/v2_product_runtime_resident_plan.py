@@ -711,14 +711,14 @@ def _recover_staged_switch_syslog_retirement(runtime, site, root, data_held, con
         raise PermissionError("resident Switch and Syslog recovered retirement readback differs")
 
 
-def _is_staged_mixed_probe_pause(owner, stop):
+def _is_staged_mixed_probe_stop(owner):
     plan = owner["plan"]
-    return (owner["action"] == "ACTIVE" and stop.get(_STOP_REASON) == "PAUSE"
+    return (owner["action"] == "ACTIVE"
             and _is_mixed_syslog_probe_plan(plan) and bool(plan["quick_ping"] and plan["heartbeat"])
             and not plan.get(SWITCH_PLAN_FIELD) and not any(plan.get(field) for field, _ in _DEDICATED_CYCLES))
 
 
-def _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, held, records):
+def _require_staged_mixed_probe_stop(runtime, site, root, data_held, control, held, records):
     """Recheck original evidence only; a staged event cannot settle or dispatch work."""
     from netconsole.backend.v2_product_runtime_syslog_history import (
         require_resident_syslog_archive, require_resident_syslog_closed,
@@ -727,7 +727,7 @@ def _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, h
     pending, owner, _stop = records[-3:]
     run_id = _owned_syslog_run(runtime, control, held, owner, pending)
     if run_id is None or _read_claim_syslog_run(runtime, control, held, pending) != run_id:
-        raise PermissionError("staged mixed pause lacks its original listener binding")
+        raise PermissionError("staged mixed stop lacks its original listener binding")
     bound = {**owner, _SWITCH_SYSLOG_RUN_ID: run_id}
     interrupted = require_resident_syslog_archive(
         runtime, site, root, data_held, control, held, bound, admitted_from_ns=pending["created_at_ns"],
@@ -738,7 +738,7 @@ def _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, h
 
 
 def recover_staged_switch_syslog_revocation(runtime) -> None:
-    """Recover exact retired stop evidence, including a fully drained three-source pause."""
+    """Recover exact retired stop evidence, including a fully drained three-source stop or pause."""
     from netconsole.backend.v2_product_launch_rotation import _move_ticket, _rename_ticket
 
     location = runtime._selection.location
@@ -766,9 +766,9 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
         ):
             raise PermissionError("resident plan staged revocation lacks its exact stopped owner")
         owner, stop = records[-2:]
-        mixed_pause = _is_staged_mixed_probe_pause(owner, stop)
-        if not mixed_pause and not _is_switch_syslog_retirement_plan(owner["plan"]):
-            raise PermissionError("resident plan staged revocation is outside Switch and Syslog recovery")
+        mixed_stop = _is_staged_mixed_probe_stop(owner)
+        if not mixed_stop and not _is_switch_syslog_retirement_plan(owner["plan"]):
+            raise PermissionError("resident plan staged revocation is outside supported recovery")
         with _rename_ticket(control, stage) as (handle, staged_id):
             if staged_id in _claim_syslog_forbidden(runtime, control):
                 raise PermissionError("resident plan staged event aliases an enrolled object")
@@ -777,15 +777,17 @@ def recover_staged_switch_syslog_revocation(runtime) -> None:
                                  previous_sha256=sha256(_canonical(stop)).hexdigest())
             if (event["action"] != "REVOKED" or event["created_at_ns"] < stop["created_at_ns"]
                     or event["launch_id"] == runtime.launch_id
-                    or not mixed_pause and event["launch_id"] == owner["launch_id"]
+                    or not mixed_stop and event["launch_id"] == owner["launch_id"]
                     or not runtime.is_recovered_writer(event["launch_id"])):
                 raise PermissionError("resident plan staged revocation lacks its exact retired writer")
+            # The parser permits only PAUSE or an absent reason. The transition
+            # requires the staged revocation to retain the exact stop reason.
             _verify_transitions([*records, event])
             with runtime.hold_local_source(site) as source:
                 if (source.source_id, source.generation_id) != (stop["source_id"], stop["generation_id"]):
                     raise PermissionError("resident plan local source generation changed")
-                if mixed_pause:
-                    _require_staged_mixed_probe_pause(runtime, site, root, data_held, control, held, records)
+                if mixed_stop:
+                    _require_staged_mixed_probe_stop(runtime, site, root, data_held, control, held, records)
                 elif failed_bind:
                     if not _settle_retired_switch_syslog_bind_failure(
                         runtime, site, root, data_held, control, held, owner, sealed=True,
