@@ -516,11 +516,22 @@ def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_
         except ValueError:
             raise HTTPException(400,"invalid switch stop identity",headers=no_store) from None
         dispatch=request.headers.get(header)
-        if (runtime_owner is None or scheduler is None or type(dispatch) is not str
-            or re.fullmatch(r"[a-f0-9]{32}",dispatch) is None or not runtime_owner.has_request(dispatch)):
+        if (scheduler is None or type(dispatch) is not str or re.fullmatch(r"[a-f0-9]{32}",dispatch) is None
+                or runtime_owner is None and child_service is None
+                or runtime_owner is not None and not runtime_owner.has_request(dispatch)):
             raise HTTPException(403,"original native switch dispatch required",headers=no_store)
         if not site.active():
             raise HTTPException(503,"persistent V2 lease ended",headers=no_store)
+        if runtime_owner is None:
+            try:
+                result = child_service.cancel_fixed(operation, device, address, dispatch)
+            except PermissionError:
+                raise HTTPException(403,"original fixed switch stop scope differs",headers=no_store) from None
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                raise HTTPException(503,"fixed switch stop drain unconfirmed",headers=no_store) from None
+            response.status_code = 200 if result["drain"] == "DRAINED" else 202
+            return {"site_id":encode_id(site.site_id),"launch_id":launch_id,
+                    "device_id":encode_id(device),"address_id":encode_id(address),**result}
         try:
             owner=runtime_owner.exact_dispatch_owner(device,address,dispatch)
             admission=owner._drain_admission()
@@ -586,7 +597,8 @@ def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, a
     try:
         return run_catalog_collection(scheduler,operation=operation,site_id=site.site_id,
             device_id=device_id,lease_active=lease_active,runtime_shared_owner=runtime_owner is not None,
-            run=capture,owner_token=exact_owner,connection_hold_stop=connection_hold_stop,
+            run=capture,owner_token=exact_owner if runtime_owner is not None else fixed_owner,
+            connection_hold_stop=connection_hold_stop,
             native_ssh=runtime_owner is not None or fixed_owner._session is None)
     except CatalogCollectionNotStarted:
         # Resource checks can reject a duplicate before the scheduler reports ALREADY_ACTIVE.
