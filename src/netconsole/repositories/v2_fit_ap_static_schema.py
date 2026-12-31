@@ -2,9 +2,10 @@
 
 from netconsole.core.v2_integer_identity import require_id
 
-# Kept separate until the other stores and Product snapshot consumers use the
-# typed target contract. The legacy reader must not open this Static schema.
-FIT_AP_SPLIT_STATIC_VERSION = 4
+# One candidate version for all four stores. The previous constant name is
+# retained for the pending Static readers; it does not describe a mixed site.
+FIT_AP_SPLIT_SITE_VERSION = 4
+FIT_AP_SPLIT_STATIC_VERSION = FIT_AP_SPLIT_SITE_VERSION
 
 FIT_AP_DEVICES_DDL = """
 CREATE UNIQUE INDEX devices_identity_kind ON devices(device_id, kind);
@@ -54,6 +55,30 @@ CREATE TABLE fit_ap_wlans (
     fit_ap_id INTEGER NOT NULL REFERENCES fit_ap_devices(fit_ap_id),
     wlan_id INTEGER NOT NULL CHECK(wlan_id > 0),
     PRIMARY KEY(fit_ap_id, wlan_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE fit_ap_registration_observations (
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    ac_id INTEGER NOT NULL REFERENCES devices(device_id),
+    observation_kind TEXT NOT NULL CHECK(length(observation_kind) BETWEEN 1 AND 64),
+    observation_ordinal INTEGER NOT NULL CHECK(observation_ordinal > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    raw_receipt_sha256 TEXT NOT NULL CHECK(length(raw_receipt_sha256) = 64
+        AND raw_receipt_sha256 NOT GLOB '*[^0-9a-f]*'),
+    evidence_json TEXT NOT NULL CHECK(length(evidence_json) BETWEEN 1 AND 8192),
+    fit_ap_id INTEGER NOT NULL REFERENCES fit_ap_devices(fit_ap_id),
+    PRIMARY KEY(task_id, observation_kind, observation_ordinal)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX fit_ap_registration_observations_by_ap ON fit_ap_registration_observations(fit_ap_id);
+CREATE TABLE fit_ap_registration_identities (
+    fit_ap_id INTEGER PRIMARY KEY REFERENCES fit_ap_devices(fit_ap_id),
+    vendor TEXT NOT NULL CHECK(length(vendor) BETWEEN 1 AND 64),
+    serial_number TEXT NOT NULL CHECK(length(serial_number) BETWEEN 1 AND 128),
+    base_mac TEXT NOT NULL CHECK(length(base_mac) = 12 AND base_mac NOT GLOB '*[^0-9a-f]*'),
+    UNIQUE(vendor, serial_number),
+    UNIQUE(base_mac)
 ) STRICT, WITHOUT ROWID;
 """
 

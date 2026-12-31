@@ -1191,6 +1191,23 @@ def serve_from_parent(
         if is_fixed:
             operator = _path(request["operator_directory"])
             selection = read_fixed_catalog_selection(operator)
+            if (product_approval_provider is not None and valid_native_session and not selection.additive
+                    and request.keys() == _FIXED_FIELDS and private_credential is None):
+                from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_SITE_VERSION
+
+                try:
+                    candidate = read_approved_catalog_receipt(
+                        selection.location, expected_site_id=selection.site_id,
+                        expected_site_schema=FIT_AP_SPLIT_SITE_VERSION,
+                    )
+                except (OSError, ValueError):
+                    # Legacy publication recovery must run before its strict
+                    # receipt read; a partially published v3 receipt is possible.
+                    candidate = None
+                if candidate is not None:
+                    return _serve_split_catalog(control, output, operator=operator, receipt=candidate,
+                                                token=token, launch_id=requested_launch,
+                                                bundled_renderer_root=bundled_renderer_root)
             recover_static_publication = (product_approval_provider is not None and valid_native_session
                                           and private_credential is None and "return_origin_binding" not in request)
             if recover_static_publication:
@@ -2382,6 +2399,64 @@ def serve_from_parent(
             owner.request_shutdown()
         product_runtime_directory.close()
         native_writer.close()
+
+
+def _serve_split_catalog(control, output, *, operator, receipt, token, launch_id, bundled_renderer_root):
+    from fastapi import FastAPI
+    from starlette.responses import JSONResponse
+
+    from netconsole.backend.v2_product_first_run import verify_first_run_completion
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, open_pinned_catalog_scope
+    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
+
+    verify_first_run_completion(operator, receipt)
+    enrollment = TrustedV2CatalogEnrollment(
+        receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+        receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        site_schema=receipt.site_schema,
+    )
+    with open_pinned_catalog_scope(enrollment) as site, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+        app.add_middleware(DesktopSessionMiddleware, token=token)
+
+        try:
+            from netconsole.backend.v2_persistent_fit_ap_catalog import install_persistent_fit_ap_catalog_routes
+        except ModuleNotFoundError as exc:
+            # A standalone startup candidate has no C194 routes to expose.
+            if exc.name != "netconsole.backend.v2_persistent_fit_ap_catalog":
+                raise
+        else:
+            install_persistent_fit_ap_catalog_routes(app, site, launch_id)
+
+        @app.get("/api/v2/integer/ready")
+        def ready():
+            return JSONResponse({"model": "netconsole-v2-integer", "schema_version": 1, "profile": _PROFILE,
+                                 "status": "ready", "site_id": encode_id(site.site_id), "launch_id": launch_id,
+                                 "site_schema": receipt.site_schema, "write_enabled": False, "metadata_edit_enabled": False},
+                                headers={"Cache-Control": "no-store"})
+
+        _mount_fixed_renderer(app, bundled_root=bundled_renderer_root)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, proxy_headers=False))
+
+        def stop():
+            try:
+                _read_control(control)
+            except (OSError, ValueError):
+                pass
+            finally:
+                server.should_exit = True
+
+        _event(output, "listening", port=listener.getsockname()[1], site_id=str(site.site_id),
+               site_choices=[str(site.site_id)], launch_id=launch_id, requested_launch_id=launch_id)
+        Thread(target=stop, name="v2-split-catalog-owned-control", daemon=True).start()
+        server.run(sockets=[listener])
+        if not server.started:
+            return 1
+    _event(output, "closed")
+    return 0
 
 
 def main() -> int:

@@ -1,11 +1,18 @@
 """Validate the new Static boundary on freshly initialized isolated four-store sites."""
 from contextlib import closing
+from io import StringIO
+import json
 import sqlite3
 
 import pytest
 
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _verify_built_site
+from netconsole.backend.v2_product_first_run import serve_first_run
 from netconsole.repositories.v2_fit_ap_static_schema import FIT_AP_SPLIT_STATIC_VERSION, read_fit_ap_static_assignment
-from netconsole.repositories.v2_integer_foundation import IntegerSite, initialize_fit_ap_split_test_site
+from netconsole.repositories.v2_integer_foundation import (
+    IntegerSite, export_fit_ap_split_test_snapshot, initialize_fit_ap_split_test_site,
+    initialize_integer_site, verify_fit_ap_split_test_site,
+)
 
 
 def _connect(folder):
@@ -23,8 +30,7 @@ def test_fit_ap_split_initializes_independent_same_number_entities(tmp_path):
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             site, actual_domain, version = db.execute("SELECT * FROM site_meta").fetchone()
             assert (site, actual_domain) == (1, domain)
-            if domain == "static":
-                assert version == FIT_AP_SPLIT_STATIC_VERSION
+            assert version == FIT_AP_SPLIT_STATIC_VERSION
     with pytest.raises(ValueError, match="domain or schema mismatch"):
         IntegerSite(tmp_path, 1).verify_ready()
     with closing(_connect(folder)) as db, db:
@@ -79,6 +85,65 @@ def test_fit_ap_split_initializer_never_adopts_an_existing_site(tmp_path):
         initialize_fit_ap_split_test_site(tmp_path, 1)
     assert list(folder.iterdir()) == [marker]
     assert marker.read_bytes() == b"preserve"
+
+
+def test_fit_ap_split_rejects_nonempty_root_and_legacy_publication(tmp_path):
+    root = tmp_path / "NetConsoleData-v2"
+    root.mkdir()
+    folder = initialize_fit_ap_split_test_site(root, 1)
+    original = {path: path.read_bytes() for path in folder.glob("*.sqlite3")}
+    with pytest.raises(FileExistsError, match="empty isolated TEST root"):
+        initialize_fit_ap_split_test_site(root, 2)
+    with pytest.raises(ValueError, match="foundation verification"):
+        _verify_built_site(folder, 1)
+    # The actual first-run command must stop before opening or pinning an
+    # already existing candidate root, not publish a version-3 receipt for it.
+    operator = tmp_path / "NetConsole-V2-Operator"
+    output = StringIO()
+    command = {"command": "preview-first-empty", "data_parent": str(tmp_path), "display_name": "Synthetic"}
+    assert serve_first_run(StringIO(json.dumps(command) + "\n"), output, operator=operator) == 1
+    assert json.loads(output.getvalue()) == {"event": "failed"}
+    assert not operator.exists()
+    assert list(root.iterdir()) == [folder]
+    assert not (root / ".netconsole-v2-persistent").exists()
+    assert all(path.read_bytes() == data for path, data in original.items())
+
+
+@pytest.mark.parametrize("old_domain", ["static", "dynamic", "tasks", "history", "all"])
+def test_split_site_foundation_rejects_old_or_mixed_store_versions(tmp_path, old_domain):
+    if old_domain == "all":
+        folder = initialize_integer_site(tmp_path, 1).directory
+    else:
+        folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+        verify_fit_ap_split_test_site(tmp_path, 1)
+        with closing(sqlite3.connect(folder / f"{old_domain}.sqlite3")) as db, db:
+            db.execute("UPDATE site_meta SET version=3")
+    original = {path: path.read_bytes() for path in folder.glob("*.sqlite3")}
+    with pytest.raises(ValueError, match="foundation verification"):
+        verify_fit_ap_split_test_site(tmp_path, 1)
+    assert all(path.read_bytes() == data for path, data in original.items())
+    assert not (tmp_path / ".netconsole-v2-persistent").exists()
+
+
+def test_split_static_snapshot_round_trip_and_preflight_rejection(tmp_path):
+    original, restored, invalid = (tmp_path / name for name in ("original", "restored", "invalid"))
+    for root in (original, restored, invalid):
+        root.mkdir()
+    folder = initialize_fit_ap_split_test_site(original, 1)
+    with closing(_connect(folder)) as db, db:
+        db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
+        db.execute("INSERT INTO fit_ap_devices(ac_id,name) VALUES (1,'AP')")
+        db.execute("INSERT INTO fit_ap_radios VALUES (1,1)")
+        db.execute("INSERT INTO fit_ap_wlans VALUES (1,2)")
+    snapshot = export_fit_ap_split_test_snapshot(original, 1)
+    initialize_fit_ap_split_test_site(restored, 1, static_snapshot=snapshot)
+    assert export_fit_ap_split_test_snapshot(restored, 1) == snapshot
+    for malformed in (snapshot + b"\n", snapshot.replace(b'"site_schema":4', b'"site_schema":3'),
+                      snapshot.replace(b'[1,1,"ac","AP",0]', b'[1,2,"ac","AP",0]')):
+        assert malformed != snapshot
+        with pytest.raises((ValueError, sqlite3.IntegrityError)):
+            initialize_fit_ap_split_test_site(invalid, 1, static_snapshot=malformed)
+        assert not list(invalid.iterdir())
 
 
 @pytest.mark.parametrize("domain", ["tasks", "history"])
