@@ -15,6 +15,7 @@ import { retryArtifactSave, submitExportAfterDestinationSelected, useUserSelecte
 import { downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
 import { getCrossSourceVehicleQuality, type CrossSourceVehicleQualityPage } from '../../api/v2CrossSourceVehicleQuality'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
 const dayMillis = 86_400_000
@@ -105,6 +106,28 @@ const observationColumns = [
   { key: 'sequence', label: '序号', minWidth: 100 },
   { key: 'raw', label: '原始证据', width: 125 },
 ]
+
+type CrossStatusPresentation = { status: string; label: string }
+
+const crossStatusLabels: Record<string, string> = {
+  AVAILABLE: '可用', UNAVAILABLE: '不可用', MATCHED: '已核证', AMBIGUOUS: '有冲突',
+  UNKNOWN: '未确认', UNLOCATED: '未定位', UNASSIGNED: '未归属',
+  OBSERVED: '已观测', REPLY: '已回复', NO_REPLY: '未回复', PARSED: '已解析',
+  RUNNING: '运行中', FAILED: '失败', ERROR: '错误',
+}
+
+const crossStatusTypes: Record<string, string> = {
+  AVAILABLE: 'ONLINE', UNAVAILABLE: 'FAILED', MATCHED: 'COMPLETED', AMBIGUOUS: 'WARNING',
+  UNKNOWN: 'UNKNOWN', UNLOCATED: 'WARNING', UNASSIGNED: 'WARNING',
+  OBSERVED: 'COMPLETED', REPLY: 'COMPLETED', NO_REPLY: 'FAILED', PARSED: 'COMPLETED',
+  RUNNING: 'RUNNING', FAILED: 'FAILED', ERROR: 'FAILED',
+}
+
+function crossStatusPresentation(value: unknown, fallback = '未确认'): CrossStatusPresentation {
+  const key = String(value ?? '').trim().toUpperCase()
+  return { status: crossStatusTypes[key] ?? 'UNKNOWN', label: crossStatusLabels[key] ?? (key || fallback) }
+}
+
 function observationKey(item: NativeVehicleHistoryItem): string {
   const raw = item.raw_ref
   return [item.received_utc, raw.kind, raw.task_id, raw.collection_id, raw.sequence, raw.receipt_sha256].join(':')
@@ -540,7 +563,11 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'unknown', label: '未知', width: 80 }, { key: 'coverage_minutes', label: '覆盖分钟', width: 100 },
           { key: 'rtt_avg_ms', label: '平均 RTT', width: 100 }, { key: 'rtt_p95_ms', label: 'P95 RTT', width: 100 },
           { key: 'positionEvidence', label: '位置证据（已核证/冲突/未知）', width: 190 },
-        ]" row-key="source" compact />
+        ]" row-key="source" compact>
+        <template #cell-status="{ row }">
+          <NcStatusTag :status="crossStatusPresentation(row.status).status" :label="crossStatusPresentation(row.status).label" />
+        </template>
+      </NcDataTable>
       <NcDataTable v-if="compositeEventRows.length" table-id="vehicle-cross-source-quality-events" route-key="vehicle-history"
         :data="compositeEventRows" :columns="[
           { key: 'timestamp', label: '事件时间 UTC', minWidth: 210 }, { key: 'source', label: '来源', width: 130 },
@@ -551,7 +578,17 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'positionReason', label: '位置证据说明', minWidth: 300 },
           { key: 'reportedPositionMacPeriod', label: 'MAC 有效期 ID', width: 145 },
           { key: 'raw', label: '原始证据', width: 100 },
-        ]" row-key="event_id" compact />
+        ]" row-key="event_id" compact>
+        <template #cell-state="{ row }">
+          <NcStatusTag :status="crossStatusPresentation(row.state).status" :label="crossStatusPresentation(row.state).label" />
+        </template>
+        <template #cell-outcome="{ row }">
+          <NcStatusTag :status="crossStatusPresentation(row.outcome).status" :label="crossStatusPresentation(row.outcome).label" />
+        </template>
+        <template #cell-position="{ row }">
+          <NcStatusTag :status="crossStatusPresentation(row.position).status" :label="crossStatusPresentation(row.position).label" />
+        </template>
+      </NcDataTable>
       <p v-else>所选窗口没有已核证跨来源事件。</p>
       <nav class="pages" aria-label="跨来源车辆通信质量分页">
         <el-button v-if="compositePage.next_cursor" :loading="loadingPage"

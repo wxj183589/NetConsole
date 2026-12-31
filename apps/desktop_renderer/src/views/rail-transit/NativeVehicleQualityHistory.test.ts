@@ -97,6 +97,12 @@ const table = defineComponent({
         slots['cell-' + column.key]?.({ row }) ?? String(row[column.key]))))))
   },
 })
+const statusTag = defineComponent({
+  props: { status: String, label: String },
+  setup(props) {
+    return () => h('span', { 'data-status': props.status }, props.label)
+  },
+})
 
 function mountPage(options: { range?: [string, string]; effectiveUntil?: string; assignments?: RailBaseData['vehicle_assignments'] } = {}) {
   const assignments = options.assignments ?? (options.effectiveUntil
@@ -109,7 +115,7 @@ function mountPage(options: { range?: [string, string]; effectiveUntil?: string;
       ElSelect: select, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
       ElDatePicker: datePicker(options.range ?? ['2026-01-01T00:00:00Z', '2026-02-02T00:00:00Z']),
       ElButton: button, ElAlert: { props: ['title'], template: '<p role="alert">{{ title }}</p>' },
-      NcDataTable: table,
+      NcDataTable: table, NcStatusTag: statusTag,
     } },
   })
 }
@@ -339,7 +345,7 @@ it('keeps verified report-time AP location distinct from receipt time across CW 
     await flushPromises()
     const timeline = wrapper.get('[data-testid="vehicle-cross-source-quality-events"]')
     const cells = (label: string) => timeline.findAll('[data-label="' + label + '"]').map(cell => cell.text())
-    expect(cells('位置状态')).toEqual(['UNKNOWN', 'AMBIGUOUS', 'MATCHED'])
+    expect(cells('位置状态')).toEqual(['未确认', '有冲突', '已核证'])
     expect(cells('位置证据说明').slice(1)).toEqual(['FIT_AP_RADIO_AMBIGUOUS', 'EVENT_TIME_FIT_AP_AND_RAIL_SEGMENT_VERIFIED'])
     expect(cells('实际位置')).toEqual(['—', '—', 'AP 9007199254740993 · 区间 31（端站 41 / 42）'])
     expect(cells('报告事件时间 UTC')).toEqual(['—', '—', '2026-12-24T00:00:00.123456789Z'])
