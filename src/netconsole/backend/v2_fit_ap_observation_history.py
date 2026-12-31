@@ -8,12 +8,80 @@ from io import BytesIO
 from itertools import islice
 from copy import deepcopy
 from dataclasses import asdict
+import re
+import sqlite3
 
 from openpyxl import Workbook, load_workbook
+from fastapi import HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_ac_resource_readback
 from netconsole.application.rail_transit.v2_fit_ap_inventory_export import MAX_BYTES, MAX_ROWS, build_fit_ap_observation_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+
+
+def install_task_ap_history_read_routes(app, runtime, *, site_id, launch_id):
+    """Explicit composition seam only; not mounted by the production Catalog.
+
+    The caller supplies the existing admitted Product runtime. Never construct
+    a site from a request path or use today's AP parent to authorize old facts.
+    """
+    headers = {"Cache-Control": "no-store"}
+    path = "/api/v2/integer/catalog/acs/{ac_id}/fit-aps/{fit_ap_id}/history/tasks/{task_id}"
+
+    def selection(request, selected_site, selected_launch, ac, ap, task, session, digest, after, limit):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=headers)
+        if (selected_site, selected_launch) != (str(site_id), launch_id):
+            raise HTTPException(409, "AP History scope changed", headers=headers)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {
+            "site_id", "requested_launch_id", "session_id", "receipt_sha256", "after_ordinal", "limit",
+        }:
+            raise HTTPException(400, "exact AP History selection required", headers=headers)
+        ids = []
+        for value in (ac, ap, task, session):
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+                raise HTTPException(400, "canonical AP History ID required", headers=headers)
+            try:
+                ids.append(require_id(int(value)))
+            except ValueError:
+                raise HTTPException(400, "invalid AP History ID", headers=headers) from None
+        return dict(ac_id=ids[0], fit_ap_id=ids[1], task_id=ids[2], session_id=ids[3],
+                    receipt_sha256=digest, after_ordinal=after, limit=limit)
+
+    def read(values, export):
+        try:
+            with runtime.hold_site() as (owned, _, __):
+                if owned.site_id != site_id or not owned.active():
+                    raise PermissionError("AP History lease differs or ended")
+                result = (export_verified_task_ap_page if export else read_verified_task_ap_page)(owned, **values)
+                if not owned.active():
+                    raise PermissionError("AP History lease ended during read")
+                return result
+        except LookupError:
+            raise HTTPException(404, "original AP observation unavailable", headers=headers) from None
+        except PermissionError:
+            raise HTTPException(409, "AP History lease unavailable", headers=headers) from None
+        except (ValueError, TypeError, RuntimeError, OSError, sqlite3.DatabaseError):
+            raise HTTPException(409, "original AP History evidence unavailable", headers=headers) from None
+
+    @app.get(path)
+    def page(request: Request, response: Response, ac_id: str, fit_ap_id: str, task_id: str,
+             site_id: str, requested_launch_id: str, session_id: str, receipt_sha256: str,
+             after_ordinal: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
+        response.headers.update(headers)
+        values = selection(request, site_id, requested_launch_id, ac_id, fit_ap_id, task_id, session_id,
+                           receipt_sha256, after_ordinal, limit)
+        return {**read(values, False), "launch_id": launch_id}
+
+    @app.get(path + "/export")
+    def export(request: Request, ac_id: str, fit_ap_id: str, task_id: str,
+               site_id: str, requested_launch_id: str, session_id: str, receipt_sha256: str,
+               after_ordinal: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100)):
+        values = selection(request, site_id, requested_launch_id, ac_id, fit_ap_id, task_id, session_id,
+                           receipt_sha256, after_ordinal, limit)
+        return Response(read(values, True), headers=headers,
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def read_verified_task_ap_page(site, *, ac_id, fit_ap_id, task_id, session_id, receipt_sha256,

@@ -270,6 +270,50 @@ def test_real_typed_history_page_and_export_after_reassignment(tmp_path):
     values = list(book["AP原任务核证页"].values)
     assert len(values) == 2 and values[1][-1] == first["items"][0]["original_line"]
     book.close()
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware
+
+    token = "e213-isolated-session"
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    holds = []
+
+    @contextmanager
+    def hold_site():
+        holds.append("enter")
+        try:
+            yield site, None, None
+        finally:
+            holds.append("exit")
+
+    history.install_task_ap_history_read_routes(app, SimpleNamespace(hold_site=hold_site), site_id=1, launch_id="a" * 32)
+    route = f"/api/v2/integer/catalog/acs/1/fit-aps/1/history/tasks/{task.task_id}"
+    query = {"site_id": "1", "requested_launch_id": "a" * 32, "session_id": str(task.session_id),
+             "receipt_sha256": digest, "limit": 1}
+    headers = {"x-netconsole-session": token}
+    with TestClient(app) as client:
+        assert client.get(route, params=query).status_code == 401
+        assert client.get(route, params=query | {"site_id": "2"}, headers=headers).status_code == 409
+        assert client.get(route, params=query | {"requested_launch_id": "b" * 32}, headers=headers).status_code == 409
+        response = client.get(route, params=query, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        page_row = response.json()["items"][0]
+        exported = client.get(route + "/export", params=query, headers=headers)
+        assert exported.status_code == 200, exported.text
+        exported_book = load_workbook(BytesIO(exported.content), read_only=True)
+        exported_rows = list(exported_book["AP原任务核证页"].values)
+        assert len(exported_rows) == 2 and exported_rows[1][-1] == page_row["original_line"]
+        exported_book.close()
+        assert client.get(route.replace("acs/1/", "acs/2/"), params=query, headers=headers).status_code == 409
+        assert client.get(route, params=query | {"address_id": "1"}, headers=headers).status_code == 400
+        site.closed.set()
+        assert client.get(route, params=query, headers=headers).status_code == 409
+        assert client.get(route + "/export", params=query, headers=headers).status_code == 409
+        site.closed.clear()
+    assert holds == [value for _ in range(len(holds) // 2) for value in ("enter", "exit")]
     child = subprocess.run(
         [sys.executable, "-B", "-c", "\n".join([
             "import json, sys",
