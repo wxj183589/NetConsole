@@ -9,7 +9,7 @@ from threading import BoundedSemaphore
 
 from netconsole.core.v2_history_index_scope import history_epoch_nanos
 from netconsole.models.api.ground_unattended import GroundHistoryPageDTO, GroundHistoryRecordDTO
-from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError
+from netconsole.services.ground_unattended.errors import GroundHistoryQueryError
 from netconsole.services.v2_syslog_history_replay import PARSER, PublishedSyslogEvent
 
 _SLOTS = BoundedSemaphore(2)

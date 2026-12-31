@@ -8,7 +8,7 @@ from threading import BoundedSemaphore
 
 from netconsole.core.v2_identity_contract import ObservationKey
 from netconsole.models.api.ground_unattended import GroundHistoryPageDTO, GroundHistoryRecordDTO
-from netconsole.services.ground_unattended.history_query import GroundHistoryQueryError
+from netconsole.services.ground_unattended.errors import GroundHistoryQueryError
 
 PARSER = "ground.heartbeat.fping_read.v1"
 _SLOTS = BoundedSemaphore(2)

@@ -19,6 +19,7 @@ from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any, Iterator
 
+from netconsole.services.ground_unattended.errors import GroundHistoryQueryError
 
 HISTORY_DATA_TYPES = (
     "run", "train", "heartbeat", "quick_ping", "syslog_raw", "syslog_parsed",
@@ -26,12 +27,6 @@ HISTORY_DATA_TYPES = (
 )
 _INTERACTIVE_READ_SLOTS = BoundedSemaphore(2)
 _INTERACTIVE_READ_TIMEOUT_SECONDS = 5
-
-
-class GroundHistoryQueryError(ValueError):
-    def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
-        super().__init__(message)
-        self.code, self.message, self.status_code = code, message, status_code
 
 
 @dataclass(frozen=True)
