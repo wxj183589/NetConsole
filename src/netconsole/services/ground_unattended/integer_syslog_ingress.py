@@ -285,6 +285,8 @@ class IntegerSyslogIngress:
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
         self._listeners: BoundSyslogListeners | None = None
+        self._rollback_listeners: BoundSyslogListeners | None = None
+        self._rollback_failure: IntegerSyslogIngressUnavailable | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
         self._tcp_thread: Thread | None = None
@@ -516,6 +518,8 @@ class IntegerSyslogIngress:
     def _start_listeners(self, config: SyslogListenerConfig | None) -> tuple[str, int]:
         with self._lifecycle_lock:
             with self._lock:
+                if self._rollback_listeners is not None:
+                    raise IntegerSyslogIngressUnavailable("Syslog startup listener drain is unconfirmed")
                 if any(worker.is_alive() for worker in self._workers):
                     raise RuntimeError("integer Syslog ingress is already running")
                 self._stop.clear()
@@ -547,16 +551,17 @@ class IntegerSyslogIngress:
                 admission = self._admit()
                 if self._shutdown_requested.is_set():
                     raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
-            except IntegerSyslogIngressUnavailable:
+            except IntegerSyslogIngressUnavailable as failure:
                 if listeners is not None:
-                    self._close_listeners(listeners)
+                    self._rollback_unstarted_listeners(listeners, failure)
                 raise
             except Exception as exc:  # Listener startup fails closed.
-                if listeners is not None:
-                    self._close_listeners(listeners)
                 reason = f"INTEGER_SYSLOG_LISTENER_START_FAILED: {exc.__class__.__name__}: {exc}"
                 self._fail_closed(reason)
-                raise IntegerSyslogIngressUnavailable(reason) from exc
+                failure = IntegerSyslogIngressUnavailable(reason)
+                if listeners is not None:
+                    self._rollback_unstarted_listeners(listeners, failure)
+                raise failure from exc
             udp_thread = (
                 Thread(
                     target=self._receive,
@@ -646,10 +651,16 @@ class IntegerSyslogIngress:
             self._stop.set()
             with self._lock:
                 listeners = self._listeners
+                rollback = self._rollback_listeners
                 workers = list(self._workers)
                 self._admission = None
             handler_threads: tuple[Thread, ...] = ()
-            if listeners is not None:
+            if rollback is not None:
+                closed_handlers = self._retry_unstarted_listener_close(rollback)
+                if closed_handlers is None:
+                    return False
+                handler_threads = closed_handlers
+            elif listeners is not None:
                 handler_threads = self._close_listeners(listeners)
             drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
             for worker in drain_threads:
@@ -727,6 +738,34 @@ class IntegerSyslogIngress:
     @classmethod
     def _listener_unavailable_reason(cls, listeners: BoundSyslogListeners) -> str:
         return cls._partial_listener_reason(listeners) or "INTEGER_SYSLOG_LISTENER_UNAVAILABLE"
+
+    def _rollback_unstarted_listeners(
+        self, listeners: BoundSyslogListeners, failure: IntegerSyslogIngressUnavailable,
+    ) -> None:
+        # Under the lifecycle lock, before any receive worker starts. Own
+        # these listeners for close only; do not expose them as active.
+        self._fail_closed(str(failure), code="LISTENER_START_FAILED")
+        with self._lock:
+            self._rollback_listeners = listeners
+            self._rollback_failure = failure
+        self._retry_unstarted_listener_close(listeners)
+
+    def _retry_unstarted_listener_close(self, listeners: BoundSyslogListeners) -> tuple[Thread, ...] | None:
+        try:
+            handlers = self._close_listeners(listeners)
+        except (OSError, RuntimeError) as cleanup:
+            reason = f"Syslog startup listener close unconfirmed: {type(cleanup).__name__}: {cleanup}"
+            with self._lock:
+                failure = self._rollback_failure
+                if failure is not None:
+                    if not getattr(failure, "__notes__", None):
+                        failure.add_note(reason)
+                    self._last_error = f"{failure}; {reason}"
+            return None
+        with self._lock:
+            self._rollback_listeners = None
+            self._rollback_failure = None
+        return handlers
 
     def _close_listeners(self, listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
         handler_threads: tuple[Thread, ...] = ()

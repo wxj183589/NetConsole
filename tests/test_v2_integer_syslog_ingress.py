@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import socket
 from errno import EACCES, EAGAIN, ECONNABORTED
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt,
@@ -1000,6 +1002,96 @@ def test_stop_retains_tcp_handlers_when_udp_close_interrupts_drain():
         release.set()
         handler.join(2)
         ingress.stop(timeout=1)
+
+
+@pytest.mark.parametrize("close_error", [OSError, RuntimeError])
+def test_native_start_rollback_retains_listener_until_close_really_succeeds(monkeypatch, close_error):
+    """Use production start/stop methods with fake sockets and Raw only."""
+    from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
+
+    raw_failure = ValueError("original Raw admission failed")
+    close_calls = []
+    finished = []
+    bindings = []
+
+    class Udp:
+        def close(self):
+            close_calls.append(self)
+            if len(close_calls) <= 2:
+                raise close_error("fixture UDP release unconfirmed")
+
+    class NativeRaw:
+        stop_failed = False
+        used = True
+        writer = None
+        release_uncertain = False
+
+        def begin(self):
+            self.writer = object()
+
+        def admit(self, **_):
+            raise raw_failure
+
+        def persist(self, _):
+            pytest.fail("failed startup must not persist input")
+
+        def finish(self, *, clean):
+            finished.append((clean, len(close_calls)))
+            self.writer = None
+
+    udp = Udp()
+    listeners = listener_binding.BoundSyslogListeners(udp=udp)
+
+    def bind(*_, **__):
+        bindings.append(listeners)
+        return listeners
+
+    monkeypatch.setattr(ingress_module, "bind_syslog_listeners", bind)
+    native = NativeRaw()
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=native, publish=lambda *_: None)
+    owner = IntegerSyslogDesktopRuntime.__new__(IntegerSyslogDesktopRuntime)
+    owner._native = native
+    owner._ingress = ingress
+    owner._lock = RLock()
+    owner._approval = SimpleNamespace(saved_listener=listener_binding.SyslogListenerConfig("127.0.0.1", 5514, False, True))
+
+    with pytest.raises(IntegerSyslogIngressUnavailable, match="original Raw admission failed") as failure:
+        owner.start()
+    assert failure.value.__cause__ is raw_failure
+    expected_cleanup = f"{close_error.__name__}: fixture UDP release unconfirmed"
+    assert any(expected_cleanup in note for note in failure.value.__notes__)
+    assert expected_cleanup in ingress.last_error
+    assert close_calls == [udp, udp]
+    assert native.writer is not None and not finished
+    assert not owner.shutdown_resources_released
+    assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+    assert ingress.address is None
+    assert not ingress._workers
+    with pytest.raises(IntegerSyslogIngressUnavailable, match="listener drain is unconfirmed"):
+        ingress._start_listeners(owner._approval.saved_listener)
+    assert bindings == [listeners]
+
+    # The third attempt releases that exact listener, not a clean Raw close.
+    assert owner.stop(timeout=0) is False
+    assert close_calls == [udp, udp, udp]
+    assert finished == [(False, 3)]
+    assert owner.shutdown_resources_released
+
+
+def test_normal_stop_does_not_convert_runtime_error_to_startup_rollback():
+    failure = RuntimeError("fixture steady-state close error")
+
+    class Udp:
+        def close(self):
+            raise failure
+
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=None, publish=lambda *_: None)
+    listeners = listener_binding.BoundSyslogListeners(udp=Udp())
+    ingress._listeners = listeners
+    with pytest.raises(RuntimeError) as raised:
+        ingress.stop(timeout=0)
+    assert raised.value is failure
+    assert ingress._listeners is listeners
 
 
 def test_native_udp_truncation_never_publishes_prefix_or_stops_tcp(monkeypatch):
