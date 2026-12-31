@@ -586,12 +586,22 @@ def _syslog_events_page(runtime, site, root, *, assignment: dict, start_ns: int,
 
 
 def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, before: str,
-              selected: tuple[str, ...]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+              selected: tuple[str, ...], expected_assignment: dict | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     site_id = require_id(runtime.enrollment.site_id)
     with runtime.hold_site() as (site, root, held), ExitStack() as local_source:
         assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
         if assignment is None:
             raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
+
+        def verify_assignment():
+            if expected_assignment is not None:
+                current = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
+                if current is None or any(
+                    assignment[key] != value or current[key] != value for key, value in expected_assignment.items()
+                ):
+                    raise ValueError("车辆地址分配已变化，请重新选择")
+
+        verify_assignment()
         statuses = {source: _source_status("UNAVAILABLE", reason="source not selected") for source in _SOURCES}
         events: list[dict[str, Any]] = []
         failures: dict[str, str] = {}
@@ -599,12 +609,15 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
         def add(source: str, callback):
             if source not in selected:
                 return
+            verify_assignment()
             try:
                 rows = callback()
                 events.extend(rows)
                 statuses[source] = _source_status("AVAILABLE", count=statuses[source]["count"] + len(rows))
             except (OSError, RuntimeError, TypeError, ValueError, LookupError, PermissionError) as error:
                 failures[source] = type(error).__name__
+            # Identity drift invalidates the report, not merely this source.
+            verify_assignment()
 
         try:
             identity = local_source.enter_context(runtime.hold_local_source(site))
@@ -629,6 +642,7 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
             lower = max(start, assignment["effective_from"])
             upper = min(before, assignment["effective_until"] or before)
             syslog, ap = ([], [])
+            verify_assignment()
             try:
                 if lower < upper:
                     syslog, ap = _syslog_events(runtime, site, root, assignment=assignment,
@@ -641,6 +655,7 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
                 for source in ("SYSLOG", "AC_FIT_AP"):
                     if source in selected:
                         statuses[source] = _source_status("UNAVAILABLE", reason=type(error).__name__)
+            verify_assignment()
         for source, reason in failures.items():
             statuses[source] = _source_status("UNAVAILABLE", count=statuses[source]["count"], reason=reason)
         events.sort(key=_sort_key)
@@ -648,6 +663,7 @@ def _read_all(runtime, *, vehicle_id: int, assignment_id: int, start: str, befor
             raise ValueError("cross-source vehicle quality query exceeds bounded event limit")
         for event in events:
             _with_stream_cursor(event)
+        verify_assignment()
         return events, statuses
 
 
@@ -802,7 +818,8 @@ def query_cross_source_vehicle_quality(runtime, *, vehicle_id: int, assignment_i
 
 
 def prepare_cross_source_snapshot(runtime, snapshot_path, *, vehicle_id: int, assignment_id: int,
-                                  received_from: str, received_before: str, should_cancel=None) -> str:
+                                  received_from: str, received_before: str,
+                                  expected_assignment: dict | None = None, should_cancel=None) -> str:
     """Freeze the complete bounded cross-source query for the Export Worker."""
     start, before = history_utc_millis(received_from), history_utc_millis(received_before)
     if (start != received_from or before != received_before or start >= before
@@ -812,7 +829,7 @@ def prepare_cross_source_snapshot(runtime, snapshot_path, *, vehicle_id: int, as
         raise ValueError("cross-source vehicle quality snapshot path must be absolute")
     check_export_cancelled(should_cancel)
     events, statuses = _read_all(runtime, vehicle_id=vehicle_id, assignment_id=assignment_id,
-                                 start=start, before=before, selected=_SOURCES)
+                                 start=start, before=before, selected=_SOURCES, expected_assignment=expected_assignment)
     if len(events) > 10_000:
         raise ValueError("cross-source vehicle quality export exceeds 10000 events; narrow the time window")
     stats = _stats(events, _ns_from_utc(start), _ns_from_utc(before))

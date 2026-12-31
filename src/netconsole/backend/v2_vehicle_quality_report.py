@@ -96,7 +96,8 @@ def prepare_vehicle_quality_snapshot(
         from netconsole.backend.v2_cross_source_vehicle_quality import prepare_cross_source_snapshot
         return prepare_cross_source_snapshot(
             runtime, snapshot_path, vehicle_id=vehicle_id, assignment_id=assignment_id,
-            received_from=start, received_before=before, should_cancel=should_cancel,
+            received_from=start, received_before=before, expected_assignment=expected_assignment,
+            should_cancel=should_cancel,
         )
     if (
         kind not in ("QUICK_PING", "HEARTBEAT") or (start, before) != (received_from, received_before)
