@@ -127,7 +127,7 @@ The repository does not currently publish a stable installer. Historical Git tag
 
 ## Development
 
-Windows 11, CPython 3.13, Node.js 24 and pnpm 11.16.0 are the development targets.
+Windows 11, CPython 3.13, Node.js 24 and pnpm 11.19.0 are the development targets. CI and both frontend workspaces pin pnpm 11.19.0.
 
 ```powershell
 # 1. Create a virtual environment and install locked Python dependencies
@@ -136,10 +136,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e . --no-deps
 
 # 2. Install both locked frontend workspaces
-cd apps\desktop_renderer
-pnpm install --frozen-lockfile
-cd ..\desktop_electron
-pnpm install --frozen-lockfile
+pnpm --dir apps\desktop_renderer install --frozen-lockfile
+pnpm --dir apps\desktop_electron install --frozen-lockfile
 
 ```
 
@@ -149,7 +147,7 @@ Source and packaged V2 use the same persistent `NetConsole-V2-Operator` under El
 .\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q
 ```
 
-See the [development rules](./docs/DEVELOPMENT_RULES.md), [test baseline](./docs/testing/BASELINE.md), and [build and release guide](./docs/release/BUILD_AND_RELEASE.md) for the complete workflow.
+See the [V2 developer quickstart](./docs/development/V2-DEV-QUICKSTART.md), [development rules](./docs/DEVELOPMENT_RULES.md), [test baseline](./docs/testing/BASELINE.md), and [build and release guide](./docs/release/BUILD_AND_RELEASE.md) for the complete workflow.
 
 ## Documentation
 

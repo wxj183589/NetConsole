@@ -126,7 +126,7 @@ Infrastructure & Network Tooling 路线会持续补充更多厂商适配、交�
 
 ## 开发运行
 
-开发目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11.16.0。
+开发目标为 Windows 11、CPython 3.13、Node.js 24 和 pnpm 11.19.0。CI 与两个前端工作区均固定使用 pnpm 11.19.0。
 
 ```powershell
 # 1. 创建项目虚拟环境，并安装锁定的开发依赖
@@ -135,10 +135,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e . --no-deps
 
 # 2. 安装两个前端工作区的锁定依赖
-cd apps\desktop_renderer
-pnpm install --frozen-lockfile
-cd ..\desktop_electron
-pnpm install --frozen-lockfile
+pnpm --dir apps\desktop_renderer install --frozen-lockfile
+pnpm --dir apps\desktop_electron install --frozen-lockfile
 
 ```
 
@@ -157,7 +155,7 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 
 本地 Gate 使用唯一 `<repository-parent>\test-data\NetConsole\<run-id>`，不会读取正式业务根；GitHub Actions 使用相同的路径推导规则。后续 Gate 以主机/副机本地定向测试、主机集成验证、必要的真实 `D:\NetConsoleData-dev` 验收和 Release Gate 为准。
 
-完整开发、测试和打包要求分别见 [开发规则](docs/DEVELOPMENT_RULES.md)、[测试基线](docs/testing/BASELINE.md) 和 [构建与发布](docs/release/BUILD_AND_RELEASE.md)。
+完整开发流程见 [V2 开发快速开始](docs/development/V2-DEV-QUICKSTART.md)；测试、开发规则和打包要求分别见 [测试基线](docs/testing/BASELINE.md)、[开发规则](docs/DEVELOPMENT_RULES.md) 和 [构建与发布](docs/release/BUILD_AND_RELEASE.md)。
 
 ## 文档导航
 
