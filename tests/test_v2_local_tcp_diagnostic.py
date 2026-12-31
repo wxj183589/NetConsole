@@ -30,23 +30,34 @@ def test_native_tcp_diagnostic_local_listener_exact_scope_and_drain(admitted,mon
             connection,_=listener.accept()
             with connection:
                 assert connection.recv(1)==b""  # no application payload
-        assert client.post(prefix,params=scope,headers=headers,json=values|{"request_token":"2"*32}).json()["result"]["status"]=="closed"
+        # Winsock may report loopback refusal after more than one second.
+        refused = client.post(prefix, params=scope, headers=headers,
+                              json=values | {"request_token": "2" * 32, "timeout_ms": 5000})
+        assert refused.json()["result"]["status"] == "closed"
         for invalid in ("example.com","127.0.0.1/24","0.0.0.0","224.0.0.1","255.255.255.255","::1"):
             assert client.post(prefix,params=scope,headers=headers,json=values|{"target":invalid}).status_code==422
         assert client.post(prefix,params=scope|{"requested_launch_id":"b"*32},headers=headers,json=values).status_code==409
 
         # A deterministic pending socket permits real HTTP stop, exact token
         # isolation and native close proof without contacting any other host.
-        entered,closed=Event(),Event()
+        entered,closing,closed=Event(),Event(),Event()
+        allow_close=Event()
+        allow_close.set()
+        dials=[]
         actual_socket=socket.socket
         class Pending:
             def __init__(self): self.owned=actual_socket()
             def setblocking(self,value): self.owned.setblocking(value)
             def connect_ex(self,target):
                 assert target==("127.0.0.1",port)
+                dials.append(target)
                 entered.set()
                 return errno.EINPROGRESS
-            def close(self): self.owned.close();closed.set()
+            def close(self):
+                closing.set()
+                allow_close.wait()
+                self.owned.close()
+                closed.set()
         class SocketFacade:
             AF_INET=socket.AF_INET;SOCK_STREAM=socket.SOCK_STREAM;SOL_SOCKET=socket.SOL_SOCKET;SO_ERROR=socket.SO_ERROR
             @staticmethod
@@ -64,8 +75,34 @@ def test_native_tcp_diagnostic_local_listener_exact_scope_and_drain(admitted,mon
         thread.join(2)
         assert not thread.is_alive() and closed.is_set()
         assert output[0].json()["result"]["status"]=="cancelled"
+        ready = client.get("/api/v2/integer/ready", headers=headers)
+        assert ready.json()["collection_finite_budget"]["admission_closed"] is False
         assert client.post(prefix+"/stop",params=scope,headers=headers,json={"request_token":token}).json()["stop_requested"] is False
         closed.clear()
         again=client.post(prefix,params=scope,headers=headers,json=values|{"request_token":"5"*32,"timeout_ms":100})
         assert again.json()["result"]["status"]=="timeout" and closed.is_set()
+
+        entered.clear()
+        closing.clear()
+        closed.clear()
+        allow_close.clear()
+        output.clear()
+        host_probe = values | {"request_token": "6" * 32, "timeout_ms": 5000}
+        thread = Thread(target=lambda: output.append(client.post(prefix, params=scope, headers=headers, json=host_probe)))
+        thread.start()
+        try:
+            assert entered.wait(2)
+            app.state.request_quick_ping_shutdown()
+            assert closing.wait(2) and not closed.is_set()
+            assert app.state.probe_owned_shutdown() == "pending"
+        finally:
+            allow_close.set()
+            thread.join(6)
+        assert not thread.is_alive() and closed.is_set()
+        assert output[0].json()["result"]["status"] == "cancelled"
+        assert app.state.probe_owned_shutdown() == "closed"
+        dial_count = len(dials)
+        blocked = client.post(prefix, params=scope, headers=headers,
+                              json=values | {"request_token": "7" * 32, "timeout_ms": 100})
+        assert blocked.status_code == 409 and len(dials) == dial_count
     assert all(p.read_bytes()==raw for p,raw in before.items())

@@ -21,9 +21,12 @@ class LocalTcpDiagnostic:
         self._lock=Lock()
         self._request=None
         self._stop=None
+        self._shutdown_requested = False
 
     def run(self, token: str, address: str, port: int, timeout_ms: int):
         with self._lock:
+            if self._shutdown_requested:
+                raise RuntimeError("本机 TCP 检测已停止接收新请求")
             if self._request is not None:
                 raise RuntimeError("本机 TCP 检测已在运行")
             stop=Event()
@@ -88,8 +91,19 @@ class LocalTcpDiagnostic:
             self._stop.set()
             return True
 
+    def request_shutdown(self) -> None:
+        with self._lock:
+            self._shutdown_requested = True
+            if self._stop is not None:
+                self._stop.set()
 
-def install_local_tcp_diagnostic(app: FastAPI, site, launch_id: str) -> None:
+    @property
+    def shutdown_drained(self) -> bool:
+        with self._lock:
+            return self._request is None
+
+
+def install_local_tcp_diagnostic(app: FastAPI, site, launch_id: str) -> LocalTcpDiagnostic:
     runner=LocalTcpDiagnostic()
     def validate(request,response,site_id,requested_launch_id,payload,keys):
         response.headers["Cache-Control"]="no-store"
@@ -120,3 +134,5 @@ def install_local_tcp_diagnostic(app: FastAPI, site, launch_id: str) -> None:
     def stop_tcp(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
         token=validate(request,response,site_id,requested_launch_id,payload,{"request_token"})
         return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"stop_requested":runner.stop(token)}
+
+    return runner
