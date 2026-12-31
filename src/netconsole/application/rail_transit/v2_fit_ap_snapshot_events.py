@@ -39,6 +39,8 @@ def _snapshot(row: object) -> dict:
     required_ids = ("task_id", "session_id", "ac_id", "address_id", "source_id", "generation_id", "observed_at_ns")
     result = {key: require_id(row[key]) for key in required_ids}
     result["evidence"] = row.get("evidence")
+    role_revision = row.get("address_role_revision")
+    result["address_role_revision"] = require_id(role_revision) if role_revision is not None else None
     result["raw_receipt_sha256"] = row.get("raw_receipt_sha256")
     result["resources"] = row.get("resources")
     if (_SHA256.fullmatch(result["evidence"] or "") is None
@@ -139,6 +141,7 @@ def project_fit_ap_snapshot_events(
     prior_mac_counts: Counter[str | None] = Counter()
     prior_lineage: tuple[int, int, int, int] | None = None
     prior_capture: IntegerAcResourceCapture | None = None
+    prior_role_revision: int | None = None
     assignments = assignments or {}
     for current in ordered:
         lineage = (current["ac_id"], current["address_id"], current["source_id"], current["generation_id"])
@@ -153,7 +156,7 @@ def project_fit_ap_snapshot_events(
                 reason = "SOURCE_GENERATION_OR_TARGET_CHANGED"
             elif prior_capture is None or capture is None:
                 reason = "AC_ENDPOINT_UNPROVEN"
-            elif prior_capture != capture:
+            elif prior_capture != capture or prior_role_revision != current["address_role_revision"]:
                 reason = "AC_ENDPOINT_CHANGED"
         if reason is not None:
             unresolved.append({"task_id": encode_id(current["task_id"]), "reason": reason})
@@ -235,4 +238,5 @@ def project_fit_ap_snapshot_events(
         prior_mac_counts = current_mac_counts
         prior_lineage = lineage
         prior_capture = capture
+        prior_role_revision = current["address_role_revision"]
     return {"events": events, "unresolved": unresolved}

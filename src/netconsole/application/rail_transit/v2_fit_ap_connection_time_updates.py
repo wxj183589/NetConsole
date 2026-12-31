@@ -32,6 +32,7 @@ class _ReportedTime:
 class AcConnectionTimeSnapshot:
     capture: IntegerAcResourceCapture
     observed_at_ns: int
+    address_role_revision: int | None
     proof: dict
     reported_times: dict[int, _ReportedTime]
 
@@ -144,7 +145,7 @@ def read_verified_connection_times(
         reported_times[apid] = _ReportedTime(
             name, mac, serial_key, assignment, raw_time, clock, record["ap_name"] != name,
         )
-    return AcConnectionTimeSnapshot(capture, observed_at_ns, {
+    return AcConnectionTimeSnapshot(capture, observed_at_ns, snapshot.get("address_role_revision"), {
         "observed_at_ns": str(observed_at_ns),
         "task_id": encode_id(snapshot["task_id"]), "session_id": encode_id(snapshot["session_id"]),
         "raw_sha256": snapshot["evidence"], "raw_receipt_sha256": snapshot["raw_receipt_sha256"],
@@ -155,6 +156,7 @@ def project_capwap_establishment_updates(
     previous: AcConnectionTimeSnapshot | None, current: AcConnectionTimeSnapshot | None,
 ) -> list[dict]:
     if (previous is None or current is None or previous.capture != current.capture
+            or previous.address_role_revision != current.address_role_revision
             or previous.observed_at_ns >= current.observed_at_ns):
         return []
     capture = current.capture

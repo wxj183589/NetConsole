@@ -19,7 +19,9 @@ from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _Re
 from netconsole.repositories.v2_persistent_fit_ap_controller_history import (
     fit_ap_controller_history_schema_present, read_unwitnessed_fit_ap_assignment,
 )
-from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
+from netconsole.repositories.v2_persistent_management_address import (
+    management_address_is_closed, management_address_role_swap_schema_present,
+)
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -488,9 +490,31 @@ def read_fit_ap_resource_snapshot_event_page(
             if assignment is not None:
                 for endpoint in {snapshot["address_id"] for snapshot in snapshots}:
                     _require_target(static, ac_id, endpoint, historical=True)
+            elif include_predecessor and snapshots:
+                event_snapshots = [predecessor, *snapshots] if predecessor is not None else snapshots
+                _attach_snapshot_role_revisions(static, ac_id, address_id, event_snapshots)
     if not site.active():
         raise PermissionError("AC resource History lease ended during query")
     return predecessor, snapshots, has_more
+
+
+def _attach_snapshot_role_revisions(static, ac_id: int, address_id: int, snapshots: list[dict]) -> None:
+    """Tag the bounded event page using the same Static view as the endpoint check."""
+    if not management_address_role_swap_schema_present(static):
+        return
+    values = ",".join("(?,?)" for _ in snapshots)
+    timestamps = tuple(value for row in snapshots for value in (row["task_id"], row["observed_at_ns"]))
+    revisions = dict(static.execute(
+        f"""WITH observations(task_id, observed_at_ns) AS (VALUES {values})
+            SELECT o.task_id, (
+                SELECT changed_at_ns FROM management_address_role_swaps
+                WHERE device_id=? AND (primary_address_id=? OR backup_address_id=?)
+                  AND changed_at_ns<=o.observed_at_ns
+                ORDER BY changed_at_ns DESC LIMIT 1
+            ) FROM observations o""", (*timestamps, ac_id, address_id, address_id),
+    ))
+    for row in snapshots:
+        row["address_role_revision"] = revisions[row["task_id"]]
 
 
 def _event_snapshot(row: tuple) -> dict:
