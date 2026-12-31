@@ -6,7 +6,7 @@
 
 ## P0 十源业务接管矩阵
 
-本轮研发接续核对的 GitHub `nc-v2` 为 `75034decb7e63eb726ff5e7401fe89b7679d17d7`。MR 射频聚合验收继续绑定 `7d49e996b662218cdd9552f4c7cc5417b38019ef`，以下隔离与现场证据各按实际运行 SHA 记录。
+本轮研发接续核对的 GitHub `nc-v2` 为 `0c156cadd661ab7279a05c20bc59a4870fc81fd6`。MR 射频聚合验收继续绑定 `7d49e996b662218cdd9552f4c7cc5417b38019ef`，以下隔离与现场证据各按实际运行 SHA 记录。
 
 | 本轮接管证据 | 进度与退出条件 |
 | --- | --- |
@@ -45,7 +45,11 @@
 
 ### 本轮交付与待验证事项
 
-- **FIT-AP 连续同址换机。** B207 `90f389491 → c62169ffa`。复用 Static 的 `device_replacements`，由结构化关系核证三代物理设备的前后任。隔离验证覆盖原历史连续、完整 Static 快照、后继改派、合法序列号或 MAC 更新，以及无法核证的损坏关系及并列前任拒绝。来源登记 11 PASS，主线定向 61 PASS、9 SKIP。轻量包增量、B207 专用 Windows 强退和真实设备仍待验。证据 `B207`、`ROG-B207-integration`。[登记链回归](../../tests/test_v2_product_fit_ap_discovery.py)
+- **轻量包追加 FIT-AP 核证换机。** B208 `d69a833a0 → 0c156cadd`。在两端持有精确共同 Static 基线且前序已经退役、关联证据已经关闭时，正式选择文件入口可追加一个核证后继。保留接收方既有 Task、Raw、History 和本机来源绑定。源机 Task/Session 编号仅保留为来源证据，接收端不按数字查领本机证据。预览及事务拒绝独立 Static 资料冲突、活动前序、耗用的本机序列及身份错配。主线六个 Python 消费者 158 PASS、4 SKIP，Electron Launcher 68 PASS、13 SKIP，IPC/Preload 45 PASS。验证覆盖受保护提交中断后的冷读和去重。真实机间 GUI、B208 专项真实强退及异构 Static 基线待验。证据 `B208/mainline-0c156cadd`。[选文件入口](../../src/netconsole/application/rail_transit/v2_static_catalog_selected.py) · [增量契约](../../src/netconsole/application/rail_transit/v2_static_catalog_upgrade.py)
+
+- **离线 MESH 原日志停采保全。** E208 `2f4834386 → 8794cb838`。完整 Raw 由原写者落盘并关闭时，停采期间完成一次定长摘要核验。有效原任务以 `RAW_ONLY / INTERRUPTED` 封存，冷启后显式重试复用原 Task/Session。坏证结算 `UNCONFIRMED`，短写继续按原规则处理。主线 Catalog/离线日志 59 PASS，模拟和真实 NTFS 定向 6 PASS，覆盖错误上传、报表重跑去重及再次冷读。字段与数据库模式沿用原生契约。真实 GUI 和现场日志集待验。证据 `E208-local-mesh-complete-raw-cancel`。[离线证据持久化](../../src/netconsole/backend/v2_local_mesh_log_history.py)
+
+- **FIT-AP 连续同址换机。** B207 `90f389491 → c62169ffa`。复用 Static 的 `device_replacements`，由结构化关系核证三代物理设备的前后任。隔离验证覆盖原历史连续、完整 Static 快照、后继改派、合法序列号或 MAC 更新，以及无法核证的损坏关系及并列前任拒绝。来源登记 11 PASS，主线定向 61 PASS、9 SKIP。精确共同基线的轻量包增量见 B208。B207 专用 Windows 强退和真实设备仍待验。证据 `B207`、`ROG-B207-integration`。[登记链回归](../../tests/test_v2_product_fit_ap_discovery.py)
 
 - **常驻及独立采集执行证据。** G042 `47fd6eaf2 → a8db11fd0`、`2d87d97c6 → 9e7728cfb`，修正静态检查对 `main.sqlite_schema` 的误判，并登记五个生产仓储在 Tasks 的七张原执行证据表。主线守卫 20 PASS、补充架构 7 PASS、Windows 隔离 SQLite 80 PASS，含实际子进程退出后的独立 LLDP 和 Ground 端口原任务恢复。完整存储门仍 FAIL，诊断 38 → 25 → 20，新增和豁免均为 0。[存储登记](../../config/storage_registry.yaml)
 
@@ -53,7 +57,7 @@
 
 - **TEST Syslog 仓储边界。** J011 `11a53cc10 → 75034decb`。合成接收入口无需载入普通 Ground 探测事实仓储，普通 Heartbeat 压缩仍写原事实。主线 Windows 128 PASS、10 SKIP，另核对真实 SQLite 压缩产物及 449 个模块的 Product 构建图。[Gate C](V2-V1-Runtime-Isolation-Acceptance.md)
 
-- **FIT-AP 退役后同址替换。** B206 来源 `0d6b86614`，主线 `9061c2073`。正式 AC 资源页二次确认唯一可核证的退役前任，从现有 AC 原始盘点核对新 MAC 和序列号，再分配独立设备及地址 ID。隔离四库验证新身份冷启后可采集、旧 Task/Session、Raw 和 History 可继续回读。活动冲突、过期或错误证据、多个退役前任均拒绝。连续同址换机见 B207，轻量包同步仍待接管。主线 Python **128 PASS、1 个子进程辅助项 SKIP**，Renderer **97 PASS**，类型、Ruff、影响检查和差异检查通过。证据 `B206`、`ROG-B206-integration`。真实 Electron GUI 和现场设备待验。[正式登记路由](../../src/netconsole/backend/v2_persistent_fit_ap_discovery.py) · [隔离回归](../../tests/test_v2_product_fit_ap_discovery.py)
+- **FIT-AP 退役后同址替换。** B206 来源 `0d6b86614`，主线 `9061c2073`。正式 AC 资源页二次确认唯一可核证的退役前任，从现有 AC 原始盘点核对新 MAC 和序列号，再分配独立设备及地址 ID。隔离四库验证新身份冷启后可采集、旧 Task/Session、Raw 和 History 可继续回读。活动冲突、过期或错误证据、多个退役前任均拒绝。连续同址换机见 B207，精确共同基线的轻量包增量见 B208。主线 Python **128 PASS、1 个子进程辅助项 SKIP**，Renderer **97 PASS**，类型、Ruff、影响检查和差异检查通过。证据 `B206`、`ROG-B206-integration`。真实 Electron GUI 和现场设备待验。[正式登记路由](../../src/netconsole/backend/v2_persistent_fit_ap_discovery.py) · [隔离回归](../../tests/test_v2_product_fit_ap_discovery.py)
 
 - **Windows Backend 局点交接。** H 在 `5fdc74ca0` 隔离运行 **1 PASS**，实测旧 TCP 监听、已接入对端和 UDP 监听在正常退出后释放，新局点保持 Task/History 隔离，原 TCP/UDP 报文与 Task、Session、Facts、History 和 Raw 收据一致。真实 Electron 切站和 T18 保持待验。[Gate A](V2-Collection-Engine-Acceptance.md)
 
