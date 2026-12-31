@@ -51,6 +51,55 @@ def verify_ac_subject_raw(item, payload, receipt, rows):
             or metadata.get("fit_ap_subjects") != expected
             or any(row[0:2] != (item.task_id, item.session_id) or row[6] != item.device_id for row in rows)):
         raise ValueError("AP subjects differ from complete original AC Raw receipt")
+    if "observation_locations" in metadata:
+        from netconsole.application.rail_transit.v2_fit_ap_observation_rows import original_inventory_rows
+
+        locations = original_inventory_rows(payload)
+        expected_locations = [{"observation_kind": row[2], "observation_ordinal": row[3],
+                               **locations[(row[2], row[3])]} for row in rows
+                              if (row[2], row[3]) in locations]
+        if len(expected_locations) != len(rows) or metadata["observation_locations"] != expected_locations:
+            raise ValueError("AP subjects do not match original inventory row locations")
+
+
+def capture_subject_receipt_fields(site, admission, payload):
+    """Freeze pre-approved subjects and raw line positions, never resolve by name/IP."""
+    from dataclasses import asdict
+    from netconsole.application.rail_transit.v2_fit_ap_observation_rows import original_inventory_rows
+    from netconsole.repositories.v2_persistent_collection_tasks import _require_committed_admission
+
+    with closing(site._open("tasks")) as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collection_fit_ap_subjects'").fetchone() is None:
+            return {}
+        _require_committed_admission(db, admission)
+        rows = _bounded_rows(db, "", admission.task_id)
+    if not rows:
+        return {}
+    locations = original_inventory_rows(payload)
+    subjects, located = [], []
+    for row in rows:
+        subject = FitApObservationSubject(row[5], row[6], row[2], row[3], row[4])
+        require_current_subject(site, admission, subject)
+        key = (subject.observation_kind, subject.observation_ordinal)
+        if key not in locations:
+            raise ValueError("approved AP observation is not an original inventory row")
+        subjects.append(asdict(subject))
+        located.append({"observation_kind": key[0], "observation_ordinal": key[1], **locations[key]})
+    return {"task_id": admission.task_id, "fit_ap_subjects": subjects, "observation_locations": located}
+
+
+def subjects_allow_current(db, site, admission):
+    """Called under the original terminal gate; reassigned subjects stay History-only."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collection_fit_ap_subjects'").fetchone() is None:
+        return True
+    rows = _bounded_rows(db, "", admission.task_id)
+    for row in rows:
+        subject = FitApObservationSubject(row[5], row[6], row[2], row[3], row[4])
+        try:
+            require_current_subject(site, admission, subject)
+        except ValueError:
+            return False
+    return True
 
 
 def require_current_subject(site, admission, subject):
@@ -107,12 +156,12 @@ def bind_subject_in_transaction(db, site, admission, subject):
         db.execute(f"INSERT INTO collection_fit_ap_subjects({_COLUMNS}) VALUES (?,?,?,?,?,?,?)", expected)
 
 
-def copy_subjects_to_history(db, admission, *, raw_receipt_sha256):
+def copy_subjects_to_history(db, admission, *, raw_receipt_sha256, verified=True):
     """Called in the same terminal transaction as the original History index."""
     rows = _bounded_rows(db, "", admission.task_id)
     history = _bounded_rows(db, "history_db.", admission.task_id, receipt=True)
     # Admission subjects are not verified observations until Raw is available.
-    if raw_receipt_sha256 is None:
+    if raw_receipt_sha256 is None or not verified:
         if history:
             raise ValueError("unbacked AP terminal conflicts with verified History")
         return
@@ -157,7 +206,7 @@ def read_history_subjects(site, *, task_id, session_id):
     require_id(session_id)
     with closing(site._open("history")) as db:
         terminal = db.execute(
-            "SELECT session_id,operation,device_id,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?",
+            "SELECT session_id,operation,device_id,raw_receipt_sha256,outcome FROM collection_history_index WHERE task_id=?",
             (task_id,),
         ).fetchone()
         if terminal is None or terminal[0] != session_id:
@@ -168,7 +217,7 @@ def read_history_subjects(site, *, task_id, session_id):
         raise ValueError("AP History subject does not match original execution and receipt")
     with closing(site._open("tasks")) as db:
         original = _bounded_rows(db, "", task_id)
-    if not rows and terminal[3] is None:
+    if not rows and (terminal[3] is None or terminal[4] != "OBSERVED"):
         return ()
     if original != [row[:7] for row in rows]:
         raise ValueError("AP History subjects differ from original Tasks subjects")
