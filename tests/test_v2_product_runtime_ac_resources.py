@@ -235,6 +235,37 @@ def _large_bbssid_outputs(count):
     return outputs
 
 
+def test_old_switch_event_does_not_inherit_same_name_successor_mac(monkeypatch):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    event_text = ("AP name Switch-over at Switch-over Reason Switch-over result Tunnel Down Reason\n"
+                  "AP-01 01-10/15:51:27 VSRP Operation failed  Backup AC closed the backup tunnel\n")
+    # The report retains an older event; this inventory describes only the later capture.
+    outputs = dict(_OUTPUTS)
+    outputs["display wlan ap all"] = outputs["display wlan ap all"].replace("SN-01", "SN-SUCCESSOR")
+    outputs["display wlan ap all address"] = outputs["display wlan ap all address"].replace(
+        "0011-2233-4455", "0011-2233-4466")
+    outputs[capture.SWITCH_OVER_RECORD_COMMAND] = event_text
+    payload = json.dumps(outputs).encode()
+    receipt = b"original synthetic receipt"
+    item = SimpleNamespace(operation="AC_FIT_AP_RESOURCES", outcome="OBSERVED", observed_at_ns=123)
+    original_capture = capture.IntegerAcResourceCapture(1, 2, 3, 4, 5, "BACKUP", "192.0.2.45")
+    monkeypatch.setattr(tasks, "read_exact_persisted_task_raw_evidence", lambda *_: (item, payload, receipt))
+    monkeypatch.setattr(raw, "verify_ac_resource_readback", lambda *_: None)
+    monkeypatch.setattr(raw, "_native_capture_from_receipt", lambda *_: original_capture)
+    report, returned_item, returned_payload = raw.read_ac_switch_over_report(None, 6, 7, "a" * 64)
+    assert returned_item is item and returned_payload == payload
+    assert json.loads(returned_payload)[capture.SWITCH_OVER_RECORD_COMMAND] == event_text
+    assert (report["task_id"], report["session_id"], report["raw_receipt_sha256"]) == (6, 7, "a" * 64)
+    assert (report["ac_id"], report["address_id"], report["role"], report["captured_address"]) == (
+        4, 5, "BACKUP", "192.0.2.45")
+    assert report["status"] == "observed"
+    assert report["records"] == [{
+        "reported_ap_name": "AP-01", "ap_mac": None, "device_time": "01-10/15:51:27",
+        "reason": "VSRP", "result": "Operation failed", "tunnel_down_reason": "Backup AC closed the backup tunnel",
+    }]
+
+
 @pytest.mark.parametrize("variant,command_sent,status", [
     ("supported", True, "observed"),
     ("other_address", False, "not_captured"),
@@ -414,9 +445,8 @@ def test_switch_over_history_uses_exact_diagnostic_and_raw(ordinary, monkeypatch
         assert (report["status"], report["captured_address"], report["role"]) == (status, "192.0.2.45", "BACKUP")
         assert client.get(path + "/switch-over-report", params=report_params | {"receipt_sha256": "0" * 64},
                           headers=headers).status_code == 404
-        ap_name, ap_mac = (("AP-00000", "000000000001")
-                           if variant == "bbssid_facts_budget" else ("AP-01", "001122334455"))
-        expected = [{"reported_ap_name": ap_name, "ap_mac": None if variant == "ambiguous" else ap_mac,
+        ap_name = "AP-00000" if variant == "bbssid_facts_budget" else "AP-01"
+        expected = [{"reported_ap_name": ap_name, "ap_mac": None,
                      "device_time": device_time, "reason": "VSRP", "result": "Operation failed",
                      "tunnel_down_reason": "Backup AC closed the backup tunnel"}] if status in {"observed", "partial"} else []
         assert report["records"] == expected
