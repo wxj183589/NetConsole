@@ -46,6 +46,8 @@ Quick Ping、Heartbeat 和 MR 的目标地址已关闭时，审查回包保留�
 
 普通任务历史列表按有 Session 的采集任务分页。轨旁跨来源批次先由常驻执行历史取得精确父任务 ID，再单独读批次；原始文件按有收据的子任务分别保存。[任务和 Raw 路由](../../src/netconsole/backend/v2_product_tasks_history.py) · [AC 批次路由](../../src/netconsole/backend/v2_persistent_ac_resources.py)
 
+A183 的主线消费者基线为 `96fdaa9f23ae749c98e1b7b83d772bea2cf8593c`。任务中心分别呈现 `state` 和 `business_status`，包括调度 `FAILED` 与业务 `PARTIAL_SUCCESS` 同时存在的情况。批量计数直接读取 `batch.counts`，列出仅 Raw、待执行、运行中及排空未确认。前端直接使用 [父任务 DTO 解码器](../../apps/desktop_renderer/src/api/v2CollectionHistory.ts)。主线 Resident Plan、任务中心、Ground 和 API 共 280 PASS，类型检查通过。来源 `750673ba2` 另有正式父批 SQLite 与路由 10 PASS。
+
 ## 冷启动恢复
 
 静态计划保存选定的资源身份。运行日志保存激活、认领、停止和撤销的证据。冷启动先检查是否有上次启动的未完停止请求。若存在，继续确认原 Owner 排空和撤销，保留 `PAUSE` 意图。对可恢复的激活，正式 Owner 先核对原启动、代次、认领、目标及各来源所需的持久证据，再经当前运行的正式准入启动。缺少所需证据时保留待确认或受阻状态。已撤销的暂停保留保存计划，用户可重读后按当前权限恢复。换址后新采集用经审核的当前地址，原任务历史按原身份继续关联。[计划生命周期日志](../../src/netconsole/backend/v2_product_runtime_resident_plan.py) · [生命周期隔离回归](../../tests/test_v2_product_runtime_resident_plan.py)

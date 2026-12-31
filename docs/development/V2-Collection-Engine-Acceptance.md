@@ -85,3 +85,5 @@ Syslog 重开规模探针使用 `0389f426ecbb2fe1b72bb1f2645852e4fa7c18b9`。每
 长期运行结论为 **NOT VERIFIED**。H 已验证隔离混采可持续采样和排空；T18 需要在 2C4G、4C8G 两档分 8、24、72 小时核对 RSS 斜率、观测丢失、切站耗时和退出连接数。A/F 在已批准的独立 Windows 账户和受保护根核验预算隔离。ROG 在真实 Electron 会话复验混采停机、局点切换和旧局点回读，现场负责人补齐真实设备资源释放与证据对账。[T18 验收矩阵](../architecture/netconsole-v2/implementation-roadmap/06-ACCEPTANCE-MATRIX.md)
 
 T18 首个 8 小时段的环境核验为 **BLOCKED**。已核实的 VirtualBox 客体为 4C/6GiB，所需两档独立真机、同源正式制品和数据集尚待落实。现有 TEST 采样覆盖受管资源，正式验收还需记录 Electron 可交互的切站终点，并在停机后逐源核对原 Task/Session、Raw、Facts、History 及 TCP/UDP 连接和租约。[T18 依赖](../architecture/netconsole-v2/implementation-roadmap/04-DEPENDENCY-GRAPH.md)
+
+跨账户复验环境复核为 **BLOCKED / NOT RUN**。H037 的 59 PASS 和后续 H ACL 采样使用同一 Windows 账户。已知 VirtualBox 客体只有一套隔离合成 CONTROL/DATA 的证据，缺第二个获准测试 SID 及独立私有根。退出条件是在同一获准测试主机上，两套私有根分别取得 16 槽，满载及正常或异常退出仅影响各自文件租约。现有客体仍为 4C/6GiB，T18 按两档分别计证。

@@ -80,6 +80,8 @@ J005 来源 `e9e226415cd9d7a91a2e22bbc11d0b453b34378d`，正式集成 `b579cefce
 
 在 `95fe177bca02ff31a5eeaecb30945d1af105cb0d` 上运行 `node --test apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs`，**68 PASS，13 SKIP，0 FAIL**。覆盖固定子进程选择、独立后端 Build ID 和认证 launch/关闭契约，跳过项没有当作本轮实际受管场景证据。
 
+J011 来源 `11a53cc1056bd1c0200d9ef9acaf11697956d850`，主线 `75034decb7e63eb726ff5e7401fe89b7679d17d7`。新进程注册三项合成 Syslog 路由时，原先从接收器的共享模块载入普通 Ground 探测 Facts 仓储。现仅在普通 Heartbeat 压缩写入时按需载入。主线回归 128 PASS、10 个既有条件 SKIP。隔离 Schema 2 SQLite 核实原 gzip 字节、单批次和单条成功事实，`quick_check` 通过。Product 源码图仍为 449 个模块，旧仓储、旧运行时及 TEST 入口零命中。完整 POSIX replay 及同源实装保持待验。[普通压缩边界](../../src/netconsole/services/ground_unattended/syslog_runtime.py) · [新进程回归](../../tests/test_electron_runtime.py)
+
 ## V1 资产保全证据
 
 保全核对使用现有清单、摘要和回执。本轮未访问业务内容、迁移或修改真实资产。现有保全记录位于 Workspace 的 `test-data/NetConsole/_evidence/G-v1-retirement-readback/20261229-1446`。
