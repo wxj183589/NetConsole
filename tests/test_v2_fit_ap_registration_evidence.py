@@ -21,7 +21,7 @@ def test_unregistered_original_row_is_read_only_evidence_and_changed_body_is_rej
     with closing(sqlite3.connect(folder / "static.sqlite3")) as db, db:
         db.execute("INSERT INTO devices(name,kind) VALUES ('AC','ac')")
         db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (1,'PRIMARY','192.0.2.1')")
-    view = _ReadOnlySite(folder, 1, Event())
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
     admission = admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
         source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
@@ -47,6 +47,7 @@ def test_unregistered_original_row_is_read_only_evidence_and_changed_body_is_rej
     with closing(sqlite3.connect(folder / "static.sqlite3")) as db:
         assert db.execute("SELECT * FROM fit_ap_devices").fetchall() == []
     assert {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")} == before
+
     path.write_bytes(payload.replace(b"SN-01", b"SN-02"))
     with pytest.raises((ValueError, PermissionError)):
         read_verified_ac_inventory_row(view, **selection)
@@ -54,4 +55,26 @@ def test_unregistered_original_row_is_read_only_evidence_and_changed_body_is_rej
     path.with_suffix(".receipt").unlink()
     with pytest.raises((ValueError, OSError)):
         read_verified_ac_inventory_row(view, **selection)
+    assert {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")} == before
+
+
+@pytest.mark.parametrize("domain", ["static", "dynamic", "tasks", "history"])
+def test_v4_collection_rejects_any_mixed_domain_before_admission(tmp_path, domain):
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    with closing(sqlite3.connect(folder / f"{domain}.sqlite3")) as db, db:
+        db.execute("UPDATE site_meta SET version=3")
+    before = {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")}
+    view = _ReadOnlySite(folder, 1, Event(), site_schema=4)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        admit_collection_task(view, operation="AC_FIT_AP_RESOURCES", session_id=None,
+            source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
+    assert {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")} == before
+
+
+def test_split_site_cannot_be_admitted_by_default_v3_lease(tmp_path):
+    folder = initialize_fit_ap_split_test_site(tmp_path, 1)
+    before = {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")}
+    with pytest.raises(ValueError, match="identity mismatch"):
+        admit_collection_task(_ReadOnlySite(folder, 1, Event()), operation="AC_FIT_AP_RESOURCES", session_id=None,
+            source_id=1, generation_id=1, device_id=1, address_id=1, role="PRIMARY")
     assert {p.name: p.read_bytes() for p in folder.glob("*.sqlite3")} == before
