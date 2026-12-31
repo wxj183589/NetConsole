@@ -48,11 +48,12 @@ def _evidence(value: str) -> str:
 
 def _qualify(
     db: sqlite3.Connection, site_id: int, domain: str, table: str, ddl: str, *, schema: str = "main",
+    site_schema: int = _SCHEMA_VERSION,
 ) -> None:
     if schema not in {"main", "history_db", "dynamic_db"}:
         raise ValueError("FIT-AP resource schema is not supported")
     if db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall() != [
-        (site_id, domain, _SCHEMA_VERSION),
+        (site_id, domain, site_schema),
     ] or db.execute(
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone() != (ddl,) or db.execute(
@@ -245,7 +246,8 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
         with closing(site._open("dynamic")) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
-            _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
+            _qualify(db, site.site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL,
+                     site_schema=getattr(site, "site_schema", _SCHEMA_VERSION))
             row = db.execute(
                 "SELECT source_id,generation_id,observed_at_ns,evidence,resources_json "
                 "FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
@@ -352,7 +354,8 @@ def verify_fit_ap_resource_fact(
         require_id(source_id),require_id(generation_id),require_id(observed_at_ns),_evidence(evidence),_resources_json(resources),
     )
     with _ac_transaction_guard(site), closing(site._open("history")) as db:
-        _qualify(db,site.site_id,"history","fit_ap_resource_facts",_FIT_AP_RESOURCE_FACTS_DDL)
+        _qualify(db,site.site_id,"history","fit_ap_resource_facts",_FIT_AP_RESOURCE_FACTS_DDL,
+                 site_schema=getattr(site, "site_schema", _SCHEMA_VERSION))
         row=db.execute(
             """SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
                       observed_at_ns,evidence,resources_json FROM fit_ap_resource_facts WHERE task_id=?""",
