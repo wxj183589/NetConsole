@@ -1,10 +1,16 @@
 // @vitest-environment happy-dom
 import { flushPromises, shallowMount } from '@vue/test-utils'
+import { defineComponent } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+
+const NcStatusTag = defineComponent({
+  props: { status: { type: String, default: '' }, label: { type: String, default: '' } },
+  template: '<span>{{ label || status || "未知" }}</span>',
+})
 
 const binding={siteId:'41',launchId:'a'.repeat(32)}
 const snapshot=(runs:unknown[]=[])=>({model:'netconsole-v2-integer',schema_version:1,site_id:41,launch_id:binding.launchId,state:'OPEN',
@@ -55,7 +61,7 @@ it('reads actual reported device-clock text, requests the distinct native operat
           reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
           event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
   })
-  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{'el-button':{template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':true,'el-option':true,'el-empty':true}}})
+  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{'el-button':{template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':true,'el-option':true,'el-empty':true,NcStatusTag}}})
   await flushPromises()
   expect((wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data')[0]).toMatchObject({reported_switched_at:'12-31 23:59:59',event_at_ns:null,ap_device_id:null})
   runtime.download.mockResolvedValueOnce({status:'saved'})
@@ -116,7 +122,7 @@ it('keeps verified switch History after a same-window refresh fails',async()=>{
   })
   const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target,historyOnly:true,fixedWindow:window},global:{stubs:{
     'el-button':{emits:['click'],template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},
-    'el-select':true,'el-option':true,'el-empty':true,
+    'el-select':true,'el-option':true,'el-empty':true,NcStatusTag,
   }}})
   await flushPromises()
   const rows=()=>((wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data'))
@@ -156,7 +162,7 @@ it('reopens an actual selected running switch-history task, stops exact identity
   })
   const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{
     'el-button':{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'},
-    'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-empty':true
+    'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-empty':true,NcStatusTag
   }}})
   try{
     await flushPromises()
@@ -236,7 +242,7 @@ it('archive reads exact original command receive window and same-ns pages only, 
     return {site_id:41,launch_id:binding.launchId,device_id:31,address_id:44,role:'BACKUP',operation:'MR_MESH_SWITCH_HISTORY',from_ns:tampered?String(BigInt(from)-1n):from,before_ns:before,evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',
       items:!sameWindow?[]:next?[command(5)]:[1,2,3,4].map(command),has_more:sameWindow&&!next,next_cursor:sameWindow&&!next?{received_ns:received,task_id:4}:null}
   })
-  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target,historyOnly:true,fixedWindow:window},global:{stubs:{'el-button':{emits:['click'],template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':{props:['modelValue'],template:`<select :value="modelValue" @change="$emit('update:modelValue',$event.target.value);$emit('change')"><slot/></select>`},'el-option':{props:['label','value'],template:'<option :value="value">{{label}}</option>'},'el-empty':true}}})
+  const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target,historyOnly:true,fixedWindow:window},global:{stubs:{'el-button':{emits:['click'],template:'<button @click="$emit(\'click\')"><slot/></button>'},'el-alert':{props:['title'],template:'<p>{{title}}</p>'},'el-select':{props:['modelValue'],template:`<select :value="modelValue" @change="$emit('update:modelValue',$event.target.value);$emit('change')"><slot/></select>`},'el-option':{props:['label','value'],template:'<option :value="value">{{label}}</option>'},'el-empty':true,NcStatusTag}}})
   try{
     await flushPromises()
     expect(wrapper.find('[data-testid="mr-switch-history-collect"]').exists()).toBe(false)

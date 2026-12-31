@@ -15,6 +15,7 @@ import { retryArtifactSave, submitExportAfterDestinationSelected, useUserSelecte
 import { downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
 import { getCrossSourceVehicleQuality, type CrossSourceVehicleQualityPage } from '../../api/v2CrossSourceVehicleQuality'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
 const dayMillis = 86_400_000
@@ -119,7 +120,7 @@ const observations = computed(() => (page.value?.items ?? []).flatMap(item => {
   return [{
     id: observationKey(item),
     received: item.received_utc, source: `${source} · Source ${item.source_id} · Generation ${item.generation_id}`,
-    vehicle, outcome: replied ? '回复' : '未回复',
+    vehicle, outcome: replied ? '已回复' : '未回复', outcomeCode: fact.outcome,
     rtt: replied && fact.rtt_ms !== null && fact.rtt_ms >= 0 ? `${fact.rtt_ms} ms` : '—',
     taskId: String(raw.task_id), sequence: String(raw.sequence), canReplay: fact.origin === 'NATIVE_CAPTURE',
   }]
@@ -505,6 +506,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
       <p role="status">第 {{ pageNumber }} 页 · 本页核验证据 {{ page.items.length }} 条 · 归属冲突 {{ ambiguous }} 条 · 未归属 {{ unassigned }} 条</p>
       <NcDataTable v-if="observations.length" table-id="vehicle-probe-quality-observations" route-key="vehicle-history"
         aria-label="本页探测明细" :data="observations" :columns="observationColumns" row-key="id" compact>
+        <template #cell-outcome="{ row }"><NcStatusTag :status="row.outcomeCode" :label="row.outcome" /></template>
         <template #cell-raw="{ row }">
           <el-button v-if="row.canReplay" link type="primary" :disabled="loadingPage"
             :aria-label="'回放任务 ' + row.taskId + ' 序号 ' + row.sequence + ' 的 Raw'"
@@ -540,7 +542,9 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'unknown', label: '未知', width: 80 }, { key: 'coverage_minutes', label: '覆盖分钟', width: 100 },
           { key: 'rtt_avg_ms', label: '平均 RTT', width: 100 }, { key: 'rtt_p95_ms', label: 'P95 RTT', width: 100 },
           { key: 'positionEvidence', label: '位置证据（已核证/冲突/未知）', width: 190 },
-        ]" row-key="source" compact />
+        ]" row-key="source" compact>
+        <template #cell-status="{ row }"><NcStatusTag :status="row.status" /></template>
+      </NcDataTable>
       <NcDataTable v-if="compositeEventRows.length" table-id="vehicle-cross-source-quality-events" route-key="vehicle-history"
         :data="compositeEventRows" :columns="[
           { key: 'timestamp', label: '事件时间 UTC', minWidth: 210 }, { key: 'source', label: '来源', width: 130 },
@@ -551,7 +555,11 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort(); closeRaw(
           { key: 'positionReason', label: '位置证据说明', minWidth: 300 },
           { key: 'reportedPositionMacPeriod', label: 'MAC 有效期 ID', width: 145 },
           { key: 'raw', label: '原始证据', width: 100 },
-        ]" row-key="event_id" compact />
+        ]" row-key="event_id" compact>
+        <template #cell-state="{ row }"><NcStatusTag :status="row.state" /></template>
+        <template #cell-outcome="{ row }"><NcStatusTag :status="row.outcome || ''" /></template>
+        <template #cell-position="{ row }"><NcStatusTag :status="row.position" /></template>
+      </NcDataTable>
       <p v-else>所选窗口没有已核证跨来源事件。</p>
       <nav class="pages" aria-label="跨来源车辆通信质量分页">
         <el-button v-if="compositePage.next_cursor" :loading="loadingPage"

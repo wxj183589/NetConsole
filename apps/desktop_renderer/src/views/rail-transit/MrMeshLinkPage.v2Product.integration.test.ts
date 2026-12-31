@@ -1,9 +1,18 @@
 // @vitest-environment happy-dom
 import { flushPromises, shallowMount } from '@vue/test-utils'
+import { defineComponent } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import MrMeshLinkPage from './MrMeshLinkPage.vue'
+
+const NcStatusTag = defineComponent({
+  props: { status: { type: String, default: '' }, label: { type: String, default: '' } },
+  computed: { display(): string {
+    return this.label || (({ FAILED: '失败', OBSERVED: '已观测', RAW_ONLY: '仅原始数据' }[this.status] ?? this.status) || '未知')
+  } },
+  template: '<span>{{ display }}</span>',
+})
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const runtime = vi.hoisted(() => ({ collect: vi.fn(), recover: vi.fn() }))
@@ -140,6 +149,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     ElButton: { props: ['disabled'], emits: ['click'], template: `<button :disabled="disabled" @click="$emit('click', $event)"><slot /></button>` },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
     ElOption: { props: ['label'], template: '<span>{{ label }}</span>' },
+    NcStatusTag,
     NativeMeshLatestObservation:false,
     NcDataTable: { props: ['data'], template: '<div class="facts">{{ data[0].peer_name }} {{ data[0].received_time }}</div>' },
   } } })
@@ -161,7 +171,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(localObservations.text()).toContain('本机当前采集代的观测')
     expect(localObservations.text()).not.toContain('Task 53')
     expect(taskHistory.text()).toContain('此地址全部来源的采集记录')
-    expect(taskHistory.findAll('article')[1].text()).toContain('Task 53 · FAILED')
+    expect(taskHistory.findAll('article')[1].text()).toContain('Task 53 · 失败')
     expect(taskHistory.findAll('article')[1].text()).toContain('来源 ID 1 · 采集代 ID 1')
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="mr-mesh-task-history-next"]').exists()).toBe(true)

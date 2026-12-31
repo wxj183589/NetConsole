@@ -26,6 +26,7 @@ import {
 } from '../../api/tracksideApBusiness'
 import NcOpticalEvidence from '../../components/table/NcOpticalEvidence.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { isFeatureEnabled } from '../../features'
@@ -3613,7 +3614,7 @@ onBeforeUnmount(() => {
           · 未完成或未授权 {{ nativeBatchCounts.failed }} · 待处理或未提交 {{ nativeBatchCounts.pending }}
         </p>
         <div v-for="entry in nativeBatchResults" :key="entry.target.deviceId">
-          <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }} · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Facts {{ entry.fact_count ?? '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
+          <span>{{ entry.target.name }} · {{ entry.target.address }}：<NcStatusTag :status="String(entry.status).toUpperCase()" /> · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Facts {{ entry.fact_count ?? '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
           <el-button v-if="canOpenNativeBatchHistory(entry)"
             link :disabled="nativeBatchBusy" @click="openNativeBatchHistory(entry.target)">查看该地址采集历史</el-button>
         </div>
@@ -3621,7 +3622,7 @@ onBeforeUnmount(() => {
           AC 与交换机依赖项 {{ nativeParentDependencyResults.length }} 个，逐项显示任务状态及证据。
         </p>
         <div v-for="entry in nativeParentDependencyResults" :key="entry.key" data-testid="native-parent-dependency-result">
-          <span>{{ entry.label }} · 设备 {{ entry.targetId }} · {{ entry.address }}（{{ entry.role === 'PRIMARY' ? '主地址' : '备用地址' }}）：{{ entry.status }} · Task {{ entry.taskId || '—' }} · Session {{ entry.sessionId || '—' }} · Facts {{ entry.factCount ?? '—' }} · Raw {{ entry.rawReceipt || '—' }}</span>
+          <span>{{ entry.label }} · 设备 {{ entry.targetId }} · {{ entry.address }}（{{ entry.role === 'PRIMARY' ? '主地址' : '备用地址' }}）：<NcStatusTag :status="String(entry.status).toUpperCase()" /> · Task {{ entry.taskId || '—' }} · Session {{ entry.sessionId || '—' }} · Facts {{ entry.factCount ?? '—' }} · Raw {{ entry.rawReceipt || '—' }}</span>
           <el-button v-if="entry.taskId" link data-testid="native-parent-dependency-history" :disabled="nativeBatchBusy"
             @click="nativeParentHistoryTarget = entry">查看该地址采集历史</el-button>
           <el-button v-if="entry.taskId && entry.sessionId && entry.rawReceipt" link data-testid="native-parent-dependency-raw-read"

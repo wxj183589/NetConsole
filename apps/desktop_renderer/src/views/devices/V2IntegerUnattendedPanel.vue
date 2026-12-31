@@ -6,6 +6,7 @@ import {
   UNATTENDED_OWNERS, getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended,
   type IntegerUnattendedStatus, type IntegerUnattendedTasks, type UnattendedOwner,
 } from '../../api/v2IntegerUnattended'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 const props = defineProps<{ siteId: IntegerWireId; launchId: string }>()
 const status = ref<IntegerUnattendedStatus>()
@@ -139,7 +140,7 @@ onBeforeUnmount(reset)
     <p v-if="busy" role="status">{{ busy === 'stop' ? '正在请求停止并排空…' : '正在读取当前状态…' }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="status" data-testid="unattended-state">
-      <p><strong>{{ aggregateLabels[status.state] }}</strong> · {{ availabilityLabels[status.availability] }}</p>
+      <p><NcStatusTag :status="status.state" :label="aggregateLabels[status.state]" /> · <NcStatusTag :status="status.availability" :label="availabilityLabels[status.availability]" /></p>
       <p v-if="status.terminal_for_launch">当前会话已禁止继续启动采集；状态刷新不会恢复采集权限。</p>
       <p v-if="status.state === 'DRAIN_PENDING'">请刷新状态或手动再次确认排空，尚未确认所有资源释放。</p>
       <p v-if="status.state === 'DRAIN_FAILED'" role="alert">不得认定为成功归档，请保留数据并检查收尾失败。</p>
@@ -148,8 +149,8 @@ onBeforeUnmount(reset)
         <tbody>
           <tr v-for="name in UNATTENDED_OWNERS" :key="name" :data-testid="'unattended-owner-' + name">
             <th scope="row">{{ names[name] }}</th>
-            <td>{{ ownerLabels[status.owners[name].state] }}</td>
-            <td>{{ drainLabels[status.owners[name].drain] }}</td>
+            <td><NcStatusTag :status="status.owners[name].state" :label="ownerLabels[status.owners[name].state]" /></td>
+            <td><NcStatusTag :status="status.owners[name].drain" :label="drainLabels[status.owners[name].drain]" /></td>
           </tr>
         </tbody>
       </table>
@@ -159,7 +160,7 @@ onBeforeUnmount(reset)
         <p>Quick Ping：{{ taskReadLabels[tasks.quick_ping_task.status] }}</p>
         <div v-if="tasks.quick_ping_task.task">
           <p>Task ID：{{ tasks.quick_ping_task.task.task_id }} · Session ID：{{ tasks.quick_ping_task.task.session_id }}</p>
-          <p>Tasks 库状态：{{ tasks.quick_ping_task.task.persisted_state }}</p>
+          <p>Tasks 库状态：<NcStatusTag :status="tasks.quick_ping_task.task.persisted_state" /></p>
           <p v-if="tasks.quick_ping_task.task.fact_evidence === 'VERIFIED'">已核验 Facts：{{ tasks.quick_ping_task.task.verified_facts }}</p>
           <p v-else-if="tasks.quick_ping_task.task.fact_evidence === 'UNCONFIRMED'" role="alert">Tasks 记为完成，但 Facts 尚未核验，不得视为完成。</p>
           <p v-else>未获得已完成任务的 Facts 证据。</p>
@@ -173,8 +174,8 @@ onBeforeUnmount(reset)
           <p v-if="run.tasks_has_more">当前运行仅展示最近 128 条任务，共 {{ run.tasks_total_count }} 条；完整记录请使用历史查询。</p>
           <ul v-if="run.tasks.length">
             <li v-for="task in run.tasks" :key="task.task_id">
-              Task {{ task.task_id }} · Session {{ task.session_id }} · {{ task.state }}
-              <span v-if="task.outcome !== null"> · {{ task.outcome }}</span>
+              Task {{ task.task_id }} · Session {{ task.session_id }} · <NcStatusTag :status="task.state" />
+              <span v-if="task.outcome !== null"> · <NcStatusTag :status="task.outcome" /></span>
               <span v-if="task.fact_count !== null"> · {{ task.operation==='SYSLOG' && task.outcome==='DRAIN_UNCONFIRMED' ? '已记录 Raw 条目（未封存 / Facts 未确认）' : task.operation==='SYSLOG' && task.outcome==='RAW_ONLY' ? 'Raw 封段记录（Facts 未确认）' : 'Facts' }} {{ task.fact_count }}</span>
             </li>
           </ul>

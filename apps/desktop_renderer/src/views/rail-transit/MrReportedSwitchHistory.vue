@@ -6,6 +6,7 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged, resolveApiUrl, downloadBackendResource } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 import { validWmeshWindow, wmeshReceivedUtc } from './nativeWmeshHistory'
 
 const emit=defineEmits<{fence:[value:boolean]}>()
@@ -230,7 +231,7 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();cancelTas
       <el-button v-if="more" :disabled="loading||busy" @click="history('next')">下一页</el-button>
       <span v-if="historyOnly">归档接收时间（不含结束）{{fixedWindow?.from}} 至 {{fixedWindow?.before}} · 第 {{pageNumber+1}} 页；不启动采集。</span>
     </div>
-    <p v-if="currentTask" data-testid="mr-switch-history-task-status" role="status">当前采集任务：{{currentTask.state}}{{currentTask.outcome?' · '+currentTask.outcome:''}}</p>
+    <p v-if="currentTask" data-testid="mr-switch-history-task-status" role="status">当前采集任务：<NcStatusTag :status="currentTask.state" /><template v-if="currentTask.outcome"> · <NcStatusTag :status="currentTask.outcome" /></template></p>
     <el-alert v-if="taskError" :title="taskError" type="warning" :closable="false" />
     <el-alert v-if="message" :title="message" type="info" :closable="false" />
     <NcDataTable v-if="rows.length" table-id="mr-reported-switch-history" route-key="ground-mr" :data="rows" :columns="columns" compact />

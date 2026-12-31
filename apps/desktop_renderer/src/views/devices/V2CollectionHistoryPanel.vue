@@ -16,6 +16,7 @@ import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../a
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import { downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
@@ -869,7 +870,7 @@ async function saveSwitchHistory() {
         <tr v-for="item in items" :key="showingPersistedHistory ? item.session_id : item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td>
           <td v-if="showingPersistedHistory" :data-testid="persistedPortHistory ? 'switch-port-history-captured-target' : persistedLldpHistory ? 'switch-lldp-history-captured-target' : undefined">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
-          <td>{{ item.outcome ?? item.persistedRow?.state }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns || '—' }}</td>
+          <td><NcStatusTag :status="item.outcome ?? item.persistedRow?.state" /></td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns || '—' }}</td>
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
             <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256 || (showingPersistedHistory && !persistedRawBinding(item))" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>

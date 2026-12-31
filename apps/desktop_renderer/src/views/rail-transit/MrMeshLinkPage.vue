@@ -7,6 +7,7 @@ import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 import { getRuntimeConfig } from '../../platform/runtime'
 import NativeMrChannelBusyPanel from './NativeMrChannelBusyPanel.vue'
 
@@ -61,7 +62,7 @@ const channelBusyScope = computed(() => {
     <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
     <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
     <div v-if="native.currentTask.value" class="data-bar">
-      <span data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
+      <span data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · <NcStatusTag :status="native.currentTask.value.state" /> · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
     </div>
     <div v-if="native.target.value" class="controller-actions">
       <label>历史时间范围 <select v-model="native.historyPreset.value" aria-label="MR 历史时间范围">
@@ -95,7 +96,7 @@ const channelBusyScope = computed(() => {
         <el-button data-testid="mr-mesh-task-history-next" size="small" :disabled="native.busy.value || native.taskHistoryLoading.value" @click="native.loadMoreTaskHistory">读取更多任务 History</el-button>
       </div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
-        <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
+        <div>Task {{ item.task_id }} · <NcStatusTag :status="item.outcome" /> · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
         <div class="history-meta">来源 ID {{ item.source_id ?? '未登记' }} · 采集代 ID {{ item.generation_id ?? '未登记' }}</div>
         <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
         <el-button v-if="item.raw_receipt_sha256" data-testid="mr-mesh-history-raw" size="small" :loading="native.rawLoading.value && native.rawEvidence.value?.taskId !== item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>

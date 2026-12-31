@@ -7,6 +7,7 @@ import { getPlatformAdapter, getRuntimeConfig,downloadBackendResource } from '..
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getNativeMeshExactResult,getNativeMeshExactRaw,meshExactRawDownloadRequest,type ExactMeshResult,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 const props = withDefaults(defineProps<{
   operation: V2MeshBatchOperation
@@ -16,6 +17,9 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
 }>(), { disabled: false })
 const emit = defineEmits<{ (event: 'finished', result: V2MeshBatchResult): void }>()
+const meshStatusCode = (status: string): string => ({
+  observed: 'OBSERVED', raw_only: 'RAW_ONLY', unconfirmed: 'UNCONFIRMED', failed: 'FAILED',
+}[status] ?? status.toUpperCase())
 const selectedIds = ref<string[]>([])
 const selectedCatalog=ref<Record<string,IntegerCatalogDevice>>({})
 const preflighting=ref(false)
@@ -325,7 +329,7 @@ watch(() => props.devices, () => {
       <div class="mesh-batch-result-title">逐目标结果（Raw / Facts / Tasks / History 保持目标隔离）</div>
       <div v-for="item in items" :key="`${item.device_id}/${item.address_id}`" class="mesh-batch-result">
         <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Facts {{ item.fact_count ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</span>
-        <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
+        <NcStatusTag :status="meshStatusCode(item.status)" />
         <span v-if="item.reason==='target_changed'">管理地址或角色已变化，未继续采集</span>
         <span v-else-if="item.reason==='saved_credential_unavailable'">所选地址本机凭据不可用</span>
         <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">查看本次采集结果</el-button>

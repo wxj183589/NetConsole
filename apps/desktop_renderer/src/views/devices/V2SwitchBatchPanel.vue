@@ -5,6 +5,7 @@ import { getIntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../
 import { startSwitchBatch, cancelSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 
 type SwitchRow = { device_id: string; name: string; kind: string; state: string; associatedAddressId?: string }
 
@@ -31,6 +32,13 @@ const addresses = ref<Record<string, BatchAddress[]>>({})
 const pendingAddresses = new Map<string, AbortController>()
 const resultOperation = ref<V2SwitchBatchOperation>()
 let generation = 0
+const switchStatusCode = (status: string): string => ({
+  observed: 'OBSERVED', raw_only: 'RAW_ONLY', unconfirmed: 'UNCONFIRMED', not_submitted: 'NOT_STARTED',
+  cancelled: 'CANCELLED', failed: 'FAILED',
+}[status] ?? status.toUpperCase())
+const switchStatusLabel = (status: string): string => ({
+  observed: '已发布', raw_only: '已保存原始数据', unconfirmed: '未确认', not_submitted: '未提交', cancelled: '已取消', failed: '失败',
+}[status] ?? status)
 
 function resetScope(): void {
   generation++
@@ -283,7 +291,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     <p v-if="message" role="status">{{ message }}</p>
     <ul v-if="result?.items.length" aria-label="交换机批量采集结果">
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
-        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : item.status === 'not_submitted' ? '未提交' : item.status === 'cancelled' ? '已取消' : '失败' }} · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 原任务已结束，请按实际历史核对 Raw</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
+        <span>{{ item.address }}：<NcStatusTag :status="switchStatusCode(item.status)" :label="switchStatusLabel(item.status)" /> · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 原任务已结束，请按实际历史核对 Raw</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
         <button v-if="canOpenHistory(item)" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
         <button v-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
       </li>

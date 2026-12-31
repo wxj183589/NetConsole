@@ -257,7 +257,7 @@ it.each([
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
     const original = wrapper.get('tbody tr')
     expect(original.text()).toContain(sessionId)
-    expect(original.text()).toContain(outcome)
+    expect(original.text()).toContain({ OBSERVED: '已观测', FAILED: '失败', CANCELLED: '已取消' }[outcome])
     expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="switch-lldp-history-all"]').exists()).toBe(false)
     const save = original.findAll('button').find(button => button.text() === '保存 Raw')
@@ -906,8 +906,8 @@ it('continues exact AC history through an empty display page and replays and sav
       expect(cells[addressColumn]?.text()).toBe(props.addressId + ' · 备用')
     }
     const [observed, failed, unconfirmed] = rows
-    expect(failed!.text()).toContain('FAILED')
-    expect(unconfirmed!.text()).toContain('DRAIN_UNCONFIRMED')
+    expect(failed!.text()).toContain('失败')
+    expect(unconfirmed!.text()).toContain('排空未确认')
     for (const row of [failed!, unconfirmed!]) {
       expect(row.get('button').attributes('disabled')).toBeDefined()
       expect(row.findAll('button')).toHaveLength(1)
@@ -1111,7 +1111,7 @@ it.each(['RAW_ONLY', 'FAILED'] as const)('replays verified %s optical Raw withou
     expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledExactlyOnceWith(
       { siteId: props.siteId, launchId: props.launchId }, item.task_id, item.raw_receipt_sha256, expect.any(AbortSignal),
     )
-    expect(wrapper.get('tbody tr').text()).toContain(outcome)
+    expect(wrapper.get('tbody tr').text()).toContain(outcome === 'RAW_ONLY' ? '仅原始数据' : '失败')
     expect(wrapper.get('tbody tr').findAll('td')[4]!.text()).toBe('—')
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('preserved output')
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain(item.session_id)
@@ -1133,9 +1133,9 @@ it('keeps non-replayable optical rows visible without reading another task', asy
     await flushPromises()
     expect(wrapper.findAll('tbody tr')).toHaveLength(4)
     expect(wrapper.findAll('tbody tr button')).toHaveLength(0)
-    expect(wrapper.text()).toContain('CANCELLED')
-    expect(wrapper.text()).toContain('DRAIN_UNCONFIRMED')
-    expect(wrapper.text()).toContain('FAILED')
+    expect(wrapper.text()).toContain('已取消')
+    expect(wrapper.text()).toContain('排空未确认')
+    expect(wrapper.text()).toContain('失败')
     expect(wrapper.text()).toContain('没有可核证的本机原始回显')
     expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith(expect.objectContaining({ role: 'PRIMARY' }), expect.anything())
     expect(mocks.getV2CollectionTaskStatus).not.toHaveBeenCalled()

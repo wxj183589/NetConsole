@@ -120,7 +120,7 @@ it('only reads Tasks on demand and never equates an unverified persisted state o
   await wrapper.get('[data-testid="unattended-tasks"]').trigger('click')
   await flushPromises()
   expect(mocks.getIntegerUnattendedTasks).toHaveBeenCalledExactlyOnceWith(props, expect.any(AbortSignal))
-  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Tasks 库状态：COMPLETED')
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Tasks 库状态：已完成')
   expect(wrapper.get('[role="alert"]').text()).toContain('不得视为完成')
   expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('已关联实际 Tasks 记录')
   expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Task 5')

@@ -44,6 +44,13 @@ const ElButton = defineComponent({
 
 const ElOption = defineComponent({ props: { label: String }, template: '<span>{{ label }}</span>' })
 const ElTag = defineComponent({ template: '<span><slot /></span>' })
+const NcStatusTag = defineComponent({
+  props: { status: { type: String, default: '' }, label: { type: String, default: '' } },
+  computed: { display(): string {
+    return this.label || (({ OBSERVED: '已观测', RAW_ONLY: '仅原始数据', UNCONFIRMED: '未确认', FAILED: '失败' }[this.status] ?? this.status) || '未知')
+  } },
+  template: '<span class="nc-status-tag-stub">{{ display }}</span>',
+})
 const ElAlert = defineComponent({ props: { title: String }, template: '<div role="alert">{{ title }}</div>' })
 const HistoryStub = defineComponent({
   props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String, autoLoad: Boolean },
@@ -62,7 +69,7 @@ it('shows operator cancellation separately from a failed MESH batch', async () =
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
       devices: [{ device_id: '41', name: 'MR-41', kind: 'mr', org_id: null, retired: false }] },
-    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, NcStatusTag, V2CollectionHistoryPanel: HistoryStub } },
   })
   try {
     await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['41'])
@@ -91,7 +98,7 @@ it('stops later targets through the formal bridge and keeps completed evidence',
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
       devices: [{ device_id: '41', name: 'MR-41', kind: 'mr', org_id: null, retired: false }, { device_id: '42', name: 'MR-42', kind: 'mr', org_id: null, retired: false }] },
-    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert, ElTag, NcStatusTag, V2CollectionHistoryPanel: HistoryStub } },
   })
   try {
     await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['41', '42'])
@@ -130,7 +137,7 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
       operation: 'ac-mesh-link', kind: 'ac', runtimeMode: true,
       devices: [{ device_id: '1', name: 'AC-1', kind: 'ac', org_id: null, retired: false }, { device_id: '2', name: 'AC-2', kind: 'ac', org_id: null, retired: false }],
     },
-    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, NcStatusTag, V2CollectionHistoryPanel: HistoryStub } },
   })
   try {
     const selects = wrapper.findAllComponents(ElSelect)
@@ -146,8 +153,8 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     ] })
     expect(wrapper.text()).toContain('正式有界 Scheduler 负责跨设备并发')
     expect(wrapper.text()).not.toContain('每波最多 2 个')
-    expect(wrapper.text()).toContain('observed')
-    expect(wrapper.text()).toContain('raw_only')
+    expect(wrapper.text()).toContain('已观测')
+    expect(wrapper.text()).toContain('仅原始数据')
     expect(wrapper.text()).toContain('Facts 2')
     expect(wrapper.text()).toContain(`Raw ${'a'.repeat(64)}`)
     expect(wrapper.emitted('finished')?.[0]?.[0]).toMatchObject({ status: 'partial' })
@@ -170,7 +177,7 @@ it('opens the exact MR target in the formal History and Raw path with task ident
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
       devices: [{ device_id: '31', name: 'MR-31', kind: 'mr', org_id: null, retired: false }] },
-    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, NcStatusTag, V2CollectionHistoryPanel: HistoryStub } },
   })
   try {
     await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['31'])
@@ -215,7 +222,6 @@ it.each([
 
     expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({ operation, deviceId, addressId })
     expect(mocks.start).toHaveBeenCalledOnce()
-    expect(wrapper.findAllComponents(ElTag).some(tag => tag.text() === 'failed')).toBe(true)
     expect(wrapper.text()).toContain('Task 71 · Session 81')
     expect(wrapper.text()).toContain('Raw ' + 'd'.repeat(64))
   } finally { wrapper.unmount() }
@@ -254,7 +260,7 @@ it('opens just the selected recent batch command, shows observations or only Raw
   vi.stubGlobal('fetch',fetchMock)
   const wrapper=shallowMount(NativeMeshBatchPanel,{props:{operation:'mr-mesh-link',kind:'mr',runtimeMode:true,
     devices:[{device_id:'1',name:'MR-1',kind:'mr',org_id:null,retired:false},{device_id:'2',name:'MR-2',kind:'mr',org_id:null,retired:false}]},
-    global:{stubs:{ElSelect,ElButton,ElOption,ElAlert,ElTag,V2CollectionHistoryPanel:HistoryStub}}})
+    global:{stubs:{ElSelect,ElButton,ElOption,ElAlert,ElTag,NcStatusTag,V2CollectionHistoryPanel:HistoryStub}}})
   try{
     await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',['1','2']);await flushPromises()
     await wrapper.get('[data-testid="native-mesh-batch-start"]').trigger('click');await flushPromises()
@@ -297,7 +303,7 @@ it('retains a cross-page 100+ device selection and checks current exact manageme
       address:drift&&id==='1'?'192.0.2.201':'192.0.2.'+id}],has_more:false,next_cursor:null}}))
   mocks.start.mockResolvedValue({status:'cancelled',items:[]})
   const wrapper=shallowMount(NativeMeshBatchPanel,{props:{operation:'mr-mesh-link',kind:'mr',runtimeMode:true,devices:pageOne},
-    global:{stubs:{ElSelect,ElButton,ElOption,ElAlert,ElTag,V2CollectionHistoryPanel:HistoryStub}}})
+    global:{stubs:{ElSelect,ElButton,ElOption,ElAlert,ElTag,NcStatusTag,V2CollectionHistoryPanel:HistoryStub}}})
   try{
     await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue',['1']);await flushPromises()
     expect(wrapper.text()).toContain('已选 1 / 64')

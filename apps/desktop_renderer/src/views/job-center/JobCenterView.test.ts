@@ -358,6 +358,13 @@ describe('Job Center saved artifact capability lifecycle', () => {
     expect(source).not.toContain('<el-table')
   })
 
+  it('uses the shared status consumer for persisted state and outcome cells', () => {
+    expect(source).toContain('<NcStatusTag :status="row.state" />')
+    expect(source).toContain('<NcStatusTag :status="row.resultCode" :label="statusLabelOverride(row.result)" />')
+    expect(source).not.toContain('<NcStatusTag :status="row.state" :label="row.state" />')
+    expect(source).not.toContain('<td>{{ row.result }}')
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     routeState.query = {}

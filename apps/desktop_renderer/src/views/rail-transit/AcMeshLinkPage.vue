@@ -9,6 +9,7 @@ import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import { t } from '../../i18n/runtime'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import NcStatusTag from '../../components/NcStatusTag.vue'
 import AcMeshRssiChart from '../../components/ground-unattended/AcMeshRssiChart.vue'
 import { getAcMeshMrDetail, getAcMeshRawTail, getAcMeshSnapshot, listAcMeshPeerAps } from '../../api/acMeshLink'
 import type { AcMeshAp, AcMeshLinkRecord, AcMeshLinkSummary, AcMeshMrDetail, AcMeshMrStatus, AcMeshRawTail, AcMeshSnapshot, AcMeshSnapshotDetail } from '../../types/acMeshLink'
@@ -115,7 +116,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
       最近有效观测 {{ wmeshReceivedUtc(native.retainedObservation.value.received_ns) }} · {{ native.observations.value?.length }} 条
     </span>
     <span v-else>{{ native.runtimeMode.value ? '本次采集观测' : 'Current / Facts' }} · {{ native.observations.value?.length ?? '—' }} 条</span>
-    <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
+    <span v-if="native.currentTask.value" data-testid="ac-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · <NcStatusTag :status="native.currentTask.value.state" /> · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
   </div>
   <el-empty v-if="!native.observations.value?.length" description="暂无已确认 AC 观测" />
   <NcDataTable v-else table-id="ground-ac-v2-observations" route-key="ground-ac" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))"
@@ -140,7 +141,7 @@ onBeforeUnmount(() => { generation++; request?.abort(); apRequest?.abort() })
     <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.historyFacts.value.length" description="本页暂无 AC 已核证命令观察" />
     <div v-if="native.historyItems.value.length" class="history-title">当前时间范围 Tasks / Raw 索引（最多100条，独立于观察页）</div>
     <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
-      <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
+      <div>Task {{ item.task_id }} · <NcStatusTag :status="item.outcome" /> · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
       <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
       <el-button v-if="item.raw_receipt_sha256" data-testid="ac-mesh-history-raw" size="small" :loading="native.loadingRawTaskId.value === item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
       <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
