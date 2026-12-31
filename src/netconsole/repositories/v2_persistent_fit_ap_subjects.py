@@ -40,6 +40,74 @@ class VerifiedAcInventoryRow:
     original_line: str
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedFitApHistoryRow(VerifiedAcInventoryRow):
+    """Receipt-bound historical subject and the exact same original inventory row."""
+
+    fit_ap_id: int
+    entity_kind: str = "FIT_AP"
+
+    @property
+    def raw_receipt_sha256(self):
+        return self.receipt_sha256
+
+
+def read_verified_fit_ap_history_rows(site, *, task_id, session_id, receipt_sha256, ac_id,
+                                      fit_ap_id, observation_kind="INVENTORY", after_ordinal=0, limit=100):
+    """Read one bounded original Task slice, never current assignment or Current.
+
+    The caller retains its admitted native lease. Request IDs are selectors,
+    not proof: returned identities come from reconciled persisted subjects.
+    A full page may be followed using its last ordinal; an empty page ends it.
+    """
+    from netconsole.application.rail_transit.v2_fit_ap_observation_rows import (
+        INVENTORY_COMMAND, INVENTORY_KIND, original_inventory_rows,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
+
+    for identity in (task_id, session_id, ac_id, fit_ap_id):
+        require_id(identity)
+    if (observation_kind != INVENTORY_KIND or type(after_ordinal) is not int or after_ordinal < 0
+            or type(limit) is not int or not 1 <= limit <= 100):
+        raise ValueError("bounded original AP History selection required")
+    with site.transaction_guard():
+        subjects = read_history_subjects(site, task_id=task_id, session_id=session_id)
+        item, payload, receipt = read_exact_persisted_task_raw_evidence(site, task_id, session_id, receipt_sha256)
+        if (item.operation, item.outcome, item.device_id, item.raw_locator) != (
+            "AC_FIT_AP_RESOURCES", "OBSERVED", ac_id, f"ac_fit_ap_resources/session-{session_id}/1.raw",
+        ):
+            raise ValueError("original AC execution differs from AP History selection")
+        rows = [(item.task_id, item.session_id, s.observation_kind, s.observation_ordinal,
+                 s.entity_kind, s.fit_ap_id, s.ac_id) for s in subjects]
+        verify_ac_subject_raw(item, payload, receipt, rows)
+        selected = [s for s in subjects if (s.ac_id, s.fit_ap_id, s.observation_kind) ==
+                    (ac_id, fit_ap_id, observation_kind)]
+        if not selected:
+            raise LookupError("AP subject is not bound to the original Task")
+        if after_ordinal and after_ordinal not in {s.observation_ordinal for s in selected}:
+            raise ValueError("AP History cursor is outside original subject scope")
+        locations = original_inventory_rows(payload)
+        lines = json.loads(payload)[INVENTORY_COMMAND].splitlines()
+        result = []
+        for subject in selected:
+            ordinal = subject.observation_ordinal
+            if ordinal <= after_ordinal:
+                continue
+            location = locations[(subject.observation_kind, ordinal)]
+            result.append(VerifiedFitApHistoryRow(
+                item.site_id, item.task_id, item.session_id, item.source_id, item.generation_id,
+                subject.ac_id, item.address_id, item.role, subject.observation_kind, ordinal,
+                item.observed_at_ns, item.raw_receipt_sha256, sha256(payload).hexdigest(),
+                location["command_sha256"], location["line_sha256"], lines[ordinal - 1],
+                subject.fit_ap_id, subject.entity_kind,
+            ))
+            if len(result) == limit:
+                break
+        if not site.active():
+            raise PermissionError("AP History lease ended during verification")
+        return tuple(result)
+
+
 def read_verified_ac_inventory_row(site, *, task_id, session_id, receipt_sha256,
                                    ac_id, observation_kind, observation_ordinal):
     """Registration/read seam: verify original AC and row without allocating an AP.
