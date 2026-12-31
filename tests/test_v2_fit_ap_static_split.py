@@ -85,8 +85,12 @@ def test_fit_ap_split_initializer_never_adopts_an_existing_site(tmp_path):
 def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_path, domain):
     folder = initialize_fit_ap_split_test_site(tmp_path, 1)
     uri = (folder / f"{domain}.sqlite3").as_uri() + "?mode=rw"
+    receipt = "a" * 64
+    suffix = (receipt,) if domain == "history" else ()
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
+        columns = db.execute("PRAGMA table_info(collection_fit_ap_subjects)").fetchall()
+        assert len(columns) == 7 + len(suffix)
         for task, session in ((1, 11), (2, 22)):
             if domain == "tasks":
                 db.execute("INSERT INTO tasks(task_id,state) VALUES (?,'ADMITTED')", (task,))
@@ -96,12 +100,14 @@ def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_pat
                     VALUES (?,?,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1)""", (task, session))
             else:
                 db.execute("""INSERT INTO collection_history_index
-                    (task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,observed_at_ns,outcome)
-                    VALUES (?,?,1,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1,'OBSERVED')""", (task, session))
+                    (task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                     observed_at_ns,outcome,raw_receipt_sha256)
+                    VALUES (?,?,1,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1,?,?)""",
+                           (task, session, "OBSERVED" if task == 1 else "FAILED", receipt if task == 1 else None))
 
-        insert = "INSERT INTO collection_fit_ap_subjects VALUES (?,?,?,?,?,?,?)"
-        db.execute(insert, (1, 11, "inventory", 1, "FIT_AP", 7, 7))
-        db.execute(insert, (1, 11, "inventory", 2, "FIT_AP", 8, 7))
+        insert = "INSERT INTO collection_fit_ap_subjects VALUES (" + ",".join("?" for _ in columns) + ")"
+        db.execute(insert, (1, 11, "inventory", 1, "FIT_AP", 7, 7) + suffix)
+        db.execute(insert, (1, 11, "inventory", 2, "FIT_AP", 8, 7) + suffix)
         for wrong in (
             (1, 22, "inventory", 3, "FIT_AP", 7, 7),
             (1, 11, "inventory", 3, "DEVICE", 7, 7),
@@ -109,7 +115,7 @@ def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_pat
             (1, 11, "inventory", 1, "FIT_AP", 8, 7),
         ):
             with pytest.raises(sqlite3.IntegrityError):
-                db.execute(insert, wrong)
+                db.execute(insert, wrong + suffix)
         if domain == "tasks":
             # Independent references allow this legacy admission to exist,
             # but the subject must also match the true Sessions pairing.
@@ -120,6 +126,16 @@ def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_pat
                 VALUES (3,33,'AC_FIT_AP_RESOURCES',1,1,7,1,'PRIMARY',1)""")
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute(insert, (3, 33, "inventory", 1, "FIT_AP", 7, 7))
+        else:
+            assert columns[-1][1:5] == ("raw_receipt_sha256", "TEXT", 1, None)
+            for task, session, bad_receipt in ((1, 11, None), (1, 11, "g" * 64), (1, 11, "b" * 64), (2, 22, receipt)):
+                with pytest.raises(sqlite3.IntegrityError):
+                    db.execute(insert, (task, session, "inventory", 3, "FIT_AP", 7, 7, bad_receipt))
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute("UPDATE collection_fit_ap_subjects SET raw_receipt_sha256=? WHERE task_id=1", ("b" * 64,))
+            assert db.execute("SELECT outcome,raw_receipt_sha256 FROM collection_history_index WHERE task_id=2").fetchone() == (
+                "FAILED", None,
+            )
     # The original AC is not inferred from the currently assigned AC on read.
     with closing(_connect(folder)) as db, db:
         db.executemany("INSERT INTO devices(device_id,name,kind) VALUES (?,'controller','ac')", [(7,), (9,)])
@@ -129,4 +145,6 @@ def test_fit_ap_subject_binds_exact_task_session_and_retains_original_ac(tmp_pat
         assert db.execute("SELECT entity_kind,fit_ap_id,ac_id FROM collection_fit_ap_subjects ORDER BY observation_ordinal").fetchall() == [
             ("FIT_AP", 7, 7), ("FIT_AP", 8, 7),
         ]
+        if domain == "history":
+            assert db.execute("SELECT DISTINCT raw_receipt_sha256 FROM collection_fit_ap_subjects").fetchall() == [(receipt,)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
