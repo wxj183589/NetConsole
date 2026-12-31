@@ -29,6 +29,9 @@ from netconsole.repositories.v2_persistent_fit_ap_discovery import (
     register_discovered_fit_ap,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
+from netconsole.repositories.v2_persistent_management_address import (
+    change_management_address, read_current_management_address_successor,
+)
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 
@@ -36,6 +39,9 @@ _FIELDS = {"ac_id", "address_id", "role", "address", "source_id", "generation_id
            "evidence", "ap_name", "ap_ip", "ap_mac", "serial_number"}
 _REPLACEMENT_FIELDS = {"retired_device_id", "retired_address_id", "retired_mac", "retired_serial_number"}
 _REPLACEMENT_PREVIEW_FIELDS = {"retired_device_id"}
+_ADDRESS_CHANGE_FIELDS = {
+    "fit_ap_id", "expected_address_id", "expected_address", "replacement_address",
+}
 
 
 def _registration_result(status, registered):
@@ -140,6 +146,97 @@ def _register(runtime, selection):
     return _registration_result("registered", registered)
 
 
+def _change_fit_ap_address(runtime, selection):
+    ac, endpoint, source, generation, stamp, fit_ap_id, expected_address_id = (
+        _id(selection[key]) for key in (
+            "ac_id", "address_id", "source_id", "generation_id", "observed_at_ns",
+            "fit_ap_id", "expected_address_id",
+        )
+    )
+    role, address, expected_address, replacement_address = (
+        selection[key] for key in ("role", "address", "expected_address", "replacement_address")
+    )
+    name = _name(selection["ap_name"])
+    ip = _management_address(selection["ap_ip"])
+    mac = require_fit_ap_mac("AP_CHASSIS_MAC", selection["ap_mac"])
+    serial = fit_ap_serial_identity_key(selection["serial_number"])
+    if (role not in ("PRIMARY", "BACKUP") or not serial or not ip
+            or _management_address(expected_address) != expected_address
+            or _management_address(replacement_address) != replacement_address):
+        raise ValueError("FIT-AP address change requires a current AC observation and canonical addresses")
+
+    with runtime.metadata_writer().open(runtime=runtime) as writer, ExitStack() as held:
+        site = _ReadOnlySite(writer.site.directory, writer.site.site_id, Event())
+        held.callback(site.closed.set)
+        current = read_fit_ap_resource_current(site, ac_id=ac, address_id=endpoint)
+        if (current.get("status"), current.get("source_id"), current.get("generation_id"),
+                current.get("observed_at_ns"), current.get("evidence")) != ("observed", source, generation, stamp, selection["evidence"]):
+            raise BatchScopeChanged("AC FIT-AP snapshot changed; refresh before changing the address")
+        target = preview_runtime_target(site, ac, endpoint)
+        if (target.kind, target.role, target.address) != ("ac", role, address):
+            raise BatchScopeChanged("selected AC management address changed")
+        local = held.enter_context(runtime.hold_local_source(site))
+        if (local.source_id, local.generation_id) != (source, generation):
+            raise BatchScopeChanged("FIT-AP address change requires the current local AC source")
+        item = _current_ac_history_item(site, current, role=role)
+        if item is None or item.role != role:
+            raise BatchScopeChanged("current AC collection Raw evidence is unavailable")
+        payload = _verified_native_current_ac_payload(site, writer.root, held, current, item, role=role, address=address)
+        verified_serial = _require_unique_h3c_identity(json.loads(payload), name, ip, mac, serial)
+        if verified_serial != selection["serial_number"]:
+            raise BatchScopeChanged("FIT-AP serial identity differs from the selected AC evidence")
+        with closing(site._open("static")) as db:
+            db.execute("PRAGMA query_only=ON")
+            relation = db.execute(
+                "SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (fit_ap_id,),
+            ).fetchall()
+            device = db.execute(
+                "SELECT kind,retired,name FROM devices WHERE device_id=?", (fit_ap_id,),
+            ).fetchall()
+            addresses = db.execute(
+                "SELECT address_id,role,address FROM management_addresses WHERE device_id=? AND address_id=?",
+                (fit_ap_id, expected_address_id),
+            ).fetchall()
+            metadata = db.execute(
+                "SELECT serial,source FROM device_metadata WHERE device_id=?", (fit_ap_id,),
+            ).fetchall()
+            from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
+            assignment_period = read_fit_ap_assignment_periods(db, (fit_ap_id,)).get(fit_ap_id, 0)
+            if (relation != [(ac,)] or device != [("fit_ap", 0, name)]
+                    or addresses != [(expected_address_id, role, expected_address)] or len(metadata) != 1
+                    or fit_ap_serial_identity_key(metadata[0][0]) != serial
+                    or metadata[0][1] != "USER_CONFIRMED"):
+                raise BatchScopeChanged("FIT-AP identity, assignment, or expected active address changed")
+            mac_rows = db.execute(
+                "SELECT vendor,mac,effective_until_ns,closed_at_ns FROM fit_ap_mac_periods "
+                "WHERE fit_ap_id=? AND ac_id=? AND assignment_period=? ORDER BY effective_from_ns DESC LIMIT 2",
+                (fit_ap_id, ac, assignment_period),
+            ).fetchall()
+            if len(mac_rows) != 1 or mac_rows[0] != ("H3C", mac, None, None):
+                raise BatchScopeChanged("FIT-AP MAC evidence does not match the current assignment period")
+        arguments = {
+            "role": role, "expected_address_id": expected_address_id,
+            "expected_address": expected_address, "replacement_address": replacement_address,
+        }
+        successor = read_current_management_address_successor(site, fit_ap_id, **arguments)
+        if successor is None:
+            changed = writer.mutate(
+                lambda current_site, **options: change_management_address(
+                    current_site, fit_ap_id, **arguments, verified_fit_ap_observation=True, **options,
+                ),
+                management_address_periods=True,
+            )
+            with runtime.hold_site() as (current_site, _, __):
+                successor = read_current_management_address_successor(current_site, fit_ap_id, **arguments)
+            if successor != changed:
+                raise BatchScopeChanged("FIT-AP address successor readback differs; refresh before retrying")
+    return {
+        "status": "address_changed", "fit_ap_id": encode_id(fit_ap_id),
+        "old_address_id": encode_id(expected_address_id), "address_id": encode_id(successor),
+        "replacement_address": replacement_address,
+    }
+
+
 def install_fit_ap_discovery_registration(app, *, runtime, active):
     @app.post("/api/v2/integer/catalog/ac-fit-ap-resources/register")
     def register(request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -165,4 +262,27 @@ def install_fit_ap_discovery_registration(app, *, runtime, active):
             raise HTTPException(409, "无法确认登记，请刷新设备档案并核对最新采集证据", headers=headers) from exc
         except ValueError as exc:
             raise HTTPException(400, "AC 采集证据或 FIT-AP 身份无效，请重新核对", headers=headers) from exc
+        return {"site_id": site_id, "launch_id": requested_launch_id, **result}
+
+    @app.post("/api/v2/integer/catalog/ac-fit-ap-resources/change-address")
+    def change_fit_ap_address(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                              payload: object = Body(...)):
+        response.headers["Cache-Control"] = "no-store"
+        headers = {"Cache-Control": "no-store"}
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=headers)
+        if (not active() or (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id)
+                or sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
+            raise HTTPException(409, "AC FIT-AP address change scope changed", headers=headers)
+        if (type(payload) is not dict or set(payload) != _FIELDS | _ADDRESS_CHANGE_FIELDS
+                or any(type(value) is not str or not value.strip() or len(value) > 255 for value in payload.values())):
+            raise HTTPException(422, "a complete current AC FIT-AP observation and exact address token are required", headers=headers)
+        try:
+            result = _change_fit_ap_address(runtime, payload)
+        except BatchScopeChanged as exc:
+            raise HTTPException(409, str(exc), headers=headers) from exc
+        except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
+            raise HTTPException(409, "FIT-AP address change could not be confirmed; refresh the catalog", headers=headers) from exc
+        except ValueError as exc:
+            raise HTTPException(400, "invalid FIT-AP observation or address identity", headers=headers) from exc
         return {"site_id": site_id, "launch_id": requested_launch_id, **result}

@@ -198,6 +198,52 @@ def test_discovered_ap_registration_rejects_address_collision(discovered):
     assert _stores(f.site) == before and f.owner.static_receipt == receipt
 
 
+def test_registered_fit_ap_dhcp_change_requires_current_ac_evidence_and_reads_back(discovered):
+    f = discovered
+    _, initial = f.collect("b" * 32)
+    registered = f.register(initial)
+    assert registered.status_code == 200, registered.text
+    fit_ap_id, old_address_id = (int(registered.json()[key]) for key in ("device_id", "address_id"))
+
+    f.outputs.update({key: value.replace(_AP_IP, "192.0.2.42") for key, value in f.outputs.items()})
+    _, current = f.collect("c" * 32)
+    scope = current | {
+        "fit_ap_id": str(fit_ap_id), "expected_address_id": str(old_address_id),
+        "expected_address": _AP_IP, "replacement_address": "192.0.2.42",
+    }
+    path = _AC_RESOURCES + "/change-address"
+    changed = f.client.post(path, params=f.query, headers=_HEADERS, json=scope)
+    assert changed.status_code == 200, changed.text
+    successor_id = int(changed.json()["address_id"])
+    assert successor_id > old_address_id
+
+    for invalid in (
+        scope | {"expected_address_id": str(f.address_id)},
+        scope | {"generation_id": "999"},
+        scope | {"ap_mac": "001122334400"},
+    ):
+        before = _stores(f.site)
+        receipt = f.owner.static_receipt
+        rejected = f.client.post(path, params=f.query, headers=_HEADERS, json=invalid)
+        assert rejected.status_code == 409, rejected.text
+        assert _stores(f.site) == before and f.owner.static_receipt == receipt
+
+    with f.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
+        rows = db.execute(
+            "SELECT address_id,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+            (fit_ap_id,),
+        ).fetchall()
+        assert rows == [(old_address_id, _AP_IP), (successor_id, "192.0.2.42")]
+        periods = db.execute(
+            "SELECT address_id,opened_at_ns,closed_at_ns,successor_address_id "
+            "FROM management_address_periods WHERE address_id IN (?,?) ORDER BY address_id",
+            (old_address_id, successor_id),
+        ).fetchall()
+        assert len(periods) == 2
+        assert periods[0][0] == old_address_id and periods[0][2] == periods[1][1]
+        assert periods[0][3] == successor_id and periods[1][2:] == (None, None)
+
+
 def test_discovered_ap_registration_rejects_serial_claimed_by_retired_device(discovered):
     f = discovered
     _, picked = f.collect("c" * 32)
