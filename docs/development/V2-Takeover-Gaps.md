@@ -59,6 +59,8 @@
 
 - **B210 FIT-AP 异址物理替换。** `edadd0d22 → 95976b66c`。正式 AC 资源页确认唯一可核证的退役前任，登记独立后继设备和新地址，继承原点位，保留旧设备、地址与原 Task/Session、Raw、History 的关联。隔离 SQLite 51 PASS、Renderer 55 PASS，含精确共同基线的轻量包增量。仍需验证同一设备 DHCP 换址时保留设备 ID、关闭旧绑定、改用有效地址及冷启回放原证据。证据 `ROG-B210-integration/95976b66c`。[核证登记回归](../../tests/test_v2_product_fit_ap_discovery.py) · [轻量包回归](../../tests/test_v2_static_catalog_selected.py)
 
+- **B211 FIT-AP 闭合地址的选择和光衰现值。** `c1042e620 → dc0f4b940`。轨旁 AP 选择只纳入活动地址，已关闭地址退出 FIT-AP 光衰现值。原 Task、History 和 Raw 继续按原地址回放。主线隔离 SQLite 149 PASS。同一设备 DHCP A→B→A 的地址代次写入仍待接管。证据 `ROG-B211-integration/dc0f4b940/sqlite.xml`。[轨旁回归](../../tests/test_v2_persistent_trackside_ap.py) · [光衰回归](../../tests/test_v2_persistent_fit_ap_optical.py)
+
 - **轻量包追加 FIT-AP 核证换机。** B208 `d69a833a0 → 0c156cadd`。在两端持有精确共同 Static 基线且前序已经退役、关联证据已经关闭时，正式选择文件入口可追加一个核证后继。保留接收方既有 Task、Raw、History 和本机来源绑定。源机 Task/Session 编号仅保留为来源证据，接收端不按数字查领本机证据。预览及事务拒绝独立 Static 资料冲突、活动前序、耗用的本机序列及身份错配。主线六个 Python 消费者 158 PASS、4 SKIP，Electron Launcher 68 PASS、13 SKIP，IPC/Preload 45 PASS。验证覆盖受保护提交中断后的冷读和去重。真实机间 GUI、B208 专项真实强退及异构 Static 基线待验。证据 `B208/mainline-0c156cadd`。[选文件入口](../../src/netconsole/application/rail_transit/v2_static_catalog_selected.py) · [增量契约](../../src/netconsole/application/rail_transit/v2_static_catalog_upgrade.py)
 
 - **离线 MESH 原日志停采保全。** E208 `2f4834386 → 8794cb838`。完整 Raw 由原写者落盘并关闭时，停采期间完成一次定长摘要核验。有效原任务以 `RAW_ONLY / INTERRUPTED` 封存，冷启后显式重试复用原 Task/Session。坏证结算 `UNCONFIRMED`，短写继续按原规则处理。主线 Catalog/离线日志 59 PASS，模拟和真实 NTFS 定向 6 PASS，覆盖错误上传、报表重跑去重及再次冷读。字段与数据库模式沿用原生契约。真实 GUI 和现场日志集待验。证据 `E208-local-mesh-complete-raw-cancel`。[离线证据持久化](../../src/netconsole/backend/v2_local_mesh_log_history.py)
