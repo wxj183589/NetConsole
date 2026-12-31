@@ -1072,7 +1072,8 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
 
 
 @pytest.mark.parametrize("durable_raw", [False, True])
-def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypatch, durable_raw):
+@pytest.mark.parametrize("exact_stop", [False, True], ids=["recover", "task-stop"])
+def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypatch, durable_raw, exact_stop):
     from hashlib import sha256
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 
@@ -1140,6 +1141,21 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
             query = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch,
                      "ac_id": str(device), "address_id": str(address)}
             headers = {DESKTOP_SESSION_HEADER: "d" * 32, "x-netconsole-ac-resource-request": request}
+
+            def settle():
+                if not exact_stop:
+                    return client.post(base + "/recover", params=query, headers=headers)
+                return client.post(f"/api/v2/integer/unattended/tasks/{admitted.task_id}/cancel", params={
+                    "site_id": str(site.site_id), "launch_id": ordinary.launch,
+                    "operation": admitted.operation, "session_id": str(admitted.session_id),
+                }, headers=headers)
+
+            def expect_pending(result):
+                if exact_stop:
+                    assert result.status_code == 202 and result.json()["drain"] == "DRAIN_PENDING", result.text
+                else:
+                    assert result.status_code == 200 and result.json()["status"] == "unconfirmed", result.text
+
             try:
                 response = client.post(base, params=query, headers=headers)
                 assert blocker.in_transaction
@@ -1152,26 +1168,30 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
             scheduler = owner.batch.scheduler
             key = f"{site.site_id}:{device}"
             assert scheduler.owns_parked_device(key, parked)
+            if exact_stop:
+                wrong = client.post(f"/api/v2/integer/unattended/tasks/{admitted.task_id}/cancel", params={
+                    "site_id": str(site.site_id), "launch_id": ordinary.launch,
+                    "operation": admitted.operation, "session_id": str(admitted.session_id + 1),
+                }, headers=headers)
+                assert wrong.status_code == 403 and not exits
+                assert scheduler.owns_parked_device(key, parked)
             with runtime.hold_site() as (view, _, __):
                 assert collection_tasks.read_collection_task(view, admitted.task_id).state == "RUNNING"
                 assert collection_tasks.read_collection_history_task(view, admitted.task_id) is None
-            waiting = client.post(base + "/recover", params=query, headers=headers)
-            assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+            expect_pending(settle())
             assert exits == [False]
             confirmed.set()
 
             blocker.execute("BEGIN IMMEDIATE")
             try:
-                waiting = client.post(base + "/recover", params=query, headers=headers)
-                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+                expect_pending(settle())
             finally:
                 blocker.rollback()
 
             raw_path = directory / "1.raw"
             raw_path.write_bytes(raw_before["1.raw"] + b"changed")
             try:
-                waiting = client.post(base + "/recover", params=query, headers=headers)
-                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+                expect_pending(settle())
                 assert scheduler.owns_parked_device(key, parked)
                 with runtime.hold_site() as (view, _, __):
                     assert collection_tasks.read_collection_task(view, admitted.task_id).state == "RUNNING"
@@ -1188,16 +1208,35 @@ def test_ac_resource_http_recover_repairs_missing_close_index(ordinary, monkeypa
 
             with monkeypatch.context() as retry:
                 retry.setattr(ac_resources_module, "finish_collection_task", lose_close_index_ack)
-                waiting = client.post(base + "/recover", params=query, headers=headers)
-                assert waiting.status_code == 200 and waiting.json()["status"] == "unconfirmed"
+                expect_pending(settle())
             assert scheduler.owns_parked_device(key, parked)
             with runtime.hold_site() as (view, _, __):
                 assert collection_tasks.read_collection_task(view, admitted.task_id).state == "DRAIN_UNCONFIRMED"
                 assert collection_tasks.read_collection_history_task(view, admitted.task_id).outcome == "DRAIN_UNCONFIRMED"
 
-            recovered = client.post(base + "/recover", params=query, headers=headers)
-            assert recovered.status_code == 200 and recovered.json()["status"] == "drained", recovered.text
-            assert client.post(base + "/recover", params=query, headers=headers).json() == recovered.json()
+            if exact_stop:
+                sibling_started, sibling_release = Event(), Event()
+                sibling_owner = object()
+
+                def unrelated(stop):
+                    sibling_started.set()
+                    assert sibling_release.wait(5)
+                    return stop.is_set()
+
+                _, sibling = scheduler.submit("fixture-unrelated", f"{site.site_id}:{ordinary.other_ac}",
+                                              unrelated, owner_token=sibling_owner)
+                try:
+                    assert sibling is not None and sibling_started.wait(5)
+                    recovered = settle()
+                    assert scheduler.owns_job("fixture-unrelated", sibling_owner)
+                finally:
+                    sibling_release.set()
+                assert sibling.result(timeout=5) is False
+            else:
+                recovered = settle()
+            key_name, expected = ("drain", "DRAINED") if exact_stop else ("status", "drained")
+            assert recovered.status_code == 200 and recovered.json()[key_name] == expected, recovered.text
+            assert settle().json() == recovered.json()
             assert exits == [False, True]
             assert commands == (list(capture.AC_RESOURCE_CAPTURE_COMMANDS) if durable_raw else [])
             assert not scheduler.owns_parked_device(key, parked) and runtime.collector_guard_drained
