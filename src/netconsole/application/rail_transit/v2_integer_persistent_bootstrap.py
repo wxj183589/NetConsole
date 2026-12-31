@@ -584,28 +584,12 @@ def _verify_built_site(
     require_formal_mr_mesh: bool = False, require_formal_mr_radio_statistics: bool = False,
     require_collector_guard: bool = False,
 ) -> None:
-    safe_path(folder)
-    expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
-    if require_collector_guard:
-        expected.add(PERSISTENT_COLLECTOR_GUARD_NAME)
-    entries = tuple(folder.iterdir())
-    if {entry.name for entry in entries} != expected:
-        raise ValueError("persistent V2 stage has an unexpected foundation inventory")
-    for entry in entries:
-        safe_path(entry)
-        if entry.name in foundation._DATA_LAYERS:
-            if not entry.is_dir():
-                raise ValueError("persistent V2 foundation layer is not a directory")
-        elif not entry.is_file():
-            raise ValueError("persistent V2 foundation file is not a regular file")
+    _verify_foundation_inventory(folder, require_collector_guard=require_collector_guard)
     for domain in foundation._STORES:
         path = folder / f"{domain}.sqlite3"
         safe_path(path)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
-            if connection.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
-                (site_id, domain, foundation._SCHEMA_VERSION)
-            ] or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                raise ValueError("persistent V2 stage failed its foundation verification")
+            _verify_foundation_store(connection, site_id, domain, version=foundation._SCHEMA_VERSION)
             if require_formal_quick_ping and domain in foundation._FORMAL_QUICK_PING_SCHEMA:
                 foundation._verify_formal_quick_ping_schema(connection, domain)
             if require_formal_syslog and domain in foundation._FORMAL_SYSLOG_SCHEMA:
@@ -649,6 +633,30 @@ def _verify_built_site(
                 from netconsole.repositories.v2_product_export_tasks import _check_product_export_tasks_schema
                 if not _check_product_export_tasks_schema(connection):
                     raise ValueError("fresh V2 site is missing Product Export Tasks")
+
+
+def _verify_foundation_inventory(folder: Path, *, require_collector_guard: bool = False) -> None:
+    safe_path(folder)
+    expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
+    if require_collector_guard:
+        expected.add(PERSISTENT_COLLECTOR_GUARD_NAME)
+    entries = tuple(folder.iterdir())
+    if {entry.name for entry in entries} != expected:
+        raise ValueError("persistent V2 stage has an unexpected foundation inventory")
+    for entry in entries:
+        safe_path(entry)
+        if entry.name in foundation._DATA_LAYERS:
+            if not entry.is_dir():
+                raise ValueError("persistent V2 foundation layer is not a directory")
+        elif not entry.is_file():
+            raise ValueError("persistent V2 foundation file is not a regular file")
+
+
+def _verify_foundation_store(connection: sqlite3.Connection, site_id: int, domain: str, *, version: int) -> None:
+    if connection.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
+        (site_id, domain, version)
+    ] or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        raise ValueError("persistent V2 stage failed its foundation verification")
 
 
 __all__ = [
