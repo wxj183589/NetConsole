@@ -163,6 +163,10 @@ def test_role_swap_is_versioned_drained_atomic_and_survives_snapshot_reopen(admi
                           (device,)).fetchall() == [(primary, "BACKUP", original_primary), (backup, "PRIMARY", original_backup)]
         assert addresses.management_address_role_at(db, primary, "BACKUP", stamp - 1) == "PRIMARY"
         assert addresses.management_address_role_at(db, primary, "BACKUP", stamp) == "BACKUP"
+        assert addresses.management_address_id_at(db, device, "PRIMARY", original_primary, stamp - 1) == primary
+        assert addresses.management_address_id_at(db, device, "BACKUP", original_primary, stamp) == primary
+        assert addresses.management_address_id_at(db, device, "BACKUP", original_backup, stamp - 1) == backup
+        assert addresses.management_address_id_at(db, device, "PRIMARY", original_backup, stamp) == backup
         old = read_vehicle_device_address_assignments(site, device_id=device, address_id=primary, role="PRIMARY",
                                                      first_received_utc="2027-01-14T00:00:00.000Z",
                                                      last_received_utc="2027-01-14T00:00:00.000Z")
@@ -764,7 +768,26 @@ def test_address_generation_migration_preserves_ids_indexes_and_foreign_keys(tmp
             db.execute("PRAGMA foreign_keys=ON")
             return db
 
-    addresses.upgrade_management_address_generation_schema(Site())
+    with closing(Site()._open("static", writable=True)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA legacy_alter_table=ON")
+        db.execute("BEGIN IMMEDIATE")
+        addresses._rebuild_management_address_generations(db)
+        assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        db.rollback()
+    with sqlite3.connect(database) as db:
+        assert not addresses.management_address_generation_schema_present(db)
+        assert db.execute("SELECT address_id FROM management_addresses").fetchall() == [(11,)]
+
+    with closing(Site()._open("static", writable=True)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA legacy_alter_table=ON")
+        db.execute("BEGIN IMMEDIATE")
+        addresses._rebuild_management_address_generations(db)
+        assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        db.commit()
     with sqlite3.connect(database) as db:
         assert addresses.management_address_generation_schema_present(db)
         assert db.execute("SELECT address_id,device_id,role,address FROM management_addresses").fetchall() == [
