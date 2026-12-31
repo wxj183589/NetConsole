@@ -84,3 +84,19 @@ def test_split_fit_ap_reader_never_falls_back_to_ordinary_same_number(catalog):
     result = client.get(_BASE + "/1", params=_QUERY, headers=_HEADERS)
     assert result.status_code == 503
     assert result.json() == {"detail": "independent FIT-AP catalog unavailable"}
+
+
+def test_ac_read_slice_has_no_registration_authority_or_ap_address(catalog):
+    client, _, folder = catalog
+    before = {path: path.read_bytes() for path in folder.glob("*.sqlite3")}
+    with closing(sqlite3.connect((folder / "static.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        assert "fit_ap_registration_identities" not in tables
+        assert "fit_ap_registration_observations" not in tables
+        columns = {row[1] for row in db.execute("PRAGMA table_info(fit_ap_devices)")}
+        assert not {"address_id", "ip", "successor_address_id", "lease_id"} & columns
+    for path in (_BASE, _BASE + "/1", "/api/v2/integer/catalog/ac-fit-ap-resources/register",
+                 "/api/v2/integer/catalog/ac-fit-ap-resources/change-address"):
+        response = client.post(path, params=_QUERY, headers=_HEADERS, json={"entity_id": 1, "ip": "192.0.2.1"})
+        assert response.status_code in (404, 405), response.text
+    assert all(path.read_bytes() == body for path, body in before.items())
