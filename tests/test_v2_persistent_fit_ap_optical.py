@@ -127,6 +127,37 @@ def test_status_only_optical_observation_publishes_and_older_power_cannot_replac
     assert rows[0][4:] == (200, None, None, "failed", "alarm")
 
 
+def test_closed_address_is_not_optical_current(native_optics):
+    from threading import Event
+
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+    from netconsole.repositories.v2_persistent_management_address import MANAGEMENT_ADDRESS_PERIODS_DDL
+
+    site, prepare, _ = native_optics
+    observed = prepare(100)
+    assert optical.publish_native_fit_ap_optical(observed) == 1
+    request = observed.target.request
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    query = {"fit_ap_id": request.fit_ap_id, "after": "", "limit": 10}
+    assert len(read_fit_ap_optical_current(view, address_id=request.address_id, **query)[0]) == 1
+
+    successor = site.register_management_address(request.fit_ap_id, request.role, "192.0.2.99")
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+        db.execute("INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)",
+                   (request.address_id, 200, successor))
+        db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (successor, 200))
+
+    assert read_fit_ap_optical_current(view, address_id=successor, **query) == ([], None)
+    with pytest.raises(LookupError, match="FIT-AP optical target is not enrolled"):
+        read_fit_ap_optical_current(view, address_id=request.address_id, **query)
+    with closing(site._open("dynamic")) as db:
+        assert db.execute("SELECT address_id,evidence FROM fit_ap_optical_current").fetchall() == [
+            (request.address_id, observed.receipt_sha256),
+        ]
+
+
 def test_tampered_raw_wrong_file_and_missing_schema_rejected(native_optics):
     site, prepare, raw = native_optics
     approval = prepare(100)

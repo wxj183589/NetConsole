@@ -12,6 +12,8 @@ from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
 )
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
+
 
 _READ = """SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
                   module_status,optical_status,evidence
@@ -196,13 +198,14 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
     with site.transaction_guard(), closing(site._open("static")) as static:
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
+        active_address = active_management_address_filter(static)
         parent = static.execute(
-            """SELECT relation.ac_id FROM fit_ap_ac AS relation
+            f"""SELECT relation.ac_id FROM fit_ap_ac AS relation
                JOIN devices AS ap ON ap.device_id=relation.fit_ap_id
                JOIN devices AS ac ON ac.device_id=relation.ac_id
                JOIN management_addresses AS a ON a.device_id=ap.device_id
                WHERE ap.device_id=? AND a.address_id=? AND ap.kind='fit_ap' AND ap.retired=0
-                 AND ac.kind='ac' AND ac.retired=0""", (fit_ap_id, address_id),
+                 AND ac.kind='ac' AND ac.retired=0{active_address}""", (fit_ap_id, address_id),
         ).fetchone()
         if parent is None:
             raise LookupError("FIT-AP optical target is not enrolled")

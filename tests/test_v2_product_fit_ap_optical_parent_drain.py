@@ -40,6 +40,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     _require_raw_tasks_history_binding, read_collection_history_task, read_collection_raw_evidence, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+from netconsole.repositories.v2_persistent_management_address import MANAGEMENT_ADDRESS_PERIODS_DDL
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_ac_resources import _OUTPUTS
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
@@ -282,7 +283,8 @@ def test_parent_preserves_original_child_under_connection_pressure(ordinary, opt
         assert len(connections) == (2 if action == "release" else 1)
 
 
-def test_product_archive_replays_original_optical_history_and_raw_after_restart(ordinary, optical_parent):  # noqa: F811
+@pytest.mark.parametrize("close_address", (False, True), ids=("corrected_ip", "closed_address"))
+def test_product_archive_replays_original_optical_history_and_raw_after_restart(ordinary, optical_parent, close_address):  # noqa: F811
     product, ac_id, address_id = optical_parent
     f = ordinary
     base = "/api/v2/integer/catalog/fit-ap-optical"
@@ -314,9 +316,19 @@ def test_product_archive_replays_original_optical_history_and_raw_after_restart(
             pytest.fail(f"original optical parent did not finish: {status.text}")
         assert detail["status"] == "completed", detail
 
-    # Static metadata may change while the original journal and History retain their own identities.
+    # Archive reads use the original receipt after a Static correction or a closed address period.
     with closing(f.site._open("static", writable=True)) as db, db:
-        db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (address_id,))
+        if close_address:
+            successor = db.execute(
+                "INSERT INTO management_addresses(device_id,role,address) VALUES (?,'PRIMARY','192.0.2.99')", (f.ap,),
+            ).lastrowid
+            changed_at = time_ns()
+            db.execute(MANAGEMENT_ADDRESS_PERIODS_DDL)
+            db.execute("INSERT INTO management_address_periods(address_id,closed_at_ns,successor_address_id) VALUES (?,?,?)",
+                       (address_id, changed_at, successor))
+            db.execute("INSERT INTO management_address_periods(address_id,opened_at_ns) VALUES (?,?)", (successor, changed_at))
+        else:
+            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (address_id,))
     with closing(f.site._open("tasks")) as db:
         original_tasks = db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()
         assert (int(parent_id), "COMPLETED") in original_tasks
@@ -354,6 +366,11 @@ def test_product_archive_replays_original_optical_history_and_raw_after_restart(
             item["task_id"], item["session_id"], item["raw_receipt_sha256"],
         )
         assert optical["observations"][0]["rx_dbm"] == -7.55
+        if close_address:
+            current_scope = scope | {"fit_ap_id": item["target_id"], "address_id": item["address_id"]}
+            assert client.get(base, params=current_scope, headers=headers).status_code == 403
+            current = client.get(base, params=current_scope | {"address_id": str(successor)}, headers=headers)
+            assert current.status_code == 200 and current.json()["items"] == [], current.text
         for kind, child in by_kind.items():
             task_id, session_id = child["task_id"], child["session_id"]
             assert all(isinstance(value, str) and int(value) > safe_max for value in (task_id, session_id))
