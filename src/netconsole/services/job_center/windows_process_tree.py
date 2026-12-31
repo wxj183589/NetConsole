@@ -151,11 +151,10 @@ class _WindowsJobObject:
 
 ProcessTreeGuard = _WindowsJobObject
 ProcessTreeFactory = Callable[[subprocess.Popen[bytes]], ProcessTreeGuard | None]
+_process_lifetime_job: ProcessTreeGuard | None = None
 
 
-def windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTreeGuard | None:
-    if os.name != "nt":
-        return None
+def _windows_job_api():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -175,7 +174,26 @@ def windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTre
     kernel32.TerminateJobObject.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def bind_windows_process_lifetime() -> None:
+    """Contain managed backend descendants from creation until process exit."""
+    global _process_lifetime_job
+    if os.name != "nt" or _process_lifetime_job is not None:
+        return
+    kernel32 = _windows_job_api()
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    # The kernel owns this non-inheritable handle until process exit. Closing it
+    # from Python would terminate the backend itself before normal drain finishes.
+    _process_lifetime_job = _WindowsJobObject.bind(kernel32.GetCurrentProcess(), kernel32)
+
+
+def windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTreeGuard | None:
+    if os.name != "nt":
+        return None
     process_handle = getattr(process, "_handle", None)
     if not process_handle:
         raise OSError("Worker 进程句柄不可用")
-    return _WindowsJobObject.bind(process_handle, kernel32)
+    return _WindowsJobObject.bind(process_handle, _windows_job_api())

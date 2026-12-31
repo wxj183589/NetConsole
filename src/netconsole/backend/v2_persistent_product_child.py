@@ -6,7 +6,7 @@ import re
 import sys
 from typing import TextIO
 
-from netconsole.backend.v2_persistent_catalog_child import _event, serve_from_parent
+from netconsole.backend.v2_persistent_catalog_child import _event, serve_from_parent as serve_catalog_from_parent
 from netconsole.backend.v2_product_host_approval import (
     ProductCollectorApprovalProvider, SyslogApprovalBuilder, _bind_product_catalog_write_owner,
 )
@@ -14,6 +14,17 @@ from netconsole.backend.v2_product_quick_ping_prepare import _windows_operator_d
 from netconsole.core.build_metadata import BUILD_METADATA_FILE, read_embedded_build_metadata
 from netconsole.core.test_storage import safe_path
 from netconsole.core.version import V2_PRODUCT_VERSION
+from netconsole.services.job_center.windows_process_tree import bind_windows_process_lifetime
+
+
+def serve_from_parent(control: TextIO, output: TextIO, **options) -> int:
+    try:
+        bind_windows_process_lifetime()
+    except OSError as exc:
+        print(f"Product Backend process job setup failed ({exc.errno}): {exc.strerror}", file=sys.stderr)
+        _event(output, "startup-blocked")
+        return 1
+    return serve_catalog_from_parent(control, output, **options)
 
 
 def serve_product_from_parent(

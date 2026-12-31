@@ -36,6 +36,8 @@ _PAYLOAD = b"<34>Dec 25 12:00:00 loopback switch-drain cross-source fixture"
 
 
 def _serve(operator, renderer, resources, boundary):
+    if boundary and boundary.startswith("mixed-exit-"):
+        return _serve_mixed_exit(operator, renderer, resources, boundary)
     from netconsole.application.rail_transit import (
         v2_persistent_heartbeat_desktop as heartbeat,
         v2_persistent_quick_ping_native as quick_ping,
@@ -159,8 +161,17 @@ def _running(operator, renderer, env, resources, boundary):
     )
     events = Queue()
     stderr = operator.parent / (f"{boundary or 'cold'}.log")
+    executable = sys.executable
+    mixed_exit = boundary and boundary.startswith("mixed-exit-")
+    if mixed_exit:
+        from site import getsitepackages
+
+        # The Windows venv launcher delegates to another Python process.
+        # Start the interpreter directly so kill() names the Catalog writer.
+        executable = sys._base_executable
+        env = env | {"PYTHONPATH": os.pathsep.join((env["PYTHONPATH"], *getsitepackages()))}
     with stderr.open("w", encoding="utf-8") as log, subprocess.Popen(
-        [sys.executable, "-B", "-c", entry, str(operator), str(renderer)], env=env,
+        [executable, "-B", "-c", entry, str(operator), str(renderer)], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
     ) as child:
         def pump():
@@ -170,7 +181,13 @@ def _running(operator, renderer, env, resources, boundary):
 
         reader = Thread(target=pump, daemon=True)
         reader.start()
+        outer_job = None
         try:
+            if mixed_exit:
+                from netconsole.services.job_center.windows_process_tree import windows_process_tree_factory
+
+                outer_job = windows_process_tree_factory(child)
+                (operator.parent / f"{boundary}-outer-job").touch(exist_ok=False)
             wire = {"schema": 1, "profile": "persistent-readonly", "operator_directory": str(operator),
                     "session_token": _HEADERS["x-netconsole-session"], "launch_id": "b" * 32}
             child.stdin.write(json.dumps(wire) + "\n")
@@ -186,6 +203,8 @@ def _running(operator, renderer, env, resources, boundary):
                 child.kill()
                 child.wait(timeout=10)
             reader.join(timeout=2)
+            if outer_job is not None:
+                outer_job.close()
 
 
 def _seed(control, source):
@@ -770,3 +789,414 @@ def test_failed_syslog_bind_resolves_only_exact_unadmitted_start(control_temp, r
             close(child, events)
         assert not list(old_run.iterdir())
         assert_synthetic_syslog_raw_hashes(site, (_PAYLOAD,))
+
+
+def test_product_writer_refuses_to_serve_when_process_job_setup_fails(monkeypatch, capsys):
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_product_child as product
+
+    def deny_assignment():
+        raise OSError(5, "Access is denied")
+
+    monkeypatch.setattr(product, "bind_windows_process_lifetime", deny_assignment)
+    monkeypatch.setattr(product, "serve_catalog_from_parent", lambda *_args: pytest.fail("Catalog started"))
+    output = StringIO()
+    assert product.serve_from_parent(StringIO(), output) == 1
+    assert json.loads(output.getvalue()) == {"event": "startup-blocked"}
+    assert "(5): Access is denied" in capsys.readouterr().err
+
+
+def _serve_mixed_exit(operator, renderer, resources, boundary):
+    import ctypes
+    from ctypes import wintypes
+    from threading import Event
+
+    import netmiko
+
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_native as quick_ping
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend import v2_product_ssh_credentials as ssh
+    from netconsole.backend.v2_persistent_product_child import serve_from_parent
+    from netconsole.backend.v2_product_host_approval import (
+        ProductCollectorApprovalProvider, _bind_product_catalog_write_owner,
+    )
+    from netconsole.core.ping import fping_v5_runner
+    from netconsole.services.ground_unattended.quick_ping_ownership import process_identity
+    from netconsole.services.job_center import windows_process_tree
+
+    gate = operator.parent
+    connect = socket.create_connection
+    bundled = quick_ping._tool_directory() / "fping.exe"
+    populate = admission.ProductRuntimeAdmission.__init__
+
+    def seed(runtime, *args, **kwargs):
+        populate(runtime, *args, **kwargs)
+        if boundary == "mixed-exit-first":
+            switch, heartbeat = resources
+            runtime.register_local_source(*heartbeat)
+            ssh.ProductSshCredentialStore(runtime).save(*switch, ssh.SshConfiguration(22, "fixture", "synthetic"))
+
+    def dial(address, *, timeout):
+        assert address == ("192.0.2.33", 22), address
+        return connect(("127.0.0.1", int((gate / "ssh-port").read_text())), timeout=timeout)
+
+    class SshFixture:
+        RETURN = "\n"
+        protocol = "ssh"
+
+        def __init__(self, *, host, sock, **_kwargs):
+            self.host = host
+            self.sock = sock
+
+        def establish_connection(self):
+            assert self.sock.fileno() >= 0
+
+        def write_channel(self, _):
+            pass
+
+        def session_preparation(self):
+            pass
+
+        def clear_buffer(self, *, backoff):
+            assert not backoff
+
+        def disconnect(self):
+            assert self.sock.fileno() == -1
+
+        def send_command_timing(self, command, **_kwargs):
+            (gate / f"{boundary}-command").write_text(command, encoding="utf-8")
+            assert Event().wait(20), "fixture did not kill an active SSH owner"
+
+    class ObserveFping:
+        def __getattr__(self, name):
+            return getattr(subprocess, name)
+
+        @staticmethod
+        def Popen(argv, **kwargs):
+            assert Path(argv[0]) == bundled and argv[-1] == "127.0.0.1", argv
+            assert kwargs["cwd"] == bundled.parent and not kwargs.get("shell"), kwargs
+            child = subprocess.Popen(argv, **kwargs)
+            stamp = process_identity(child.pid)
+            assert stamp.isdecimal(), stamp
+            inner_job = getattr(windows_process_tree, "_process_lifetime_job", None)
+            linked = wintypes.BOOL()
+            flags = wintypes.DWORD()
+            if inner_job is not None:
+                kernel = inner_job._kernel32
+                kernel.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+                kernel.IsProcessInJob.restype = wintypes.BOOL
+                kernel.GetHandleInformation.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+                kernel.GetHandleInformation.restype = wintypes.BOOL
+                assert kernel.IsProcessInJob(child._handle, inner_job._handle, ctypes.byref(linked))
+                assert kernel.GetHandleInformation(inner_job._handle, ctypes.byref(flags))
+            event = {"pid": child.pid, "stamp": stamp, "parent": os.getpid(),
+                     "inner_job_member": bool(linked.value), "job_handle_inheritable": bool(flags.value & 1)}
+            target = gate / f"{boundary}-fping.json"
+            stage = target.with_suffix(".tmp")
+            stage.write_text(json.dumps(event), encoding="utf-8")
+            stage.replace(target)
+            if boundary == "mixed-exit-successor":
+                assert Event().wait(20), "fixture did not kill writer before Popen returned"
+            return child
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(admission.ProductRuntimeAdmission, "__init__", seed)
+        patch.setattr(socket, "create_connection", dial)
+        patch.setattr(netmiko, "ConnectHandler", SshFixture)
+        patch.setattr(fping_v5_runner, "subprocess", ObserveFping())
+        _await((gate / f"{boundary}-outer-job").is_file)
+        return serve_from_parent(
+            sys.stdin, sys.stdout, fixed_operator_directory=operator, bundled_renderer_root=renderer,
+            product_approval_provider=ProductCollectorApprovalProvider(catalog_write_owner_factory=_bind_product_catalog_write_owner),
+        )
+
+
+@windows_control
+def test_real_fping_and_sockets_after_mixed_writer_exit(control_temp, route_runtime, record_property):  # noqa: F811
+    import _winapi
+    from contextlib import ExitStack
+    import ctypes
+    from ctypes import wintypes
+    from threading import Event
+
+    from netconsole.services.ground_unattended.quick_ping_ownership import process_identity
+    from netconsole.services.v2_native_ssh_budget import bind_operator_native_ssh_budget, reserve_native_ssh_slot
+
+    source, _ = route_runtime
+    site_id = str(source.site_id)
+    with closing(source._open("static")) as db:
+        address_id, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (_SWITCH_ID,),
+        ).fetchone()
+    probe = source.register_device("Loopback Heartbeat", kind="mr")
+    probe_address = source.register_management_address(probe, "PRIMARY", "127.0.0.1")
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    source.set_syslog_settings(bind_address=config.address, port=config.port, tcp_enabled=True, udp_enabled=True)
+    operator, renderer, env, site = _seed(control_temp, source)
+    resources = ((_SWITCH_ID, address_id), (probe, probe_address))
+    heartbeat = {"device_id": str(probe), "address_id": str(probe_address)}
+    switch = {"device_id": str(_SWITCH_ID), "address_id": str(address_id)}
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [heartbeat], "mr_mesh_targets": [], "syslog": True,
+            "period_seconds": 3600, "switch_targets": []}
+    start = plan | {"syslog_revision": syslog_listener_revision(source.site_id, config)}
+    budgets = ("dispatched_slots", "pending_tickets", "parked_native_slots", "reserved_raw_bytes")
+    evidence = {"source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()}
+    fping = Path(__file__).resolve().parents[1] / "resources/tools/windows-x64/fping/fping.exe"
+
+    def query(event, method, path, body=None):
+        return _request(event, method, _API + path, {"site_id": site_id, "launch_id": event["launch_id"]},
+                        body, _HTTP_HEADERS)
+
+    def snapshot(event):
+        code, ready = query(event, "GET", "/ready")
+        assert code == 200, ready
+        return {key: ready.get("collection_finite_budget", {}).get(key) for key in budgets}
+
+    def tasks():
+        path = (site / "tasks.sqlite3").as_uri()
+        with closing(sqlite3.connect(path + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT operation,task_id,session_id,tasks.state FROM collection_admissions "
+                              "JOIN tasks USING(task_id) ORDER BY task_id").fetchall()
+
+    def persistent_counts():
+        counts = {}
+        for domain, names in (
+            ("tasks", ("tasks", "sessions")),
+            ("history", ("collection_history_index", "heartbeat_facts", "syslog_facts")),
+            ("dynamic", ("heartbeat_current", "switch_lldp_current")),
+        ):
+            with closing(sqlite3.connect((site / f"{domain}.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                for table in names:
+                    counts[table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        counts["raw_receipt_files"] = len(list((site / "raw").rglob("*.receipt")))
+        return counts
+
+    def peer_close(peer):
+        try:
+            assert peer.recv(1) == b""
+            return "EOF"
+        except ConnectionResetError as exc:
+            assert exc.winerror == 10054
+            return "RESET"
+
+    def owned_fping(child, identity):
+        assert identity["parent"] == child.pid and process_identity(identity["pid"]) == identity["stamp"]
+        handle = _winapi.OpenProcess(0x101001, False, identity["pid"])
+        try:
+            assert process_identity(identity["pid"]) == identity["stamp"]
+            query_image = ctypes.WinDLL("kernel32", use_last_error=True).QueryFullProcessImageNameW
+            query_image.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            query_image.restype = wintypes.BOOL
+            image = ctypes.create_unicode_buffer(32768)
+            length = wintypes.DWORD(len(image))
+            assert query_image(handle, 0, image, ctypes.byref(length))
+            assert Path(image.value).resolve() == fping.resolve(), identity
+            return handle
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+
+    def force_exit(child, identity, sample):
+        handle = owned_fping(child, identity)
+        try:
+            sample.update(writer_pid=child.pid, writer_stamp=process_identity(child.pid), fping=identity)
+            assert sample["writer_stamp"].isdecimal()
+            begun = perf_counter()
+            child.kill()
+            assert child.wait(timeout=10) != 0
+            sample["exit_ms"] = round((perf_counter() - begun) * 1000, 3)
+            sample["fping_alive_at_writer_exit"] = process_identity(identity["pid"]) == identity["stamp"]
+            sample["native_fping_wait_status"] = _winapi.WaitForSingleObject(handle, 500)
+            sample["native_fping_sample_ms"] = round((perf_counter() - begun) * 1000, 3)
+            return begun
+        finally:
+            _winapi.CloseHandle(handle)
+
+    def cleanup_fping(child, marker, sample):
+        if not marker.is_file():
+            return
+        identity = json.loads(marker.read_bytes())
+        sample["fixture_cleanup"] = process_identity(identity["pid"]) == identity["stamp"]
+        if sample["fixture_cleanup"]:
+            handle = owned_fping(child, identity)
+            try:
+                _winapi.TerminateProcess(handle, 1)
+                assert _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+            finally:
+                _winapi.CloseHandle(handle)
+        sample["remaining_fping_stamp"] = process_identity(identity["pid"])
+
+    def exclusive_reads():
+        files = sorted((*site.glob("*.sqlite3"), *(site / "raw" / "syslog").rglob("*.raw")))
+        assert sum(path.suffix == ".sqlite3" for path in files) == 4
+        assert any(path.suffix == ".raw" for path in files)
+        for path in files:
+            handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+            _winapi.CloseHandle(handle)
+        return [path.relative_to(site).as_posix() for path in files]
+
+    def rebind_syslog():
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+            with socket.socket(socket.AF_INET, kind) as rebind:
+                rebind.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                rebind.bind((config.address, config.port))
+
+    def raw_hashes():
+        return {path.relative_to(site).as_posix(): sha256(path.read_bytes()).hexdigest()
+                for path in (site / "raw" / "syslog").rglob("*.raw")}
+
+    def task_identities(rows):
+        return {tuple(row[:3]) for row in rows}
+
+    def start_switch(child, events, event):
+        request_id = "7" * 32
+        route = "switch-lldp"
+
+        def private(command, **fields):
+            child.stdin.write(json.dumps({"command": command, "request_id": request_id, **fields}) + "\n")
+            child.stdin.flush()
+            reply = events.get(timeout=10)
+            assert reply["request_id"] == request_id, reply
+            return reply
+
+        reply = private("prepare-runtime-collection", operation=route, site_id=site_id, launch_id=event["launch_id"], **switch)
+        assert reply["status"] == "prepared", reply
+        provided = private(f"provide-{route}-credential", scope=reply["scope"], username="fixture", password="synthetic", port=22)
+        assert provided["status"] == "accepted", provided
+
+        def capture():
+            try:
+                evidence["ssh_result"] = _request(
+                    event, "POST", _API + f"/catalog/{route}/collect",
+                    {"site_id": site_id, "requested_launch_id": event["launch_id"], **switch},
+                    headers=_HEADERS | {"x-netconsole-switch-request": request_id},
+                )
+            except OSError as exc:
+                evidence["ssh_result"] = type(exc).__name__
+
+        worker = Thread(target=capture, daemon=True)
+        worker.start()
+        return worker
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ssh_listener:
+            ssh_listener.bind(("127.0.0.1", 0))
+            ssh_listener.listen(1)
+            ssh_listener.settimeout(5)
+            (control_temp / "ssh-port").write_text(str(ssh_listener.getsockname()[1]))
+            with _running(operator, renderer, env, resources, "mixed-exit-first") as (child, events, first):
+                marker = control_temp / "mixed-exit-first-fping.json"
+                try:
+                    code, saved = query(first, "PUT", "/unattended/plan", {
+                        "plan": plan, "syslog_revision": start["syslog_revision"], "expected_revision": None,
+                    })
+                    assert code == 200, saved
+                    ssh_work = start_switch(child, events, first)
+                    code, started = query(first, "POST", "/unattended/start", start)
+                    evidence["first_start"] = started
+                    assert code == 202, started
+                    _await(marker.is_file)
+                    identity = json.loads(marker.read_bytes())
+                    _winapi.CloseHandle(owned_fping(child, identity))
+                    with ExitStack() as sockets:
+                        try:
+                            ssh_peer, _ = ssh_listener.accept()
+                        except TimeoutError:
+                            evidence["at_ssh_timeout"] = {
+                                "ground": query(first, "GET", "/unattended/status"), "tasks": tasks(),
+                                "budget": snapshot(first),
+                            }
+                            raise
+                        sockets.enter_context(ssh_peer)
+                        ssh_peer.settimeout(2)
+                        _await((control_temp / "mixed-exit-first-command").is_file)
+                        address = (config.address, config.port)
+                        tcp = sockets.enter_context(socket.create_connection(address, timeout=2))
+                        udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                        tcp.sendall(str(len(_PAYLOAD)).encode() + b" " + _PAYLOAD)
+                        udp.sendto(_PAYLOAD, address)
+                        _await(lambda: query(first, "GET", "/syslog/status")[1]["storage"]["sealed_records"] == 2)
+                        sample = {"launch": first["launch_id"], "before_exit_budget": snapshot(first),
+                                  "before_exit_tasks": tasks()}
+                        evidence["writer"] = sample
+                        assert sample["before_exit_budget"]["dispatched_slots"] >= 2, sample
+                        assert sample["before_exit_budget"]["reserved_raw_bytes"] > 0, sample
+                        begun = force_exit(child, identity, sample)
+                        sample["peer_close"] = {"ssh": peer_close(ssh_peer), "syslog_tcp": peer_close(tcp)}
+                        sample["peer_close_ms"] = round((perf_counter() - begun) * 1000, 3)
+                        ssh_work.join(timeout=3)
+                        assert not ssh_work.is_alive()
+                    rebind_syslog()
+                    sample["exclusive_rebind_ms"] = round((perf_counter() - begun) * 1000, 3)
+                    with bind_operator_native_ssh_budget(operator), ExitStack() as leases:
+                        for _ in range(16):
+                            leases.callback(reserve_native_ssh_slot(Event(), wait=False))
+                        sample["reacquired_ssh_leases"] = 16
+                    sample["after_exit_persistent_counts"] = persistent_counts()
+                    sample["exclusive_reopen"] = exclusive_reads()
+                    sample["raw_hashes"] = raw_hashes()
+                    assert sum(path.read_bytes().count(_PAYLOAD)
+                               for path in (site / "raw" / "syslog").rglob("*.raw")) == 2
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+                    cleanup_fping(child, marker, evidence.setdefault("writer", {}))
+
+            with _running(operator, renderer, env, resources, "mixed-exit-successor") as (child, _, cold):
+                marker = control_temp / "mixed-exit-successor-fping.json"
+                second = {"launch": cold["launch_id"]}
+                evidence["successor"] = second
+                try:
+                    assert cold["launch_id"] != first["launch_id"]
+                    _await(marker.is_file)
+                    second["before_exit_budget"] = snapshot(cold)
+                    second["before_exit_tasks"] = tasks()
+                    assert second["before_exit_budget"]["dispatched_slots"] >= 1, second
+                    second["duplicate_start"] = query(cold, "POST", "/unattended/start", start)
+                    assert second["duplicate_start"][0] == 409, second
+                    assert task_identities(tasks()) == task_identities(second["before_exit_tasks"])
+                    force_exit(child, json.loads(marker.read_bytes()), second)
+                    rebind_syslog()
+                    second["exclusive_reopen"] = exclusive_reads()
+                    second["after_exit_persistent_counts"] = persistent_counts()
+                    assert raw_hashes() == sample["raw_hashes"]
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+                    cleanup_fping(child, marker, second)
+
+            with _running(operator, renderer, env, resources, "mixed-exit-final") as (child, events, cold):
+                assert cold["launch_id"] not in {first["launch_id"], second["launch"]}
+                evidence["final_launch"] = cold["launch_id"]
+                stops = evidence["final_stops"] = []
+                for _ in range(2):
+                    code, stopped = query(cold, "POST", "/unattended/stop")
+                    stops.append([code, stopped["state"]])
+                    assert (code, stopped["state"]) in {(202, "DRAIN_PENDING"), (200, "DRAINED")}, stopped
+                child.stdin.close()
+                assert child.wait(timeout=15) == 0
+                assert events.get(timeout=5) == {"event": "closed"}
+                rebind_syslog()
+                evidence["closed_tasks"] = tasks()
+                evidence["closed_counts"] = persistent_counts()
+                evidence["exclusive_reopen_after_close"] = exclusive_reads()
+                assert raw_hashes() == sample["raw_hashes"]
+
+        first_ids = task_identities(sample["before_exit_tasks"])
+        second_ids = task_identities(second["before_exit_tasks"])
+        closed_ids = task_identities(evidence["closed_tasks"])
+        assert first_ids < second_ids <= closed_ids
+        assert all(row[0] == "HEARTBEAT" for row in closed_ids - first_ids)
+        for checkpoint in (sample["after_exit_persistent_counts"], second["after_exit_persistent_counts"],
+                           evidence["closed_counts"]):
+            assert checkpoint["tasks"] == checkpoint["sessions"]
+            assert checkpoint["switch_lldp_current"] == 0
+        for release in (sample, second):
+            assert release["native_fping_wait_status"] == _winapi.WAIT_OBJECT_0, release
+            assert release["fping"]["inner_job_member"] and not release["fping"]["job_handle_inheritable"], release
+            assert not release["fixture_cleanup"], release
+    finally:
+        record_property("mixed_exit_evidence", json.dumps(evidence, ensure_ascii=False, sort_keys=True))
