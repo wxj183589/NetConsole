@@ -15,7 +15,7 @@
 
 - **W247/W251 已进入主线等价提交。** W247 `617e6440f100c514811e49688a13b99294a616db` 已由主线 `eb220b91492436d596f128bec0774f36b3c86d5a` 合入，W251 `343275fe2932d5c81550265bc7bbdf8ac80d8533` 已由主线 `8308aadb8a6e402ffca2349c874d8e464596136a` 合入。两项均以 patch-id 回读确认，不能重复开发。
 - **V1 旧入口仍为 PARTIAL。** 六类消费者继续分别记录正式 Product、普通 Backend、TEST/fixtures、构建与启动、迁移/保全和历史工具。`electron_runtime` 仍是 POSIX TEST replay sidecar 消费者，普通 Backend、迁移工具及旧仓储仍有隔离消费者。W251 删除无消费者的旧 MESH parser，不代表所有旧运行入口已退役，也不改变 Gate C 的 `PARTIAL`。
-- **Gate A fixed-grant 复核状态。** 较早文档中关于 fixed-owner 和 exact-stop 的缺口描述对应当时主线。当前主线已有固定授权调度、精确停止及跨来源预算变更和回归记录，不能把旧描述直接当作当前已复现缺陷。Gate A 仍为 **PARTIAL**，当前未通过的产品冷启动门以及 Windows GUI、真实设备和长稳范围仍未完成验收。
+- **Gate A 固定授权路径。** 当前主线已有固定授权调度、精确停止及跨来源预算变更和回归记录。Gate A 总体仍为 **PARTIAL**，产品冷启动门、Windows GUI、真实设备和长稳范围尚未完成验收。
 - **历史证据范围不变。** 既有 PASS、SKIP、FAIL、NOT VERIFIED 继续绑定原 SHA、原环境和原测试范围。Windows GUI、同源正式制品、真实设备及长稳不因本次文档更新而变为已验证。
 
 ## P0 十源业务接管矩阵
