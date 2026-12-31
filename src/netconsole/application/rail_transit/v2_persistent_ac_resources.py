@@ -160,11 +160,12 @@ def _read_fit_ap_archive_scope(site, ac_id: int) -> dict[str, tuple[int, int, in
         return {}
 
 
-def _receipt(capture: IntegerAcResourceCapture, session_id: int, payload: bytes, observed_at_ns: int) -> bytes:
+def _receipt(capture: IntegerAcResourceCapture, session_id: int, payload: bytes, observed_at_ns: int,
+             *, subject_fields=None) -> bytes:
     return json.dumps({
         "kind": "ac-fit-ap-resources", "schema": 1, "capture": asdict(capture),
         "session_id": require_id(session_id), "observed_at_ns": require_id(observed_at_ns),
-        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
+        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(), **(subject_fields or {}),
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
@@ -229,6 +230,7 @@ def _supports_switch_over_report(site, capture: IntegerAcResourceCapture) -> boo
 def capture_approved_ac_resources(
     slot: ApprovedAcResourceSlot, *, session: H3cAcResourceSession,
     budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+    admission: CollectionAdmission | None = None,
 ) -> ApprovedAcResourceProjection:
     """Capture exactly the approved AC endpoint and persist Raw before Facts."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not ApprovedAcResourceSlot:
@@ -255,13 +257,24 @@ def capture_approved_ac_resources(
         witness = None
         def persist(payload, stamp):
             nonlocal witness
-            receipt = _receipt(slot.capture, slot.session_id, payload, stamp)
+            from netconsole.repositories.v2_persistent_fit_ap_subjects import capture_subject_receipt_fields
+
+            binding_error = None
+            try:
+                fields = {} if admission is None else capture_subject_receipt_fields(site, admission, payload)
+            except (ValueError, LookupError, sqlite3.DatabaseError) as exc:
+                # Invalid/expired subject evidence must not prevent Raw-first
+                # retention of the command responses already received.
+                fields, binding_error = {}, exc
+            receipt = _receipt(slot.capture, slot.session_id, payload, stamp, subject_fields=fields)
             _publish_approved_empty_pair(
                 root, folder, sequence=1, raw_file_id=slot.raw_file_id,
                 receipt_file_id=slot.receipt_file_id, payload=payload, receipt=receipt,
                 payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
             )
             witness = AcResourceRawWitness(stamp, sha256(receipt).hexdigest())
+            if binding_error is not None:
+                raise ValueError("AC Raw retained without verified AP subjects") from binding_error
 
         archive = _read_fit_ap_archive_scope(site, slot.capture.ac_id)
 
@@ -328,8 +341,11 @@ def publish_approved_ac_resources(
         receipt = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, _RECEIPT_LIMIT))
         if payload != projection.raw_payload or sha256(payload).hexdigest() != projection.raw_sha256:
             raise ValueError("AC resource Raw payload differs from capture witness")
+        metadata = json.loads(receipt)
+        subject_fields = {key: metadata[key] for key in ("task_id", "fit_ap_subjects", "observation_locations") if key in metadata}
         if sha256(receipt).hexdigest() != projection.receipt_sha256 or receipt != _receipt(
             projection.capture, projection.session_id, payload, projection.observed_at_ns,
+            subject_fields=subject_fields,
         ):
             raise ValueError("AC resource Raw receipt differs from capture witness")
         dynamic = site.directory / "dynamic.sqlite3"
@@ -399,7 +415,8 @@ def _native_capture_from_receipt(item, payload: bytes, receipt: bytes) -> Intege
         return None
     capture = IntegerAcResourceCapture(item.site_id, item.source_id, item.generation_id,
                                        item.device_id, item.address_id, item.role, address)
-    if receipt != _receipt(capture, item.session_id, payload, item.observed_at_ns):
+    fields = {key: document[key] for key in ("task_id", "fit_ap_subjects", "observation_locations") if key in document}
+    if receipt != _receipt(capture, item.session_id, payload, item.observed_at_ns, subject_fields=fields):
         return None
     return capture
 
