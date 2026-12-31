@@ -1,5 +1,6 @@
 """Read-only business projection from synthetic current integer facts."""
 from contextlib import closing, contextmanager
+from functools import partial
 import json
 from threading import Event
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verifi
 from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
 from test_v2_integer_foundation import isolated  # noqa: F401
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 _TOKEN, _LAUNCH = "b"*32, "a"*32
 _PATH = "/api/v2/integer/catalog/trackside-ap"
@@ -24,6 +26,166 @@ _COLUMNS = {
     "site", "device_name", "switch_vendor", "interface_name", "link_status", "ap_mac", "ap_name", "switch_rx_power",
     "switch_port_status", "switch_optical_status", "ap_rx_power", "ap_optical_status", "updated_at",
 }
+
+
+def test_trackside_switch_role_swap_preserves_current_and_capture_history(admitted, monkeypatch):
+    from netconsole.application.rail_transit import v2_persistent_switch_lldp as lldp
+    from netconsole.application.rail_transit import v2_persistent_switch_port_capture as port_raw
+    from netconsole.application.rail_transit import v2_persistent_switch_ports as ports
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend import v2_product_switch_lldp_approval as lldp_approval
+    from netconsole.backend import v2_product_switch_ports_approval as port_approval
+    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+    from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from test_v2_persistent_management_address import _role_swap_request
+    from test_v2_persistent_switch_ports import _FRAMED_LLDP, _INTERFACE, _OPTICAL
+    from test_v2_runtime_metadata_write import _configure_native_fit_ap_fixture
+
+    runtime = admitted.owner
+    switch_ip = "192.0.2.19"
+    _configure_native_fit_ap_fixture(monkeypatch)
+    for module in (lldp, port_raw, lldp_approval, port_approval):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+    for module in (lldp, port_raw, ports):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    def write_payload(path, payload):
+        path.write_bytes(payload)
+
+    for module in (lldp, port_raw):
+        monkeypatch.setattr(module, "_publish_approved_empty_pair",
+                            partial(module._publish_approved_empty_pair, write_and_flush=write_payload))
+
+    def register(site):
+        switch = site.register_device("Trackside switch", kind="switch")
+        site.register_management_address(switch, "PRIMARY", "192.0.2.18")
+        ac = site.register_device("Trackside controller", kind="ac")
+        ap = site.register_device("Trackside AP", kind="fit_ap")
+        site.enroll_fit_ap(ap, ac)
+        site.register_management_address(ap, "PRIMARY", "192.0.2.20")
+        return switch, ap, site.register_management_address(switch, "BACKUP", switch_ip)
+
+    with runtime.metadata_writer().open(runtime=runtime) as writer:
+        switch, ap, address = writer.mutate(register)
+        writer.mutate(lambda site: write_device_metadata(
+            site, switch, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None,
+        ), device_metadata=True)
+    runtime.register_local_source(admitted.device, 1)
+
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _FRAMED_LLDP, _OPTICAL), strict=True))
+
+    @contextmanager
+    def ssh(slot, *, credential_provider, **_kwargs):
+        assert credential_provider(slot).slot == slot and slot.approved_address == switch_ip
+        yield SimpleNamespace(host=switch_ip, send_command_timing=lambda command, **_opts: outputs[command])
+
+    for module in (lldp_approval, port_approval):
+        monkeypatch.setattr(module, "open_native_switch_ssh_session", ssh)
+
+    capture_specs = (
+        ("SWITCH_LLDP", "switch-lldp", "x-netconsole-switch-request", ProductRuntimeSwitchLldpCoordinator),
+        ("SWITCH_PORT_INVENTORY", "switch-port-inventory", "x-netconsole-switch-port-request", ProductRuntimeSwitchPortCoordinator),
+    )
+
+    def application(owner):
+        budget = ResourceBudget()
+        owners = {operation: factory(owner, operation, budget=budget, sample=lambda: ResourceSample(1 << 40))
+                  for operation, _, _, factory in capture_specs}
+        return owners, catalog.open_v2_persistent_catalog(
+            owner.enrollment, session_token=_TOKEN, launch_id=owner.launch_id, runtime_admission=owner,
+            live_static_enrollment=owner.live_static_enrollment, runtime_finite_owners=owners,
+        )
+
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    scope = {"site_id": "8", "requested_launch_id": runtime.launch_id}
+    target = {"device_id": str(switch), "address_id": str(address)}
+    base = "/api/v2/integer/catalog"
+    roles_path = f"{base}/devices/{switch}/management-address-roles"
+    swap_path = f"{base}/devices/{switch}/swap-management-address-roles"
+    history = "/api/v2/integer/tasks/history"
+    history_kinds = {"SWITCH_LLDP": "switch-lldp-neighbors", "SWITCH_PORT_INVENTORY": "switch-port-facts"}
+
+    def trackside_row(client):
+        response = client.get(_PATH, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        return next(row for row in response.json()["items"] if int(row["fit_ap_id"]) == ap)
+
+    def history_evidence(client, operation, kind):
+        result = client.get(history, params=scope | target | {"operation": operation, "role": "BACKUP"}, headers=headers)
+        assert result.status_code == 200, result.text
+        item, = result.json()["items"]
+        assert (item["role"], int(item["address_id"]), item["outcome"]) == ("BACKUP", address, "OBSERVED")
+        evidence = scope | {"session_id": str(item["session_id"]), "receipt_sha256": item["raw_receipt_sha256"]}
+        raw = client.get(f"{history}/{item['task_id']}/raw", params=evidence, headers=headers)
+        assert raw.status_code == 200, raw.text
+        facts = client.get(f"{history}/{item['task_id']}/{kind}", params=evidence, headers=headers)
+        assert facts.status_code == 200, facts.text
+        return item["task_id"], raw.content, facts.json()["items"]
+
+    owners, opened = application(runtime)
+    with opened as app, TestClient(app) as client:
+        for index, (operation, route, header, _) in enumerate(capture_specs, 1):
+            coordinator = owners[operation]
+            token = f"{index:032x}"
+            prepared = coordinator.prepare(switch, address, token)
+            coordinator.provide(token, prepared, 22, "fixture", "synthetic")
+            response = client.post(f"{base}/{route}/collect", params=scope | target, headers=headers | {header: token})
+            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
+
+        initial = trackside_row(client)
+        assert initial["association_state"] == "reported_ip_match"
+        assert (int(initial["switch_device_id"]), int(initial["switch_address_id"])) == (switch, address)
+        assert (initial["link_status"], initial["switch_rx_power"]) == ("UP", -2.1)
+        histories = {operation: history_evidence(client, operation, kind) for operation, kind in history_kinds.items()}
+        roles = client.get(roles_path, params=scope, headers=headers)
+        assert roles.status_code == 200, roles.text
+        swapped = client.post(swap_path, params=scope, headers=headers, json=_role_swap_request(roles.json()))
+        assert swapped.status_code == 200, swapped.text
+        assert int(swapped.json()["primary_address_id"]) == address
+
+    fresh = admitted.admission()
+    cold = admission.ProductRuntimeAdmission(admitted.selection, fresh.static_receipt, "c" * 32)
+    scope["requested_launch_id"] = cold.launch_id
+    _, opened = application(cold)
+    with opened as app, TestClient(app) as client:
+        for operation, kind in history_kinds.items():
+            assert history_evidence(client, operation, kind) == histories[operation]
+        assert trackside_row(client) == initial
+        for _, route, _, _ in capture_specs:
+            current = client.get(f"{base}/{route}", params=scope | target, headers=headers)
+            assert current.status_code == 200 and current.json()["status"] == "observed", current.text
+
+        stamp = int(initial["switch_port_observed_at_ns"])
+        optical_query = scope | target | {"interface": initial["interface_name"], "from_ns": str(stamp),
+                                          "before_ns": str(stamp + 1)}
+        optical_path = f"{base}/switch-port-inventory/optical-history"
+        optical = client.get(optical_path, params=optical_query, headers=headers)
+        assert optical.status_code == 200, optical.text
+        point, = optical.json()["items"]
+        assert (point["role"], point["captured_address"], point["rx_dbm"]) == ("BACKUP", switch_ip, -2.1)
+
+        cutover = client.post(f"{base}/devices/{switch}/change-primary-address", params=scope, headers=headers, json={
+            "expected_primary_address_id": str(address), "expected_primary_address": switch_ip,
+            "replacement_primary_address": "192.0.2.29",
+        })
+        assert cutover.status_code == 200, cutover.text
+        successor = str(cutover.json()["address_id"])
+        assert successor != str(address)
+        closed = trackside_row(client)
+        assert closed["association_state"] == "not_observed"
+        assert closed["switch_device_id"] is None and closed["switch_rx_power"] is None
+        for _, route, _, _ in capture_specs:
+            path = f"{base}/{route}"
+            assert client.get(path, params=scope | target, headers=headers).status_code == 403
+            current = client.get(path, params=scope | target | {"address_id": successor}, headers=headers)
+            assert current.status_code == 200 and current.json()["status"] == "absent", current.text
+        for operation, kind in history_kinds.items():
+            assert history_evidence(client, operation, kind) == histories[operation]
+        assert client.get(optical_path, params=optical_query, headers=headers).json()["items"] == [point]
+        assert client.get(optical_path, params=optical_query | {"address_id": successor}, headers=headers).json()["items"] == []
 
 
 @pytest.fixture

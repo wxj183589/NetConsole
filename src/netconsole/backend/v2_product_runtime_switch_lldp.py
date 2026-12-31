@@ -29,6 +29,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_history_task, _read_completed_raw_binding,
     _require_raw_tasks_history_binding, validate_collection_history_tasks_binding,
 )
+from netconsole.repositories.v2_persistent_management_address import management_address_role_at
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
 from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
@@ -377,8 +378,11 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     if len(rows)!=1:
         raise ValueError("LLDP Current terminal History not unique")
     item=rows[0]
+    # A role swap preserves the endpoint ID and the original capture proof.
+    with closing(site._open("static")) as static:
+        captured_role=management_address_role_at(static,address,target.role,stamp)
     if (item.source_id,item.generation_id,item.role,item.outcome,item.raw_receipt_sha256)!=(
-        source,generation,target.role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
+        source,generation,captured_role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
         raise ValueError("LLDP Current terminal History unconfirmed")
     if (item.raw_locator or "").startswith("machine-transfer/"):
         # Imported History records terminal time. The original receipt must
@@ -396,7 +400,7 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     if item.observed_at_ns!=stamp or item.raw_locator!=locator:
         raise ValueError("LLDP Current native timestamp or Raw locator differs")
     exact=_read_completed_raw_binding(site,operation=item.operation,locator=locator,source_id=source,generation_id=generation,
-        device_id=device,address_id=address,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
+        device_id=device,address_id=address,role=captured_role,fact_count=item.fact_count,receipt_sha256=digest)
     if exact!=item:
         raise ValueError("LLDP Current Tasks/History proof changed")
     folder=site.directory/"raw"/"switch_lldp"/f"session-{item.session_id}"
@@ -417,7 +421,7 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     selected=resolve_runtime_target(site,device,address,source_id=source,generation_id=generation)
     if (selected.kind,selected.role,selected.address)!=("switch",target.role,target.address):
         raise ValueError("LLDP Current native target changed")
-    request=IntegerTracksideSwitchRequest(site.site_id,source,generation,selected.local_device_id,device,address,target.role)
+    request=IntegerTracksideSwitchRequest(site.site_id,source,generation,selected.local_device_id,device,address,captured_role)
     if body!=_switch_lldp_receipt(request,target.address,item.session_id,payload,stamp,vendor=vendor):
         raise ValueError("LLDP Current native Raw/receipt scope differs")
     neighbors=_verified_switch_lldp_raw(payload,vendor)
