@@ -1,0 +1,545 @@
+{
+  "nc_v2": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+  "previous_baseline": "4e326890e7ac56a7f28178f9f6d227afa01e189b",
+  "production_change_between_baselines": false,
+  "changed_paths": [
+    "A\ttests/test_v2_product_close_failure.py"
+  ],
+  "cw_refs": {
+    "cw_w314_w318": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+    "cw_w319_w324": "6dd4423722c6bed8072df85cca43562eaee1deca"
+  },
+  "cw_design_blob_hashes": [
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W314_FIT_AP_DATABASE_SCHEMA.md",
+      "sha256": "39158db0659e8ec1c987dab7a8d9fec906728cc21e86b533b1be133d8ef208f5",
+      "byte_count": 6759,
+      "blob": "3bab6bc79b413a28eb00466b8702aaf64cadccf6"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W314_FIT_AP_IDENTITY_MODEL.md",
+      "sha256": "58da325e3253ae5ac046fe529647ca41669bb8b028b9923febc536880535c70d",
+      "byte_count": 4581,
+      "blob": "b31239e90aa06dec8eb3f397551e44390f1a69cc"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W314_FOUR_STORE_REFERENCE_DESIGN.md",
+      "sha256": "58570da89a48626bd51c9c2a3f404208c3bbc1ca5fb7d93d504b236c726ff94b",
+      "byte_count": 4941,
+      "blob": "c370e800c390abdef02814f98881521dd6c64849"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W314_MIGRATION_FREE_REBUILD_IMPACT.md",
+      "sha256": "212b54c3029381437a2275135a3e0fb6529fb4500aee5679200f9e5c0206b939",
+      "byte_count": 3817,
+      "blob": "1c7ad8233f611a65f1997342e135b212a24db569"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W315_CROSS_DOMAIN_IDENTITY_MATRIX.md",
+      "sha256": "07fbf1d19751599b87ab46cb2385e5eb640cef5a56ba953825b6dc349b61ff78",
+      "byte_count": 3176,
+      "blob": "b8a1ab95024009cfc74447b08d0cb413d727bd51"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W315_FOUR_STORE_CONSISTENCY_AUDIT.md",
+      "sha256": "c446751bd1a04cc4e31b834ea6a8b024400ea318e9c97822ff7252f14021b70d",
+      "byte_count": 7101,
+      "blob": "812430962346c9b61908da16b38061f7f5abecac"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W316_AC_WIRELESS_PRODUCT_BOUNDARY_AUDIT.md",
+      "sha256": "5d276968a2f387ec4d264c91bd3f3bec26f3fdb737c6a966fb11ef1ac8b84e0f",
+      "byte_count": 4448,
+      "blob": "76d8213746333f06c525d88c4149d1c21d5c820c"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W316_API_RENDERER_BOUNDARY_MATRIX.md",
+      "sha256": "ae94cd7edb2d730533f254f8c62341fa5ac7f143586fe102015f9d770b35786b",
+      "byte_count": 2731,
+      "blob": "bf766609e9b14b66abb86d1234cc4f7349bb05dc"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W317_DATABASE_VERSIONING_POLICY.md",
+      "sha256": "71556630ff6a9a08887668ae5c16014dd4718a1096eeea0b7d138a41ae986a37",
+      "byte_count": 2617,
+      "blob": "884e41b58b62b8b8105a2869077b5c0a05ff8583"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W317_V2_DATABASE_INITIALIZATION_SPEC.md",
+      "sha256": "51b80e8d7052f63005a15d39c35faf457da5a611c693ae9296820d050d0294d5",
+      "byte_count": 4069,
+      "blob": "ec79d1760626a91b942e5ad849dea991f0674e38"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W317_V2_DATABASE_REBUILD_RUNBOOK.md",
+      "sha256": "8fdb706b1000c3f2652c88aa9eb6fec7d8fd835ac8418884ab332cab728fedf9",
+      "byte_count": 3556,
+      "blob": "1118e38530b4f86b133945c22915f50763add341"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W318_V2_ACCEPTANCE_MASTER_MATRIX.md",
+      "sha256": "7917a1d6e1cbe8b5e6faad252e53b1dfb8d4aa6b1e5deb51191f3b41def64937",
+      "byte_count": 7199,
+      "blob": "78e5eb228936424fc879f162a7c4d4988528f52b"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W318_V2_GATE_ABC_STATUS.md",
+      "sha256": "0759366ad6648d79f464409c41910e18bc8df5d17b8efbabb0ceccff2eb8e587",
+      "byte_count": 3200,
+      "blob": "b0fa4327ef79e3d98842b8edc168d765ee680c26"
+    },
+    {
+      "commit": "2567dab5b56ea22057e2e671db7f268cc8844db9",
+      "path": "W318_V2_REMAINING_GAPS.md",
+      "sha256": "aa4e958dae920700982ef7df95a0c4ff46cdcaad005e2f8f475da4b395969878",
+      "byte_count": 3992,
+      "blob": "ced7b54d3031c903704cb926ccb402480aa5e6ed"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W319_FIT_AP_CONSTRAINTS_AND_INDEXES.md",
+      "sha256": "c8927af0e1d80ff82af7aaa6b05a0d568bceb243eef1d1e68fa5d33af9c8f1e3",
+      "byte_count": 3140,
+      "blob": "4cb20718d4354f4b4b15e6e403b98b776659ae1f"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W319_FIT_AP_ER_DIAGRAM.md",
+      "sha256": "7cf67132b5b5fc2c4aac8c811f2423c86da752c18fd6ae3dc13fffaa87babce9",
+      "byte_count": 2714,
+      "blob": "3e720e80e12fa09ae9d17cb6bae809b3d1c8fac2"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W319_FIT_AP_FINAL_SCHEMA.md",
+      "sha256": "dc43bcda60c0ffd92e60c3a3b211cc89dbb2ea1d1239d99f969426a1d4f76957",
+      "byte_count": 6515,
+      "blob": "2adc5cb66877a8c8488359fcd74246dc9b2ef141"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W319_FIT_AP_IDENTITY_RULES.md",
+      "sha256": "fbd9ed6702edd619b2df174b2b811da673b116c24dd7b32bc833bf2d415e73ad",
+      "byte_count": 3419,
+      "blob": "7c0a2758b558471735950a8485535aa48bed9bed"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W320_FIT_AP_CODE_IMPACT_MATRIX.md",
+      "sha256": "ffb4a4546bbe7b2822bc62423a22c2496d77474218fc7d68f0b2e7033d389252",
+      "byte_count": 5741,
+      "blob": "35603b097e623f0f5fee12dcdbe363fe7037e0d0"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W320_FIT_AP_REPOSITORY_API_IMPACT.md",
+      "sha256": "38dacc4a2d1c973df6f5e9b1eea6c8ce980237bf7824873cb83c3c710ae973bb",
+      "byte_count": 4412,
+      "blob": "dc9b490737da3d62835d54328a7f7c57e34df194"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W320_FIT_AP_TEST_REPLACEMENT_PLAN.md",
+      "sha256": "dcac35545115b94f1f37586bdc1518d0b2a5cadf31875ea08eab9ca1d446cb8a",
+      "byte_count": 3632,
+      "blob": "26d086c50e41ab54c4707d14bf31a2307e3a910a"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W321_CROSS_STORE_INTEGRITY_RULES.md",
+      "sha256": "04a923bd14a91ef8eba22e4264738e382d7f379f7050bc34a1e9175cc030751c",
+      "byte_count": 2938,
+      "blob": "98c19ba8e1e2985bd7c2b2fe30ffd679da938b7b"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W321_FIT_AP_RAW_FACTS_HISTORY_FLOW.md",
+      "sha256": "c5b59ba30e18812ec7259c92618806c5308de11f96061a76cdc0897fc574105f",
+      "byte_count": 2607,
+      "blob": "c9c5684707671766a7e84643a6de7086f0d83024"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W321_FOUR_STORE_FIT_AP_REFERENCE.md",
+      "sha256": "a2765bb5429a1b11bc22bac9efc5d58ca8ce0c2d426a5eb3b3409eed904439a7",
+      "byte_count": 3157,
+      "blob": "e027534b20bdd4de93d46186c949ec3a7707b6e2"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W322_V2_DATABASE_REBUILD_RUNBOOK.md",
+      "sha256": "8d4fbc8a2470cae8b6cc296bd0e1c96005a3297aca7a3f3c360f8cd6e2f274e4",
+      "byte_count": 2848,
+      "blob": "eacf68282c822c9f87019894ce45fc67d6ed0a46"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W322_V2_FRESH_DATABASE_IMPLEMENTATION.md",
+      "sha256": "2d9b920f47622dc8327328dead3b8f54fd89336e94d865a12e0558c0c361d3f7",
+      "byte_count": 3791,
+      "blob": "678b22daaba38fb3d3c313a81b0239ba499184f7"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W322_V2_INITIALIZATION_TEST_MATRIX.md",
+      "sha256": "9933d853778674ccdf2168b92a53fe998b8554a7cbbc913200c514e6aec89337",
+      "byte_count": 2192,
+      "blob": "4f1086f444a76822ba298fe195b1c76faf135c6c"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W323_AC_WIRELESS_ERROR_HANDLING.md",
+      "sha256": "f43248a988071f0baaea0bc9e5d4b78734747448dd8e38f4c1cae3163eb0a86d",
+      "byte_count": 2177,
+      "blob": "63fec045e211ccf3d69d9f184705728a3762ef35"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W323_AC_WIRELESS_PRODUCT_FLOW.md",
+      "sha256": "994db477ce3702932c4b1d61f4ae6caa58dc49e3b2152f810dc0aa6b0892698b",
+      "byte_count": 3193,
+      "blob": "21fdb11ca821b38dc678005f31dbaab2186f9dab"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W323_FIT_AP_UI_API_BOUNDARY.md",
+      "sha256": "c620808cb2349f426b65a43f719b58107e75f81e15b1743d9080bfb0c17394a1",
+      "byte_count": 2660,
+      "blob": "058fb05037b385b513accffdbcb5b450e6c6a3cd"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W324_FIT_AP_ACCEPTANCE_MATRIX.md",
+      "sha256": "b72bc68a1ef11c75987ee63f7405a5b3a28186f51721738b8dc91ad98ba29156",
+      "byte_count": 2769,
+      "blob": "0501df271f6cb7e1e0877d4c80fc8389f21339cb"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W324_FIT_AP_NEGATIVE_TESTS.md",
+      "sha256": "3db7797520a21083fe6d9881df505ffa454461a725dfa305bc553cc9a562d7aa",
+      "byte_count": 2327,
+      "blob": "f4c5b9515968bf41dd78790893fc05b067e958fa"
+    },
+    {
+      "commit": "6dd4423722c6bed8072df85cca43562eaee1deca",
+      "path": "W324_FIT_AP_PRODUCT_ACCEPTANCE_PLAN.md",
+      "sha256": "d4ea6ec1ee695194215d637a776ace71f9a46e2eb7eb5e9a1c4450b40b24b42a",
+      "byte_count": 2601,
+      "blob": "3a76a0b873ca36fbf4f6c73d94c0820dfa857c1e"
+    }
+  ],
+  "previous_dot_evidence_commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+  "prior_manifest": {
+    "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+    "path": "dot/datasets/fifth-phase/SHA256SUMS.txt",
+    "sha256": "c63d715e5113faaa888117b70d44cf9cf6d1fbe41bda08a9019556d940714b45",
+    "byte_count": 4784,
+    "blob": "6d3e11136f052cba3ea6e86acb103fc24a4c7a3d"
+  },
+  "previous_manifest_verified_entries": [
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d18/D18-MR-MESH-EVIDENCE.json",
+      "sha256": "59f4e57fbc7323af29b5cdb9fc3bbe3d8a153e97e444f1029add8e9946d375a5",
+      "byte_count": 22401,
+      "blob": "ee5d9c90febadee486830128d8eb28f0924adce4"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d18/D18-RELATION-SAMPLES.json",
+      "sha256": "5c977495c625d16e2129a591b8bf9610378e3e81b2ea6e2bfcf66e247cb4c8dd",
+      "byte_count": 26194,
+      "blob": "8d4074aef66ba33c8a2c9191f6c5928ba79eb5f2"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/D19-GOLDEN-MANIFEST.json",
+      "sha256": "2bc46129f9b0c59a3ad86f23095c604d361e44edf1043ba53ec00b9f1b351191",
+      "byte_count": 90382,
+      "blob": "3c88a8620d9d8448c52438f6418546230f6cc8f9"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/D19-REPLAY-CHECK.py",
+      "sha256": "53ba941a0188d70ed11e937c87894117d1796264f828a914f22db8fa7bd3eb9f",
+      "byte_count": 4439,
+      "blob": "a1342b75af1ba8360e1bca90dd12147f5f4e4c16"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/D19-SHA256SUMS.txt",
+      "sha256": "cf29f28b8d8d9074208fd1b8ba57c213c0089df0fd2270ac63af56cb017d7a0f",
+      "byte_count": 2542,
+      "blob": "b49fa7f6463db208952b5e8114ff21b59ec51138"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/DOT-D19-GOLDEN-DATASET-EXPANSION.md",
+      "sha256": "648cead7f9bc54e5701eb4ef380b4b6886ccde375c8e27538bc78899bfe60e12",
+      "byte_count": 7779,
+      "blob": "474cf3aae60215151850c0762386d0d02e87f666"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G0-D19-MESH-09-ACTIVE.log",
+      "sha256": "5b54075a66b39145f952c157fa7aa234d1a4c2b518f47a1660e759700431a47c",
+      "byte_count": 190,
+      "blob": "3c45732c41e0273bdfc9c5244950a7fc39544969"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G0-D19-MESH-09-STANDBY.log",
+      "sha256": "840f72823768ff533013b4a23e7989e3cfe99cdd55ea31c50c139834f10b1759",
+      "byte_count": 186,
+      "blob": "201092e502d8162e17146604eddfe346fd6907ba"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G0-D19-MESH-09-ZERO.log",
+      "sha256": "d88e8e190f7dbad7544769248be6be1906c57734f1282cbfb95b0489906069bb",
+      "byte_count": 185,
+      "blob": "fc4019f327a4af913795732223cfedb630639d7d"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G0-D19-WMESH-09-PARTIAL-MISSING-NEW-PEER.syslog",
+      "sha256": "837c40b803acbf94e42a15e509f26996baa9ea3c9408f956f9685a8df1b4ba34",
+      "byte_count": 207,
+      "blob": "a5e29618971c7b37ffa5fe7c3c5a0a76fe926236"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G0-D19-WMESH-10-PARTIAL-MISSING-NEW-PEER.syslog",
+      "sha256": "ec08ac82b9be5bfac6902956d47824a39e61bc661602c82f700c617eea59c6f6",
+      "byte_count": 207,
+      "blob": "71786e2baf7e8ea145c4d4e66bdff38f0d816921"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-AC-09-TWO-FITAP.json",
+      "sha256": "6f2a280e6b0423215c3329e5d0f4136c58408bfb13d9b512d19545c648cb4036",
+      "byte_count": 650,
+      "blob": "6c1fe2c85438f177fcd1b666080722f591c76828"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-AC-10-TWO-FITAP.json",
+      "sha256": "313eddf724934c9b02882d5df0e3c1de4d2d61cee112673b145fd7bf6f9c5d7c",
+      "byte_count": 650,
+      "blob": "4196fc6c971c81502df846028e924c74b1f95f80"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-D18-OFFLINE-09-02-RAW-ANCHOR.json",
+      "sha256": "cbfaae97541e651d9bd4269d2bb72d08a109a4dc5b6a2a4aff7f7c42511b4b66",
+      "byte_count": 527,
+      "blob": "1320f34d4bfd244f545534ae0968aea430f4b027"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-D18-OFFLINE-09-03-RAW-ANCHOR.json",
+      "sha256": "fb29850f12f665b86b74b16280e41d22a3132929475e2489fb4cf34cfc2e39a8",
+      "byte_count": 526,
+      "blob": "16012488fb9271180b3748e16dde64516b4c671f"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-D18-OFFLINE-10-03-RAW-ANCHOR.json",
+      "sha256": "9888b7982fee0a996deb25b4d9d26d6a7ffa5e45ec28beb3cd240c7cfe63b9ad",
+      "byte_count": 506,
+      "blob": "22584be969f13a27529c0bc36d4f7e4c758b2e98"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-09-AMBIGUOUS-DUPLICATE-EXACT-ALIAS.json",
+      "sha256": "1e7af6cb1a40f3a448ccafb151f92be2d3e10134607ed94ea075c7127b98266b",
+      "byte_count": 553,
+      "blob": "ec617fcdf88e83cbbdd748e6c7e04607ab69cbc2"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-09-MATCHED-SWITCH-STATION-MISSING.json",
+      "sha256": "9b7742e648b569e3f408e6dc219b9c87b690aa5ecfc7cea58bc2e8edc76eb524",
+      "byte_count": 550,
+      "blob": "5be459223ddfaabca2a4e3259311bbb6df291902"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-09-UNRESOLVED-EXACT-ALIAS-NOT-FOUND.json",
+      "sha256": "9c54e554119c4414c44b04041e8596c0aab6c26d8976bcfddcf54828a3755258",
+      "byte_count": 554,
+      "blob": "d495ae5cfbdab2880e05e44535f93d2c64174c6d"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-10-MATCHED-STATION-TOPOLOGY-MISSING.json",
+      "sha256": "5e8031bd3b3d9dde8ed7cca55dc8eccff107f116155b1a7f240fd91b9dbb885d",
+      "byte_count": 552,
+      "blob": "291f4c96d15d9be6e1ffb48f56cb55f78947132a"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-10-MATCHED-SWITCH-STATION-MISSING.json",
+      "sha256": "45a25565ea130633b73d3e2eb124cdbb5a72eaea9700a61932e57dd56184e308",
+      "byte_count": 550,
+      "blob": "35df49bcb81d88d0fff8fd9dcdc013d57571177b"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-OFFLINE-10-UNRESOLVED-EMPTY.json",
+      "sha256": "b491b59331fe49437d8bbb810de883aa23bf72870e59bcc75fc70f2610cca47e",
+      "byte_count": 533,
+      "blob": "3858414f53c65129469aee76392c80aa25f852e0"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-ONLINE-09-LOCAL0.json",
+      "sha256": "23935a79a96537913629469abd98e1ae8b49069ae994e60bceac1fc2ea079d93",
+      "byte_count": 540,
+      "blob": "ce6655de292d6c83310fffc7db9177dcce24ba4e"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-ONLINE-09-LOCAL1.json",
+      "sha256": "627da184cd155f9fb7768fbb3c01ae214e354e446888c34c6830a3ccd8a90cad",
+      "byte_count": 540,
+      "blob": "9954804f0e29b3d8491edeb44aedf273242cfec0"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-ONLINE-09-LOCAL2.json",
+      "sha256": "354956f8a50d432ef04a9f01c8bc537fb40d4f92afaa5c54dab825f687e0ba87",
+      "byte_count": 540,
+      "blob": "1d234ab12085104b6a2e21c3536472ff3f6ad1ef"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/datasets/fifth-phase/d19/samples/G1-D19-ONLINE-10-LOCAL1.json",
+      "sha256": "0193cb44f492a08e647562a0fe29a6dfb668b6d381ae10aa07bb7f9681c605ad",
+      "byte_count": 540,
+      "blob": "beabb7da04b8c6f530ec6aa2733c551da32de7e9"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/DOT-D18-MR-MESH-DATA-QUALITY-AUDIT.md",
+      "sha256": "16d07c52447af619d5da2faafa21c50227e116192e401e3125f0983d9e70b14a",
+      "byte_count": 10486,
+      "blob": "b0d2d324a8fdfcd0dab4e1823702a43a5c62ce21"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/DOT-V2-FIFTH-PHASE-REPORT.md",
+      "sha256": "73a3fafc5213306cff03990d78fbaf1151c8b87292f68b44d5a79bb248888748",
+      "byte_count": 2787,
+      "blob": "07d20951face5b48a6078cec76cdf194463d5143"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-DATA-OWNERSHIP-VERIFICATION.md",
+      "sha256": "71759a7ef6de47fd7d74d015ac22d514b49cedddc6af22d7bdaf88488ce3ee0b",
+      "byte_count": 5713,
+      "blob": "f5ed0cc672fabf8815a7a5ed22c6235400c46534"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-FIT-AP-ENTITY-MODEL-AUDIT.md",
+      "sha256": "974aa8e62415647d5504388b41059d9781d6a29ca8547014abe2ba16ee31b033",
+      "byte_count": 7200,
+      "blob": "f04eed26914a7c8f761b836503995e89142ac63e"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-FOUR-STORE-REFERENCE-MATRIX.md",
+      "sha256": "300e7675400f830e3c7b31d11b46c1d799c29ac42657e6fb8dcf90b07e1ec5cd",
+      "byte_count": 6539,
+      "blob": "29cd85b80b19d46aab0612c9d647d873856bfe1d"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-READONLY-EVIDENCE.json",
+      "sha256": "77e7cb201c04c6b498cc315f6be64d1b6e0c4407173e0eb073ed95ff915c58ba",
+      "byte_count": 40869,
+      "blob": "0df851f6c694bd41d54fc6ba175521b6ff0becc3"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-RECOMMENDED-SCHEMA-ER.md",
+      "sha256": "3744c8bb935fd8c76ff9d3baf067016ce15861c896f6ebe453bb2dba93156ed3",
+      "byte_count": 9188,
+      "blob": "03e53d1be9ae63362789d783159f91a52e69d5a0"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-ROG-IMPLEMENTATION-ACCEPTANCE.md",
+      "sha256": "2759be757966e6af4353f51956ffd784fafcbff993b7363ed43259d9381f269c",
+      "byte_count": 4417,
+      "blob": "bd10f00813a3f3b8f2d7619fa36610a32dbfeb89"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-SHA256SUMS.txt",
+      "sha256": "bb1c6ef0b52375c5c864b443293ff7d40f7f8ae18dbebc76eb4ce2650ca23434",
+      "byte_count": 687,
+      "blob": "480a834c6b13bd7db1aff3089b62ee1d0f8a7898"
+    },
+    {
+      "commit": "d86cf8040734bf9f3c228eec638491f8c60eccb3",
+      "path": "dot/reports/fifth-phase/d17/D17-W314-W318-DESIGN-GAPS.md",
+      "sha256": "2057844520a05e8180bf1413d04fea41eebbb3d7d654002c48a68b830b99f760",
+      "byte_count": 6026,
+      "blob": "14c71803fd391c5b56874f85bca99fec3cd37a57"
+    }
+  ],
+  "sources": [
+    {
+      "commit": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+      "path": "src/netconsole/repositories/v2_integer_foundation.py",
+      "sha256": "f5546fcee4eca16b9e681bc57cf5549a556333995e15b67a4a1ba1d9e758aa39",
+      "byte_count": 188636,
+      "blob": "b5366feed553fd2446ab5f9f5179651855c2b033"
+    },
+    {
+      "commit": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+      "path": "src/netconsole/repositories/v2_persistent_fit_ap_target.py",
+      "sha256": "d04485900ba26ab5574a2f55f9bbffb5475a57b434286392aaf9cd54bcae139c",
+      "byte_count": 3367,
+      "blob": "fbfc578142f7868e77bc5d0055e4e116e84b3755"
+    },
+    {
+      "commit": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+      "path": "src/netconsole/core/v2_static_snapshot_validation.py",
+      "sha256": "ec3dd6bcb8be02132c11abb1af4098ea548783f9c3ce40f9ef9847821b239df4",
+      "byte_count": 73049,
+      "blob": "2c389942fe2d37b5e030ceebdfc66efb26d3576f"
+    },
+    {
+      "commit": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+      "path": "src/netconsole/core/v2_integer_identity.py",
+      "sha256": "22b62d2edc3ddcd0736ddd9e874603b60aac0bed094752e24073e0770c137122",
+      "byte_count": 1314,
+      "blob": "2a6239e099e2d0bb8f02d6119aee04b0ab4cd990"
+    },
+    {
+      "commit": "cc3063967381ad9603ef76c0c6391deb5fa0f115",
+      "path": "tests/test_v2_product_close_failure.py",
+      "sha256": "cb56655d6fdb7414fb5764673bf6ac500e4c31138db3fa992d538ccae9116f17",
+      "byte_count": 5846,
+      "blob": "edfbe93a421f1d7513fc2b5442d7e18d3c68faa2"
+    }
+  ],
+  "scope": "Git blobs only; no raw source assets, no new parser run, no product run, no formal database reads or writes"
+}
